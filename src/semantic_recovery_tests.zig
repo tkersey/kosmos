@@ -137,8 +137,11 @@ const Run = struct {
         defer a.free(bytes);
         const origin = self.selected;
         const target = if (kind == .guest_cut) self.other else origin;
-        var custody: Custody = .{ .expected = capsule.reference(bytes), .target = target.identity };
-        if (kind == .outer_execution and !std.meta.eql(self.other.identity, origin.identity)) {
+        var custody: Custody = .{
+            .expected = capsule.reference(bytes),
+            .target = target.identity(),
+        };
+        if (kind == .outer_execution and !std.meta.eql(self.other.identity(), origin.identity())) {
             try std.testing.expectError(error.IncompatibleRuntime, capsule.restoreSelected(
                 a,
                 self.prepared,
@@ -529,7 +532,7 @@ fn expectIdentity(legacy: *const artifact.Admitted, optimized: *const artifact.A
         compiler.recovery_policy,
         candidate.manifest.compiler.policy,
     );
-    try std.testing.expect(!std.meta.eql(legacy.identity, optimized.identity));
+    try std.testing.expect(!std.meta.eql(legacy.identity(), optimized.identity()));
     try std.testing.expect(!std.meta.eql(original.manifest.image, candidate.manifest.image));
     var unknown = try altered(optimized, "kosmos.source-lower/unknown", candidate.evidence);
     defer unknown.deinit();

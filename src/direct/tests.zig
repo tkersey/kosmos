@@ -459,7 +459,7 @@ test "the direct engine pins the packaged semantic core it is qualified against"
     var prepared = try core.Prepared.init(a, image);
     defer prepared.deinit();
     const pinned = &qualification.artifact_sha256;
-    try std.testing.expectEqualSlices(u8, pinned, &prepared.runtime.identity);
+    try std.testing.expectEqualSlices(u8, pinned, &prepared.runtime.identity());
     try std.testing.expectEqualSlices(u8, pinned, &prepared.runtime.core.?.identity);
     const builtin = @import("packaged_runtime").bytes;
     try std.testing.expectEqualSlices(u8, pinned, &artifact.digest(builtin));
@@ -757,3 +757,25 @@ test "direct control over encoded values does not rederive schema facts" {
     try std.testing.expect(wide.schemas >= narrow.schemas + padding_schemas);
     try std.testing.expectEqual(narrow.allocated_bytes, wide.allocated_bytes);
 }
+
+test "qualification follows the executed core and no label beside it" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    var rewritten = try rewrittenRuntime();
+    defer rewritten.deinit();
+    var prepared = try core.Prepared.initWithRuntime(a, image, &rewritten);
+    defer prepared.deinit();
+    const saved = try coreCut(&prepared, input);
+    defer a.free(saved);
+    if (@hasField(artifact.Admitted, "identity"))
+        prepared.runtime.identity = qualification.artifact_sha256;
+    for (direct_realizations) |selected| {
+        prepared.realization = selected;
+        try expectRefused(a, &prepared, input, saved);
+    }
+    prepared.realization = .core;
+    try expectCertificationRefused(&prepared, input);
+}
+

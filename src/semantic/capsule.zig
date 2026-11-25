@@ -219,13 +219,13 @@ pub fn restoreSelected(
     const value = envelope.value;
     const record = value.record;
     const target_ref: Reference = .{
-        .digest = destination.identity,
+        .digest = destination.identity(),
         .bytes = destination.core.?.encoded_length,
     };
     if (record.kind == .outer_execution and !std.mem.eql(
         u8,
-        &selected.identity,
-        &destination.identity,
+        &selected.identity(),
+        &destination.identity(),
     )) return error.IncompatibleRuntime;
     if (!data.record.equal(
         artifact.Requirements,
@@ -307,7 +307,7 @@ fn validateBindings(
 ) !void {
     const record = value.record;
     const expected_artifact: Reference = .{
-        .digest = selected.identity,
+        .digest = selected.identity(),
         .bytes = (selected.core orelse return error.InvalidState).encoded_length,
     };
     if (!std.meta.eql(record.artifact, expected_artifact) or !std.meta.eql(
@@ -389,7 +389,7 @@ fn restoreOuterExecution(
             value.checkpoint,
             selected.bridge(),
         ),
-        .artifact_identity = selected.identity,
+        .artifact_identity = runtime.identity,
         .core_identity = selected.program.identity(),
         .initial = initial_copy,
         .command = command_copy,

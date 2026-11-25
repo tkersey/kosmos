@@ -158,7 +158,6 @@ pub const Admitted = struct {
     content: projection.Owned(Bundle),
     program: *const data.program_image.Admitted,
     helpers: [4]*const data.program_image.Admitted,
-    identity: Digest,
 
     pub fn init(a: std.mem.Allocator, bytes: []const u8, expected: Digest) !Admitted {
         if (!std.mem.eql(u8, &digest(bytes), &expected)) return error.ArtifactIdentityMismatch;
@@ -204,13 +203,18 @@ pub const Admitted = struct {
             .identity = expected,
             .encoded_length = bytes.len,
         };
+        return view(core);
+    }
+    fn view(core: *Core) Admitted {
         return .{
             .core = core,
-            .content = content,
-            .program = program,
-            .helpers = helpers,
-            .identity = expected,
+            .content = core.content,
+            .program = core.program,
+            .helpers = core.helpers,
         };
+    }
+    pub fn identity(self: *const Admitted) Digest {
+        return self.core.?.identity;
     }
     pub fn deinit(self: *Admitted) void {
         const core = self.core orelse return;
@@ -223,14 +227,11 @@ pub const Admitted = struct {
         return core;
     }
     pub fn clone(self: *const Admitted) !Admitted {
-        const core = try self.acquire();
-        return .{
-            .core = core,
-            .content = core.content,
-            .program = core.program,
-            .helpers = core.helpers,
-            .identity = core.identity,
-        };
+        return view(try self.acquire());
+    }
+    pub fn share(core: *Core) !Admitted {
+        try core.retain();
+        return view(core);
     }
     pub fn encode(self: *const Admitted, a: std.mem.Allocator) ![]u8 {
         const core = try self.acquire();

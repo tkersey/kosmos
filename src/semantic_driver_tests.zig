@@ -309,7 +309,7 @@ fn switchRealizations(image: []const u8, specialized: *const artifact.Admitted) 
     const bound = try resident.runtimeBinding();
     try std.testing.expectEqual(binding.guest_revision, bound.guest_revision);
     try std.testing.expectEqual(binding.outer_revision + 1, bound.outer_revision);
-    try std.testing.expectEqual(specialized.identity, bound.artifact.digest);
+    try std.testing.expectEqual(specialized.identity(), bound.artifact.digest);
     try std.testing.expectError(error.StaleRuntimeBinding, resident.realize(
         binding,
         specialized,
@@ -555,7 +555,7 @@ fn expectInstrumentationCuts(image: []const u8, selected: *const artifact.Admitt
         defer a.free(expected);
         try std.testing.expectEqualSlices(u8, expected, actual);
         const trace = instrumented.trace().?;
-        try std.testing.expectEqualDeep(selected.identity, trace.realization);
+        try std.testing.expectEqualDeep(selected.identity(), trace.realization);
         try std.testing.expectEqualDeep(prepared.guest.core.?.admitted().identity(), trace.guest);
         try std.testing.expect(trace.trace.storage.?.node_slots != 0);
         try std.testing.expectEqual(
@@ -726,7 +726,7 @@ fn expectSelectedCapsuleRestore(
     ));
     try std.testing.expect(!custody.consumed);
     custody.target = .{
-        .digest = specialized.identity,
+        .digest = specialized.identity(),
         .bytes = specialized.core.?.encoded_length,
     };
     var restored = try facade.Resident.restoreCapsuleSelected(
@@ -897,7 +897,7 @@ fn expectSourceExport(runtime: *const artifact.Admitted) !void {
     var exported = try compiler.exportSource(a, runtime);
     defer exported.deinit();
     const value = exported.value;
-    try std.testing.expectEqual(runtime.identity, value.realization);
+    try std.testing.expectEqual(runtime.identity(), value.realization);
     try std.testing.expectEqual(runtime.content.value.manifest.image, value.image);
     try std.testing.expectEqual(runtime.content.value.manifest.source, value.emitter);
     try std.testing.expect(exported.retained.core != runtime.core);
@@ -972,7 +972,7 @@ test "source candidates keep exact checked ancestry through retained guest switc
     var candidate = try artifact.Admitted.init(a, bytes, artifact.digest(bytes));
     defer candidate.deinit();
     try compiler.validateAgainst(a, &candidate, &root);
-    try std.testing.expectEqual(root.identity, compiler.approvedRootIdentity(&candidate));
+    try std.testing.expectEqual(root.identity(), compiler.approvedRootIdentity(&candidate));
     try std.testing.expect(artifact.hasProgramArgument(candidate.content.value));
     try expectSourceExport(&candidate);
     try switchRealizations(image, &candidate);
@@ -1043,7 +1043,7 @@ fn expectGuestRestriction(
     defer unrelated.deinit();
     try compiler.validateAgainst(a, &unrelated, root);
     var bundle = unrelated.content.value;
-    bundle.lineage.?.parent = parent.identity;
+    bundle.lineage.?.parent = parent.identity();
     const bytes = try artifact.encode(a, bundle);
     defer a.free(bytes);
     var reparented = try artifact.Admitted.init(a, bytes, artifact.digest(bytes));
@@ -1405,7 +1405,7 @@ fn expectDerivedChain(
         compiler.approvedRootIdentity(parent),
         compiler.approvedRootIdentity(&next),
     );
-    try std.testing.expectEqual(parent.identity, next.content.value.lineage.?.parent);
+    try std.testing.expectEqual(parent.identity(), next.content.value.lineage.?.parent);
     try std.testing.expectError(error.InvalidAncestor, compiler.validateAgainst(a, parent, &next));
     var wrong = next.content.value;
     wrong.recovery.layout.machine_program = 1;

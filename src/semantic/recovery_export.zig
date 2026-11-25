@@ -134,7 +134,7 @@ fn sourceBundle(
         .schema = checked.schema,
     };
     return .{
-        .realization = retained.identity,
+        .realization = retained.identity(),
         .image = bundle.manifest.image,
         .emitter = bundle.manifest.source,
         .guest = bundle.guest,

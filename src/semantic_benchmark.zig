@@ -352,7 +352,7 @@ fn measureGenericConstruction(
             .live_bytes = generic_meter.live,
             .peak_bytes = generic_meter.peak,
             .source = std.fmt.bytesToHex(generic.content.value.manifest.source, .lower),
-            .artifact = std.fmt.bytesToHex(generic.identity, .lower),
+            .artifact = std.fmt.bytesToHex(generic.identity(), .lower),
             .zig = @import("builtin").zig_version_string,
             .mode = @tagName(@import(
                 "builtin",
@@ -421,7 +421,7 @@ fn buildInstrumented(
         .independent_validation_ns = elapsed(io, start),
         .construction_peak_bytes = construction.peak,
         .artifact_bytes = instrumented_bytes.len,
-        .artifact = std.fmt.bytesToHex(instrumented.identity, .lower),
+        .artifact = std.fmt.bytesToHex(instrumented.identity(), .lower),
     });
     return .{ .bytes = instrumented_bytes, .artifact = instrumented };
 }
@@ -1040,7 +1040,7 @@ fn buildCandidate(
         .artifact_bytes = bytes.len,
         .executable_bytes = candidate.content.value.image.len,
         .proof_bytes = candidate.content.value.evidence.len,
-        .artifact = std.fmt.bytesToHex(candidate.identity, .lower),
+        .artifact = std.fmt.bytesToHex(candidate.identity(), .lower),
     });
     return .{ .bytes = bytes, .artifact = candidate, .admission_ns = admission_ns };
 }

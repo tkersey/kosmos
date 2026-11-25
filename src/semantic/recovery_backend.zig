@@ -346,7 +346,7 @@ pub fn independentCopy(a: Allocator, owned: *const art.Admitted) !art.Admitted {
         return err;
     };
     defer cap.allocator().free(bytes);
-    return admitSnapshot(&cap, bytes, owned.identity);
+    return admitSnapshot(&cap, bytes, owned.identity());
 }
 
 fn admitSnapshot(
@@ -379,7 +379,7 @@ fn canonicalBytes(a: Allocator, owned: *const art.Admitted) ![]u8 {
         return err;
     };
     errdefer a.free(bytes);
-    if (bytes.len != core.encoded_length or !std.mem.eql(u8, &art.digest(bytes), &owned.identity))
+    if (bytes.len != core.encoded_length or !std.mem.eql(u8, &art.digest(bytes), &owned.identity()))
         return error.ArtifactIdentityMismatch;
     return bytes;
 }
