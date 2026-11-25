@@ -3,9 +3,11 @@ const std = @import("std");
 const data = @import("horos_data");
 const p = data.program;
 const Error = @import("runtime_types.zig").Error;
+const EncodedOrigin = @import("store.zig").EncodedOrigin;
 
 pub const ElementOffsets = struct {
-    pub const Key = struct { blob: u64, offset: usize, element: p.Id };
+    pub const Key = struct { blob: u64, container_offset: usize, element: p.Id };
+    pub const View = struct { origin: EncodedOrigin, byte_offset: usize, element: p.Id };
     allocator: std.mem.Allocator,
     positions: std.AutoHashMapUnmanaged(Key, std.ArrayList(usize)) = .empty,
     scans: u64 = 0,
@@ -37,6 +39,30 @@ pub const ElementOffsets = struct {
     }
 
     pub fn seek(
+        self: *ElementOffsets,
+        view: View,
+        blob: []const u8,
+        index: u64,
+        reader_context: anytype,
+    ) Error!usize {
+        const origin = view.origin;
+        std.debug.assert(origin.container_offset <= view.byte_offset);
+        std.debug.assert(view.byte_offset <= blob.len);
+        const key: Key = .{
+            .blob = origin.blob.id,
+            .container_offset = origin.container_offset,
+            .element = view.element,
+        };
+        const target = std.math.add(u64, origin.container_index, index) catch
+            return error.InvalidLength;
+        const container = blob[origin.container_offset..];
+        const located = try self.locate(key, container, target, reader_context);
+        const base = view.byte_offset - origin.container_offset;
+        std.debug.assert(located >= base);
+        return located - base;
+    }
+
+    fn locate(
         self: *ElementOffsets,
         key: Key,
         encoded: []const u8,

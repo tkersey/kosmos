@@ -74,7 +74,7 @@ fn encodedCursorFailure(allocator: std.mem.Allocator) !void {
         2, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
     } });
     const cursor = try store.encodedSequence(1, .{
-        .backing = original.body.blob,
+        .origin = .{ .blob = original.body.blob, .container_offset = 9, .container_index = 0 },
         .start = 9,
         .length = 8,
         .count = 1,

@@ -94,7 +94,7 @@ const Encoder = struct {
                 if (try self.size(value) == 0) continue;
                 try self.header(value, writer);
                 if (self.store.encoded_sequences.get(@intCast(ref.id))) |sequence| {
-                    const bytes = self.store.blobs.items[@intCast(sequence.backing.id)].bytes;
+                    const bytes = self.store.blobs.items[@intCast(sequence.origin.blob.id)].bytes;
                     try writer.put(bytes[sequence.start..][0..sequence.length]);
                 } else {
                     const fields = self.store.nodes.items[@intCast(ref.id)].aggregate.fields;

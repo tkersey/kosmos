@@ -305,7 +305,11 @@ fn sequenceSum() ![]u8 {
     ));
     const entry = try b.declare(&.{items}, e.integer, &.{}, &.{});
     try b.define(entry, try e.call(loop, &.{ try e.param(entry, 0), e.zero, e.zero }));
-    var compiled = try horos.source.lower(a, b.module(entry, e.unit));
+    return encodeModule(&b, entry, e.unit);
+}
+
+fn encodeModule(b: anytype, entry: data.program.Id, unit: data.program.Id) ![]u8 {
+    var compiled = try @import("horos").source.lower(a, b.module(entry, unit));
     defer compiled.deinit();
     const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
     errdefer a.free(image);
@@ -313,18 +317,24 @@ fn sequenceSum() ![]u8 {
     return image;
 }
 
+fn encodedIntegers(count: usize) ![]u8 {
+    var size: data.wire.Writer = .{};
+    try size.natural(count);
+    const input = try a.alloc(u8, size.position + count * 8);
+    errdefer a.free(input);
+    var writer: data.wire.Writer = .{ .output = input };
+    try writer.natural(count);
+    for (0..count) |index| try writer.fixed(u64, index *% 0x9e3779b97f4a7c15);
+    return input;
+}
+
 test "direct element access over an encoded collection decodes each element position once" {
     const image = try sequenceSum();
     defer a.free(image);
     var prepared = try core.Prepared.initRealization(a, image, .core);
     defer prepared.deinit();
-    var size: data.wire.Writer = .{};
-    try size.natural(elements_max);
-    const input = try a.alloc(u8, size.position + elements_max * 8);
+    const input = try encodedIntegers(elements_max);
     defer a.free(input);
-    var writer: data.wire.Writer = .{ .output = input };
-    try writer.natural(elements_max);
-    for (0..elements_max) |index| try writer.fixed(u64, index *% 0x9e3779b97f4a7c15);
     var execution = try Lockstep.start(a, &prepared, input);
     defer execution.deinit();
     for (0..cuts_max) |_| if (try execution.run(256) != .progressed) break;
@@ -450,4 +460,56 @@ test "the direct engine pins the packaged semantic core it is qualified against"
         @import("../semantic_packaged.zig").artifact_sha256,
         &std.fmt.bytesToHex(pinned.*, .lower),
     );
+}
+
+const pops_max = 2048;
+
+fn popSum() ![]u8 {
+    var b = @import("horos").source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const items = try b.schema(.{ .seq = e.integer });
+    const parts = try b.schema(.{ .product = &.{ e.integer, items } });
+    const popped = try b.schema(.{ .sum = &.{ e.unit, parts } });
+    const loop = try b.declare(&.{ items, e.integer }, e.integer, &.{}, &.{});
+    const empty = try b.variable(e.unit);
+    const split = try b.variable(parts);
+    const pair = try b.reference(split);
+    try b.define(loop, try b.term(.{ .match_sum = .{
+        .value = try b.primitive(popped, .sequence_pop, &.{try e.param(loop, 0)}, 0),
+        .cases = &.{
+            .{ .variable = empty, .body = try b.pure(try e.param(loop, 1)) },
+            .{ .variable = split, .body = try e.call(loop, &.{
+                try e.field(pair, 1),
+                try e.binary(.integer_bit_xor, try e.param(loop, 1), try e.field(pair, 0)),
+            }) },
+        },
+    } }));
+    const entry = try b.declare(&.{items}, e.integer, &.{}, &.{});
+    try b.define(entry, try e.call(loop, &.{ try e.param(entry, 0), e.zero }));
+    return encodeModule(&b, entry, e.unit);
+}
+
+test "popping an encoded collection indexes each live container once" {
+    const image = try popSum();
+    defer a.free(image);
+    var prepared = try core.Prepared.initRealization(a, image, .core);
+    defer prepared.deinit();
+    const input = try encodedIntegers(pops_max);
+    defer a.free(input);
+    var execution = try Lockstep.start(a, &prepared, input);
+    defer execution.deinit();
+    var indexed_max: usize = 0;
+    for (0..cuts_max) |_| {
+        const observed = try execution.run(64);
+        indexed_max = @max(indexed_max, execution.candidate.offsets.positions.count());
+        if (observed != .progressed) break;
+    }
+    var expected: u64 = 0;
+    for (0..pops_max) |index| expected ^= index *% 0x9e3779b97f4a7c15;
+    const result = (try execution.observe()).completed;
+    const bytes = try execution.bytes(&result);
+    try std.testing.expectEqual(expected, std.mem.readInt(u64, bytes[0..8], .little));
+    try std.testing.expect(indexed_max <= 2);
+    try std.testing.expect(execution.candidate.offsets.scans <= 2 * pops_max);
 }

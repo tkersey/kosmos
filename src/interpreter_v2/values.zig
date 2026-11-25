@@ -6,6 +6,7 @@ const p = data.program;
 const g = data.graph;
 const Store = @import("store.zig").Store;
 const DataProjection = @import("store.zig").DataProjection;
+const EncodedOrigin = @import("store.zig").EncodedOrigin;
 const ElementOffsets = @import("element_offsets.zig").ElementOffsets;
 const Error = @import("runtime_types.zig").Error;
 const read = @import("operands.zig").read;
@@ -20,7 +21,7 @@ const Collection = struct {
     count: u64,
     origin: ?g.NodeRef = null,
     offset: usize = 0,
-    encoded_origin: ?g.BlobRef = null,
+    encoded_origin: ?EncodedOrigin = null,
     byte_offset: usize = 0,
     whole_encoded: bool = false,
     storage: union(enum) { encoded: []const u8, fields: []const g.Value },
@@ -47,16 +48,17 @@ const Collection = struct {
                     if (facts.exportable[element] and facts.minimum[element] == 0)
                         break :blk .{ .encoded = &.{} };
                     if (values.offsets) |index| if (collection.encoded_origin) |origin| {
-                        const key: ElementOffsets.Key = .{
-                            .blob = origin.id,
-                            .offset = collection.byte_offset,
+                        const view: ElementOffsets.View = .{
+                            .origin = origin,
+                            .byte_offset = collection.byte_offset,
                             .element = collection.element,
                         };
-                        const offset = try index.seek(key, encoded, start, values);
+                        const blob = values.store.blobs.items[@intCast(origin.blob.id)].bytes;
+                        const offset = try index.seek(view, blob, start, values);
                         byte_offset += offset;
                         if (start + count == collection.count)
                             break :blk .{ .encoded = encoded[offset..] };
-                        const end = try index.seek(key, encoded, start + count, values);
+                        const end = try index.seek(view, blob, start + count, values);
                         break :blk .{ .encoded = encoded[offset..end] };
                     };
                     var reader: data.wire.Reader = .{ .input = encoded };
@@ -90,7 +92,7 @@ const Collection = struct {
                 .count = count,
                 .storage = storage,
                 .origin = collection.origin,
-                .encoded_origin = collection.encoded_origin,
+                .encoded_origin = if (collection.encoded_origin) |from| from.skip(start) else null,
                 .byte_offset = byte_offset,
                 .offset = if (collection.origin != null) collection.offset + @as(
                     usize,
@@ -123,7 +125,7 @@ const Collection = struct {
                 @intCast(self.element)
             ] != 0)
             .{
-                .blob = self.encoded_origin.?.id,
+                .blob = self.encoded_origin.?.blob.id,
                 .schema = self.element,
                 .field = index,
                 .element = true,
@@ -400,11 +402,11 @@ pub const Values = struct {
                     value.body.owned.node;
                 if (self.store.encoded_sequences.get(@intCast(ref.id))) |sequence| {
                     const backing_bytes = self.store.blobs.items[
-                        @intCast(sequence.backing.id)
+                        @intCast(sequence.origin.blob.id)
                     ].bytes;
                     return .{ .element = element, .count = sequence.count, .storage = .{
                         .encoded = backing_bytes[sequence.start..][0..sequence.length],
-                    }, .encoded_origin = sequence.backing, .byte_offset = sequence.start };
+                    }, .encoded_origin = sequence.origin, .byte_offset = sequence.start };
                 }
                 const fields = (try self.store.get(ref)).aggregate.fields;
                 return .{
@@ -422,7 +424,11 @@ pub const Values = struct {
             .element = element,
             .count = count,
             .storage = .{ .encoded = reader.input[reader.position..] },
-            .encoded_origin = if (value.body == .blob) value.body.blob else null,
+            .encoded_origin = if (value.body == .blob) .{
+                .blob = value.body.blob,
+                .container_offset = reader.position,
+                .container_index = 0,
+            } else null,
             .byte_offset = reader.position,
             .whole_encoded = value.body == .blob,
         };
@@ -455,12 +461,12 @@ pub const Values = struct {
             if (segments.len == 1 and (try self.schemaFacts()).minimum[
                 @intCast(segments[0].element)
             ] != 0)
-                if (segments[0].encoded_origin) |backing| {
+                if (segments[0].encoded_origin) |origin| {
                     const encoded_bytes = segments[0].storage.encoded;
-                    const base = self.store.blobs.items[@intCast(backing.id)].bytes;
+                    const base = self.store.blobs.items[@intCast(origin.blob.id)].bytes;
                     if (count != 0 and encoded_bytes.len > base.len / 4) {
                         const ref = try self.store.encodedSequence(schema, .{
-                            .backing = backing,
+                            .origin = origin,
                             .start = segments[0].byte_offset,
                             .length = encoded_bytes.len,
                             .count = count,
