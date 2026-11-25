@@ -166,29 +166,42 @@ contracts.
 `Prepared.init` and `Prepared.initWithGuest` use `default_realization`, which is
 `direct`. `Prepared.initWithRuntime` and `Prepared.initWithGuestAndRuntime` select
 the `core` realization for every artifact, including the packaged one. The
-retained artifact is the core used for lockstep, fallback and certification.
-`Resident`, `Execution` and the fresh `invocation.invokeSelected` path follow that
-selection. `kosmos.Session` is always the semantic core. The `kernel-realization`
-build option selects the realization of the ABI 3 kernel and the native fixture
-peer; ABI 3 exports and formats do not change.
+retained artifact is the core used for lockstep and fallback. `Resident`,
+`Execution` and the fresh `invocation.invokeSelected` path follow that selection.
+`kosmos.Session` is always the semantic core. The `kernel-realization` build
+option selects the realization of the ABI 3 kernel and the native fixture peer;
+ABI 3 exports and formats do not change.
 
 The direct engine is a native port of exactly one semantic-core artifact and is
 qualified by lockstep against that artifact alone. `direct/qualification.zig`
-pins its SHA-256 identity, which is the packaged `semantic-core.kar` digest
-`07f2541d7237f57c684f7654eebba77339831ecc39ba8ae4b3a9142bd4c4e761`. A direct or
-lockstep realization starts or restores only for a `Prepared` whose retained
+pins its SHA-256 identity, and `check-direct` requires that pin to equal
+`semantic_packaged.artifact_sha256`, the digest of the packaged
+`semantic-core.kar`. An artifact's identity is held once, by the shared core
+that executes it: `RuntimeArtifact.identity()` reads that core rather than a
+stored label, so qualification checks the artifact that actually runs. A
+direct or lockstep realization starts or restores only for a `Prepared` whose
 runtime artifact has exactly that identity. Every other interpreter artifact,
 including specialized, instrumented and recovery-derived artifacts and every
 interpreter that Protean rewrites, runs only on the semantic core. Selecting
 `direct` or `lockstep` for one fails with `RealizationUnqualified` before the
-start or restore allocates or takes any guest step. The direct session
-constructor takes the `Prepared`, not the bare guest, and performs this check
-itself, so `Execution`, `Lockstep`, `Resident`, the kernel, the benchmarks and
-`DirectSession` callers share one unavoidable admission. Certification replays
-only on the qualified core.
+start or restore allocates or takes any guest step.
+
+`Execution.admit` is that admission. `Execution.start`, `Execution.restore` and
+`Execution.resumeCapsule` apply it first, and every `Resident` constructor
+applies it before it allocates or consumes capsule custody. The direct session
+constructor also takes the `Prepared`, not the bare guest, and performs the same
+check, so `Lockstep`, the kernel, the benchmarks and `DirectSession` callers
+cannot skip it. A capsule carries the core's execution, so
+`Resident.restoreCapsule` and `restoreCapsuleSelected` always resume on the core:
+an unqualified `direct` or `lockstep` selection is refused with
+`RealizationUnqualified` and the capsule's custody stays unconsumed, and a
+qualified one resumes on the core, as the direct realization's own capsule
+operations fall back to it.
 
 Changing the packaged core changes its identity, and the direct engine is then
-unqualified for it. Re-qualification requires the lockstep roots
+unqualified for it. The artifact's manifest binds the digest of the semantic
+source closure (`semantic/source_identity.zig`), so every edit to that source
+produces a new packaged artifact. Re-qualification requires the lockstep roots
 (`check-direct` and `check-lockstep`) to pass against the new core and the pin to
 be updated to its digest; `check-direct` fails while the pin differs from the
 builtin artifact's admitted identity or the packaged digest.
@@ -206,35 +219,59 @@ logical transitions; scalar batching and the 64-bit handler-body fusion occur
 only inside one quantum and never move a published boundary.
 
 Element access over an encoded collection uses the session's `ElementOffsets`
-index, keyed by the immutable backing blob, the element sequence's byte offset
-and the element schema. Each element position is decoded once while its blob
-lives, so sequential access is linear in the collection rather than quadratic.
+index. Its key is the immutable backing blob, the byte offset of the encoded
+container within it and the element schema, and each key holds one position list
+for that live container. The views that pops and slices derive from a container
+share its list, so each element position is decoded once while its blob lives
+and sequential access is linear in the collection rather than quadratic.
 Collection drops the entries of dead blobs and rollback clears the index; it is
-physical state only and never appears in a checkpoint.
+physical state only and never appears in a checkpoint. Checkpoints project
+encoded values with the session's admitted schema facts and never re-derive them
+from the schema catalog.
 
 The direct realization has no outer execution. `beginAdvance`, `pump`, capsules,
 `runtimeBinding`, `runtimeBytes`, `runtimeObservation` and `realize` first fall
 back to the core at the current guest cut: the core is restored from the direct
-realization's canonical checkpoint and the resident continues on the core. A
-lockstep resident drops its direct candidate. The guest state, expected reply,
-generation and existing checkpoint receipts are unchanged by the fallback.
+realization's canonical checkpoint and the resident continues on the core. An
+unfenced lockstep resident drops its direct candidate. The guest state, expected
+reply, generation and existing checkpoint receipts are unchanged by the fallback.
 
 The `lockstep` realization runs the core as reference and the direct engine as
 candidate on every operation. At each published cut it compares rejection names,
 guest work, the complete admitted canonical checkpoint, the outcome and the
-pending request, and returns `RealizationDiverged` on any difference, recording
-the divergence kind. It returns the core's observations and is selected only by
-qualification builds; production realizations never execute it.
+pending request. Any difference latches the divergence kind and returns
+`RealizationDiverged`; the latch survives transaction rollback and the lockstep
+never becomes a core session again. A resource failure (`OutOfMemory` or
+`Capacity`) on either side, or both, is returned as that failure and latches
+nothing. A resource failure while advancing makes the pair refuse further work
+until its transaction rolls back; a failed projection can be retried. A start or
+restore that fails while comparing its first cut releases both sessions. The
+lockstep returns the core's observations and is selected only by qualification
+builds; production realizations never execute it. Each comparison projects the
+reference's guest cut with statistics detached, and that projection can leave
+store entries whose later sweeps and retirements are counted. Lockstep
+`Statistics.storage` counters are therefore not comparable with a core run; every
+other counter is.
 
-`Resident.certify` replays a recorded segment (start cut, controls with their
-quanta including replies, end cut and optional guest work) on the qualified core
-and returns the start and end digests and the replayed work. A `Prepared` with
-any other runtime artifact is refused with `RealizationUnqualified` before replay
-and does not fence the resident. The segment must end at the resident's current
-cut. A mismatch returns `CertificationMismatch` and fences
-the resident: every later operation returns `CertificationFenced` until
-`abandonFenced` releases it, and the host resumes the guest on the core from its
-last certified cut. Kosmos chooses no certification policy.
+A resident has one fence. A lockstep divergence or a certification mismatch sets
+it, and from then on every operation, including those that would fall back to
+the core, is refused with `RealizationDiverged` or `CertificationFenced`
+respectively. `abandonFenced` is the only operation that releases a fenced
+resident; the host then resumes the guest on the core from its last certified
+cut or another checkpoint it holds.
+
+`Resident.certify` takes only the segment: a start cut, controls with their
+quanta including replies, an end cut and optional guest work. It replays the
+segment on the guest program and interpreter artifact that the resident itself
+executes, never on a `Prepared` chosen by the host, and returns the start and end
+digests and the replayed work. A resident whose interpreter is not the qualified
+core is refused with `RealizationUnqualified` before replay and is not fenced. A
+segment that does not end at the resident's current cut returns `StaleSegment`,
+and resource failures return `OutOfMemory` or `Capacity`; neither fences. Every
+other replay failure (a start cut the core refuses, a rejected control, an early
+terminal, a different end cut or different guest work) is a
+`CertificationMismatch` and fences the resident. Kosmos chooses no certification
+policy.
 
 ## Two checkpoint levels
 
