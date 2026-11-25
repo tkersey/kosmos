@@ -431,11 +431,7 @@ fn runCleanup(
     try session.store.replace(protection.obligation.node, .{ .obligation = obligation });
     var scratch = std.heap.ArenaAllocator.init(session.allocator);
     defer scratch.deinit();
-    var values: Values = .{
-        .allocator = scratch.allocator(),
-        .schemas = session.program.schemas,
-        .store = &session.store,
-    };
+    var values = session.evaluator(scratch.allocator());
     const computation = session.program.schemas[@intCast(cleanup.schema)].internal.computation;
     const info = try information(session, &values, computation.parameters[0], root_exit);
     session.status = .active;

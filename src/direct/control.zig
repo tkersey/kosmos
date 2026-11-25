@@ -6,7 +6,6 @@ const ir = data.activation;
 const g = data.graph;
 const bindings = @import("../interpreter_v2/activation_frames.zig");
 const read = @import("../interpreter_v2/operands.zig").read;
-const Values = @import("../interpreter_v2/values.zig").Values;
 const Session = @import("session.zig").Session;
 const Error = @import("session.zig").Error;
 const unwind = @import("unwind.zig");
@@ -715,11 +714,7 @@ fn aggregateControl(
     reader: anytype,
     scratch: std.mem.Allocator,
 ) Error!void {
-    var values: Values = .{
-        .allocator = scratch,
-        .schemas = session.program.schemas,
-        .store = &session.store,
-    };
+    var values = session.evaluator(scratch);
     switch (terminator) {
         .switch_variant => |selected| {
             const parts = try values.split(try read(reader, selected.value));

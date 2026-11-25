@@ -673,3 +673,87 @@ test "lockstep comparison leaves the reference statistics as the core reports th
     runtime_observed.storage = expected.storage;
     try std.testing.expectEqualDeep(expected, runtime_observed);
 }
+
+const choices_max = 256;
+const padding_schemas = 512;
+
+fn choiceBranch(loop: data.program.Id, e: Author, chosen: data.program.Id) !data.program.Id {
+    return e.call(loop, &.{
+        try e.param(loop, 0),
+        try e.binary(.integer_add, try e.param(loop, 1), e.one),
+        try e.binary(.integer_bit_xor, try e.param(loop, 2), try e.b.reference(chosen)),
+    });
+}
+
+fn choiceSum(depth: usize) ![]u8 {
+    var b = @import("horos").source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const choice = try b.schema(.{ .sum = &.{ e.integer, e.integer } });
+    const items = try b.schema(.{ .seq = choice });
+    var padding = e.integer;
+    for (0..depth) |_| padding = try b.schema(.{ .seq = padding });
+    const loop = try b.declare(&.{ items, e.integer, e.integer }, e.integer, &.{}, &.{});
+    const length = try b.primitive(e.integer, .sequence_length, &.{try e.param(loop, 0)}, 0);
+    const left = try b.variable(e.integer);
+    const right = try b.variable(e.integer);
+    const selected = try b.term(.{ .match_sum = .{
+        .value = try e.required(try e.param(loop, 0), try e.param(loop, 1)),
+        .cases = &.{
+            .{ .variable = left, .body = try choiceBranch(loop, e, left) },
+            .{ .variable = right, .body = try choiceBranch(loop, e, right) },
+        },
+    } });
+    try b.define(loop, try e.when(
+        try e.binary(.equal, try e.param(loop, 1), length),
+        try b.pure(try e.param(loop, 2)),
+        selected,
+    ));
+    const entry = try b.declare(&.{ items, padding }, e.integer, &.{}, &.{});
+    try b.define(entry, try e.call(loop, &.{ try e.param(entry, 0), e.zero, e.zero }));
+    return encodeModule(&b, entry, e.unit);
+}
+
+fn encodedChoices(count: usize) ![]u8 {
+    var size: data.wire.Writer = .{};
+    try size.natural(count);
+    for (0..count) |index| try size.natural(index % 2);
+    try size.natural(0);
+    const input = try a.alloc(u8, size.position + count * 8);
+    errdefer a.free(input);
+    var writer: data.wire.Writer = .{ .output = input };
+    try writer.natural(count);
+    for (0..count) |index| {
+        try writer.natural(index % 2);
+        try writer.fixed(u64, index *% 0x9e3779b97f4a7c15);
+    }
+    try writer.natural(0);
+    return input;
+}
+
+const ControlCost = struct { schemas: usize, allocated_bytes: usize };
+
+fn directControlCost(depth: usize) !ControlCost {
+    const image = try choiceSum(depth);
+    defer a.free(image);
+    const input = try encodedChoices(choices_max);
+    defer a.free(input);
+    var prepared = try core.Prepared.initRealization(a, image, .core);
+    defer prepared.deinit();
+    var counting = std.testing.FailingAllocator.init(a, .{});
+    var session = try direct.Session.start(counting.allocator(), &prepared, input);
+    defer session.deinit();
+    const before = counting.allocated_bytes;
+    try std.testing.expect(try session.run(null) == .completed);
+    return .{
+        .schemas = session.program.schemas.len,
+        .allocated_bytes = counting.allocated_bytes - before,
+    };
+}
+
+test "direct control over encoded values does not rederive schema facts" {
+    const narrow = try directControlCost(1);
+    const wide = try directControlCost(1 + padding_schemas);
+    try std.testing.expect(wide.schemas >= narrow.schemas + padding_schemas);
+    try std.testing.expectEqual(narrow.allocated_bytes, wide.allocated_bytes);
+}

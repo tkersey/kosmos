@@ -172,6 +172,17 @@ pub const Session = struct {
         self.store.statistics = if (statistics) |value| &value.storage else null;
     }
 
+    pub fn evaluator(self: *Session, allocator: std.mem.Allocator) Values {
+        return .{
+            .allocator = allocator,
+            .schemas = self.program.schemas,
+            .store = &self.store,
+            .facts = self.value_facts,
+            .traits = self.uses,
+            .offsets = &self.offsets,
+        };
+    }
+
     pub fn checkpoint(self: *Session, allocator: std.mem.Allocator) Error![]u8 {
         return (try self.serializeCheckpoint(.{ .allocate = allocator }, null)).bytes.?;
     }
@@ -301,12 +312,7 @@ pub const Session = struct {
     }
 
     pub fn bytes(self: *Session, value: *const g.Value) Error![]const u8 {
-        const values: Values = .{
-            .allocator = self.allocator,
-            .schemas = self.program.schemas,
-            .store = &self.store,
-        };
-        return values.bytes(value);
+        return self.evaluator(self.allocator).bytes(value);
     }
 
     pub fn instructionFailure(

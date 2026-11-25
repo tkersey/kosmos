@@ -5,7 +5,6 @@ const p = data.program;
 const ir = data.activation;
 const g = data.graph;
 const bindings = @import("../interpreter_v2/activation_frames.zig");
-const Values = @import("../interpreter_v2/values.zig").Values;
 const Session = @import("session.zig").Session;
 const Error = @import("session.zig").Error;
 const control = @import("control.zig");
@@ -179,14 +178,7 @@ fn executeInstruction(
     const reader = try session.frames.slots.reader(frame.view);
     var temporary = std.heap.ArenaAllocator.init(session.allocator);
     defer temporary.deinit();
-    var values: Values = .{
-        .allocator = temporary.allocator(),
-        .schemas = session.program.schemas,
-        .store = &session.store,
-        .facts = session.value_facts,
-        .traits = session.uses,
-        .offsets = &session.offsets,
-    };
+    var values = session.evaluator(temporary.allocator());
     const result_type = layout[@intCast(source.destination)];
     switch (try @import("instruction.zig").execute(session, source, result_type, reader, &values)) {
         .failed => |failure| try session.failCurrent(current, failure),
