@@ -500,13 +500,19 @@ pub const Session = struct {
 
         const public_state = try @import(
             "../interpreter_v2/value_projection.zig",
-        ).projectOrdinary(a, self.program.schemas, &self.store, data.process_state.State{
-            .program_identity = self.program_identity,
-            .status = status,
-            .roots = roots,
-            .nodes = nodes,
-            .blobs = self.store.blobs.items,
-        });
+        ).projectOrdinary(
+            a,
+            self.program.schemas,
+            self.value_facts,
+            &self.store,
+            data.process_state.State{
+                .program_identity = self.program_identity,
+                .status = status,
+                .roots = roots,
+                .nodes = nodes,
+                .blobs = self.store.blobs.items,
+            },
+        );
         return data.state_image.serialize(self.allocator, public_state, destination, hasher);
     }
 

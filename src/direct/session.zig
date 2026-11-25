@@ -207,6 +207,7 @@ pub const Session = struct {
         const public_state = try @import("../interpreter_v2/value_projection.zig").project(
             a,
             self.program.schemas,
+            self.value_facts,
             &self.store,
             data.process_state.State{
                 .program_identity = self.program_identity,

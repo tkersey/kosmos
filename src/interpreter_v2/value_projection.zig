@@ -73,11 +73,12 @@ const Projection = struct {
 pub fn project(
     allocator: std.mem.Allocator,
     schemas: []const data.program.Schema,
+    facts: data.admission.SchemaFacts,
     store: *const Store,
     state: anytype,
 ) Error!@TypeOf(state) {
     if (store.encoded_sequences.count() == 0) return state;
-    return projectOrdinary(allocator, schemas, store, state);
+    return projectOrdinary(allocator, schemas, facts, store, state);
 }
 
 /// The restricted base retains ordinary aggregates structurally as well as
@@ -85,12 +86,13 @@ pub fn project(
 pub fn projectOrdinary(
     allocator: std.mem.Allocator,
     schemas: []const data.program.Schema,
+    facts: data.admission.SchemaFacts,
     store: *const Store,
     state: anytype,
 ) Error!@TypeOf(state) {
     const State = @TypeOf(state);
     const Node = std.meta.Elem(@FieldType(State, "nodes"));
-    const facts = try data.admission.schemas(allocator, schemas);
+    std.debug.assert(facts.exportable.len == schemas.len);
     var projection: Projection = .{
         .allocator = allocator,
         .schemas = schemas,

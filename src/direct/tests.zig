@@ -324,14 +324,16 @@ fn encodeModule(b: anytype, entry: data.program.Id, unit: data.program.Id) ![]u8
     return image;
 }
 
-fn encodedIntegers(count: usize) ![]u8 {
+fn encodedIntegers(count: usize, padded: bool) ![]u8 {
     var size: data.wire.Writer = .{};
     try size.natural(count);
+    if (padded) try size.natural(0);
     const input = try a.alloc(u8, size.position + count * 8);
     errdefer a.free(input);
     var writer: data.wire.Writer = .{ .output = input };
     try writer.natural(count);
     for (0..count) |index| try writer.fixed(u64, index *% 0x9e3779b97f4a7c15);
+    if (padded) try writer.natural(0);
     return input;
 }
 
@@ -340,7 +342,7 @@ test "direct element access over an encoded collection decodes each element posi
     defer a.free(image);
     var prepared = try core.Prepared.initRealization(a, image, .core);
     defer prepared.deinit();
-    const input = try encodedIntegers(elements_max);
+    const input = try encodedIntegers(elements_max, false);
     defer a.free(input);
     var execution = try Lockstep.start(a, &prepared, input);
     defer execution.deinit();
@@ -471,7 +473,7 @@ test "the direct engine pins the packaged semantic core it is qualified against"
 
 const pops_max = 2048;
 
-fn popSum() ![]u8 {
+fn popSum(padding_depth: ?usize) ![]u8 {
     var b = @import("horos").source.Builder.init(a);
     defer b.deinit();
     const e = try Author.init(&b);
@@ -492,17 +494,21 @@ fn popSum() ![]u8 {
             }) },
         },
     } }));
-    const entry = try b.declare(&.{items}, e.integer, &.{}, &.{});
+    const entry = if (padding_depth) |depth| padded: {
+        var padding = e.integer;
+        for (0..depth) |_| padding = try b.schema(.{ .seq = padding });
+        break :padded try b.declare(&.{ items, padding }, e.integer, &.{}, &.{});
+    } else try b.declare(&.{items}, e.integer, &.{}, &.{});
     try b.define(entry, try e.call(loop, &.{ try e.param(entry, 0), e.zero }));
     return encodeModule(&b, entry, e.unit);
 }
 
 test "popping an encoded collection indexes each live container once" {
-    const image = try popSum();
+    const image = try popSum(null);
     defer a.free(image);
     var prepared = try core.Prepared.initRealization(a, image, .core);
     defer prepared.deinit();
-    const input = try encodedIntegers(pops_max);
+    const input = try encodedIntegers(pops_max, false);
     defer a.free(input);
     var execution = try Lockstep.start(a, &prepared, input);
     defer execution.deinit();
@@ -818,5 +824,34 @@ test "a lockstep restore exhausted while comparing its cut releases both session
         );
         try std.testing.expect(failing.has_induced_failure);
     }
+}
+
+fn directCheckpointCost(depth: usize) !ControlCost {
+    const image = try popSum(depth);
+    defer a.free(image);
+    const input = try encodedIntegers(pops_max, true);
+    defer a.free(input);
+    var prepared = try core.Prepared.initRealization(a, image, .core);
+    defer prepared.deinit();
+    var counting = std.testing.FailingAllocator.init(a, .{});
+    var session = try direct.Session.start(counting.allocator(), &prepared, input);
+    defer session.deinit();
+    try std.testing.expect(try session.run(pops_max) == .progressed);
+    try std.testing.expect(session.store.encoded_sequences.count() != 0);
+    const before = counting.allocated_bytes;
+    a.free(try session.checkpoint(a));
+    return .{
+        .schemas = session.program.schemas.len,
+        .allocated_bytes = counting.allocated_bytes - before,
+    };
+}
+
+const checkpoint_padding_schemas = 8192;
+
+test "a direct checkpoint over a live encoded cursor does not rederive schema facts" {
+    const narrow = try directCheckpointCost(1);
+    const wide = try directCheckpointCost(1 + checkpoint_padding_schemas);
+    try std.testing.expect(wide.schemas >= narrow.schemas + checkpoint_padding_schemas);
+    try std.testing.expectEqual(narrow.allocated_bytes, wide.allocated_bytes);
 }
 
