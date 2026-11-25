@@ -730,10 +730,17 @@ pub const Resident = struct {
         const current = try state.session.checkpoint(state.session.allocator);
         defer state.session.allocator.free(current);
         if (!std.mem.eql(u8, current, segment.end)) return error.StaleSegment;
-        return certification.replay(state.session.allocator, prepared, segment) catch |err| {
-            if (err == error.CertificationMismatch) state.fenced = true;
-            return err;
-        };
+        return certification.replay(state.session.allocator, prepared, segment) catch |err|
+            switch (err) {
+                error.CertificationMismatch => {
+                    state.fenced = true;
+                    return err;
+                },
+                error.RealizationUnqualified,
+                error.OutOfMemory,
+                error.Capacity,
+                => |unfenced| return unfenced,
+            };
     }
     pub fn abandonFenced(self: *Resident) Error!void {
         if (self.gate.cmpxchgStrong(

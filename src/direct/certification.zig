@@ -5,6 +5,7 @@ const protocol = data.invocation;
 const core = @import("../semantic/session.zig");
 const invocation = @import("../interpreter_v2/invocation.zig");
 const qualification = @import("qualification.zig");
+const runtime_types = @import("../interpreter_v2/runtime_types.zig");
 
 pub const Step = struct {
     control: protocol.Control,
@@ -25,23 +26,24 @@ pub const Certificate = struct {
 };
 
 pub const Error = invocation.Error || qualification.Error || error{CertificationMismatch};
+pub const Verdict = runtime_types.ResourceError || qualification.Error ||
+    error{CertificationMismatch};
 
 pub fn replay(
     allocator: std.mem.Allocator,
     prepared: *const core.Prepared,
     segment: Segment,
-) Error!Certificate {
+) Verdict!Certificate {
     try qualification.check(prepared);
-    var session = try core.Session.restore(allocator, prepared, segment.start);
+    var session = core.Session.restore(allocator, prepared, segment.start) catch |err|
+        return disagreement(err);
     defer session.deinit();
     for (segment.steps) |step| {
         if (session.isTerminal()) return error.CertificationMismatch;
-        _ = invocation.advance(&session, step.control, step.quantum) catch |err| switch (err) {
-            error.OutOfMemory, error.Capacity => return err,
-            else => return error.CertificationMismatch,
-        };
+        _ = invocation.advance(&session, step.control, step.quantum) catch |err|
+            return disagreement(err);
     }
-    const end = try session.checkpoint(allocator);
+    const end = session.checkpoint(allocator) catch |err| return disagreement(err);
     defer allocator.free(end);
     if (!std.mem.eql(u8, end, segment.end)) return error.CertificationMismatch;
     if (segment.guest_work) |work| if (work != session.transitions)
@@ -51,6 +53,11 @@ pub fn replay(
         .end_digest = digest(segment.end),
         .guest_work = session.transitions,
     };
+}
+
+fn disagreement(failure: anyerror) Verdict {
+    if (runtime_types.resourceFailure(failure)) |resource| return resource;
+    return error.CertificationMismatch;
 }
 
 pub fn digest(bytes: []const u8) [32]u8 {

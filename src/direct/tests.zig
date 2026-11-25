@@ -2,6 +2,8 @@ const std = @import("std");
 const data = @import("horos_data");
 const core = @import("../semantic/session.zig");
 const Lockstep = @import("lockstep.zig").Lockstep;
+const direct = @import("session.zig");
+const runtime_types = @import("../interpreter_v2/runtime_types.zig");
 const workloads = @import("../semantic_workloads.zig");
 const Resident = @import("../interpreter_v2/resident.zig").Resident;
 const protocol = data.invocation;
@@ -80,16 +82,21 @@ test "residents publish identical outcomes and receipts on every realization" {
     inline for (.{ .core, .direct, .lockstep }, 0..) |realization, index| {
         var prepared = try core.Prepared.initRealization(a, image, realization);
         defer prepared.deinit();
-        outcomes[index] = try publishAll(&prepared, input);
+        outcomes[index] = try publishAll(&prepared, input, null);
     }
     defer for (outcomes) |bytes| a.free(bytes);
     try std.testing.expectEqualSlices(u8, outcomes[0], outcomes[1]);
     try std.testing.expectEqualSlices(u8, outcomes[0], outcomes[2]);
 }
 
-fn publishAll(prepared: *const core.Prepared, input: []const u8) ![]u8 {
+fn publishAll(
+    prepared: *const core.Prepared,
+    input: []const u8,
+    statistics: ?*runtime_types.Statistics,
+) ![]u8 {
     var resident = try Resident.start(a, prepared, input);
     defer if (resident.live) closeResident(&resident);
+    try resident.setStatistics(statistics);
     var transcript: std.ArrayList(u8) = .empty;
     errdefer transcript.deinit(a);
     var control: protocol.Control = .none;
@@ -512,4 +519,157 @@ test "popping an encoded collection indexes each live container once" {
     try std.testing.expectEqual(expected, std.mem.readInt(u64, bytes[0..8], .little));
     try std.testing.expect(indexed_max <= 2);
     try std.testing.expect(execution.candidate.offsets.scans <= 2 * pops_max);
+}
+
+const Side = enum { reference, candidate };
+
+fn splitLockstep(
+    prepared: *const core.Prepared,
+    inputs: [2][]const u8,
+    failing: ?Side,
+    failing_allocator: std.mem.Allocator,
+) !Lockstep {
+    var reference = try core.Session.start(
+        if (failing == .reference) failing_allocator else a,
+        prepared,
+        inputs[0],
+    );
+    errdefer reference.deinit();
+    return .{ .allocator = a, .reference = reference, .candidate = try direct.Session.start(
+        if (failing == .candidate) failing_allocator else a,
+        prepared,
+        inputs[1],
+    ) };
+}
+
+fn driveToRequest(execution: *Lockstep) !void {
+    for (0..cuts_max) |_| switch (try execution.run(16)) {
+        .progressed => {},
+        .yielded => try execution.resumeYield(),
+        .requested => return,
+        .completed, .failed, .cancelled => return error.TestUnexpectedResult,
+    };
+    return error.TooManyCuts;
+}
+
+fn exhaustOneSide(execution: *Lockstep, failing: *std.testing.FailingAllocator) !void {
+    try driveToRequest(execution);
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, execution.checkpoint(a));
+    try std.testing.expectError(error.OutOfMemory, execution.pendingRequest(a));
+    failing.fail_index = std.math.maxInt(usize);
+    a.free(try execution.checkpoint(a));
+    const answer = try replyTo(execution, 0);
+    defer a.free(answer);
+    var transaction = try execution.begin();
+    {
+        errdefer transaction.rollback(execution);
+        failing.fail_index = failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, execution.answer(answer));
+        try std.testing.expectError(error.InvalidState, execution.run(16));
+    }
+    transaction.rollback(execution);
+    failing.fail_index = std.math.maxInt(usize);
+    try execution.answer(answer);
+    for (0..cuts_max) |_| if (!try advance(execution, drives[1], 0)) return;
+    return error.TooManyCuts;
+}
+
+test "a resource failure in one realization is that failure and never a divergence" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    var prepared = try core.Prepared.init(a, image);
+    defer prepared.deinit();
+    for ([_]Side{ .reference, .candidate }) |side| {
+        var failing = std.testing.FailingAllocator.init(a, .{});
+        var execution = try splitLockstep(&prepared, .{ input, input }, side, failing.allocator());
+        defer execution.deinit();
+        try exhaustOneSide(&execution, &failing);
+        try std.testing.expect(execution.isTerminal());
+    }
+}
+
+test "a divergence found inside a transaction survives its rollback" {
+    const image = try workloads.image(a, .dynamic_loop);
+    defer a.free(image);
+    const first = try workloads.arguments(a, .dynamic_loop, 0);
+    defer a.free(first);
+    const second = try workloads.arguments(a, .dynamic_loop, 1);
+    defer a.free(second);
+    var prepared = try core.Prepared.init(a, image);
+    defer prepared.deinit();
+    var execution = try splitLockstep(&prepared, .{ first, second }, null, a);
+    defer execution.deinit();
+    var transaction = try execution.begin();
+    try std.testing.expectError(error.RealizationDiverged, execution.run(16));
+    transaction.rollback(&execution);
+    try std.testing.expectError(error.RealizationDiverged, execution.observe());
+    try std.testing.expectError(error.RealizationDiverged, execution.checkpoint(a));
+}
+
+fn foreignCut() ![]u8 {
+    const image = try workloads.image(a, .scalar);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .scalar, 0);
+    defer a.free(input);
+    var session = try core.Session.initImage(a, image, input);
+    defer session.deinit();
+    return session.checkpoint(a);
+}
+
+fn releaseResident(resident: *Resident) void {
+    resident.abandonFenced() catch |err| switch (err) {
+        error.InvalidState => a.free(resident.takeCheckpoint(a) catch |taken|
+            std.debug.panic("{s}", .{@errorName(taken)})),
+        else => std.debug.panic("{s}", .{@errorName(err)}),
+    };
+}
+
+test "certification fences a start cut the core refuses to restore" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    var prepared = try core.Prepared.initRealization(a, image, .direct);
+    defer prepared.deinit();
+    var resident = try Resident.start(a, &prepared, input);
+    defer if (resident.live) releaseResident(&resident);
+    var recorded = try recordDirect(&resident, 2);
+    defer recorded.deinit();
+    const foreign = try foreignCut();
+    defer a.free(foreign);
+    try std.testing.expectError(error.CertificationMismatch, resident.certify(&prepared, .{
+        .start = foreign,
+        .steps = recorded.steps.items,
+        .end = recorded.end.?,
+    }));
+    try std.testing.expectError(error.CertificationFenced, resident.checkpoint(a));
+}
+
+fn observedStatistics(
+    image: []const u8,
+    input: []const u8,
+    realization: runtime_types.Realization,
+) !runtime_types.Statistics {
+    var prepared = try core.Prepared.initRealization(a, image, realization);
+    defer prepared.deinit();
+    var statistics: runtime_types.Statistics = .{};
+    a.free(try publishAll(&prepared, input, &statistics));
+    return statistics;
+}
+
+test "lockstep comparison leaves the reference statistics as the core reports them" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    const expected = try observedStatistics(image, input, .core);
+    const observed = try observedStatistics(image, input, .lockstep);
+    try std.testing.expectEqual(expected.state_projections, observed.state_projections);
+    try std.testing.expectEqual(expected.pending_bindings, observed.pending_bindings);
+    var runtime_observed = observed;
+    runtime_observed.storage = expected.storage;
+    try std.testing.expectEqualDeep(expected, runtime_observed);
 }

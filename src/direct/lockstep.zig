@@ -12,7 +12,8 @@ const ExpectedReply = runtime_types.ExpectedReply;
 const Statistics = runtime_types.Statistics;
 
 pub const Divergence = enum { rejection, work, outcome, request, checkpoint };
-pub const Error = core.Error || direct.Error || error{RealizationDiverged};
+pub const Error = core.Error || direct.Error || runtime_types.ResourceError ||
+    error{RealizationDiverged};
 
 pub const Lockstep = struct {
     pub const ExecutionError = Error;
@@ -21,11 +22,12 @@ pub const Lockstep = struct {
     candidate: direct.Session,
     divergence: ?Divergence = null,
     rejected: ?anyerror = null,
+    poisoned: bool = false,
 
     pub const Transaction = struct {
         reference: core.Session.Transaction,
         candidate: direct.Session.Transaction,
-        divergence: ?Divergence,
+        poisoned: bool,
 
         pub fn commit(self: *Transaction, owner: *Lockstep) void {
             self.reference.commit(&owner.reference);
@@ -35,7 +37,7 @@ pub const Lockstep = struct {
         pub fn rollback(self: *Transaction, owner: *Lockstep) void {
             self.reference.rollback(&owner.reference);
             self.candidate.rollback(&owner.candidate);
-            owner.divergence = self.divergence;
+            owner.poisoned = self.poisoned;
             self.* = undefined;
         }
     };
@@ -73,14 +75,20 @@ pub const Lockstep = struct {
     ) Error!Lockstep {
         var candidate = candidate_result catch |candidate_error| {
             var reference = reference_result catch |reference_error| {
+                try resourceFailure(reference_error);
+                try resourceFailure(candidate_error);
                 if (sameError(reference_error, candidate_error)) return reference_error;
                 return error.RealizationDiverged;
             };
             reference.deinit();
+            try resourceFailure(candidate_error);
             return error.RealizationDiverged;
         };
         errdefer candidate.deinit();
-        var reference = reference_result catch return error.RealizationDiverged;
+        var reference = reference_result catch |reference_error| {
+            try resourceFailure(reference_error);
+            return error.RealizationDiverged;
+        };
         errdefer reference.deinit();
         var result: Lockstep = .{
             .allocator = allocator,
@@ -103,7 +111,7 @@ pub const Lockstep = struct {
         return .{
             .reference = reference,
             .candidate = try self.candidate.begin(),
-            .divergence = self.divergence,
+            .poisoned = self.poisoned,
         };
     }
 
@@ -135,13 +143,17 @@ pub const Lockstep = struct {
 
     pub fn run(self: *Lockstep, quantum: ?u64) Error!Observation {
         try self.usable();
+        return self.advanced(self.runPaired(quantum));
+    }
+
+    fn runPaired(self: *Lockstep, quantum: ?u64) Error!Observation {
         const before = self.reference.transitions;
         const candidate_before = self.candidate.transitions;
         const reference = self.reference.run(quantum);
         const candidate = self.candidate.run(quantum);
         try self.agree(reference, candidate);
         if (self.reference.transitions -% before != self.candidate.transitions -% candidate_before)
-            return self.fail(.work);
+            return self.fail(.work, null);
         try self.compareCut();
         return self.reference.observe();
     }
@@ -152,25 +164,34 @@ pub const Lockstep = struct {
 
     pub fn resumeYield(self: *Lockstep) Error!void {
         try self.usable();
-        try self.agree(self.reference.resumeYield(), self.candidate.resumeYield());
+        return self.advanced(self.agree(
+            self.reference.resumeYield(),
+            self.candidate.resumeYield(),
+        ));
     }
 
     pub fn cancel(self: *Lockstep, reason: protocol.Reason) Error!void {
         try self.usable();
-        try self.agree(self.reference.cancel(reason), self.candidate.cancel(reason));
+        return self.advanced(self.agree(
+            self.reference.cancel(reason),
+            self.candidate.cancel(reason),
+        ));
     }
 
     pub fn answer(self: *Lockstep, input: []const u8) Error!void {
         try self.usable();
-        try self.agree(self.reference.answer(input), self.candidate.answer(input));
+        return self.advanced(self.agree(
+            self.reference.answer(input),
+            self.candidate.answer(input),
+        ));
     }
 
     pub fn answerExpected(self: *Lockstep, input: []const u8, expected: ExpectedReply) Error!void {
         try self.usable();
-        try self.agree(
+        return self.advanced(self.agree(
             self.reference.answerExpected(input, expected),
             self.candidate.answerExpected(input, expected),
-        );
+        ));
     }
 
     pub fn pendingRequest(self: *Lockstep, allocator: std.mem.Allocator) Error!core.Pending {
@@ -183,45 +204,56 @@ pub const Lockstep = struct {
         materialize: bool,
     ) Error!core.Pending {
         try self.usable();
-        var reference = try self.reference.pendingBinding(allocator, materialize);
-        errdefer reference.deinit();
-        var candidate = self.candidate.pendingBinding(allocator, materialize) catch |err|
-            return self.failWith(.rejection, err);
-        defer candidate.deinit();
+        var reference_result = self.reference.pendingBinding(allocator, materialize);
+        errdefer if (reference_result) |*owned| owned.deinit() else |_| {};
+        var candidate_result = self.candidate.pendingBinding(allocator, materialize);
+        defer if (candidate_result) |*owned| owned.deinit() else |_| {};
+        try self.agree(reference_result, candidate_result);
+        const reference = try reference_result;
+        const candidate = try candidate_result;
         if (!std.mem.eql(u8, reference.state, candidate.state) or
             !try sameRequest(allocator, reference.request, candidate.request))
-            return self.fail(.request);
+            return self.fail(.request, null);
         return reference;
     }
 
     pub fn checkpoint(self: *Lockstep, allocator: std.mem.Allocator) Error![]u8 {
         try self.usable();
-        const reference = try self.reference.checkpoint(allocator);
-        errdefer allocator.free(reference);
-        const candidate = self.candidate.checkpoint(allocator) catch |err|
-            return self.failWith(.rejection, err);
-        defer allocator.free(candidate);
-        if (!std.mem.eql(u8, reference, candidate)) return self.fail(.checkpoint);
+        const reference_result = self.reference.checkpoint(allocator);
+        errdefer if (reference_result) |owned| allocator.free(owned) else |_| {};
+        const candidate_result = self.candidate.checkpoint(allocator);
+        defer if (candidate_result) |owned| allocator.free(owned) else |_| {};
+        try self.agree(reference_result, candidate_result);
+        const reference = try reference_result;
+        if (!std.mem.eql(u8, reference, try candidate_result)) return self.fail(.checkpoint, null);
         return reference;
     }
 
     fn usable(self: *const Lockstep) Error!void {
         if (self.divergence != null) return error.RealizationDiverged;
+        if (self.poisoned) return error.InvalidState;
     }
 
-    fn fail(self: *Lockstep, divergence: Divergence) Error {
-        self.divergence = divergence;
+    fn advanced(self: *Lockstep, result: anytype) @TypeOf(result) {
+        if (result) |_| {} else |failure| {
+            if (runtime_types.resourceFailure(failure) != null) self.poisoned = true;
+        }
+        return result;
+    }
+
+    fn fail(self: *Lockstep, divergence: Divergence, rejected: ?anyerror) Error {
+        if (self.divergence == null) {
+            self.divergence = divergence;
+            self.rejected = rejected;
+        }
         return error.RealizationDiverged;
-    }
-
-    fn failWith(self: *Lockstep, divergence: Divergence, err: anyerror) Error {
-        self.rejected = err;
-        return self.fail(divergence);
     }
 
     fn agree(self: *Lockstep, reference: anytype, candidate: anytype) Error!void {
         const reference_error: ?anyerror = if (reference) |_| null else |err| err;
         const candidate_error: ?anyerror = if (candidate) |_| null else |err| err;
+        if (reference_error) |failure| try resourceFailure(failure);
+        if (candidate_error) |failure| try resourceFailure(failure);
         if (reference_error == null and candidate_error == null) return;
         if (reference_error != null and candidate_error != null and
             sameError(reference_error.?, candidate_error.?))
@@ -229,29 +261,26 @@ pub const Lockstep = struct {
             _ = try reference;
             unreachable;
         }
-        self.rejected = candidate_error;
-        return self.fail(.rejection);
+        return self.fail(.rejection, candidate_error);
     }
 
     fn compareCut(self: *Lockstep) Error!void {
         if (self.reference.driver.operation != null) return;
-        const reference_result = self.reference.checkpoint(self.allocator);
-        const candidate_result = self.candidate.checkpoint(self.allocator);
-        defer if (reference_result) |owned| self.allocator.free(owned) else |_| {};
-        defer if (candidate_result) |owned| self.allocator.free(owned) else |_| {};
-        try self.agree(reference_result, candidate_result);
-        const reference = try reference_result;
-        const candidate = try candidate_result;
-        if (!std.mem.eql(u8, reference, candidate)) return self.fail(.checkpoint);
+        const statistics = self.reference.statistics;
+        self.reference.setStatistics(null);
+        defer self.reference.setStatistics(statistics);
+        self.allocator.free(try self.checkpoint(self.allocator));
         try self.compareOutcome();
     }
 
     fn compareOutcome(self: *Lockstep) Error!void {
-        const reference = try self.reference.observe();
-        const candidate = self.candidate.observe() catch |err|
-            return self.failWith(.rejection, err);
+        const reference_result = self.reference.observe();
+        const candidate_result = self.candidate.observe();
+        try self.agree(reference_result, candidate_result);
+        const reference = try reference_result;
+        const candidate = try candidate_result;
         if (std.meta.activeTag(reference) != std.meta.activeTag(candidate))
-            return self.fail(.outcome);
+            return self.fail(.outcome, null);
         const same = switch (reference) {
             .progressed, .yielded => true,
             .requested => |request| request.effect == candidate.requested.effect and
@@ -260,7 +289,7 @@ pub const Lockstep = struct {
             .failed => |*value| try self.sameValue(value, &candidate.failed),
             .cancelled => |reason| sameReason(reason, candidate.cancelled),
         };
-        if (!same) return self.fail(.outcome);
+        if (!same) return self.fail(.outcome, null);
         if (reference == .requested) {
             var pending = try self.pendingBinding(self.allocator, false);
             pending.deinit();
@@ -268,11 +297,16 @@ pub const Lockstep = struct {
     }
 
     fn sameValue(self: *Lockstep, reference: *const g.Value, candidate: *const g.Value) Error!bool {
-        const candidate_bytes = self.candidate.bytes(candidate) catch |err|
-            return self.failWith(.rejection, err);
-        return std.mem.eql(u8, try self.reference.bytes(reference), candidate_bytes);
+        const reference_bytes = self.reference.bytes(reference);
+        const candidate_bytes = self.candidate.bytes(candidate);
+        try self.agree(reference_bytes, candidate_bytes);
+        return std.mem.eql(u8, try reference_bytes, try candidate_bytes);
     }
 };
+
+fn resourceFailure(failure: anyerror) runtime_types.ResourceError!void {
+    if (runtime_types.resourceFailure(failure)) |resource| return resource;
+}
 
 fn sameError(left: anyerror, right: anyerror) bool {
     return std.mem.eql(u8, @errorName(left), @errorName(right));

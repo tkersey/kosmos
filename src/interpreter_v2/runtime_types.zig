@@ -5,6 +5,16 @@ const data = @import("horos_data");
 pub const Error = data.program_image.Error || data.state_admission.Error ||
     data.invocation.Error || data.scalar.Error || error{UnsupportedTransition};
 
+pub const ResourceError = error{ OutOfMemory, Capacity };
+
+pub fn resourceFailure(failure: anyerror) ?ResourceError {
+    return switch (failure) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Capacity => error.Capacity,
+        else => null,
+    };
+}
+
 pub const Realization = enum { core, direct, lockstep };
 pub const default_realization: Realization = .direct;
 
