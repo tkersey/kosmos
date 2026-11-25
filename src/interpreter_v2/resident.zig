@@ -202,28 +202,14 @@ pub const Resident = struct {
         prepared: *const runtime.Prepared,
         arguments: []const u8,
     ) Error!Resident {
-        var result: Resident = .{};
-        var session = try Execution.start(allocator, prepared, arguments);
-        errdefer session.deinit();
-        const identity = try allocator.create(Identity);
-        identity.* = .{ .allocator = allocator };
-        result.owner().* = .{ .session = session, .identity = identity };
-        result.live = true;
-        return result;
+        return construct(allocator, prepared, Execution.start, arguments);
     }
     pub fn restore(
         allocator: std.mem.Allocator,
         prepared: *const runtime.Prepared,
         checkpoint_bytes: []const u8,
     ) Error!Resident {
-        var result: Resident = .{};
-        var session = try Execution.restore(allocator, prepared, checkpoint_bytes);
-        errdefer session.deinit();
-        const identity = try allocator.create(Identity);
-        identity.* = .{ .allocator = allocator };
-        result.owner().* = .{ .session = session, .identity = identity };
-        result.live = true;
-        return result;
+        return construct(allocator, prepared, Execution.restore, checkpoint_bytes);
     }
     pub fn restoreCapsule(
         allocator: std.mem.Allocator,
@@ -240,23 +226,26 @@ pub const Resident = struct {
         bytes: []const u8,
         verifier: capsules.Verifier,
     ) !Resident {
+        return construct(allocator, prepared, Execution.resumeCapsule, Execution.Capsule{
+            .origin = origin,
+            .bytes = bytes,
+            .verifier = verifier,
+        });
+    }
+    fn construct(
+        allocator: std.mem.Allocator,
+        prepared: *const runtime.Prepared,
+        comptime entrance: anytype,
+        input: anytype,
+    ) !Resident {
+        _ = try Execution.admit(prepared);
         const identity = try allocator.create(Identity);
         errdefer allocator.destroy(identity);
         identity.* = .{ .allocator = allocator };
-        const restored = try capsules.restoreSelected(
-            allocator,
-            &prepared.guest,
-            origin,
-            &prepared.runtime,
-            bytes,
-            verifier,
-        );
+        const session = try entrance(allocator, prepared, input);
         // No fallible work follows successful custody consumption.
         var result: Resident = .{};
-        result.owner().* = .{
-            .session = Execution.fromCore(runtime.Session.fromDriver(restored)),
-            .identity = identity,
-        };
+        result.owner().* = .{ .session = session, .identity = identity };
         result.live = true;
         return result;
     }

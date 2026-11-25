@@ -855,3 +855,78 @@ test "a direct checkpoint over a live encoded cursor does not rederive schema fa
     try std.testing.expectEqual(narrow.allocated_bytes, wide.allocated_bytes);
 }
 
+const capsules = @import("../semantic/capsule.zig");
+const CapsuleReceipt = @import("../interpreter_v2/resident.zig").CapsuleReceipt;
+const provenance: capsules.Provenance = .{
+    .execution = @splat(21),
+    .custody = @splat(22),
+    .publication = null,
+};
+
+const Custody = struct {
+    capsule: capsules.Reference,
+    consumed: bool = false,
+
+    fn claim(
+        context: *anyopaque,
+        actual: capsules.Reference,
+        _: capsules.Record,
+        _: capsules.Reference,
+    ) anyerror!void {
+        const self: *Custody = @ptrCast(@alignCast(context));
+        if (self.consumed or !std.meta.eql(self.capsule, actual)) return error.UnauthorizedCapsule;
+        self.consumed = true;
+    }
+    fn verifier(self: *Custody) capsules.Verifier {
+        return .{ .context = self, .claim = claim };
+    }
+};
+
+fn transferredCut(prepared: *const core.Prepared, input: []const u8) !*CapsuleReceipt {
+    var source = try Resident.start(a, prepared, input);
+    defer if (source.live) releaseResident(&source);
+    a.free(try source.driveEncoded(a, .none, .{ .quantum = 3 }));
+    const cut = try source.publishCapsule(a, .guest_cut, provenance);
+    errdefer cut.deinit();
+    try source.transferCapsule(cut, .guest_cut);
+    return cut;
+}
+
+fn expectCapsuleResumedOnCore(prepared: *const core.Prepared, cut: *const CapsuleReceipt) !void {
+    var custody: Custody = .{ .capsule = capsules.reference(cut.bytes()) };
+    var resumed = try Resident.restoreCapsule(a, prepared, cut.bytes(), custody.verifier());
+    defer if (resumed.live) closeResident(&resumed);
+    try std.testing.expect(custody.consumed);
+    try std.testing.expectEqual(.core, try resumed.realization());
+    a.free(try driveToEnd(&resumed));
+}
+
+test "a capsule entrance admits the selected realization before it consumes custody" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    var rewritten = try rewrittenRuntime();
+    defer rewritten.deinit();
+    var prepared = try core.Prepared.initWithRuntime(a, image, &rewritten);
+    defer prepared.deinit();
+    const cut = try transferredCut(&prepared, input);
+    defer cut.deinit();
+    var custody: Custody = .{ .capsule = capsules.reference(cut.bytes()) };
+    for (direct_realizations) |selected| {
+        prepared.realization = selected;
+        try std.testing.expectError(
+            error.RealizationUnqualified,
+            Resident.restoreCapsule(a, &prepared, cut.bytes(), custody.verifier()),
+        );
+        try std.testing.expect(!custody.consumed);
+    }
+    prepared.realization = .core;
+    try expectCapsuleResumedOnCore(&prepared, cut);
+    var qualified = try core.Prepared.initRealization(a, image, .direct);
+    defer qualified.deinit();
+    const qualified_cut = try transferredCut(&qualified, input);
+    defer qualified_cut.deinit();
+    try expectCapsuleResumedOnCore(&qualified, qualified_cut);
+}
+

@@ -7,6 +7,9 @@ const runtime_types = @import("runtime_types.zig");
 const core = @import("../semantic/session.zig");
 const direct = @import("../direct/session.zig");
 const lockstep = @import("../direct/lockstep.zig");
+const qualification = @import("../direct/qualification.zig");
+const artifact = @import("../semantic/artifact.zig");
+const capsules = @import("../semantic/capsule.zig");
 pub const Realization = runtime_types.Realization;
 pub const Observation = runtime_types.Observation;
 pub const ExpectedReply = runtime_types.ExpectedReply;
@@ -31,6 +34,12 @@ pub const Execution = struct {
     allocator: std.mem.Allocator,
     realized: Realized,
     fallback: ?*core.Prepared = null,
+
+    pub const Capsule = struct {
+        origin: *const artifact.Admitted,
+        bytes: []const u8,
+        verifier: capsules.Verifier,
+    };
 
     pub const Realized = union(Realization) {
         core: core.Session,
@@ -61,12 +70,17 @@ pub const Execution = struct {
         }
     };
 
+    pub fn admit(prepared: *const core.Prepared) Error!Realization {
+        if (prepared.realization != .core) try qualification.check(prepared);
+        return prepared.realization;
+    }
+
     pub fn start(
         allocator: std.mem.Allocator,
         prepared: *const core.Prepared,
         arguments: []const u8,
     ) Error!Execution {
-        return adopt(allocator, prepared, switch (prepared.realization) {
+        return adopt(allocator, prepared, switch (try admit(prepared)) {
             .core => .{ .core = try core.Session.start(allocator, prepared, arguments) },
             .direct => .{ .direct = try direct.Session.start(allocator, prepared, arguments) },
             .lockstep => .{ .lockstep = try paired(
@@ -81,7 +95,7 @@ pub const Execution = struct {
         prepared: *const core.Prepared,
         checkpoint_bytes: []const u8,
     ) Error!Execution {
-        return adopt(allocator, prepared, switch (prepared.realization) {
+        return adopt(allocator, prepared, switch (try admit(prepared)) {
             .core => .{ .core = try core.Session.restore(allocator, prepared, checkpoint_bytes) },
             .direct => .{ .direct = try direct.Session.restore(
                 allocator,
@@ -134,8 +148,24 @@ pub const Execution = struct {
         allocator.destroy(prepared);
     }
 
-    pub fn fromCore(session: core.Session) Execution {
-        return .{ .allocator = session.allocator, .realized = .{ .core = session } };
+    pub fn resumeCapsule(
+        allocator: std.mem.Allocator,
+        prepared: *const core.Prepared,
+        capsule: Capsule,
+    ) !Execution {
+        _ = try admit(prepared);
+        const restored = try capsules.restoreSelected(
+            allocator,
+            &prepared.guest,
+            capsule.origin,
+            &prepared.runtime,
+            capsule.bytes,
+            capsule.verifier,
+        );
+        return .{
+            .allocator = allocator,
+            .realized = .{ .core = core.Session.fromDriver(restored) },
+        };
     }
 
     pub fn realization(self: *const Execution) Realization {
