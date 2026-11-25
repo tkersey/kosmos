@@ -168,6 +168,28 @@ pub const Execution = struct {
         };
     }
 
+    pub fn diverged(self: *const Execution) bool {
+        return switch (self.realized) {
+            .lockstep => |pair| pair.divergence != null,
+            .core, .direct => false,
+        };
+    }
+
+    pub fn retainPrepared(self: *Execution) Error!core.Prepared {
+        return switch (self.realized) {
+            .core => |*session| core.Prepared.share(session.prepared, session.driver.selected),
+            .lockstep => |pair| core.Prepared.share(
+                pair.reference.prepared,
+                pair.reference.driver.selected,
+            ),
+            .direct => |*session| core.Prepared.share(
+                session.prepared,
+                (self.fallback orelse return error.RealizationUnsupported).runtime.core orelse
+                    return error.InvalidState,
+            ),
+        };
+    }
+
     pub fn realization(self: *const Execution) Realization {
         return std.meta.activeTag(self.realized);
     }
@@ -183,6 +205,7 @@ pub const Execution = struct {
         switch (self.realized) {
             .core => {},
             .lockstep => |pair| {
+                try pair.usable();
                 pair.candidate.deinit();
                 const reference = pair.reference;
                 self.allocator.destroy(pair);

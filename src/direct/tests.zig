@@ -182,7 +182,7 @@ test "certification replays a direct segment on the core and fences a mismatch" 
     defer if (resident.live) closeResident(&resident);
     var recorded = try recordDirect(&resident, 4);
     defer recorded.deinit();
-    const certificate = try resident.certify(&prepared, .{
+    const certificate = try resident.certify(.{
         .start = recorded.start,
         .steps = recorded.steps.items,
         .end = recorded.end.?,
@@ -190,7 +190,7 @@ test "certification replays a direct segment on the core and fences a mismatch" 
     });
     try std.testing.expectEqual(recorded.work, certificate.guest_work);
     const shortened = recorded.steps.items[0 .. recorded.steps.items.len - 1];
-    try std.testing.expectError(error.CertificationMismatch, resident.certify(&prepared, .{
+    try std.testing.expectError(error.CertificationMismatch, resident.certify(.{
         .start = recorded.start,
         .steps = shortened,
         .end = recorded.end.?,
@@ -397,7 +397,7 @@ fn expectCertificationRefused(prepared: *const core.Prepared, input: []const u8)
     defer if (resident.live) closeResident(&resident);
     var recorded = try recordDirect(&resident, 2);
     defer recorded.deinit();
-    try std.testing.expectError(error.RealizationUnqualified, resident.certify(prepared, .{
+    try std.testing.expectError(error.RealizationUnqualified, resident.certify(.{
         .start = recorded.start,
         .steps = recorded.steps.items,
         .end = recorded.end.?,
@@ -646,7 +646,7 @@ test "certification fences a start cut the core refuses to restore" {
     defer recorded.deinit();
     const foreign = try foreignCut();
     defer a.free(foreign);
-    try std.testing.expectError(error.CertificationMismatch, resident.certify(&prepared, .{
+    try std.testing.expectError(error.CertificationMismatch, resident.certify(.{
         .start = foreign,
         .steps = recorded.steps.items,
         .end = recorded.end.?,
@@ -666,18 +666,17 @@ fn observedStatistics(
     return statistics;
 }
 
-test "lockstep comparison leaves the reference statistics as the core reports them" {
+test "lockstep reports every reference counter but storage as the core does" {
     const image = try workloads.image(a, .multi_shot);
     defer a.free(image);
     const input = try workloads.arguments(a, .multi_shot, 0);
     defer a.free(input);
     const expected = try observedStatistics(image, input, .core);
     const observed = try observedStatistics(image, input, .lockstep);
-    try std.testing.expectEqual(expected.state_projections, observed.state_projections);
-    try std.testing.expectEqual(expected.pending_bindings, observed.pending_bindings);
-    var runtime_observed = observed;
-    runtime_observed.storage = expected.storage;
-    try std.testing.expectEqualDeep(expected, runtime_observed);
+    inline for (@typeInfo(runtime_types.Statistics).@"struct".field_names) |name| {
+        if (comptime std.mem.eql(u8, name, "storage")) continue;
+        try std.testing.expectEqualDeep(@field(expected, name), @field(observed, name));
+    }
 }
 
 const choices_max = 256;
@@ -930,3 +929,51 @@ test "a capsule entrance admits the selected realization before it consumes cust
     try expectCapsuleResumedOnCore(&qualified, qualified_cut);
 }
 
+test "a diverged lockstep refuses to become a core session" {
+    const image = try workloads.image(a, .dynamic_loop);
+    defer a.free(image);
+    const first = try workloads.arguments(a, .dynamic_loop, 0);
+    defer a.free(first);
+    const second = try workloads.arguments(a, .dynamic_loop, 1);
+    defer a.free(second);
+    var prepared = try core.Prepared.init(a, image);
+    defer prepared.deinit();
+    const pair = pair: {
+        const owned = try a.create(Lockstep);
+        errdefer a.destroy(owned);
+        owned.* = try splitLockstep(&prepared, .{ first, second }, null, a);
+        break :pair owned;
+    };
+    var execution: Execution = .{ .allocator = a, .realized = .{ .lockstep = pair } };
+    defer execution.deinit();
+    try std.testing.expectError(error.RealizationDiverged, execution.run(16));
+    try std.testing.expectError(error.RealizationDiverged, execution.coreSession());
+    try std.testing.expectEqual(.lockstep, execution.realization());
+}
+
+test {
+    _ = @import("../interpreter_v2/resident.zig");
+}
+
+test "certification replays the resident's own guest and interpreter" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    var resident = started: {
+        var prepared = try core.Prepared.initRealization(a, image, .direct);
+        defer prepared.deinit();
+        break :started try Resident.start(a, &prepared, input);
+    };
+    defer if (resident.live) closeResident(&resident);
+    var recorded = try recordDirect(&resident, 4);
+    defer recorded.deinit();
+    const certificate = try resident.certify(.{
+        .start = recorded.start,
+        .steps = recorded.steps.items,
+        .end = recorded.end.?,
+        .guest_work = recorded.work,
+    });
+    try std.testing.expectEqual(recorded.work, certificate.guest_work);
+    a.free(try driveToEnd(&resident));
+}

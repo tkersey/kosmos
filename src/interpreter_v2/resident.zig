@@ -156,7 +156,18 @@ const State = struct {
     identity: *Identity,
     generation: u64 = 0,
     switching: ?*SwitchStorage = null,
-    fenced: bool = false,
+    fence: ?Fence = null,
+};
+const Fence = enum {
+    diverged,
+    mismatched,
+
+    fn refusal(self: Fence) Error {
+        return switch (self) {
+            .diverged => error.RealizationDiverged,
+            .mismatched => error.CertificationFenced,
+        };
+    }
 };
 const SwitchStorage = struct {
     allocator: std.mem.Allocator,
@@ -261,9 +272,10 @@ pub const Resident = struct {
         ) != null) return error.Busy;
         if (self.live) {
             const state = self.owner();
-            if (state.switching == null and !state.fenced) return state;
+            if (state.fence == null and state.switching == null) return state;
             self.gate.store(false, .release);
-            return if (state.fenced) error.CertificationFenced else error.PublicationUncertain;
+            if (state.fence) |fence| return fence.refusal();
+            return error.PublicationUncertain;
         }
         self.gate.store(false, .release);
         return error.InvalidState;
@@ -271,7 +283,11 @@ pub const Resident = struct {
     fn leave(self: *Resident) void {
         // No mutable engine borrow escapes this closed owner. Its next drive
         // need not protect pointers whose entire operation has already ended.
-        if (self.live) endMutableBorrows(&self.owner().session);
+        if (self.live) {
+            const state = self.owner();
+            if (state.fence == null and state.session.diverged()) state.fence = .diverged;
+            endMutableBorrows(&state.session);
+        }
         self.gate.store(false, .release);
     }
 
@@ -709,20 +725,19 @@ pub const Resident = struct {
         state.expected = null;
         self.live = false;
     }
-    pub fn certify(
-        self: *Resident,
-        prepared: *const runtime.Prepared,
-        segment: Segment,
-    ) Error!Certificate {
+    pub fn certify(self: *Resident, segment: Segment) Error!Certificate {
         const state = try self.enter();
         defer self.leave();
-        const current = try state.session.checkpoint(state.session.allocator);
-        defer state.session.allocator.free(current);
+        const allocator = state.session.allocator;
+        const current = try state.session.checkpoint(allocator);
+        defer allocator.free(current);
         if (!std.mem.eql(u8, current, segment.end)) return error.StaleSegment;
-        return certification.replay(state.session.allocator, prepared, segment) catch |err|
+        var executed = try state.session.retainPrepared();
+        defer executed.deinit();
+        return certification.replay(allocator, &executed, segment) catch |err|
             switch (err) {
                 error.CertificationMismatch => {
-                    state.fenced = true;
+                    state.fence = .mismatched;
                     return err;
                 },
                 error.RealizationUnqualified,
@@ -739,7 +754,7 @@ pub const Resident = struct {
             .monotonic,
         ) != null) return error.Busy;
         defer self.gate.store(false, .release);
-        if (!self.live or !self.owner().fenced) return error.InvalidState;
+        if (!self.live or self.owner().fence == null) return error.InvalidState;
         const state = self.owner();
         state.session.deinit();
         state.identity.release();
@@ -824,4 +839,35 @@ test "publication generation cannot wrap and its last receipt remains transferab
         .{ .checkpoint = .receipt },
     ));
     try resident.transferCheckpoint(final.checkpoint.?);
+}
+
+test "a diverged lockstep resident is fenced until it is abandoned" {
+    const a = std.testing.allocator;
+    const workloads = @import("../semantic_workloads.zig");
+    const image = try workloads.image(a, .dynamic_loop);
+    defer a.free(image);
+    const first = try workloads.arguments(a, .dynamic_loop, 0);
+    defer a.free(first);
+    const second = try workloads.arguments(a, .dynamic_loop, 1);
+    defer a.free(second);
+    var prepared = try runtime.Prepared.initRealization(a, image, .lockstep);
+    defer prepared.deinit();
+    var resident = try Resident.start(a, &prepared, first);
+    const pair = resident.owner().session.realized.lockstep;
+    pair.candidate.deinit();
+    pair.candidate = try @import("../direct/session.zig").Session.start(a, &prepared, second);
+    const diverged = error.RealizationDiverged;
+    try std.testing.expectError(diverged, resident.drive(a, .none, .{ .quantum = 16 }));
+    try std.testing.expectError(diverged, resident.runtimeBinding());
+    try std.testing.expectError(diverged, resident.publishCapsule(a, .guest_cut, .{
+        .execution = @splat(1),
+        .custody = @splat(2),
+        .publication = null,
+    }));
+    const cancel: protocol.Control = .{ .cancel = .{ .text = "stop" } };
+    try std.testing.expectError(diverged, resident.drive(a, cancel, .{}));
+    try std.testing.expectError(diverged, resident.takeCheckpoint(a));
+    try std.testing.expectEqual(.lockstep, resident.owner().session.realization());
+    try resident.abandonFenced();
+    try std.testing.expect(!resident.live);
 }

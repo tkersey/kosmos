@@ -233,7 +233,7 @@ pub const Lockstep = struct {
         return reference;
     }
 
-    fn usable(self: *const Lockstep) Error!void {
+    pub fn usable(self: *const Lockstep) Error!void {
         if (self.divergence != null) return error.RealizationDiverged;
         if (self.poisoned) return error.InvalidState;
     }

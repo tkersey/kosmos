@@ -100,6 +100,19 @@ pub const Prepared = struct {
             .realization = self.realization,
         };
     }
+    pub fn share(
+        guest: *@import("../interpreter_v2/prepared.zig").Core,
+        runtime: *artifact.Core,
+    ) Error!Prepared {
+        const borrowed: GuestPrepared = .{ .core = guest };
+        var shared = try borrowed.clone();
+        errdefer shared.deinit();
+        return .{
+            .guest = shared,
+            .runtime = try artifact.Admitted.share(runtime),
+            .realization = .core,
+        };
+    }
     pub fn deinit(self: *Prepared) void {
         self.guest.deinit();
         self.runtime.deinit();
