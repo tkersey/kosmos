@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [sessions, session-ownership, source-regressions, native, native-driver, native-recovery, specialization, recovery-specialization, publication, source, source-second, portable, browser, consumer]
+        lane: [sessions, session-ownership, source-regressions, native, native-driver, native-recovery, specialization, recovery-specialization, publication, source, source-second, portable, browser, consumer, direct, lockstep, lockstep-second]
         include:
           - {lane: sessions, build: build-session-check -Dsession-group=behavior, tests: 59}
           - {lane: session-ownership, build: build-session-check -Dsession-group=ownership, tests: 17}
@@ -55,6 +55,9 @@ jobs:
           - {lane: portable, build: check-activation-storage-wasm check-kernel check-capacity check-codecs check-package build-runtime}
           - {lane: browser, build: check-browser}
           - {lane: consumer, build: emit-native-input}
+          - {lane: direct, build: check-direct}
+          - {lane: lockstep, build: check-lockstep-portable -Dsource-group=first}
+          - {lane: lockstep-second, build: check-lockstep-portable -Dsource-group=second}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -72,7 +75,7 @@ jobs:
           use-cache: false
           use-tool-cache: true
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
-        if: matrix.lane == 'portable' || matrix.lane == 'browser' || matrix.lane == 'source' || matrix.lane == 'source-second'
+        if: matrix.lane == 'portable' || matrix.lane == 'browser' || matrix.lane == 'source' || matrix.lane == 'source-second' || startsWith(matrix.lane, 'lockstep')
         with:
           node-version: '26.9.0'
       - name: Check source formatting before compilation
