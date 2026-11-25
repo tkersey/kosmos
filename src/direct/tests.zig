@@ -779,3 +779,44 @@ test "qualification follows the executed core and no label beside it" {
     try expectCertificationRefused(&prepared, input);
 }
 
+fn requestedCut(prepared: *const core.Prepared, input: []const u8) ![]u8 {
+    var execution = try Lockstep.start(a, prepared, input);
+    defer execution.deinit();
+    try driveToRequest(&execution);
+    return execution.checkpoint(a);
+}
+
+fn allocationsOf(
+    comptime restore: anytype,
+    prepared: *const core.Prepared,
+    saved: []const u8,
+) !usize {
+    var counting = std.testing.FailingAllocator.init(a, .{});
+    var restored = try restore(counting.allocator(), prepared, saved);
+    restored.deinit();
+    return counting.alloc_index;
+}
+
+test "a lockstep restore exhausted while comparing its cut releases both sessions" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    var prepared = try core.Prepared.init(a, image);
+    defer prepared.deinit();
+    const saved = try requestedCut(&prepared, input);
+    defer a.free(saved);
+    const sessions = try allocationsOf(core.Session.restore, &prepared, saved) +
+        try allocationsOf(direct.Session.restore, &prepared, saved);
+    const total = try allocationsOf(Lockstep.restore, &prepared, saved);
+    try std.testing.expect(sessions < total);
+    for (sessions..total) |index| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
+        try std.testing.expectError(
+            error.OutOfMemory,
+            Lockstep.restore(failing.allocator(), &prepared, saved),
+        );
+        try std.testing.expect(failing.has_induced_failure);
+    }
+}
+

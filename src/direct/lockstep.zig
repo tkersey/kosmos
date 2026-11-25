@@ -73,6 +73,17 @@ pub const Lockstep = struct {
         reference_result: core.Error!core.Session,
         candidate_result: direct.Error!direct.Session,
     ) Error!Lockstep {
+        var result = try own(allocator, reference_result, candidate_result);
+        errdefer result.deinit();
+        try result.compareCut();
+        return result;
+    }
+
+    fn own(
+        allocator: std.mem.Allocator,
+        reference_result: core.Error!core.Session,
+        candidate_result: direct.Error!direct.Session,
+    ) Error!Lockstep {
         var candidate = candidate_result catch |candidate_error| {
             var reference = reference_result catch |reference_error| {
                 try resourceFailure(reference_error);
@@ -84,19 +95,12 @@ pub const Lockstep = struct {
             try resourceFailure(candidate_error);
             return error.RealizationDiverged;
         };
-        errdefer candidate.deinit();
-        var reference = reference_result catch |reference_error| {
+        const reference = reference_result catch |reference_error| {
+            candidate.deinit();
             try resourceFailure(reference_error);
             return error.RealizationDiverged;
         };
-        errdefer reference.deinit();
-        var result: Lockstep = .{
-            .allocator = allocator,
-            .reference = reference,
-            .candidate = candidate,
-        };
-        try result.compareCut();
-        return result;
+        return .{ .allocator = allocator, .reference = reference, .candidate = candidate };
     }
 
     pub fn deinit(self: *Lockstep) void {
