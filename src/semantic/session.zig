@@ -18,6 +18,7 @@ pub const invocation = @import("../interpreter_v2/invocation.zig");
 pub const resident_types = @import("../interpreter_v2/resident.zig");
 pub const Resident = resident_types.Resident;
 const runtime_types = @import("../interpreter_v2/runtime_types.zig");
+const Tenure = @import("../interpreter_v2/tenure.zig").Tenure;
 pub const Observation = runtime_types.Observation;
 pub const Realization = runtime_types.Realization;
 
@@ -233,17 +234,20 @@ pub const Session = struct {
     view: ?View = null,
     transitions: usize = 0,
     statistics: ?*@import("../interpreter_v2/runtime_types.zig").Statistics = null,
+    tenure: Tenure,
 
     pub const Transaction = struct {
         driver: driver.Driver.Transaction,
         view: ?View,
         transitions: usize,
         pub fn commit(self: *Transaction, session: *Session) void {
+            if (!session.tenure.advance()) return;
             self.driver.commit(&session.driver);
             if (self.view) |*view| view.deinit();
             self.* = undefined;
         }
         pub fn rollback(self: *Transaction, session: *Session) void {
+            if (!session.tenure.advance()) return;
             self.driver.rollback(&session.driver);
             session.clearView();
             session.view = self.view;
@@ -252,6 +256,7 @@ pub const Session = struct {
         }
     };
     pub fn begin(self: *Session) Error!Transaction {
+        if (!self.tenure.advance()) return error.InvalidState;
         const transaction = try self.driver.begin();
         const view = self.view;
         self.view = null;
@@ -290,6 +295,7 @@ pub const Session = struct {
             .program_identity = execution.guest.admitted().identity(),
             .prepared = execution.guest,
             .driver = execution,
+            .tenure = .issue(),
         };
     }
     pub fn restoreImage(
@@ -313,13 +319,17 @@ pub const Session = struct {
         return startSelected(a, &retained, &retained.runtime, .{ .state = state.state });
     }
     pub fn deinit(self: *Session) void {
+        if (!self.tenure.release()) return;
+        const tenure = self.tenure;
         self.clearView();
         self.driver.deinit();
         self.* = undefined;
+        self.tenure = tenure;
     }
     pub fn setStatistics(self: *Session, statistics: ?*@import(
         "../interpreter_v2/runtime_types.zig",
     ).Statistics) void {
+        if (!self.tenure.advance()) return;
         self.statistics = statistics;
         self.driver.statistics = statistics;
         self.attachCounters();
@@ -340,10 +350,12 @@ pub const Session = struct {
         self.view = null;
     }
     pub fn isTerminal(self: *const Session) bool {
+        if (!self.tenure.current()) return false;
         const cut = self.driver.last_cut orelse return false;
         return cut.status == .completed or cut.status == .failed or cut.status == .cancelled;
     }
     pub fn observe(self: *Session) Error!Observation {
+        if (!self.tenure.advance()) return error.InvalidState;
         if (self.driver.operation != null) return error.GuestCutUnavailable;
         const cut = self.driver.last_cut orelse return error.InvalidState;
         switch (cut.status) {
@@ -358,10 +370,12 @@ pub const Session = struct {
         return self.view.?.observation;
     }
     pub fn terminalExit(self: *Session) Error!g.Exit {
+        if (!self.tenure.advance()) return error.InvalidState;
         _ = try self.observe();
         return if (self.view) |view| view.exit orelse error.InvalidState else error.InvalidState;
     }
     pub fn bytes(self: *Session, value: *const g.Value) Error![]const u8 {
+        if (!self.tenure.advance()) return error.InvalidState;
         if (value.schema >= self.program.schemas.len) return error.InvalidValue;
         return switch (value.body) {
             .scalar => |*scalar| scalar[0 .. data.scalar.width(
@@ -399,6 +413,7 @@ pub const Session = struct {
         quantum: u64,
         expected: ?ExpectedReply,
     ) Error!void {
+        if (!self.tenure.advance()) return error.InvalidState;
         if (self.isTerminal()) return error.InvalidState;
         if (self.driver.operation != null) return error.OperationInProgress;
         if (command == .reply) {
@@ -428,6 +443,7 @@ pub const Session = struct {
     /// Last established cut only. Reading never advances, collects or records
     /// additional guest events. Disabled source hooks return null.
     pub fn trace(self: *const Session) ?service.instrumentation.Output {
+        if (!self.tenure.current()) return null;
         const cut = self.driver.last_cut orelse return null;
         return .{
             .source = self.driver.selected.content.value.manifest.source,
@@ -440,6 +456,7 @@ pub const Session = struct {
     /// Continue any admitted operation, including one restored before its first
     /// cut. The caller owns observation/projection output until Pump.deinit.
     pub fn pump(self: *Session, quantum: u64) Error!Pump {
+        if (!self.tenure.advance()) return error.InvalidState;
         self.attachCounters();
         const before = self.driver.outer.transitions;
         defer if (self.statistics) |statistics| {
@@ -455,6 +472,7 @@ pub const Session = struct {
         return result;
     }
     pub fn run(self: *Session, quantum: ?u64) Error!Observation {
+        if (!self.tenure.advance()) return error.InvalidState;
         if (self.isTerminal()) return self.observe();
         if (quantum == 0) return self.observe();
         var observed: Observation = .progressed;
@@ -466,21 +484,25 @@ pub const Session = struct {
         return observed;
     }
     pub fn step(self: *Session) Error!void {
+        if (!self.tenure.advance()) return error.InvalidState;
         const observation = try self.observe();
         if (observation != .progressed) return error.InvalidState;
         _ = try self.run(1);
     }
     pub fn cancel(self: *Session, reason: data.invocation.Reason) Error!void {
+        if (!self.tenure.advance()) return error.InvalidState;
         if (reason == .text and !std.unicode.utf8ValidateSlice(
             reason.text,
         )) return error.InvalidUtf8;
         try self.control(.{ .cancel = reason }, 0);
     }
     pub fn resumeYield(self: *Session) Error!void {
+        if (!self.tenure.advance()) return error.InvalidState;
         if (try self.observe() != .yielded) return error.InvalidState;
         try self.control(.resume_yield, 0);
     }
     pub fn answer(self: *Session, input: []const u8) Error!void {
+        if (!self.tenure.advance()) return error.InvalidState;
         try self.driver.reply(input, 0);
         var outcome = try self.driver.pump(null);
         if (outcome != .event) return error.InvalidServiceEvent;
@@ -488,6 +510,7 @@ pub const Session = struct {
         self.clearView();
     }
     pub fn answerExpected(self: *Session, input: []const u8, expected: ExpectedReply) Error!void {
+        if (!self.tenure.advance()) return error.InvalidState;
         try self.driver.replyExpected(input, expected, 0);
         var outcome = try self.driver.pump(null);
         defer outcome.deinit();
@@ -495,12 +518,14 @@ pub const Session = struct {
         self.clearView();
     }
     pub fn pendingBinding(self: *Session, a: std.mem.Allocator, materialize: bool) Error!Pending {
+        if (!self.tenure.advance()) return error.InvalidState;
         return self.driver.pendingBinding(a, materialize);
     }
     pub fn pendingRequest(self: *Session, a: std.mem.Allocator) Error!Pending {
         return self.pendingBinding(a, true);
     }
     pub fn checkpoint(self: *Session, a: std.mem.Allocator) Error![]u8 {
+        if (!self.tenure.advance()) return error.InvalidState;
         return (try self.serializeCheckpoint(.{ .allocate = a }, null)).bytes.?;
     }
     pub fn serializeCheckpoint(
@@ -508,6 +533,7 @@ pub const Session = struct {
         destination: data.state_image.Destination,
         hasher: ?*std.crypto.hash.sha2.Sha256,
     ) Error!data.state_image.Serialization {
+        if (!self.tenure.advance()) return error.InvalidState;
         if (self.driver.operation != null) return error.GuestCutUnavailable;
         if (self.statistics) |statistics| statistics.state_projections +|= 1;
         var state = try realization.guestCut(

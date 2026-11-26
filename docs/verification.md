@@ -151,7 +151,8 @@ capsule resumptions on a drawn realization, core-only observations,
 certification of recorded segments (genuine, from a foreign start cut, or with
 altered guest work), and, for a lockstep subject, a stale direct candidate.
 After each event executable laws check agreement with the oracle, admission,
-resource failures, ownership (every allocation released once), the fence,
+resource failures, ownership (every allocation released once, and every session used and
+released only through its current copy), the fence,
 certification, fallback counters, lockstep statistics, the `ElementOffsets`
 bound of one list per live container, kernel slot close and compiler ancestry;
 each law names its source. The fallback law accepts a direct resident's
@@ -168,6 +169,15 @@ and refusal of an artifact without a core, `kosmos_recovery` source export,
 guest-bound derived artifact, followed by one driven segment, and inspection of
 an outer-execution capsule. Every run records a trace of its program images and events, and a
 recorded trace replays independently of the generator.
+
+In test builds every core and direct session carries a tenure from
+`interpreter_v2/tenure.zig`. While a simulation runs, its ledger gives each new session a
+serial and an epoch. Every driving method, transaction commit or rollback and release
+checks the caller's copy against the ledger before it touches the session's storage, then
+advances the epoch; release retires the serial. A copy whose epoch a newer copy has passed
+is stale, and a retired serial is released. Either is refused before the call reads or
+frees anything, and the ownership law reports the misuse at the event where it occurs.
+Other builds carry an empty tenure whose checks are constant.
 
 Seventeen confirmed defects of the direct realization were each restored alone
 through a re-injection toggle in a scratch worktree, and the simulation's 48
@@ -187,9 +197,13 @@ operations leak the projection's `InvalidScope` at a cut no engine projects
 instead of refusing with `UnprojectableCut`. A law caught each one. The last is
 caught by the fallback law on the cleanup-disposal-owned fixture, at sweep seed
 1000983 after the pinned seeds missed (`unprojectable-cut-propagation.ksim`).
-The stale pair is caught by the ownership law when the stale release reaches a
-double free first; a scenario that first reads the poisoned released state
-faults instead. Certification bound to a host's `Prepared` was not re-injected:
+The stale pair is caught by the ownership law's session ledger before either stale copy
+is released. With its toggle, a fresh sweep of seeds 5000000 to 5009999 reported 790
+catches, each the ownership law's stale-copy report, and no fault. Without the ledger the
+same 790 seeds faulted 87 times (81 segmentation faults on poisoned memory and six safety
+panics), were reported 14 times by the allocation checks and were missed 689 times. Two
+seeds that faulted, 5000047 and 5003798, are pinned (`stale-pair-poisoned-read.ksim`,
+`stale-pair-corrupt-tag.ksim`). Certification bound to a host's `Prepared` was not re-injected:
 the current `Resident.certify` takes no `Prepared` and cannot express it. The
 recorded trace of each catch is pinned in `test/direct/simulation`, fails on its
 defective version, and replays clean in `check-direct`, together with the sweep

@@ -7,6 +7,7 @@ const artifact = @import("../semantic/artifact.zig");
 const capsules = @import("../semantic/capsule.zig");
 const residents = @import("../interpreter_v2/resident.zig");
 const runtime_types = @import("../interpreter_v2/runtime_types.zig");
+const tenure = @import("../interpreter_v2/tenure.zig");
 const workloads = @import("../semantic_workloads.zig");
 const RuntimeCompiler = @import("../root.zig").RuntimeCompiler;
 const RecoveryCompiler = @import("../recovery_root.zig").RuntimeCompiler;
@@ -128,6 +129,7 @@ pub const Report = struct {
 
 pub const kind_count = @typeInfo(EventKind).@"enum".field_names.len;
 const events_max = 48;
+const sessions_max = 4096;
 const cuts_max = 4096;
 const containers_per_blob = 3;
 const quanta = [_]?u64{ null, 0, 1, 1, 2, 3, 5, 17, 256 };
@@ -472,6 +474,7 @@ const Simulator = struct {
     oracle_prepared: core.Prepared,
     ownership: Ownership,
     relocating: Relocating,
+    ledger: tenure.Ledger,
     failing: std.testing.FailingAllocator,
     subject: ?Resident = null,
     oracle: ?Resident = null,
@@ -494,6 +497,8 @@ const Simulator = struct {
         const image = input.trace.image;
         var oracle_prepared = try core.Prepared.initWithRuntime(allocator, image, runtime);
         errdefer oracle_prepared.deinit();
+        const epochs = try allocator.alloc(u64, sessions_max);
+        errdefer allocator.free(epochs);
         self.* = .{
             .allocator = allocator,
             .interpreters = input.interpreters,
@@ -507,6 +512,7 @@ const Simulator = struct {
             .subject_prepared = subject_prepared,
             .oracle_prepared = oracle_prepared,
             .ownership = .{ .backing = allocator },
+            .ledger = .init(epochs),
             .relocating = undefined,
             .failing = undefined,
         };
@@ -522,6 +528,7 @@ const Simulator = struct {
         if (self.last.request) |bytes| self.allocator.free(bytes);
         self.events.deinit(self.allocator);
         self.ownership.deinit();
+        self.allocator.free(self.ledger.epochs);
         self.oracle_prepared.deinit();
         self.subject_prepared.deinit();
         self.* = undefined;
@@ -538,7 +545,11 @@ const Simulator = struct {
         reference: ?anyerror,
         subject: ?anyerror,
     ) error{LawViolated} {
-        if (self.violation == null) self.violation = .{
+        if (self.violation == null) self.violation = if (self.misused()) |misuse| .{
+            .law = .ownership,
+            .event = self.events.items.len,
+            .detail = misuse,
+        } else .{
             .law = law,
             .event = self.events.items.len,
             .detail = detail,
@@ -560,12 +571,32 @@ const Simulator = struct {
     }
 
     fn simulate(self: *Simulator) !void {
+        self.ledger.install();
+        defer self.ledger.uninstall();
+        self.exercise() catch |err| {
+            if (self.misused()) |misuse| return self.violated(.ownership, misuse);
+            return err;
+        };
+        if (self.misused()) |misuse| return self.violated(.ownership, misuse);
+        if (self.ledger.exhausted) return error.UnboundedSimulation;
+    }
+
+    fn misused(self: *const Simulator) ?[]const u8 {
+        return switch (self.ledger.misuse orelse return null) {
+            .released => "a released session was used or released again",
+            .stale => "a stale session copy was used or released",
+        };
+    }
+
+    fn exercise(self: *Simulator) !void {
         try self.open();
         for (0..events_max) |index| {
             const event = self.next(index) orelse break;
             try self.events.append(self.allocator, event);
             self.kinds[@backingInt(std.meta.activeTag(event))] += 1;
             try self.apply(event);
+            if (self.misused()) |misuse| return self.violated(.ownership, misuse);
+            if (self.ledger.exhausted) return error.UnboundedSimulation;
             if (self.ownership.invalid_releases != 0)
                 return self.violated(.ownership, "an allocation was released twice");
         }
@@ -1771,11 +1802,13 @@ pub const pinned_traces = [_][]const u8{
     @embedFile("../../test/direct/simulation/projectable-cut-refusal.ksim"),
     @embedFile("../../test/direct/simulation/projection-schema-facts.ksim"),
     @embedFile("../../test/direct/simulation/shared-projection-refusal.ksim"),
+    @embedFile("../../test/direct/simulation/stale-pair-corrupt-tag.ksim"),
+    @embedFile("../../test/direct/simulation/stale-pair-poisoned-read.ksim"),
     @embedFile("../../test/direct/simulation/stale-pair-release.ksim"),
     @embedFile("../../test/direct/simulation/unprojectable-cut-propagation.ksim"),
     @embedFile("../../test/direct/simulation/unqualified-interpreter.ksim"),
 };
-pub const defect_seeds = [_]u64{ 1000001, 1000047, 1000051, 1000434, 1000983 };
+pub const defect_seeds = [_]u64{ 1000001, 1000047, 1000051, 1000434, 1000983, 5000047, 5003798 };
 
 const magic = "KSIM";
 const trace_version: u8 = 1;
