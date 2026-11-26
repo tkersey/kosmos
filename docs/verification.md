@@ -42,7 +42,8 @@ both:
   and freeing the resident slot; linear decoding of encoded collection elements
   and checkpoints that do not re-derive schema facts; a lockstep restore whose
   cut comparison exhausts memory at every allocation; 256 pinned fuzz seeds; 48
-  pinned resident simulation seeds (below); for
+  pinned resident simulation seeds and one recorded trace per re-injected defect
+  (below); for
   an interpreter artifact other than the pinned core, refusal of the direct and
   lockstep realizations by the direct session, lockstep, execution, resident and
   capsule entrances before any allocation or custody consumption, and refusal of
@@ -155,6 +156,17 @@ each law names its source. A cost law compares evaluation and checkpoint
 projection allocation for the program with and without 64 unused catalog
 schemas. Every run records a trace of its program images and events, and a
 recorded trace replays independently of the generator.
+
+Each confirmed defect of the direct realization was restored alone and the
+simulation's pinned seeds and a fresh sweep run against it. A law caught every
+behavioral defect except certification bound to a host's `Prepared`, which the
+current `Resident.certify` cannot express because it takes no `Prepared`. A
+lockstep pair that releases stale session copies after an exhausted cut
+comparison is caught by the ownership law when the stale release reaches a
+double free first; a scenario that first reads the poisoned released state
+faults instead. The recorded trace of each catch is pinned in
+`test/direct/simulation` and replays in `check-direct`, together with the sweep
+seeds that caught a defect.
 
 The semantic suites share setup in `src/semantic/test_support.zig`, which has
 no test declarations. Each suite retains its own cases and expected results.

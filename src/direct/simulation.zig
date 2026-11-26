@@ -1520,8 +1520,24 @@ const Programs = struct {
     }
 };
 
-pub const pinned_traces = [_][]const u8{};
-pub const defect_seeds = [_]u64{};
+pub const pinned_traces = [_][]const u8{
+    @embedFile("../../test/direct/simulation/capsule-admission.ksim"),
+    @embedFile("../../test/direct/simulation/catalog-cost-and-ancestry.ksim"),
+    @embedFile("../../test/direct/simulation/certification-start-refusal.ksim"),
+    @embedFile("../../test/direct/simulation/diverged-core-session.ksim"),
+    @embedFile("../../test/direct/simulation/divergence-latch.ksim"),
+    @embedFile("../../test/direct/simulation/element-offsets.ksim"),
+    @embedFile("../../test/direct/simulation/fallback-counters.ksim"),
+    @embedFile("../../test/direct/simulation/forged-identity-label.ksim"),
+    @embedFile("../../test/direct/simulation/kernel-slot-close.ksim"),
+    @embedFile("../../test/direct/simulation/lockstep-statistics.ksim"),
+    @embedFile("../../test/direct/simulation/one-sided-resource.ksim"),
+    @embedFile("../../test/direct/simulation/projection-schema-facts.ksim"),
+    @embedFile("../../test/direct/simulation/shared-projection-refusal.ksim"),
+    @embedFile("../../test/direct/simulation/stale-pair-release.ksim"),
+    @embedFile("../../test/direct/simulation/unqualified-interpreter.ksim"),
+};
+pub const defect_seeds = [_]u64{ 1000001, 1000047, 1000051, 1000434 };
 
 const magic = "KSIM";
 const trace_version: u8 = 1;
