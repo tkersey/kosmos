@@ -722,20 +722,20 @@ SHA-256 `6d80d0b0ed093b6047dae53bf499fe8f949bc3166061320616f583905593e09b`,
 The PAREDROS W6 replay (`tools/bench/kosmos` with a realization argument) restores
 the captured steady-state empty-check PST3 and drives it to completion, answering
 its three requests with the captured ERS3 replies: 2,320 guest transitions in 11
-q256 segments. Drive time excludes preparation and restore. Ten runs after one
-warm-up; p95 is nearest rank. "Exact" means every checkpoint and the terminal
-outcome is an object PAREDROS stored; core and direct transcripts were identical
-in every batch.
+q256 segments. Drive time excludes preparation and restore. Measured at
+`b704eac` with ReleaseSafe builds, the only optimization the build ships: the
+native replay with its safe allocator, and the ABI 3 kernel under Node. Each
+batch drops its first run as warm-up, the four batches alternate order across
+rounds, and p95 is nearest rank; the 1-minute load stayed between 4.4 and 5.4.
+Core and direct transcripts were identical on each runtime, and every checkpoint
+and the terminal outcome is an object PAREDROS stored.
 
-| Configuration | Core median / p95 ms | Direct median / p95 ms | Restore ms core / direct |
+| Configuration | Core median / p95 ms (n) | Direct median / p95 ms (n) | Restore ms core / direct |
 | --- | --- | --- | --- |
-| native ReleaseSafe, SafeAllocator, q256 (production) | 1329.9 / 1357.0 | 1.710 / 1.840 | 3.94 / 0.043 |
-| native ReleaseSafe, SafeAllocator, unbounded | 1214.1 / 1245.9 | 1.267 / 1.299 | 4.04 / 0.039 |
-| native ReleaseFast, libc, q256 | 979.7 / 1012.5 | 0.916 / 1.032 | 3.00 / 0.019 |
-| WASM ReleaseSmall kernel, Node, q256 | 9093.9 / 9416.1 (5 runs) | 2.879 / 3.763 | 6.96 / 0.084 |
-| WASM ReleaseSmall kernel, Node, unbounded | — | 2.472 / 3.623 | — / 0.081 |
+| native ReleaseSafe, q256 | 1324.6 / 1335.3 (16) | 1.318 / 1.435 (160) | 3.90 / 0.034 |
+| WASM ReleaseSafe kernel, Node, q256 | 1804.1 / 1821.4 (16) | 1.902 / 2.507 (160) | 4.57 / 0.073 |
 
-Preparation is unchanged (about 37 ms native safe, 78 ms WASM): it still admits
+Preparation is unchanged (about 37 ms native, 62 ms WASM): it still admits
 the guest image and retains the semantic core used for fallback and
 certification.
 
