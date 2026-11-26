@@ -15,7 +15,7 @@ fn checkSource(exported: anytype, candidate: *const artifact.Admitted) !void {
     const v = exported.value;
     const bundle = candidate.content.value;
     try std.testing.expect(exported.retained.core != candidate.core);
-    try std.testing.expectEqual(candidate.identity(), v.realization);
+    try std.testing.expectEqual(candidate.identity, v.realization);
     try std.testing.expectEqual(bundle.manifest.image, v.image);
     try std.testing.expectEqual(bundle.manifest.source, v.emitter);
     try std.testing.expectEqual(bundle.guest, v.guest);

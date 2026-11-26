@@ -245,7 +245,7 @@ fn validateRecord(
     guest: *const data.program_image.Admitted,
 ) !void {
     if (!std.mem.eql(u8, record.contract, "kosmos.runtime-experiment/1") or
-        !std.meta.eql(record.runtime, runtime.identity()) or
+        !std.meta.eql(record.runtime, runtime.core.?.identity) or
         !std.meta.eql(record.guest, guest.identity())) return error.InvalidExperiment;
     if (runtime.content.value.guest) |bound| {
         if (!std.meta.eql(bound, guest.identity())) return error.GuestIdentityMismatch;

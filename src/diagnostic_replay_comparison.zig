@@ -145,14 +145,14 @@ fn query(a: std.mem.Allocator, c: Comparison) !Report {
     var left_binding = c.bound;
     left_binding.execution = artifact.digest("diagnostic-example/reference-experiment");
     left_binding.disclosure = artifact.digest("diagnostic-example/finite-observations");
-    left_binding.realization = c.reference.identity();
+    left_binding.realization = c.reference.identity;
     left_binding.core = c.reference.program.identity();
     left_binding.guest_revision = c.left.execution.guest_revision;
     left_binding.realization_revision = c.left.execution.revision;
     var right_binding = c.bound;
     right_binding.execution = artifact.digest("diagnostic-example/candidate-experiment");
     right_binding.disclosure = left_binding.disclosure;
-    right_binding.realization = c.candidate.identity();
+    right_binding.realization = c.candidate.identity;
     right_binding.core = c.candidate.program.identity();
     right_binding.guest_revision = c.right.execution.guest_revision;
     right_binding.realization_revision = c.right.execution.revision;
@@ -176,8 +176,8 @@ fn query(a: std.mem.Allocator, c: Comparison) !Report {
     try example.require(std.meta.eql(result.value.left, left_binding));
     try example.require(std.meta.eql(result.value.right, right_binding));
     return .{
-        .reference = c.reference.identity(),
-        .candidate = c.candidate.identity(),
+        .reference = c.reference.identity,
+        .candidate = c.candidate.identity,
         .conclusion = result.value.conclusion,
         .compared = result.value.compared,
         .left_length = c.lhs.len,

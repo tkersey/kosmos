@@ -45,9 +45,12 @@ both:
   lockstep realizations by the direct session, lockstep, execution, resident and
   capsule entrances before any allocation or custody consumption, and refusal of
   certification, while the same `Prepared` still runs on the core; that a stored
-  identity label beside the executed core, if one is reintroduced, cannot qualify
-  it; and equality of the pin with the builtin artifact's admitted identity and
-  the packaged digest.
+  identity label beside the executed core cannot qualify it; and equality of the
+  pin with the builtin artifact's admitted identity and the packaged digest.
+  It also witnesses publication as the core's driving form (below), and that the
+  packaged core keeps the Kosmos 9.3.0 artifact identity, on which an
+  outer-execution capsule written by Kosmos 9.3.0, as Protean 9.2.0 writes it,
+  restores and continues to the same outcome and receipt bytes.
 - `check-lockstep-portable`: `source_agreement.mjs` and `kernel.mjs` with the
   lockstep realization in both the native peer and the WASM kernel. Every PST3
   restore, quantum-one frontier, cancellation frontier, request, reply,
@@ -98,6 +101,15 @@ resident's with the same history, and a lockstep resident must publish and
 leave, through core-only operations, the cancellation cut of an in-flight owned
 disposal that neither engine publishes, exactly as a core resident does, reached
 from its restored predecessor and from the start without receipts.
+
+Five further mutations were each caught before being reverted: a direct reply
+that charged one transition (the matrix, on guest work); a direct scalar batch
+that ignored the remaining quantum (the matrix at quantum one, on guest work and
+the receipt); a publication that committed before `finishPublication` (the
+allocation-failure witness, on the unchanged cut); a checkpoint transfer that
+compared an absent outer revision (re-entry after fallback); and a changed
+semantic-core emission (the 9.3.0 identity and capsule witnesses, which fail on
+the artifact whose manifest bound an edited source closure).
 
 Three deliberate direct-engine mutations were each caught by `check-direct`
 before being reverted: a deep `resume_value` that skipped handler reattachment

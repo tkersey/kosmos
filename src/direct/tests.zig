@@ -465,7 +465,7 @@ test "the direct engine pins the packaged semantic core it is qualified against"
     var prepared = try core.Prepared.init(a, image);
     defer prepared.deinit();
     const pinned = &qualification.artifact_sha256;
-    try std.testing.expectEqualSlices(u8, pinned, &prepared.runtime.identity());
+    try std.testing.expectEqualSlices(u8, pinned, &prepared.runtime.identity);
     try std.testing.expectEqualSlices(u8, pinned, &prepared.runtime.core.?.identity);
     const builtin = @import("packaged_runtime").bytes;
     try std.testing.expectEqualSlices(u8, pinned, &artifact.digest(builtin));
@@ -2042,5 +2042,60 @@ test "a lockstep resident publishes and leaves a cut that neither engine publish
         var observed = try frontierTranscript(&preparations.paired, reached);
         defer observed.deinit();
         try std.testing.expectEqualSlices(u8, expected.bytes.items, observed.bytes.items);
+    }
+}
+
+const release_9_3_0 = struct {
+    const artifact_sha256 = "07f2541d7237f57c684f7654eebba77339831ecc39ba8ae4b3a9142bd4c4e761";
+    const image = @embedFile("../../test/direct/release-9.3.0/loop.bpi3");
+    const capsule = @embedFile("../../test/direct/release-9.3.0/outer-execution.capsule");
+    const outcome = @embedFile("../../test/direct/release-9.3.0/outcome.bin");
+    const receipt = @embedFile("../../test/direct/release-9.3.0/receipt.pst3");
+    const cut_work = 256;
+};
+
+test "the packaged semantic core keeps the Kosmos 9.3.0 artifact identity" {
+    const builtin = @import("packaged_runtime").bytes;
+    const identity = std.fmt.bytesToHex(artifact.digest(builtin), .lower);
+    try std.testing.expectEqualStrings(release_9_3_0.artifact_sha256, &identity);
+    var prepared = try core.Prepared.init(a, release_9_3_0.image);
+    defer prepared.deinit();
+    const executed = std.fmt.bytesToHex(prepared.runtime.core.?.identity, .lower);
+    try std.testing.expectEqualStrings(release_9_3_0.artifact_sha256, &executed);
+}
+
+fn resumeReleaseCapsule(prepared: *const core.Prepared) !void {
+    var custody: Custody = .{ .capsule = capsules.reference(release_9_3_0.capsule) };
+    const capsule = release_9_3_0.capsule;
+    var resident = try Resident.restoreCapsule(a, prepared, capsule, custody.verifier());
+    defer if (resident.live) releaseResident(&resident);
+    try std.testing.expect(custody.consumed);
+    try std.testing.expectEqual(.core, try resident.realization());
+    try std.testing.expectEqual(release_9_3_0.cut_work, try pumpToCut(&resident, base_bulk));
+    var published = try resident.publish(.{ .encoded = a }, .none, .{
+        .quantum = 0,
+        .checkpoint = .receipt,
+    });
+    defer published.deinit();
+    try std.testing.expectEqualSlices(u8, release_9_3_0.outcome, published.outcome.encoded);
+    try std.testing.expectEqualSlices(u8, release_9_3_0.receipt, published.checkpoint.?.bytes());
+    try resident.transferCheckpoint(published.checkpoint.?);
+}
+
+test "an outer execution capsule written by Protean 9.2.0 restores and continues" {
+    for ([_]core.Realization{ .core, .direct, .lockstep }) |selected| {
+        var prepared = try core.Prepared.initRealization(a, release_9_3_0.image, selected);
+        defer prepared.deinit();
+        var custody: Custody = .{ .capsule = capsules.reference(release_9_3_0.capsule) };
+        var restored = try capsules.restore(
+            a,
+            &prepared.guest,
+            &prepared.runtime,
+            release_9_3_0.capsule,
+            custody.verifier(),
+        );
+        restored.deinit();
+        try std.testing.expect(custody.consumed);
+        try resumeReleaseCapsule(&prepared);
     }
 }

@@ -58,7 +58,8 @@ pub fn validateAgainst(
     defer parent.deinit();
     if (!std.mem.eql(u8, owned.content.value.manifest.compiler.policy, recovery_policy))
         return legacy.validateAgainst(a, &owned, &parent);
-    if (!std.mem.eql(u8, &owned.identity(), &parent.identity())) return error.InvalidAncestor;
+    if (!std.mem.eql(u8, &owned.core.?.identity, &parent.core.?.identity))
+        return error.InvalidAncestor;
     if (owned.core != parent.core) {
         if (owned.core.?.encoded_length != parent.core.?.encoded_length)
             return error.InvalidAncestor;

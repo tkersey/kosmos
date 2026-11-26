@@ -139,7 +139,7 @@ fn timeConstruction(context: Context, options: kosmos.RuntimeCompiler.Options) !
     start = bench.now(context.io);
     try kosmos.RuntimeCompiler.validate(a, &admitted);
     return .{
-        .artifact = admitted.identity(),
+        .artifact = admitted.identity,
         .compile_ns = compile_ns,
         .admission_ns = admission_ns,
         .independent_validation_ns = bench.elapsed(context.io, start),
@@ -179,7 +179,7 @@ fn buildMetered(context: Context, kind: Realization, optimized: bool) !Built {
         .optimized = optimized,
         .compiler_policy = bundle.manifest.compiler.policy,
         .horos_package = bundle.manifest.compiler.horos_package,
-        .artifact = std.fmt.bytesToHex(admitted.identity(), .lower),
+        .artifact = std.fmt.bytesToHex(admitted.identity, .lower),
         .image = std.fmt.bytesToHex(admitted.program.identity(), .lower),
         .artifact_bytes = bytes.len,
         .image_bytes = bundle.image.len,
@@ -212,7 +212,7 @@ fn measureConstruction(context: Context, kind: Realization) ![2]Built {
     for (orders, samples, 0..) |pair, timings, replicate| {
         for (pair, timings, 0..) |selected, sample, order| {
             const runtime = &built[@intFromBool(selected)].prepared.runtime;
-            if (!std.mem.eql(u8, &runtime.identity(), &sample.artifact))
+            if (!std.mem.eql(u8, &runtime.identity, &sample.artifact))
                 return error.ConstructionArtifactChanged;
             try bench.emit(context.output, .{
                 .phase = "recovery-construction-timing",
@@ -283,7 +283,7 @@ fn measurePair(context: Context, kind: Realization) !void {
                 .horos_package = manifest.compiler.horos_package,
                 .replicate = replicate,
                 .order = order,
-                .artifact = std.fmt.bytesToHex(built.prepared.runtime.identity(), .lower),
+                .artifact = std.fmt.bytesToHex(built.prepared.runtime.identity, .lower),
                 .checked_cuts = observed.checked_cuts,
                 .guest_work = observed.guest_work,
                 .answer = observed.answer,
@@ -305,7 +305,7 @@ fn measurePair(context: Context, kind: Realization) !void {
             .optimized = selected,
             .effective_rule = built.effective_rule,
             .horos_package = manifest.compiler.horos_package,
-            .artifact = std.fmt.bytesToHex(built.prepared.runtime.identity(), .lower),
+            .artifact = std.fmt.bytesToHex(built.prepared.runtime.identity, .lower),
             .checked_cuts = observed.checked_cuts,
             .guest_work = observed.guest_work,
             .answer = observed.answer,

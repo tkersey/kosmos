@@ -537,7 +537,7 @@ fn buildBundle(
     );
     bundle.evidence = try encodeEvidence(a, carried, root.value.selected.module);
     bundle.lineage = .{
-        .root = root.retained.identity(),
+        .root = root.retained.identity,
         .parent = parent,
         .generic_source = root.value.generic.digest,
         .selected_source = (try compiler.sourceModule(selected)).digest,
@@ -610,7 +610,7 @@ pub fn derive(
     const bundle = try buildBundle(
         storage,
         &exported,
-        ancestor.identity(),
+        ancestor.identity,
         proposal.selected,
         evidence,
         mapping.specialization,
@@ -664,13 +664,13 @@ fn validateIdentity(
     const bundle = candidate.content.value;
     const lineage = bundle.lineage orelse return error.InvalidRealization;
     if (!std.mem.eql(u8, bundle.manifest.contract, artifact.derived_identity) or
-        !std.mem.eql(u8, &lineage.root, &root.retained.identity()) or
+        !std.mem.eql(u8, &lineage.root, &root.retained.identity) or
         !std.mem.eql(u8, &lineage.generic_source, &root.value.generic.digest) or
         !std.mem.eql(u8, &lineage.selected_source, &(try compiler.sourceModule(selected)).digest) or
         !std.mem.eql(u8, &bundle.manifest.source, &root.value.emitter) or
         !std.meta.eql(bundle.hooks, root.retained.content.value.hooks) or
         evidence.prefix > evidence.steps.len or
-        std.mem.eql(u8, &lineage.parent, &candidate.identity()))
+        std.mem.eql(u8, &lineage.parent, &candidate.identity))
         return error.InvalidAncestor;
     if (bundle.guest == null or !std.mem.eql(u8, &bundle.guest.?, &guest.identity()))
         return error.GuestIdentityMismatch;
@@ -783,7 +783,7 @@ pub fn validate(
 }
 
 pub fn approvedRootIdentity(candidate: *const artifact.Admitted) artifact.Digest {
-    return if (candidate.content.value.lineage) |lineage| lineage.root else candidate.identity();
+    return if (candidate.content.value.lineage) |lineage| lineage.root else candidate.identity;
 }
 
 pub fn validateAgainst(
@@ -792,11 +792,10 @@ pub fn validateAgainst(
     ancestor: *const artifact.Admitted,
 ) !void {
     const lineage = candidate.content.value.lineage orelse {
-        if (!std.mem.eql(u8, &candidate.identity(), &ancestor.identity()))
-            return error.InvalidAncestor;
+        if (!std.mem.eql(u8, &candidate.identity, &ancestor.identity)) return error.InvalidAncestor;
         return compiler.validate(a, candidate);
     };
-    if (!std.mem.eql(u8, &lineage.parent, &ancestor.identity()) or
+    if (!std.mem.eql(u8, &lineage.parent, &ancestor.identity) or
         !std.mem.eql(u8, &lineage.root, &approvedRootIdentity(ancestor)))
         return error.InvalidAncestor;
     try validateGuestScope(ancestor.content.value.guest, candidate.content.value.guest);
@@ -850,7 +849,7 @@ pub fn exportSource(
     exported.derived = try artifact.Admitted.init(
         storage,
         try candidate.encode(storage),
-        candidate.identity(),
+        candidate.identity,
     );
     const retained = &exported.derived.?;
     const evidence = try decodeEvidence(storage, retained.content.value.evidence);
@@ -863,7 +862,7 @@ pub fn exportSource(
         evidence.steps,
     );
     const bundle = retained.content.value;
-    exported.value.realization = retained.identity();
+    exported.value.realization = retained.identity;
     exported.value.image = bundle.manifest.image;
     exported.value.guest = bundle.guest;
     exported.value.bridge = bundle.manifest.bridge;

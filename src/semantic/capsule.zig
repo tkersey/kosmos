@@ -219,13 +219,13 @@ pub fn restoreSelected(
     const value = envelope.value;
     const record = value.record;
     const target_ref: Reference = .{
-        .digest = destination.identity(),
+        .digest = destination.core.?.identity,
         .bytes = destination.core.?.encoded_length,
     };
     if (record.kind == .outer_execution and !std.mem.eql(
         u8,
-        &selected.identity(),
-        &destination.identity(),
+        &selected.core.?.identity,
+        &destination.core.?.identity,
     )) return error.IncompatibleRuntime;
     if (!data.record.equal(
         artifact.Requirements,
@@ -307,7 +307,7 @@ fn validateBindings(
 ) !void {
     const record = value.record;
     const expected_artifact: Reference = .{
-        .digest = selected.identity(),
+        .digest = (selected.core orelse return error.InvalidState).identity,
         .bytes = (selected.core orelse return error.InvalidState).encoded_length,
     };
     if (!std.meta.eql(record.artifact, expected_artifact) or !std.meta.eql(

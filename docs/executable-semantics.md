@@ -176,9 +176,11 @@ The direct engine is a native port of exactly one semantic-core artifact and is
 qualified by lockstep against that artifact alone. `direct/qualification.zig`
 pins its SHA-256 identity, and `check-direct` requires that pin to equal
 `semantic_packaged.artifact_sha256`, the digest of the packaged
-`semantic-core.kar`. An artifact's identity is held once, by the shared core
-that executes it: `RuntimeArtifact.identity()` reads that core rather than a
-stored label, so qualification checks the artifact that actually runs. A
+`semantic-core.kar`. Qualification, capsule and experiment restores, and
+recovery validation read the identity of the shared core that executes the
+artifact, never the `RuntimeArtifact.identity` label beside it, so qualification
+checks the artifact that actually runs. The label remains a copy for callers;
+writing it does not qualify a rewritten interpreter. A
 direct or lockstep realization starts or restores only for a `Prepared` whose
 runtime artifact has exactly that identity. Every other interpreter artifact,
 including specialized, instrumented and recovery-derived artifacts and every
@@ -201,10 +203,13 @@ operations fall back to it.
 Changing the packaged core changes its identity, and the direct engine is then
 unqualified for it. The artifact's manifest binds the digest of the semantic
 source closure (`semantic/source_identity.zig`), so every edit to that source
-produces a new packaged artifact. Re-qualification requires the lockstep roots
-(`check-direct` and `check-lockstep`) to pass against the new core and the pin to
-be updated to its digest; `check-direct` fails while the pin differs from the
-builtin artifact's admitted identity or the packaged digest.
+produces a new packaged artifact. The packaged core keeps the Kosmos 9.3.0
+closure and artifact (`07f2541d…`) byte for byte, so legacy outer-execution
+capsules, which restore only on their exact origin artifact, still restore.
+Re-qualification requires the lockstep roots (`check-direct` and
+`check-lockstep`) to pass against the new core and the pin to be updated to its
+digest; `check-direct` fails while the pin differs from the builtin artifact's
+admitted identity or the packaged digest.
 
 Both realizations share one canonical guest representation. The direct engine
 stores the same `graph.Node` records and activation frames that PST3 names,

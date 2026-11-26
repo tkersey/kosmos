@@ -49,7 +49,7 @@ pub fn measure(
         .binding = .{
             .guest = guest.identity(),
             .core = runtime.content.value.manifest.source,
-            .realization = runtime.identity(),
+            .realization = runtime.identity,
             .checkpoint = artifact.digest(checkpoint),
             .execution = @splat(0),
             .guest_revision = 1,

@@ -179,7 +179,7 @@ pub fn exportBuiltinSource(
     }
     const scratch = arena.allocator();
     const bytes = try admitted.encode(scratch);
-    var retained = try artifact.Admitted.init(scratch, bytes, admitted.identity());
+    var retained = try artifact.Admitted.init(scratch, bytes, admitted.identity);
     errdefer retained.deinit();
     var definition = try sourceDefinition(scratch, &retained);
     errdefer definition.deinit();
@@ -206,7 +206,7 @@ pub fn exportBuiltinSource(
     }
     const roles = sourceRoles(definition.service, definition.clone);
     return .{ .arena = arena, .retained = retained, .definition = definition, .value = .{
-        .realization = retained.identity(),
+        .realization = retained.identity,
         .image = bundle.manifest.image,
         .emitter = bundle.manifest.source,
         .guest = bundle.guest,

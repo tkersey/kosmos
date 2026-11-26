@@ -107,11 +107,14 @@ pub const Prepared = struct {
         const borrowed: GuestPrepared = .{ .core = guest };
         var shared = try borrowed.clone();
         errdefer shared.deinit();
-        return .{
-            .guest = shared,
-            .runtime = try artifact.Admitted.share(runtime),
-            .realization = .core,
-        };
+        try runtime.retain();
+        return .{ .guest = shared, .realization = .core, .runtime = .{
+            .core = runtime,
+            .content = runtime.content,
+            .program = runtime.program,
+            .helpers = runtime.helpers,
+            .identity = runtime.identity,
+        } };
     }
     pub fn deinit(self: *Prepared) void {
         self.guest.deinit();

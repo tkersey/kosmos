@@ -7,7 +7,7 @@ pub const artifact_sha256: artifact.Digest = pinned: {
     var digest: artifact.Digest = undefined;
     _ = std.fmt.hexToBytes(
         &digest,
-        "b8968a7127a6524a089673bee0e2b7c4e5fa0575ead9d1ee4be8f5e6461916e1",
+        "07f2541d7237f57c684f7654eebba77339831ecc39ba8ae4b3a9142bd4c4e761",
     ) catch |err| @compileError(@errorName(err));
     break :pinned digest;
 };
@@ -15,6 +15,6 @@ pub const artifact_sha256: artifact.Digest = pinned: {
 pub const Error = error{RealizationUnqualified};
 
 pub fn check(prepared: *const core.Prepared) Error!void {
-    if (!std.mem.eql(u8, &prepared.runtime.identity(), &artifact_sha256))
-        return error.RealizationUnqualified;
+    const executed = prepared.runtime.core orelse return error.RealizationUnqualified;
+    if (!std.mem.eql(u8, &executed.identity, &artifact_sha256)) return error.RealizationUnqualified;
 }

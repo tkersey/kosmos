@@ -1094,6 +1094,7 @@ fn retainedPreparation(subject: *Session) !@import("kosmos").Prepared {
             .content = core.content,
             .program = core.program,
             .helpers = core.helpers,
+            .identity = core.identity,
         },
     };
     return borrowed.clone();
