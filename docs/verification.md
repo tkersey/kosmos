@@ -154,7 +154,10 @@ After each event executable laws check agreement with the oracle, admission,
 resource failures, ownership (every allocation released once), the fence,
 certification, fallback counters, lockstep statistics, the `ElementOffsets`
 bound of one list per live container, kernel slot close and compiler ancestry;
-each law names its source. A cost law compares evaluation and checkpoint
+each law names its source. The fallback law accepts a direct resident's
+`UnprojectableCut` exactly when the core resident's projection of the same cut
+also refuses, and rejects an observation served at a cut the core cannot
+project. A cost law compares evaluation and checkpoint
 projection allocation for the program with and without 64 unused catalog
 schemas. A label law forges every writable field of a drawn root interpreter
 from a drawn label artifact (the program from that label's projector helper,
@@ -190,7 +193,10 @@ faults instead. Certification bound to a host's `Prepared` was not re-injected:
 the current `Resident.certify` takes no `Prepared` and cannot express it. The
 recorded trace of each catch is pinned in `test/direct/simulation`, fails on its
 defective version, and replays clean in `check-direct`, together with the sweep
-seeds that caught a defect.
+seeds that caught a defect. A mutation in which the direct fallback refuses a
+projectable cut with `UnprojectableCut` is caught by the fallback law on pinned
+seed 7 (`projectable-cut-refusal.ksim`); no other law reports it on pinned
+seeds 1 to 6.
 
 The public entry points that trusted a `RuntimeArtifact`'s writable fields were
 restored the same way, each alone: an experiment restore that takes its guest

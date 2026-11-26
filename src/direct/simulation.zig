@@ -940,12 +940,18 @@ const Simulator = struct {
         const before = try self.subject.?.realization();
         var expected = try self.oracle.?.runtimeObservation(self.allocator);
         defer expected.deinit();
+        const projectable = before != .direct or try self.oracleProjects();
         var observed = self.subject.?.runtimeObservation(self.allocator) catch |err| {
-            if (err == error.UnprojectableCut and before == .direct) return;
+            if (err == error.UnprojectableCut and before == .direct) {
+                if (!projectable) return;
+                return self.violated(.fallback, "a direct resident refused a projectable cut");
+            }
             if (self.detected(err)) return;
             return self.violated(.fallback, "a core-only operation failed where the core serves");
         };
         defer observed.deinit();
+        if (!projectable)
+            return self.violated(.fallback, "a direct resident served a cut no engine projects");
         const reference = expected.binding;
         const binding = observed.binding;
         if (!std.mem.eql(u8, expected.observation, observed.observation) or
@@ -954,6 +960,15 @@ const Simulator = struct {
             reference.guest_revision != binding.guest_revision or
             reference.generation != binding.generation)
             return self.violated(.fallback, "a fallback reported another cut than the core");
+    }
+
+    fn oracleProjects(self: *Simulator) !bool {
+        const saved = self.oracle.?.checkpoint(self.allocator) catch |err| {
+            if (runtime_types.resourceFailure(err)) |resource| return resource;
+            return false;
+        };
+        self.allocator.free(saved);
+        return true;
     }
 
     fn mark(self: *Simulator) !void {
@@ -1753,6 +1768,7 @@ pub const pinned_traces = [_][]const u8{
     @embedFile("../../test/direct/simulation/kernel-slot-close.ksim"),
     @embedFile("../../test/direct/simulation/lockstep-statistics.ksim"),
     @embedFile("../../test/direct/simulation/one-sided-resource.ksim"),
+    @embedFile("../../test/direct/simulation/projectable-cut-refusal.ksim"),
     @embedFile("../../test/direct/simulation/projection-schema-facts.ksim"),
     @embedFile("../../test/direct/simulation/shared-projection-refusal.ksim"),
     @embedFile("../../test/direct/simulation/stale-pair-release.ksim"),
