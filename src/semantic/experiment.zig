@@ -1,6 +1,7 @@
 const std = @import("std");
 const data = @import("horos_data");
 const artifact = @import("artifact.zig");
+const trusted = @import("trusted.zig");
 const service = @import("service.zig");
 const projection = @import("projection.zig");
 const Observation = @import("observe.zig").Observation;
@@ -216,10 +217,11 @@ pub const Experiment = struct {
         const encoded = try projection.encode(Record, a, record.value);
         defer a.free(encoded);
         if (!std.mem.eql(u8, encoded, capsule)) return error.NonCanonicalExperiment;
+        const view = try trusted.View.of(runtime);
         var prepared = try Prepared.init(a, image);
         defer prepared.deinit();
-        try validateRecord(a, record.value, runtime, prepared.core.?.admitted());
-        var execution = try restoreExecution(a, &prepared, runtime, record.value);
+        try validateRecord(a, record.value, view, prepared.core.?.admitted());
+        var execution = try restoreExecution(a, &prepared, view, record.value);
         errdefer execution.deinit();
         const observation = try a.dupe(u8, record.value.observation);
         errdefer a.free(observation);
@@ -241,13 +243,13 @@ pub const Experiment = struct {
 fn validateRecord(
     a: std.mem.Allocator,
     record: Record,
-    runtime: *const artifact.Admitted,
+    runtime: trusted.View,
     guest: *const data.program_image.Admitted,
 ) !void {
     if (!std.mem.eql(u8, record.contract, "kosmos.runtime-experiment/1") or
-        !std.meta.eql(record.runtime, runtime.core.?.identity) or
+        !std.meta.eql(record.runtime, runtime.identity()) or
         !std.meta.eql(record.guest, guest.identity())) return error.InvalidExperiment;
-    if (runtime.content.value.guest) |bound| {
+    if (runtime.guest()) |bound| {
         if (!std.meta.eql(bound, guest.identity())) return error.GuestIdentityMismatch;
     }
     const expected: ?driver.Operation = switch (record.phase) {
@@ -295,7 +297,7 @@ fn validateObservation(a: std.mem.Allocator, bytes: []const u8) !void {
 fn restoreExecution(
     a: std.mem.Allocator,
     prepared: *const Prepared,
-    runtime: *const artifact.Admitted,
+    runtime: trusted.View,
     record: Record,
 ) !driver.Driver {
     const guest = try prepared.acquire();
@@ -316,8 +318,8 @@ fn restoreExecution(
             record.checkpoint,
             runtime.bridge(),
         ),
-        .artifact_identity = selected.identity,
-        .core_identity = runtime.program.identity(),
+        .artifact_identity = runtime.identity(),
+        .core_identity = runtime.program().identity(),
         .initial = initial,
         .command = command,
         .operation = record.operation,

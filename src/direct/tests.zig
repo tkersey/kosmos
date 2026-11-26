@@ -898,7 +898,7 @@ test "a forged identity label cannot validate a derivation against another root"
     defer other.deinit();
     const executed = other.core.?.identity;
     other.identity = parent.identity;
-    try std.testing.expectEqual(executed, RuntimeCompiler.approvedRootIdentity(&other));
+    try std.testing.expectEqual(executed, try RuntimeCompiler.approvedRootIdentity(&other));
     try std.testing.expectError(
         error.InvalidAncestor,
         RuntimeCompiler.validateAgainst(a, &derived, &other),

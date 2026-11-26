@@ -2,6 +2,7 @@ const std = @import("std");
 const data = @import("horos_data");
 const artifact = @import("artifact.zig");
 const legacy = @import("compiler.zig");
+const trusted = @import("trusted.zig");
 
 pub const checker_identity = legacy.checker_identity;
 pub const Proposal = legacy.Proposal;
@@ -36,7 +37,7 @@ pub fn derive(
     proposal: Proposal,
     options: DeriveOptions,
 ) ![]u8 {
-    var executed = try ancestor.clone();
+    var executed = try trusted.canonical(ancestor);
     defer executed.deinit();
     return legacy.derive(a, &executed, guest, proposal, options);
 }
@@ -48,7 +49,7 @@ pub fn deriveRecord(
     proposal: RecordProposal,
     options: DeriveOptions,
 ) ![]u8 {
-    var executed = try ancestor.clone();
+    var executed = try trusted.canonical(ancestor);
     defer executed.deinit();
     return legacy.deriveRecord(a, &executed, guest, proposal, options);
 }
@@ -58,20 +59,19 @@ pub fn validateAgainst(
     candidate: *const artifact.Admitted,
     ancestor: *const artifact.Admitted,
 ) !void {
-    var executed = try candidate.clone();
+    var executed = try trusted.canonical(candidate);
     defer executed.deinit();
-    var parent = try ancestor.clone();
+    var parent = try trusted.canonical(ancestor);
     defer parent.deinit();
     return legacy.validateAgainst(a, &executed, &parent);
 }
 
-pub fn approvedRootIdentity(candidate: *const artifact.Admitted) artifact.Digest {
-    const core = candidate.core orelse return legacy.approvedRootIdentity(candidate);
-    return if (core.content.value.lineage) |lineage| lineage.root else core.identity;
+pub fn approvedRootIdentity(candidate: *const artifact.Admitted) trusted.Error!artifact.Digest {
+    return (try trusted.View.of(candidate)).approvedRoot();
 }
 
 pub fn validate(a: std.mem.Allocator, admitted: *const artifact.Admitted) !void {
-    var executed = try admitted.clone();
+    var executed = try trusted.canonical(admitted);
     defer executed.deinit();
     return legacy.validate(a, &executed);
 }
@@ -81,13 +81,13 @@ pub fn validateWithPolicy(
     admitted: *const artifact.Admitted,
     policy: ValidationPolicy,
 ) !void {
-    var executed = try admitted.clone();
+    var executed = try trusted.canonical(admitted);
     defer executed.deinit();
     return legacy.validateWithPolicy(a, &executed, policy);
 }
 
 pub fn exportSource(a: std.mem.Allocator, admitted: *const artifact.Admitted) !ExportedSource {
-    var executed = try admitted.clone();
+    var executed = try trusted.canonical(admitted);
     defer executed.deinit();
     return legacy.exportSource(a, &executed);
 }
@@ -96,7 +96,7 @@ pub fn exportBuiltinSource(
     a: std.mem.Allocator,
     admitted: *const artifact.Admitted,
 ) !ExportedSource {
-    var executed = try admitted.clone();
+    var executed = try trusted.canonical(admitted);
     defer executed.deinit();
     return legacy.exportBuiltinSource(a, &executed);
 }

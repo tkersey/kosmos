@@ -3,6 +3,7 @@
 const std = @import("std");
 const data = @import("horos_data");
 const artifact = @import("artifact.zig");
+const trusted = @import("trusted.zig");
 const service = @import("service.zig");
 const driver = @import("driver.zig");
 const projection = @import("projection.zig");
@@ -210,27 +211,25 @@ pub fn restoreSelected(
     bytes: []const u8,
     verifier: Verifier,
 ) !driver.Driver {
-    var selected = try origin.clone();
-    defer selected.deinit();
-    var destination = try target.clone();
-    defer destination.deinit();
+    const selected = try trusted.View.of(origin);
+    const destination = try trusted.View.of(target);
     var envelope = try projection.decode(Envelope, a, bytes);
     defer envelope.deinit();
     const value = envelope.value;
     const record = value.record;
     const target_ref: Reference = .{
-        .digest = destination.core.?.identity,
-        .bytes = destination.core.?.encoded_length,
+        .digest = destination.identity(),
+        .bytes = destination.encodedLength(),
     };
     if (record.kind == .outer_execution and !std.mem.eql(
         u8,
-        &selected.core.?.identity,
-        &destination.core.?.identity,
+        &selected.identity(),
+        &destination.identity(),
     )) return error.IncompatibleRuntime;
     if (!data.record.equal(
         artifact.Requirements,
-        selected.content.value.manifest.requirements,
-        destination.content.value.manifest.requirements,
+        selected.bundle().manifest.requirements,
+        destination.bundle().manifest.requirements,
     )) return error.IncompatibleRuntime;
     const canonical = try projection.encode(Envelope, a, value);
     defer a.free(canonical);
@@ -240,7 +239,7 @@ pub fn restoreSelected(
     defer lease.release();
     const guest_bytes = try image(a, lease.admitted());
     defer a.free(guest_bytes);
-    try validateBindings(&selected, lease.admitted(), guest_bytes, value);
+    try validateBindings(selected, lease.admitted(), guest_bytes, value);
     try disposition(a, value);
     // Older capsules carried initialization input at later cuts too. Admit it
     // when present, but retain it only for an unfinished initialization.
@@ -250,9 +249,9 @@ pub fn restoreSelected(
         try driver.admitInitial(a, lease.admitted(), initial.value);
     }
     var result = if (record.kind == .guest_cut)
-        try restoreGuestCut(a, guest, &destination, value)
+        try restoreGuestCut(a, guest, target, value)
     else
-        try restoreOuterExecution(a, guest, &selected, value);
+        try restoreOuterExecution(a, guest, selected, value);
     errdefer result.deinit();
     try validateRestored(a, &result, record);
     try verifier.claim(verifier.context, reference(bytes), record, target_ref);
@@ -300,28 +299,29 @@ fn image(a: std.mem.Allocator, program: *const data.program_image.Admitted) ![]u
 }
 
 fn validateBindings(
-    selected: *const artifact.Admitted,
+    selected: trusted.View,
     admitted: *const data.program_image.Admitted,
     guest_bytes: []const u8,
     value: Envelope,
 ) !void {
     const record = value.record;
+    const bundle = selected.bundle();
     const expected_artifact: Reference = .{
-        .digest = (selected.core orelse return error.InvalidState).identity,
-        .bytes = (selected.core orelse return error.InvalidState).encoded_length,
+        .digest = selected.identity(),
+        .bytes = selected.encodedLength(),
     };
     if (!std.meta.eql(record.artifact, expected_artifact) or !std.meta.eql(
         record.guest.image,
         reference(guest_bytes),
     ) or
         !std.mem.eql(u8, &record.guest.identity, &admitted.identity()) or
-        !std.mem.eql(u8, &record.source, &selected.content.value.manifest.source) or
-        !std.meta.eql(record.realization.image, reference(selected.content.value.image)) or
-        !std.mem.eql(u8, &record.realization.identity, &selected.program.identity()) or
+        !std.mem.eql(u8, &record.source, &bundle.manifest.source) or
+        !std.meta.eql(record.realization.image, reference(bundle.image)) or
+        !std.mem.eql(u8, &record.realization.identity, &selected.program().identity()) or
         !data.record.equal(
             artifact.Requirements,
             record.requirements,
-            selected.content.value.manifest.requirements,
+            bundle.manifest.requirements,
         ) or
         !std.meta.eql(record.checkpoint, reference(value.checkpoint)) or !std.meta.eql(
         record.initial,
@@ -332,7 +332,7 @@ fn validateBindings(
             record.dependencies[0],
             expected_artifact,
         ) or !std.meta.eql(record.dependencies[1], record.guest.image)) return error.InvalidCapsule;
-    if (selected.content.value.guest) |binding| if (!std.mem.eql(
+    if (selected.guest()) |binding| if (!std.mem.eql(
         u8,
         &binding,
         &record.guest.identity,
@@ -364,7 +364,7 @@ fn restoreGuestCut(
 fn restoreOuterExecution(
     a: std.mem.Allocator,
     guest: *const preparation.Prepared,
-    selected: *const artifact.Admitted,
+    selected: trusted.View,
     value: Envelope,
 ) !driver.Driver {
     const record = value.record;
@@ -389,8 +389,8 @@ fn restoreOuterExecution(
             value.checkpoint,
             selected.bridge(),
         ),
-        .artifact_identity = runtime.identity,
-        .core_identity = selected.program.identity(),
+        .artifact_identity = selected.identity(),
+        .core_identity = selected.program().identity(),
         .initial = initial_copy,
         .command = command_copy,
         .operation = record.operation,
@@ -455,6 +455,7 @@ pub fn inspectOuter(
     disclosure_identity: artifact.Digest,
 ) !OuterInspection {
     if (disclosure.snapshot) return error.InvalidDisclosure;
+    const view = try trusted.View.of(selected);
     var envelope = try read(a, bytes);
     errdefer envelope.deinit();
     const value = envelope.value;
@@ -462,11 +463,11 @@ pub fn inspectOuter(
     if (record.kind != .outer_execution) return error.InvalidCapsule;
     const guest_bytes = try image(a, guest);
     defer a.free(guest_bytes);
-    try validateBindings(selected, guest, guest_bytes, value);
+    try validateBindings(view, guest, guest_bytes, value);
     try disposition(a, value);
     var details = try @import("views.zig").captureDetailed(
         a,
-        selected.program,
+        view.program(),
         value.checkpoint,
         .{
             .guest = record.realization.identity,

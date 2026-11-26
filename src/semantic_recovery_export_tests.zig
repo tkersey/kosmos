@@ -130,8 +130,9 @@ test "public checked source export preserves ordinary compiler types and lowerin
     try std.testing.expect(legacy.SourceBundle == compiler.SourceBundle);
     try std.testing.expect(legacy.ExportedSource == compiler.ExportedSource);
     try std.testing.expect(legacy.Evidence == compiler.Evidence);
-    try std.testing.expect(@TypeOf(legacy.exportSource) == @TypeOf(compiler.exportSource));
-    const BuiltinExporter = @TypeOf(legacy.exportBuiltinSource);
+    const public = @import("root.zig").RuntimeCompiler;
+    try std.testing.expect(@TypeOf(public.exportSource) == @TypeOf(compiler.exportSource));
+    const BuiltinExporter = @TypeOf(public.exportBuiltinSource);
     try std.testing.expect(BuiltinExporter == @TypeOf(compiler.exportBuiltinSource));
     var ordinary = try artifact.Admitted.init(a, packaged.bytes, artifact.digest(packaged.bytes));
     defer ordinary.deinit();
@@ -147,7 +148,8 @@ fn checkDetachedOwners(retained: *artifact.Admitted, bytes: []const u8) !void {
     const canonical = try retained.encode(a);
     defer a.free(canonical);
     try std.testing.expectEqualSlices(u8, bytes, canonical);
-    try std.testing.expectEqual(artifact.digest(bytes), compiler.approvedRootIdentity(retained));
+    const approved = try compiler.approvedRootIdentity(retained);
+    try std.testing.expectEqual(artifact.digest(bytes), approved);
     const expected = retained.content.value.manifest.image;
     const helper_image = retained.helpers[0].identity();
     const core = retained.core.?;

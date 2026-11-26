@@ -6,6 +6,7 @@ const data = current.data;
 const old = @import("horos_data");
 const legacy = runtime.compiler;
 const art = runtime.artifact;
+const trusted = runtime.trusted;
 const records = @import("recovery_records.zig");
 const roles = @import("recovery_roles.zig");
 const spec = @import("recovery_specialization.zig");
@@ -122,8 +123,9 @@ pub fn compile(a: Allocator, options: legacy.Options) !Compiled {
         return err;
     };
     defer admitted.deinit();
-    try preflight(&admitted);
-    try validatePrepared(a, &admitted, &definition, &inputs);
+    const view = try trusted.View.of(&admitted);
+    try preflight(view);
+    try validatePrepared(a, view, &definition, &inputs);
     return result;
 }
 
@@ -266,11 +268,11 @@ fn buildHelpers(
     return helpers;
 }
 
-pub fn validate(a: Allocator, admitted: *const art.Admitted) !void {
+pub fn validate(a: Allocator, admitted: trusted.View) !void {
     try preflight(admitted);
     const bytes = try canonicalBytes(a, admitted);
     a.free(bytes);
-    const bundle = admitted.content.value;
+    const bundle = admitted.bundle();
     var definition = try legacy.SourceDefinition.init(a, bundle.guest != null, bundle.hooks);
     defer definition.deinit();
     var inputs = try Inputs.init(a, &definition);
@@ -280,7 +282,7 @@ pub fn validate(a: Allocator, admitted: *const art.Admitted) !void {
 
 fn validatePrepared(
     a: Allocator,
-    admitted: *const art.Admitted,
+    admitted: trusted.View,
     definition: *const legacy.SourceDefinition,
     inputs: *const Inputs,
 ) !void {
@@ -337,7 +339,7 @@ const SnapshotAllocator = struct {
     }
 };
 
-pub fn independentCopy(a: Allocator, owned: *const art.Admitted) !art.Admitted {
+pub fn independentCopy(a: Allocator, owned: trusted.View) !art.Admitted {
     try preflight(owned);
     var physical = limits.lowering_bytes;
     var cap: data.AllocationBudget = .{ .parent = a, .remaining = &physical, .accounting = .live };
@@ -346,7 +348,7 @@ pub fn independentCopy(a: Allocator, owned: *const art.Admitted) !art.Admitted {
         return err;
     };
     defer cap.allocator().free(bytes);
-    return admitSnapshot(&cap, bytes, owned.core.?.identity);
+    return admitSnapshot(&cap, bytes, owned.identity());
 }
 
 fn admitSnapshot(
@@ -369,9 +371,8 @@ fn admitSnapshot(
     return result;
 }
 
-fn canonicalBytes(a: Allocator, owned: *const art.Admitted) ![]u8 {
-    const core = owned.core orelse return error.InvalidState;
-    var physical = core.encoded_length;
+fn canonicalBytes(a: Allocator, owned: trusted.View) ![]u8 {
+    var physical = owned.encodedLength();
     if (physical > limits.lowering_bytes) return error.Capacity;
     var cap: data.AllocationBudget = .{ .parent = a, .remaining = &physical, .accounting = .live };
     const bytes = owned.encode(cap.allocator()) catch |err| {
@@ -379,8 +380,8 @@ fn canonicalBytes(a: Allocator, owned: *const art.Admitted) ![]u8 {
         return err;
     };
     errdefer a.free(bytes);
-    if (bytes.len != core.encoded_length or
-        !std.mem.eql(u8, &art.digest(bytes), &owned.core.?.identity))
+    if (bytes.len != owned.encodedLength() or
+        !std.mem.eql(u8, &art.digest(bytes), &owned.identity()))
         return error.ArtifactIdentityMismatch;
     return bytes;
 }
@@ -402,9 +403,9 @@ fn bindImage(
         return error.ArtifactIdentityMismatch;
 }
 
-pub fn bindOwners(owned: *const art.Admitted, work: *u64) !void {
-    const core = owned.core orelse return error.InvalidState;
-    const bundle = core.content.value;
+pub fn bindOwners(owned: trusted.View, work: *u64) !void {
+    const core = owned.core;
+    const bundle = owned.bundle();
     try bindImage(core.executable, core.program, bundle.image, work);
     if (!std.mem.eql(u8, &core.program.identity(), &bundle.manifest.image))
         return error.ArtifactIdentityMismatch;
@@ -414,10 +415,9 @@ pub fn bindOwners(owned: *const art.Admitted, work: *u64) !void {
     }) |handle, mirror, helper| try bindImage(handle, mirror, helper.image, work);
 }
 
-pub fn preflight(admitted: *const art.Admitted) !void {
-    const core = admitted.core orelse return error.InvalidState;
-    if (core.encoded_length > limits.lowering_bytes) return error.Capacity;
-    const bundle = admitted.content.value;
+pub fn preflight(admitted: trusted.View) !void {
+    if (admitted.encodedLength() > limits.lowering_bytes) return error.Capacity;
+    const bundle = admitted.bundle();
     const m = bundle.manifest;
     if (bundle.lineage != null or !std.mem.eql(u8, m.contract, art.identity) or
         !std.mem.eql(u8, m.compiler.policy, policy) or
@@ -442,7 +442,7 @@ pub const Validated = struct {
 pub fn validateDefined(
     a: Allocator,
     remaining: *u64,
-    admitted: *const art.Admitted,
+    admitted: trusted.View,
     definition: *const legacy.SourceDefinition,
     inputs: *const Inputs,
 ) !Validated {
@@ -460,11 +460,11 @@ fn checkDefined(
     a: Allocator,
     scratch: Allocator,
     remaining: *u64,
-    admitted: *const art.Admitted,
+    admitted: trusted.View,
     definition: *const legacy.SourceDefinition,
     inputs: *const Inputs,
 ) !Validated {
-    const bundle = admitted.content.value;
+    const bundle = admitted.bundle();
     var envelope = try records.decodeEvidence(
         a,
         bundle.evidence,
@@ -502,16 +502,16 @@ fn checkDefined(
 fn validateSelected(
     a: Allocator,
     mem: Allocator,
-    admitted: *const art.Admitted,
+    admitted: trusted.View,
     definition: *const legacy.SourceDefinition,
     original: source.Module,
     selected: Selection,
     proof: opt.Evidence,
     work: *u64,
 ) ![]const source.RecoveryBinding {
-    const bundle = admitted.content.value;
-    const target = try records.targetProgram(mem, admitted.program, limits.lowering_bytes, work);
-    const expected = try manifest(mem, admitted.program);
+    const bundle = admitted.bundle();
+    const target = try records.targetProgram(mem, admitted.program(), limits.lowering_bytes, work);
+    const expected = try manifest(mem, admitted.program());
     if (!try data.record.equalWithWork(art.Manifest, expected, bundle.manifest, work))
         return error.ArtifactIdentityMismatch;
     const parameters = try opt.parameters(
@@ -532,7 +532,7 @@ fn validateSelected(
         bundle.recovery.projector,     bundle.recovery.storage,
         bundle.recovery.clone_context, bundle.recovery.clone_rebase,
     };
-    for (definition.helpers, helpers, admitted.helpers) |entry, helper, owner| {
+    for (definition.helpers, helpers, admitted.helpers()) |entry, helper, owner| {
         var selected_helper = original;
         selected_helper.entry = entry;
         var compiled = try source.lower(a, selected_helper);

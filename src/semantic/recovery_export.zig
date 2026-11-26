@@ -3,6 +3,7 @@ const runtime = @import("../runtime_sources.zig");
 const old = @import("horos");
 const current = @import("horos_recovery");
 const artifact = runtime.artifact;
+const trusted = runtime.trusted;
 const backend = @import("recovery_backend.zig");
 const legacy = runtime.compiler;
 const roles = @import("recovery_roles.zig");
@@ -56,21 +57,20 @@ pub fn exportRecoverySource(
     a: Allocator,
     candidate: *const artifact.Admitted,
 ) !ExportedRecoverySource {
-    var owned = try candidate.clone();
-    defer owned.deinit();
-    var retained = try backend.independentCopy(a, &owned);
+    var retained = try backend.independentCopy(a, try trusted.View.of(candidate));
     errdefer retained.deinit();
-    const bundle = retained.content.value;
+    const view = try trusted.View.of(&retained);
+    const bundle = view.bundle();
     var definition = try legacy.SourceDefinition.init(a, bundle.guest != null, bundle.hooks);
     errdefer definition.deinit();
     var inputs = try backend.Inputs.init(a, &definition);
     defer inputs.arena.deinit();
     var remaining = backend.limits.source_work;
-    var validated = try backend.validateDefined(a, &remaining, &retained, &definition, &inputs);
+    var validated = try backend.validateDefined(a, &remaining, view, &definition, &inputs);
     defer a.free(validated.parameters);
     errdefer validated.proof.deinit();
     const parts = try records.evidenceParts(
-        retained.content.value.evidence,
+        bundle.evidence,
         bundle.guest != null,
         backend.limits,
     );
@@ -82,7 +82,7 @@ pub fn exportRecoverySource(
     var export_work = backend.limits.source_work;
     const value = sourceBundle(
         arena.allocator(),
-        &retained,
+        view,
         &definition,
         inputs.roots,
         validated.parameters,
@@ -105,7 +105,7 @@ pub fn exportRecoverySource(
 
 fn sourceBundle(
     storage: Allocator,
-    retained: *const artifact.Admitted,
+    retained: trusted.View,
     definition: *legacy.SourceDefinition,
     roots: roles.Roots,
     bindings: []const current.source.RecoveryBinding,
@@ -118,7 +118,7 @@ fn sourceBundle(
     else
         null;
     const functions: []const Function = if (derivation) |d| d.functions else &.{};
-    const bundle = retained.content.value;
+    const bundle = retained.bundle();
     const pure = try pureEntries(definition);
     const original = definition.module();
     const generic = try legacy.sourceModule(original);
@@ -134,7 +134,7 @@ fn sourceBundle(
         .schema = checked.schema,
     };
     return .{
-        .realization = retained.core.?.identity,
+        .realization = retained.identity(),
         .image = bundle.manifest.image,
         .emitter = bundle.manifest.source,
         .guest = bundle.guest,
@@ -183,10 +183,10 @@ fn readDerivation(storage: Allocator, bytes: []const u8, work: *u64) !legacy.Der
 
 fn helperSources(
     definition: *const legacy.SourceDefinition,
-    retained: *const artifact.Admitted,
+    retained: trusted.View,
 ) ![4]legacy.SourceHelper {
     var helpers: [4]legacy.SourceHelper = undefined;
-    for (definition.helpers, retained.helpers, &helpers, 0..) |entry, image, *helper, i| {
+    for (definition.helpers, retained.helpers(), &helpers, 0..) |entry, image, *helper, i| {
         helper.* = .{
             .role = @fromBackingInt(@intCast(i)),
             .source = try legacy.sourceModule(definition.builder.module(entry, definition.failure)),

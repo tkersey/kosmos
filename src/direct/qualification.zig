@@ -2,6 +2,7 @@
 const std = @import("std");
 const artifact = @import("../semantic/artifact.zig");
 const core = @import("../semantic/session.zig");
+const trusted = @import("../semantic/trusted.zig");
 
 pub const artifact_sha256: artifact.Digest = pinned: {
     var digest: artifact.Digest = undefined;
@@ -15,6 +16,7 @@ pub const artifact_sha256: artifact.Digest = pinned: {
 pub const Error = error{RealizationUnqualified};
 
 pub fn check(prepared: *const core.Prepared) Error!void {
-    const executed = prepared.runtime.core orelse return error.RealizationUnqualified;
-    if (!std.mem.eql(u8, &executed.identity, &artifact_sha256)) return error.RealizationUnqualified;
+    const executed = trusted.View.of(&prepared.runtime) catch return error.RealizationUnqualified;
+    if (!std.mem.eql(u8, &executed.identity(), &artifact_sha256))
+        return error.RealizationUnqualified;
 }

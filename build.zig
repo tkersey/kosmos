@@ -1095,7 +1095,9 @@ fn configureDirect(
             .{ .name = "packaged_runtime", .module = runtime_modules.packaged_runtime },
         },
     }) });
+    host_modules.bindRecovery(tests.root_module);
     const run = b.addRunArtifact(tests);
+    run.setCwd(b.path("."));
     run.has_side_effects = true;
     const check = b.step("check-direct", "Check the direct realization against the semantic core");
     check.dependOn(&run.step);

@@ -3,6 +3,7 @@
 const std = @import("std");
 const data = @import("horos_data");
 const artifact = @import("artifact.zig");
+const trusted = @import("trusted.zig");
 const service = @import("service.zig");
 const projection = @import("projection.zig");
 const driver = @import("driver.zig");
@@ -56,7 +57,7 @@ pub const Prepared = struct {
         image: []const u8,
         selected: *const artifact.Admitted,
     ) Error!Prepared {
-        var runtime = try selected.clone();
+        var runtime = try trusted.canonical(selected);
         errdefer runtime.deinit();
         var guest = try GuestPrepared.init(a, image);
         errdefer guest.deinit();
@@ -74,14 +75,15 @@ pub const Prepared = struct {
         selected_guest: *const Guest,
         selected_runtime: *const artifact.Admitted,
     ) Error!Prepared {
-        var runtime = try selected_runtime.clone();
+        var runtime = try trusted.canonical(selected_runtime);
         errdefer runtime.deinit();
         var guest = try selected_guest.clone();
         errdefer guest.deinit();
         return bind(guest, runtime, .core);
     }
     fn bind(guest: Guest, runtime: artifact.Admitted, selected: Realization) Error!Prepared {
-        if (runtime.content.value.guest) |identity| if (!std.mem.eql(
+        const view = try trusted.View.of(&runtime);
+        if (view.guest()) |identity| if (!std.mem.eql(
             u8,
             &identity,
             &guest.core.?.admitted().identity(),
@@ -107,14 +109,8 @@ pub const Prepared = struct {
         const borrowed: GuestPrepared = .{ .core = guest };
         var shared = try borrowed.clone();
         errdefer shared.deinit();
-        try runtime.retain();
-        return .{ .guest = shared, .realization = .core, .runtime = .{
-            .core = runtime,
-            .content = runtime.content,
-            .program = runtime.program,
-            .helpers = runtime.helpers,
-            .identity = runtime.identity,
-        } };
+        const view: trusted.View = .{ .core = runtime };
+        return .{ .guest = shared, .realization = .core, .runtime = try view.canonical() };
     }
     pub fn deinit(self: *Prepared) void {
         self.guest.deinit();
@@ -122,7 +118,7 @@ pub const Prepared = struct {
     }
     pub fn storageBytes(self: *const Prepared) Error!usize {
         return try self.guest.storageBytes() +
-            try (self.runtime.core orelse return error.InvalidState).storageBytes();
+            try (try trusted.View.of(&self.runtime)).core.storageBytes();
     }
 };
 

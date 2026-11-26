@@ -9,6 +9,7 @@ const direct = @import("../direct/session.zig");
 const lockstep = @import("../direct/lockstep.zig");
 const qualification = @import("../direct/qualification.zig");
 const artifact = @import("../semantic/artifact.zig");
+const trusted = @import("../semantic/trusted.zig");
 const capsules = @import("../semantic/capsule.zig");
 pub const Realization = runtime_types.Realization;
 pub const Observation = runtime_types.Observation;
@@ -184,8 +185,9 @@ pub const Execution = struct {
             ),
             .direct => |*session| core.Prepared.share(
                 session.prepared,
-                (self.fallback orelse return error.RealizationUnsupported).runtime.core orelse
-                    return error.InvalidState,
+                (try trusted.View.of(
+                    &(self.fallback orelse return error.RealizationUnsupported).runtime,
+                )).core,
             ),
         };
     }

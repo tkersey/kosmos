@@ -176,15 +176,30 @@ The direct engine is a native port of exactly one semantic-core artifact and is
 qualified by lockstep against that artifact alone. `direct/qualification.zig`
 pins its SHA-256 identity, and `check-direct` requires that pin to equal
 `semantic_packaged.artifact_sha256`, the digest of the packaged
-`semantic-core.kar`. Qualification, capsule and experiment restores, and
-recovery validation read the identity of the shared core that executes the
-artifact, never the `RuntimeArtifact.identity` label beside it, so qualification
-checks the artifact that actually runs. Every public `RuntimeCompiler` entry point
-that takes a `RuntimeArtifact` (derivation, validation, ancestry, the approved
-root and source export) works on a clone built from that core, so ancestry is
-judged by the artifacts' executed identities. The label remains a copy for
-callers; writing it neither qualifies a rewritten interpreter nor makes a
-derivation validate against another root. A
+`semantic-core.kar`. A `RuntimeArtifact`'s `identity`, `content`, `program`
+and `helpers` fields are writable copies beside the shared core that executes
+it. `semantic/trusted.zig` is the one trusted view of an admitted artifact:
+`View.of` derives it from that reference-counted core alone and refuses an
+artifact without a core with `InvalidState`. The view supplies the identity,
+encoded length, bundle, guest binding, lineage, approved root, program, bridge
+and helpers, and rebuilds a canonical `RuntimeArtifact` from the core for code
+in the semantic source closure. Every public entry point outside that closure
+that makes a trust decision builds the view: `RuntimeCompiler` and
+`kosmos_recovery.RuntimeCompiler` (derivation, validation, ancestry, the
+approved root and source export), `RuntimeExperiment.Experiment.restore`,
+capsule restore and outer-capsule inspection, recovery validation and export,
+`Prepared` construction, direct qualification and the direct fallback.
+Qualification therefore checks the artifact that actually runs, and ancestry is
+judged by the artifacts' executed identities. Writing a label neither qualifies
+a rewritten interpreter, makes a derivation validate against another root,
+restores an experiment record for a guest the executing artifact is not bound
+to, changes a restored experiment's bridge or core identity, nor makes an outer
+capsule inspect against another realization. `approvedRootIdentity` refuses an
+artifact without a core with `InvalidState`. `check-direct` parses every
+public module reachable from `root.zig` and `recovery_root.zig` outside the
+closure and fails on any read of those fields, or of `core`, outside the view,
+and fails when a public namespace exposes a closure function that takes a
+`RuntimeArtifact`. A
 direct or lockstep realization starts or restores only for a `Prepared` whose
 runtime artifact has exactly that identity. Every other interpreter artifact,
 including specialized, instrumented and recovery-derived artifacts and every

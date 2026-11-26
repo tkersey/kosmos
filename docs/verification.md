@@ -43,7 +43,9 @@ both:
   and checkpoints that do not re-derive schema facts; a lockstep restore whose
   cut comparison exhausts memory at every allocation; 256 pinned fuzz seeds; 48
   pinned resident simulation seeds and one recorded trace per re-injected defect
-  (below); for
+  (below); public modules outside the semantic closure that read a
+  `RuntimeArtifact`'s writable fields or `core` outside the trusted view, or
+  expose a closure function that takes one; for
   an interpreter artifact other than the pinned core, refusal of the direct and
   lockstep realizations by the direct session, lockstep, execution, resident and
   capsule entrances before any allocation or custody consumption, and refusal of
@@ -154,7 +156,14 @@ certification, fallback counters, lockstep statistics, the `ElementOffsets`
 bound of one list per live container, kernel slot close and compiler ancestry;
 each law names its source. A cost law compares evaluation and checkpoint
 projection allocation for the program with and without 64 unused catalog
-schemas. Every run records a trace of its program images and events, and a
+schemas. A label law forges every writable field of a drawn root interpreter
+from a drawn label artifact (the program from that label's projector helper,
+whose bridge declares no effect) and requires each public entry point to treat
+the forgery exactly as the executing artifact: both compilers' approved root
+and refusal of an artifact without a core, `kosmos_recovery` source export,
+`Experiment.restore` of the run's own guest under the root and under the
+guest-bound derived artifact, followed by one driven segment, and inspection of
+an outer-execution capsule. Every run records a trace of its program images and events, and a
 recorded trace replays independently of the generator.
 
 Each confirmed defect of the direct realization was restored alone and the
@@ -167,6 +176,20 @@ double free first; a scenario that first reads the poisoned released state
 faults instead. The recorded trace of each catch is pinned in
 `test/direct/simulation` and replays in `check-direct`, together with the sweep
 seeds that caught a defect.
+
+The public entry points that trusted a `RuntimeArtifact`'s writable fields were
+restored the same way, each alone: an experiment restore that takes its guest
+binding, outer bridge or core identity from the label, an approved root that
+falls back to the label of an artifact without a core, `kosmos_recovery`
+derivation and source export over the label, and outer-capsule inspection
+against the label. The label and ancestry laws catch each on pinned seed 1
+(`forged-artifact-labels.ksim`). The guest binding is also caught on pinned
+seed 3 (`guest-bound-experiment.ksim`), where a record of the run's guest is
+restored under the derived artifact bound to another guest, whose forged label
+binds none. The trusted-view rule in `check-direct` flags each restored field
+read at its line, and 53 reads in nine files at the reviewed head `df73781`;
+restoring the raw `kosmos_recovery` re-exports fails its closure-exposure
+check.
 
 The semantic suites share setup in `src/semantic/test_support.zig`, which has
 no test declarations. Each suite retains its own cases and expected results.
