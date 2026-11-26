@@ -6,8 +6,10 @@ Kosmos executes complete Horos programs, native or as import-free wasm32. Its
 reference realization is a Horos-authored semantic core on a first-order base;
 the default direct realization executes the same programs natively with the same
 canonical checkpoints, outcomes, requests and guest work, and qualification runs
-both in lockstep. Computations, handlers, retained control and cleanup are
-program data. The environment supplies typed external results. See
+both in lockstep. The direct realization is pinned to the packaged core it was
+qualified against; every other interpreter artifact, including one Protean
+rewrites, runs on the semantic core. Computations, handlers, retained control
+and cleanup are program data. The environment supplies typed external results. See
 [executable semantics](docs/executable-semantics.md) for realization selection,
 the runtime artifacts, specialization, reconstruction, and trusted boundaries.
 

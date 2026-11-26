@@ -36,8 +36,12 @@ both:
   admitted cut; identical resident transcripts and receipts for the core, direct
   and lockstep realizations; certification of a direct segment on the core, a
   fenced mismatch and recovery from the last certified cut; fallback to the core
-  at a guest cut; linear decoding of encoded collection elements; and 256
-  pinned fuzz seeds.
+  at a guest cut; linear decoding of encoded collection elements; 256 pinned
+  fuzz seeds; for an interpreter artifact other than the pinned core, refusal of
+  the direct and lockstep realizations by the direct session, lockstep, execution
+  and resident constructors before any allocation and refusal of certification,
+  while the same `Prepared` still runs on the core; and equality of the pin with
+  the builtin artifact's admitted identity and the packaged digest.
 - `check-lockstep-portable`: `source_agreement.mjs` and `kernel.mjs` with the
   lockstep realization in both the native peer and the WASM kernel. Every PST3
   restore, quantum-one frontier, cancellation frontier, request, reply,

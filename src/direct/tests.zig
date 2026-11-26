@@ -331,3 +331,123 @@ test "direct element access over an encoded collection decodes each element posi
     try std.testing.expect(try execution.observe() == .completed);
     try std.testing.expectEqual(elements_max - 1, execution.candidate.offsets.scans);
 }
+
+const artifact = @import("../semantic/artifact.zig");
+const Execution = @import("../interpreter_v2/execution.zig").Execution;
+const DirectSession = @import("session.zig").Session;
+const qualification = @import("qualification.zig");
+const direct_realizations = [_]core.Realization{ .direct, .lockstep };
+
+fn rewrittenRuntime() !artifact.Admitted {
+    const bytes = try @import("../semantic/compiler.zig").compile(a, .{
+        .horos_package = "rewritten-interpreter",
+        .hooks = .{ .control = true },
+    });
+    defer a.free(bytes);
+    return artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+}
+
+fn coreCut(prepared: *const core.Prepared, input: []const u8) ![]u8 {
+    var execution = try Execution.start(a, prepared, input);
+    defer execution.deinit();
+    try std.testing.expectEqual(.core, execution.realization());
+    _ = try execution.run(3);
+    try std.testing.expect(execution.realized.core.trace() != null);
+    return execution.checkpoint(a);
+}
+
+fn expectRefused(
+    allocator: std.mem.Allocator,
+    prepared: *const core.Prepared,
+    input: []const u8,
+    saved: []const u8,
+) !void {
+    const refused = error.RealizationUnqualified;
+    try std.testing.expectError(refused, DirectSession.start(allocator, prepared, input));
+    try std.testing.expectError(refused, DirectSession.restore(allocator, prepared, saved));
+    try std.testing.expectError(refused, Lockstep.start(allocator, prepared, input));
+    try std.testing.expectError(refused, Lockstep.restore(allocator, prepared, saved));
+    try std.testing.expectError(refused, Execution.start(allocator, prepared, input));
+    try std.testing.expectError(refused, Execution.restore(allocator, prepared, saved));
+    try std.testing.expectError(refused, Resident.start(allocator, prepared, input));
+    try std.testing.expectError(refused, Resident.restore(allocator, prepared, saved));
+}
+
+fn expectCertificationRefused(prepared: *const core.Prepared, input: []const u8) !void {
+    var resident = try Resident.start(a, prepared, input);
+    defer if (resident.live) closeResident(&resident);
+    var recorded = try recordDirect(&resident, 2);
+    defer recorded.deinit();
+    try std.testing.expectError(error.RealizationUnqualified, resident.certify(prepared, .{
+        .start = recorded.start,
+        .steps = recorded.steps.items,
+        .end = recorded.end.?,
+        .guest_work = recorded.work,
+    }));
+    const completed = try driveToEnd(&resident);
+    a.free(completed);
+}
+
+test "an interpreter artifact other than the qualified core runs only on the core" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    var rewritten = try rewrittenRuntime();
+    defer rewritten.deinit();
+    var prepared = try core.Prepared.initWithRuntime(a, image, &rewritten);
+    defer prepared.deinit();
+    try std.testing.expectEqual(.core, prepared.realization);
+    const saved = try coreCut(&prepared, input);
+    defer a.free(saved);
+    for (direct_realizations) |selected| {
+        prepared.realization = selected;
+        try expectRefused(a, &prepared, input, saved);
+        var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try expectRefused(exhausted.allocator(), &prepared, input, saved);
+        try std.testing.expect(!exhausted.has_induced_failure);
+    }
+    prepared.realization = .core;
+    try expectCertificationRefused(&prepared, input);
+    var resumed = try Resident.restore(a, &prepared, saved);
+    defer if (resumed.live) closeResident(&resumed);
+    try std.testing.expectEqual(.core, try resumed.realization());
+    const completed = try driveToEnd(&resumed);
+    a.free(completed);
+}
+
+test "the builtin core still runs the direct and lockstep realizations" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    for (direct_realizations) |selected| {
+        var prepared = try core.Prepared.initRealization(a, image, selected);
+        defer prepared.deinit();
+        var execution = try Execution.start(a, &prepared, input);
+        defer execution.deinit();
+        try std.testing.expectEqual(selected, execution.realization());
+        _ = try execution.run(3);
+        const saved = try execution.checkpoint(a);
+        defer a.free(saved);
+        var restored = try Execution.restore(a, &prepared, saved);
+        defer restored.deinit();
+        try std.testing.expectEqual(selected, restored.realization());
+    }
+}
+
+test "the direct engine pins the packaged semantic core it is qualified against" {
+    const image = try workloads.image(a, .scalar);
+    defer a.free(image);
+    var prepared = try core.Prepared.init(a, image);
+    defer prepared.deinit();
+    const pinned = &qualification.artifact_sha256;
+    try std.testing.expectEqualSlices(u8, pinned, &prepared.runtime.identity);
+    try std.testing.expectEqualSlices(u8, pinned, &prepared.runtime.core.?.identity);
+    const builtin = @import("packaged_runtime").bytes;
+    try std.testing.expectEqualSlices(u8, pinned, &artifact.digest(builtin));
+    try std.testing.expectEqualStrings(
+        @import("../semantic_packaged.zig").artifact_sha256,
+        &std.fmt.bytesToHex(pinned.*, .lower),
+    );
+}

@@ -13,14 +13,15 @@ const ElementOffsets = @import("../interpreter_v2/element_offsets.zig").ElementO
 const control = @import("control.zig");
 const unwind = @import("unwind.zig");
 const advance = @import("advance.zig");
+const qualification = @import("qualification.zig");
 const protocol = data.invocation;
-pub const Prepared = preparation.Prepared;
+pub const Prepared = @import("../semantic/session.zig").Prepared;
 pub const Statistics = runtime_types.Statistics;
 pub const Observation = runtime_types.Observation;
 pub const ExpectedReply = runtime_types.ExpectedReply;
 pub const Pending = @import("../base/session.zig").Pending;
 pub const Error = runtime_types.Error || bindings.Error || data.activation_ownership.Error ||
-    data.program_image.Error || protocol.Error;
+    data.program_image.Error || protocol.Error || qualification.Error;
 
 pub const Session = struct {
     pub const ExecutionError = Error;
@@ -101,7 +102,8 @@ pub const Session = struct {
     }
 
     fn empty(allocator: std.mem.Allocator, prepared: *const Prepared) Error!Session {
-        const core = try prepared.acquire();
+        try qualification.check(prepared);
+        const core = try prepared.guest.acquire();
         errdefer core.release();
         var flow = try core.admitted().analysis(allocator);
         errdefer flow.deinit();

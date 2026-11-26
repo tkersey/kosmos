@@ -5,6 +5,7 @@ const g = data.graph;
 const protocol = data.invocation;
 const core = @import("../semantic/session.zig");
 const direct = @import("session.zig");
+const qualification = @import("qualification.zig");
 const runtime_types = @import("../interpreter_v2/runtime_types.zig");
 const Observation = runtime_types.Observation;
 const ExpectedReply = runtime_types.ExpectedReply;
@@ -44,10 +45,11 @@ pub const Lockstep = struct {
         prepared: *const core.Prepared,
         arguments: []const u8,
     ) Error!Lockstep {
+        try qualification.check(prepared);
         return pair(
             allocator,
             core.Session.start(allocator, prepared, arguments),
-            direct.Session.start(allocator, &prepared.guest, arguments),
+            direct.Session.start(allocator, prepared, arguments),
         );
     }
 
@@ -56,10 +58,11 @@ pub const Lockstep = struct {
         prepared: *const core.Prepared,
         checkpoint_bytes: []const u8,
     ) Error!Lockstep {
+        try qualification.check(prepared);
         return pair(
             allocator,
             core.Session.restore(allocator, prepared, checkpoint_bytes),
-            direct.Session.restore(allocator, &prepared.guest, checkpoint_bytes),
+            direct.Session.restore(allocator, prepared, checkpoint_bytes),
         );
     }
 

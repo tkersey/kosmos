@@ -66,19 +66,14 @@ pub const Execution = struct {
         prepared: *const core.Prepared,
         arguments: []const u8,
     ) Error!Execution {
-        const fallback = try fallbackFor(allocator, prepared);
-        errdefer release(allocator, fallback);
-        const realized: Realized = switch (prepared.realization) {
+        return adopt(allocator, prepared, switch (prepared.realization) {
             .core => .{ .core = try core.Session.start(allocator, prepared, arguments) },
-            .direct => .{
-                .direct = try direct.Session.start(allocator, &prepared.guest, arguments),
-            },
+            .direct => .{ .direct = try direct.Session.start(allocator, prepared, arguments) },
             .lockstep => .{ .lockstep = try paired(
                 allocator,
                 lockstep.Lockstep.start(allocator, prepared, arguments),
             ) },
-        };
-        return .{ .allocator = allocator, .fallback = fallback, .realized = realized };
+        });
     }
 
     pub fn restore(
@@ -86,21 +81,29 @@ pub const Execution = struct {
         prepared: *const core.Prepared,
         checkpoint_bytes: []const u8,
     ) Error!Execution {
-        const fallback = try fallbackFor(allocator, prepared);
-        errdefer release(allocator, fallback);
-        const realized: Realized = switch (prepared.realization) {
+        return adopt(allocator, prepared, switch (prepared.realization) {
             .core => .{ .core = try core.Session.restore(allocator, prepared, checkpoint_bytes) },
             .direct => .{ .direct = try direct.Session.restore(
                 allocator,
-                &prepared.guest,
+                prepared,
                 checkpoint_bytes,
             ) },
             .lockstep => .{ .lockstep = try paired(
                 allocator,
                 lockstep.Lockstep.restore(allocator, prepared, checkpoint_bytes),
             ) },
-        };
-        return .{ .allocator = allocator, .fallback = fallback, .realized = realized };
+        });
+    }
+
+    fn adopt(
+        allocator: std.mem.Allocator,
+        prepared: *const core.Prepared,
+        realized: Realized,
+    ) Error!Execution {
+        var result: Execution = .{ .allocator = allocator, .realized = realized };
+        errdefer result.deinit();
+        result.fallback = try fallbackFor(allocator, prepared);
+        return result;
     }
 
     fn paired(

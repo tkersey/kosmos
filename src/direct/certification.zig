@@ -4,6 +4,7 @@ const data = @import("horos_data");
 const protocol = data.invocation;
 const core = @import("../semantic/session.zig");
 const invocation = @import("../interpreter_v2/invocation.zig");
+const qualification = @import("qualification.zig");
 
 pub const Step = struct {
     control: protocol.Control,
@@ -23,13 +24,14 @@ pub const Certificate = struct {
     guest_work: u64,
 };
 
-pub const Error = invocation.Error || error{CertificationMismatch};
+pub const Error = invocation.Error || qualification.Error || error{CertificationMismatch};
 
 pub fn replay(
     allocator: std.mem.Allocator,
     prepared: *const core.Prepared,
     segment: Segment,
 ) Error!Certificate {
+    try qualification.check(prepared);
     var session = try core.Session.restore(allocator, prepared, segment.start);
     defer session.deinit();
     for (segment.steps) |step| {

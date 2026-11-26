@@ -14,7 +14,7 @@ const reply = workloads.reply;
 const protocol = data.invocation;
 const direct_runtime = struct {
     pub const Session = kosmos.DirectSession;
-    pub const Prepared = @FieldType(kosmos.Prepared, "guest");
+    pub const Prepared = kosmos.Prepared;
     pub const invocation = kosmos.invocation;
 };
 
@@ -663,7 +663,7 @@ fn measureDirect(
         direct_runtime,
         context.benchmark.io,
         context.benchmark.a,
-        &context.general.guest,
+        context.general,
         input,
         sample,
         trace_allocator,

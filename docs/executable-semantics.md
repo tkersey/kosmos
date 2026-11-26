@@ -3,10 +3,11 @@
 The public guest facade has two realizations of one guest semantics. The
 semantic core runs `semantic/service.zig` as ordinary Horos code on
 `base/session.zig`; the build emits `semantic-core.kar`, and adding a guest image
-does not rebuild the generic evaluator. The direct realization in `direct/`
-executes the same BPI3 program natively over the current storage owners and the
-same Horos admission and PST3 codec. See [direct realization](#direct-realization)
-for selection, the lockstep oracle and certification. The immutable, hash-pinned
+does not rebuild the generic evaluator. The direct realization in `direct/` is a
+native port of one pinned semantic-core artifact. It executes the same BPI3
+program natively over the current storage owners and the same Horos admission and
+PST3 codec. See [direct realization](#direct-realization) for selection,
+qualification, the lockstep oracle and certification. The immutable, hash-pinned
 Kosmos `62279bce8e916e7fe613fe4575b3bc12e530596f` archive remains a separate
 qualification and benchmark reference.
 
@@ -33,7 +34,7 @@ including restoration before the first initialization cut.
 | `semantic/driver.zig` | Service commands, base pumping, guest response binding and separate work counters |
 | `semantic/session.zig` and `interpreter_v2/resident.zig` | Public guest API, leases, rollback, publication, local receipts and fenced switching |
 | `interpreter_v2/execution.zig` | Realization selection, dispatch and fallback to the core at a guest cut |
-| `direct/` | Direct guest transitions, the lockstep oracle and segment certification |
+| `direct/` | The qualified core pin, direct guest transitions, the lockstep oracle and segment certification |
 | Enclosing host | Runtime approval, external grants, delivery disposition, durable publication, disclosure and distributed custody |
 
 Admission is not runtime approval. `RuntimeArtifact` checks the content address,
@@ -163,13 +164,34 @@ contracts.
 `Prepared.realization` selects `core`, `direct` or `lockstep`;
 `Prepared.initRealization` sets it explicitly with the builtin core.
 `Prepared.init` and `Prepared.initWithGuest` use `default_realization`, which is
-`direct`. Selecting a specific core artifact with `Prepared.initWithRuntime` or
-`Prepared.initWithGuestAndRuntime` selects the `core` realization; the field may
-still be changed afterwards. The retained artifact is
-the core used for lockstep, fallback and certification. `Resident`, `Execution` and the fresh `invocation.invokeSelected`
-path follow that selection. `kosmos.Session` is always the semantic core. The
-`kernel-realization` build option selects the realization of the ABI 3 kernel and
-the native fixture peer; ABI 3 exports and formats do not change.
+`direct`. `Prepared.initWithRuntime` and `Prepared.initWithGuestAndRuntime` select
+the `core` realization for every artifact, including the packaged one. The
+retained artifact is the core used for lockstep, fallback and certification.
+`Resident`, `Execution` and the fresh `invocation.invokeSelected` path follow that
+selection. `kosmos.Session` is always the semantic core. The `kernel-realization`
+build option selects the realization of the ABI 3 kernel and the native fixture
+peer; ABI 3 exports and formats do not change.
+
+The direct engine is a native port of exactly one semantic-core artifact and is
+qualified by lockstep against that artifact alone. `direct/qualification.zig`
+pins its SHA-256 identity, which is the packaged `semantic-core.kar` digest
+`07f2541d7237f57c684f7654eebba77339831ecc39ba8ae4b3a9142bd4c4e761`. A direct or
+lockstep realization starts or restores only for a `Prepared` whose retained
+runtime artifact has exactly that identity. Every other interpreter artifact,
+including specialized, instrumented and recovery-derived artifacts and every
+interpreter that Protean rewrites, runs only on the semantic core. Selecting
+`direct` or `lockstep` for one fails with `RealizationUnqualified` before the
+start or restore allocates or takes any guest step. The direct session
+constructor takes the `Prepared`, not the bare guest, and performs this check
+itself, so `Execution`, `Lockstep`, `Resident`, the kernel, the benchmarks and
+`DirectSession` callers share one unavoidable admission. Certification replays
+only on the qualified core.
+
+Changing the packaged core changes its identity, and the direct engine is then
+unqualified for it. Re-qualification requires the lockstep roots
+(`check-direct` and `check-lockstep`) to pass against the new core and the pin to
+be updated to its digest; `check-direct` fails while the pin differs from the
+builtin artifact's admitted identity or the packaged digest.
 
 Both realizations share one canonical guest representation. The direct engine
 stores the same `graph.Node` records and activation frames that PST3 names,
@@ -205,9 +227,11 @@ the divergence kind. It returns the core's observations and is selected only by
 qualification builds; production realizations never execute it.
 
 `Resident.certify` replays a recorded segment (start cut, controls with their
-quanta including replies, end cut and optional guest work) on the core and
-returns the start and end digests and the replayed work. The segment must end at
-the resident's current cut. A mismatch returns `CertificationMismatch` and fences
+quanta including replies, end cut and optional guest work) on the qualified core
+and returns the start and end digests and the replayed work. A `Prepared` with
+any other runtime artifact is refused with `RealizationUnqualified` before replay
+and does not fence the resident. The segment must end at the resident's current
+cut. A mismatch returns `CertificationMismatch` and fences
 the resident: every later operation returns `CertificationFenced` until
 `abandonFenced` releases it, and the host resumes the guest on the core from its
 last certified cut. Kosmos chooses no certification policy.
