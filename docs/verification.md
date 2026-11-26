@@ -93,6 +93,12 @@ forced core fallback, with an unchanged transcript, and inject every allocation
 failure into a direct reply or cancellation publication and require the cut and
 its binding unchanged and the retry identical.
 
+A direct resident's runtime observation after fallback must equal a core
+resident's with the same history, and a lockstep resident must publish and
+leave, through core-only operations, the cancellation cut of an in-flight owned
+disposal that neither engine publishes, exactly as a core resident does, reached
+from its restored predecessor and from the start without receipts.
+
 Three deliberate direct-engine mutations were each caught by `check-direct`
 before being reverted: a deep `resume_value` that skipped handler reattachment
 (economy workloads and fuzzing), a reversed disposal order of a discarded

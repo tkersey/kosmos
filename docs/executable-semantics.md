@@ -241,16 +241,28 @@ settles a cut, so `runtimeObservation` and `runtimeBinding` report the last cut
 as a core resident with the same history does; only the outer revision, which
 counts the core's own exchanges, starts again at the restore.
 
+Neither realization publishes some cuts, such as the cancellation cut of an
+in-flight owned disposal (`InvalidScope`). A lockstep resident at such a cut
+falls back by dropping its candidate, as at any other cut. A direct resident
+reaches one only through a publication without a checkpoint, and its fallback
+then fails with that refusal although a core resident at the same cut still
+runs core-only operations. Closing that gap needs either a projection per
+publication without a checkpoint or a retained earlier cut, and each conflicts
+with a qualified law (no projection without a checkpoint; bounded cuts reclaim
+dead blobs).
+
 The `lockstep` realization runs the core as reference and the direct engine as
 candidate on every operation. At each published cut it compares rejection names,
 guest work, the complete admitted canonical checkpoint, the outcome and the
-pending request. Any difference latches the divergence kind and returns
-`RealizationDiverged`; the latch survives transaction rollback and the lockstep
-never becomes a core session again. A resource failure (`OutOfMemory` or
-`Capacity`) on either side, or both, is returned as that failure and latches
-nothing. A resource failure while advancing makes the pair refuse further work
-until its transaction rolls back; a failed projection can be retried. A start or
-restore that fails while comparing its first cut releases both sessions. The
+pending request. A cut that both refuse to publish with the same error is
+agreement, and the pair compares the outcome as the core continues. Any
+difference latches the divergence kind and returns `RealizationDiverged`; the
+latch survives transaction rollback and the lockstep never becomes a core
+session again. A resource failure (`OutOfMemory` or `Capacity`) on either side,
+or both, is returned as that failure and latches nothing. A resource failure
+while advancing makes the pair refuse further work until its transaction rolls
+back; a failed projection can be retried. A start or restore that fails while
+comparing its first cut releases both sessions. The
 lockstep returns the core's observations and is selected only by qualification
 builds; production realizations never execute it. Each comparison projects the
 reference's guest cut with statistics detached, and that projection can leave

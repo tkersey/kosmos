@@ -1911,3 +1911,136 @@ test "a resident reports its last cut after a direct fallback exactly as the cor
     }
     try std.testing.expect(compared != 0);
 }
+
+const disposal_owned = @embedFile("../../test/direct/cleanup-disposal-owned.bpi3");
+
+fn drainToEnd(resident: *Resident) ![]u8 {
+    var control: protocol.Control = .none;
+    for (0..cuts_max) |_| {
+        const encoded = try resident.driveEncoded(a, control, .{});
+        var decoded = try protocol.decode(protocol.Outcome, a, encoded);
+        defer decoded.deinit();
+        switch (decoded.value) {
+            .progressed => control = .none,
+            .yielded => control = .resume_yield,
+            else => {
+                try resident.close();
+                return encoded;
+            },
+        }
+        a.free(encoded);
+    }
+    return error.TooManyCuts;
+}
+
+fn refusesPublication(prepared: *const core.Prepared, state: []const u8) !bool {
+    var resident = try Resident.restore(a, prepared, state);
+    var cancelled = try resident.publish(.{ .encoded = a }, stop, .{ .quantum = 0 });
+    defer cancelled.deinit();
+    if (resident.checkpoint(a)) |bytes| {
+        a.free(bytes);
+        releaseResident(&resident);
+        return false;
+    } else |_| {
+        a.free(try drainToEnd(&resident));
+        return true;
+    }
+}
+
+const Frontier = struct {
+    origin: Origin,
+    steps: []const Step = &.{},
+
+    const Found = struct {
+        cuts: Cuts,
+        steps: std.ArrayList(Step) = .empty,
+        index: usize,
+
+        fn deinit(self: *Found) void {
+            self.steps.deinit(a);
+            self.cuts.deinit();
+        }
+        fn started(self: *const Found) Frontier {
+            return .{ .origin = .{ .arguments = &.{} }, .steps = self.steps.items };
+        }
+        fn restored(self: *const Found) Frontier {
+            return .{ .origin = .{ .state = self.cuts.items.items[self.index].state } };
+        }
+    };
+
+    fn find(prepared: *const core.Prepared) !Found {
+        const origin: Origin = .{ .arguments = &.{} };
+        var found: Found = .{
+            .cuts = try collectCuts(prepared, origin, .{ .workload = 0 }, 1),
+            .index = 0,
+        };
+        errdefer found.deinit();
+        try found.steps.append(a, .{ .control = .none, .quantum = 0 });
+        for (found.cuts.items.items, 0..) |*cut, index| {
+            if (cut.terminal()) break;
+            if (try refusesPublication(prepared, cut.state)) {
+                found.index = index;
+                return found;
+            }
+            try found.steps.append(a, .{ .control = cut.next(), .quantum = 1 });
+        }
+        return error.TestUnexpectedResult;
+    }
+};
+
+fn retire(resident: *Resident) void {
+    if (resident.takeCheckpoint(a)) |bytes| a.free(bytes) else |refused| {
+        const final = drainToEnd(resident) catch |err|
+            std.debug.panic("{s} after {s}", .{ @errorName(err), @errorName(refused) });
+        a.free(final);
+    }
+}
+
+fn frontierTranscript(prepared: *const core.Prepared, frontier: *const Frontier) !Transcript {
+    var transcript: Transcript = .{};
+    errdefer transcript.deinit();
+    var resident = try open(prepared, frontier.origin);
+    defer if (resident.live) retire(&resident);
+    for (frontier.steps) |step| {
+        const options: resident_types.Publish = .{ .quantum = step.quantum };
+        var published = try resident.publish(.{ .encoded = a }, step.control, options);
+        published.deinit();
+    }
+    var cancelled = try resident.publish(.{ .encoded = a }, stop, .{ .quantum = 0 });
+    defer cancelled.deinit();
+    try transcript.field(cancelled.outcome.encoded);
+    if (resident.checkpoint(a)) |bytes| {
+        a.free(bytes);
+        return error.TestUnexpectedResult;
+    } else |err| try transcript.refusal(err);
+    const binding = try resident.runtimeBinding();
+    try std.testing.expectEqual(.core, try resident.realization());
+    try transcript.field(&binding.artifact.digest);
+    try transcript.field(&std.mem.toBytes(binding.guest_revision));
+    try transcript.field(&std.mem.toBytes(binding.generation));
+    var observed = try resident.runtimeObservation(a);
+    defer observed.deinit();
+    try transcript.field(observed.observation);
+    try transcript.field(&std.mem.toBytes(observed.guest_work));
+    try resident.beginAdvance(.none, 1);
+    try transcript.field(&std.mem.toBytes(try pumpToCut(&resident, base_bulk)));
+    const final = try drainToEnd(&resident);
+    defer a.free(final);
+    try transcript.field(final);
+    return transcript;
+}
+
+test "a lockstep resident publishes and leaves a cut that neither engine publishes" {
+    var preparations = try Preparations.init(disposal_owned);
+    defer preparations.deinit();
+    var found = try Frontier.find(&preparations.reference);
+    defer found.deinit();
+    const frontiers = [_]Frontier{ found.restored(), found.started() };
+    for (&frontiers) |*reached| {
+        var expected = try frontierTranscript(&preparations.reference, reached);
+        defer expected.deinit();
+        var observed = try frontierTranscript(&preparations.paired, reached);
+        defer observed.deinit();
+        try std.testing.expectEqualSlices(u8, expected.bytes.items, observed.bytes.items);
+    }
+}

@@ -273,7 +273,13 @@ pub const Lockstep = struct {
         const statistics = self.reference.statistics;
         self.reference.setStatistics(null);
         defer self.reference.setStatistics(statistics);
-        self.allocator.free(try self.checkpoint(self.allocator));
+        try self.usable();
+        if (self.checkpoint(self.allocator)) |saved| {
+            self.allocator.free(saved);
+        } else |err| switch (err) {
+            error.RealizationDiverged, error.OutOfMemory, error.Capacity => return err,
+            else => {},
+        }
         try self.compareOutcome();
     }
 
