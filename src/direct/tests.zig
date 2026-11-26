@@ -1852,3 +1852,62 @@ test "a direct reply or cancellation exhausted at any allocation leaves its cut 
     }
     try std.testing.expect(exhausted != 0);
 }
+
+fn observationAfter(
+    prepared: *const core.Prepared,
+    cut: *const Cut,
+    steps: []const Step,
+) !Transcript {
+    var transcript: Transcript = .{};
+    errdefer transcript.deinit();
+    var resident = try Resident.restore(a, prepared, cut.state);
+    defer releaseResident(&resident);
+    for (steps) |step| {
+        const options: resident_types.Publish = .{ .quantum = step.quantum };
+        var published = try resident.publish(.{ .encoded = a }, step.control, options);
+        published.deinit();
+    }
+    var observed = try resident.runtimeObservation(a);
+    defer observed.deinit();
+    try transcript.field(observed.observation);
+    try transcript.field(&std.mem.toBytes(observed.guest_work));
+    try transcript.field(&observed.binding.artifact.digest);
+    try transcript.field(&std.mem.toBytes(observed.binding.guest_revision));
+    try transcript.field(&std.mem.toBytes(observed.binding.generation));
+    return transcript;
+}
+
+fn expectObservedAlike(preparations: *const Preparations, cut: *const Cut) !usize {
+    var compared: usize = 0;
+    for ([_]u64{ 0, 1, 7 }) |quantum| {
+        const steps = [_]Step{
+            .{ .control = cut.next(), .quantum = quantum },
+            .{ .control = .none, .quantum = 0 },
+        };
+        for (0..steps.len + 1) |length| {
+            var expected = try observationAfter(&preparations.reference, cut, steps[0..length]);
+            defer expected.deinit();
+            var observed = try observationAfter(&preparations.candidate, cut, steps[0..length]);
+            defer observed.deinit();
+            try std.testing.expectEqualSlices(u8, expected.bytes.items, observed.bytes.items);
+            compared += 1;
+        }
+    }
+    return compared;
+}
+
+test "a resident reports its last cut after a direct fallback exactly as the core does" {
+    var compared: usize = 0;
+    for ([_]workloads.Workload{ .multi_shot, .long_cleanup }) |kind| {
+        var guest = try Guest.init(kind);
+        defer guest.deinit();
+        var preparations = try Preparations.init(guest.image);
+        defer preparations.deinit();
+        var cuts = try guest.cuts(&preparations.reference);
+        defer cuts.deinit();
+        for (cuts.items.items) |*cut| {
+            if (!cut.terminal()) compared += try expectObservedAlike(&preparations, cut);
+        }
+    }
+    try std.testing.expect(compared != 0);
+}

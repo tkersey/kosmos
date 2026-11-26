@@ -218,6 +218,8 @@ pub const Execution = struct {
                 var reference = try core.Session.restore(self.allocator, prepared, saved);
                 reference.setStatistics(session.statistics);
                 reference.transitions = session.transitions;
+                reference.driver.guest_revision = session.cut.guest_revision;
+                if (reference.driver.last_cut) |*cut| cut.guest_work = session.cut.guest_work;
                 session.deinit();
                 self.realized = .{ .core = reference };
             },

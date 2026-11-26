@@ -41,9 +41,25 @@ pub const Session = struct {
     terminal: ?g.NodeRef = null,
     poisoned: bool = false,
     transitions: usize = 0,
+    cut: Cut = .{},
     collection_cursors: usize = 8,
     pending_blob_collection: bool = false,
     statistics: ?*Statistics = null,
+
+    pub const Cut = struct {
+        guest_work: u64 = 0,
+        guest_revision: u64 = 0,
+
+        fn settled(self: Cut, work: u64, controlled: bool) Error!Cut {
+            return .{
+                .guest_work = work,
+                .guest_revision = if (work == 0 and !controlled)
+                    self.guest_revision
+                else
+                    std.math.add(u64, self.guest_revision, 1) catch return error.InvalidState,
+            };
+        }
+    };
 
     pub const Transaction = struct {
         roots: g.Roots,
@@ -51,6 +67,7 @@ pub const Session = struct {
         terminal: ?g.NodeRef,
         poisoned: bool,
         transitions: usize,
+        cut: Cut,
         collection_cursors: usize,
         pending_blob_collection: bool,
 
@@ -68,6 +85,7 @@ pub const Session = struct {
             session.terminal = self.terminal;
             session.poisoned = self.poisoned;
             session.transitions = self.transitions;
+            session.cut = self.cut;
             session.collection_cursors = self.collection_cursors;
             session.pending_blob_collection = self.pending_blob_collection;
             self.* = undefined;
@@ -85,6 +103,7 @@ pub const Session = struct {
             .terminal = self.terminal,
             .poisoned = self.poisoned,
             .transitions = self.transitions,
+            .cut = self.cut,
             .collection_cursors = self.collection_cursors,
             .pending_blob_collection = self.pending_blob_collection,
         };
@@ -298,6 +317,7 @@ pub const Session = struct {
             return error.InvalidUtf8;
         errdefer self.poisoned = true;
         try unwind.cancel(self, reason);
+        self.cut = try self.cut.settled(0, true);
     }
 
     fn initialize(self: *Session, input: []const u8) Error!void {
@@ -358,6 +378,7 @@ pub const Session = struct {
     }
 
     pub fn run(self: *Session, quantum: ?u64) Error!Observation {
+        const exchanged = quantum != 0 and self.terminal == null;
         var steps: u64 = 0;
         while (self.terminal == null and (self.status == .active or self.status == .unwinding) and
             (quantum == null or steps < quantum.?))
@@ -366,16 +387,19 @@ pub const Session = struct {
             steps +|= try advance.step(self, @intCast(remaining));
         }
         try advance.finishRetention(self);
+        if (exchanged) self.cut = try self.cut.settled(steps, false);
         return self.observe();
     }
 
     pub fn step(self: *Session) Error!void {
-        _ = try advance.step(self, 1);
+        const work = try advance.step(self, 1);
         try advance.finishRetention(self);
+        self.cut = try self.cut.settled(work, false);
     }
 
     pub fn resumeYield(self: *Session) Error!void {
         if (self.poisoned or self.status != .yielded) return error.InvalidState;
+        self.cut = try self.cut.settled(0, true);
         self.status = .active;
     }
 
@@ -457,6 +481,7 @@ pub const Session = struct {
         errdefer self.poisoned = true;
         const value = try self.store.literal(self.program.schemas, literal);
         try control.resumeContinuation(self, pending.continuation, value);
+        self.cut = try self.cut.settled(0, true);
         self.roots.pending = null;
         self.status = .active;
     }

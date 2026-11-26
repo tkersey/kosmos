@@ -235,6 +235,11 @@ back to the core at the current guest cut: the core is restored from the direct
 realization's canonical checkpoint and the resident continues on the core. An
 unfenced lockstep resident drops its direct candidate. The guest state, expected
 reply, generation and existing checkpoint receipts are unchanged by the fallback.
+The restored core takes the guest work and guest revision of the direct
+realization's last cut, which the direct session settles exactly where the core
+settles a cut, so `runtimeObservation` and `runtimeBinding` report the last cut
+as a core resident with the same history does; only the outer revision, which
+counts the core's own exchanges, starts again at the restore.
 
 The `lockstep` realization runs the core as reference and the direct engine as
 candidate on every operation. At each published cut it compares rejection names,
