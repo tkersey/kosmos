@@ -64,7 +64,34 @@ protected bodies with effectful cleanup, product unpacking, distinct linear
 computations held across a request, and failures. Its driver draws quanta
 (including zero, one and unbounded), replies, malformed and misbound replies,
 cancellations at progressed, yielded and requested cuts followed by quantum-one
-unwinding, and restores. Seeds 1 through 256 are pinned.
+unwinding, replies published at quantum zero and sometimes cancelled before
+their continuation runs, and restores. Seeds 1 through 256 are pinned.
+
+Protean drives roots either by one `publish(c, q)` or in two phases. The
+driving-mode matrix in `check-direct` restores a cut and compares four runs of
+each control: two-phase core driving (`beginAdvance(c, q)`, `pump(k)` to the
+cut, then `publish(.none, 0)`), core publication, direct publication and
+lockstep publication. Controls are none, `resume_yield`, text and byte
+cancellation, the valid reply, a reply bound to another request and a reply that
+fails its result schema, at quanta 0, 1 and 256. Two-phase driving uses base
+quanta 65536 and, at quanta 0 and 1, base quantum 1; a 256-transition segment
+pumped one base transition at a time takes seconds per cut and is not run. The
+runs must agree byte for byte on the outcome, the receipt checkpoint, its pending
+digest, the request identity, the guest work (for two-phase driving, that of the
+cut event) and every rejection name, and every rejected reply is retried on the
+same resident. Inputs are the cuts of six economy workloads (every fourth of
+`long_cleanup`), a chain of bitwise operations that the direct engine batches,
+and the captured PAREDROS W6 empty check (its PST3, at its first cut and each
+of its three requests answered with the captured ERS3 replies). Cuts are
+collected on the core. The same runs compare a reply at quantum zero
+followed by cancellation at 256, a start followed by `publish(.none, 0)`, and a
+restored cut of every outcome kind followed by `publish(.none, 0)`; terminal
+cuts compare the three publishing realizations, because `beginAdvance` refuses
+a terminal session that publication republishes. Further witnesses transfer a
+direct receipt and resume it on the direct realization before and after a
+forced core fallback, with an unchanged transcript, and inject every allocation
+failure into a direct reply or cancellation publication and require the cut and
+its binding unchanged and the retry identical.
 
 Three deliberate direct-engine mutations were each caught by `check-direct`
 before being reverted: a deep `resume_value` that skipped handler reattachment

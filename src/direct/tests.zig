@@ -255,10 +255,14 @@ test "generated guest programs and controls agree in lockstep for pinned seeds" 
         totals.completed += summary.completed;
         totals.failed += summary.failed;
         totals.cancelled += summary.cancelled;
+        totals.quiet_replies += summary.quiet_replies;
+        totals.cancelled_replies += summary.cancelled_replies;
     }
     std.debug.print("fuzz totals {any}\n", .{totals});
     try std.testing.expect(totals.requests != 0);
     try std.testing.expect(totals.rejections != 0);
+    try std.testing.expect(totals.quiet_replies != 0);
+    try std.testing.expect(totals.cancelled_replies != 0);
 }
 
 fn closeResident(resident: *Resident) void {
@@ -976,4 +980,875 @@ test "certification replays the resident's own guest and interpreter" {
     });
     try std.testing.expectEqual(recorded.work, certificate.guest_work);
     a.free(try driveToEnd(&resident));
+}
+
+const resident_types = @import("../interpreter_v2/resident.zig");
+const OutcomeKind = std.meta.Tag(protocol.Outcome);
+const DrivingControl = enum {
+    none,
+    resume_yield,
+    cancel_text,
+    cancel_bytes,
+    reply,
+    wrong_identity,
+    schema_failing,
+};
+const Run = enum { core, two_phase_single, two_phase_bulk, direct, lockstep };
+const all_runs = [_]Run{ .core, .two_phase_single, .two_phase_bulk, .direct, .lockstep };
+const bulk_runs = [_]Run{ .core, .two_phase_bulk, .direct, .lockstep };
+const published_runs = [_]Run{ .core, .direct, .lockstep };
+const driving_quanta = [_]u64{ 0, 1, 256 };
+const base_single = 1;
+const base_bulk = 65536;
+const single_quantum_max = 1;
+const pumps_max = 1 << 40;
+const fixture_quantum = 64;
+const stop: protocol.Control = .{ .cancel = .{ .text = "stop" } };
+
+const Origin = union(enum) { arguments: []const u8, state: []const u8 };
+const Step = struct { control: protocol.Control, quantum: u64, retry: ?protocol.Control = null };
+
+fn runsFor(steps: []const Step) []const Run {
+    for (steps) |step| if (step.quantum > single_quantum_max) return &bulk_runs;
+    return &all_runs;
+}
+
+const Cut = struct {
+    state: []u8,
+    kind: OutcomeKind,
+    reply: ?[]u8 = null,
+
+    fn deinit(self: *Cut) void {
+        a.free(self.state);
+        if (self.reply) |bytes| a.free(bytes);
+        self.* = undefined;
+    }
+    fn terminal(self: *const Cut) bool {
+        return switch (self.kind) {
+            .progressed, .requested, .yielded => false,
+            else => true,
+        };
+    }
+    fn next(self: *const Cut) protocol.Control {
+        return switch (self.kind) {
+            .yielded => .resume_yield,
+            .requested => .{ .reply = self.reply.? },
+            else => .none,
+        };
+    }
+};
+
+const Replier = union(enum) {
+    workload: usize,
+    captured: []const []const u8,
+
+    fn answer(self: Replier, request: []const u8, ordinal: usize) ![]u8 {
+        return switch (self) {
+            .workload => |sample| workloads.reply(a, request, sample),
+            .captured => |replies| if (ordinal < replies.len)
+                a.dupe(u8, replies[ordinal])
+            else
+                error.MissingCapturedReply,
+        };
+    }
+};
+
+const Cuts = struct {
+    items: std.ArrayList(Cut) = .empty,
+    requests: usize = 0,
+
+    fn deinit(self: *Cuts) void {
+        for (self.items.items) |*cut| cut.deinit();
+        self.items.deinit(a);
+    }
+    fn record(
+        self: *Cuts,
+        published: *const resident_types.Publication,
+        replier: Replier,
+    ) !*const Cut {
+        var decoded = try protocol.decode(protocol.Outcome, a, published.outcome.encoded);
+        defer decoded.deinit();
+        var cut: Cut = .{
+            .state = try a.dupe(u8, published.checkpoint.?.bytes()),
+            .kind = std.meta.activeTag(decoded.value),
+        };
+        errdefer cut.deinit();
+        if (decoded.value == .requested) {
+            cut.reply = try replier.answer(decoded.value.requested.request, self.requests);
+            self.requests += 1;
+        }
+        try self.items.append(a, cut);
+        return &self.items.items[self.items.items.len - 1];
+    }
+};
+
+fn open(prepared: *const core.Prepared, origin: Origin) !Resident {
+    return switch (origin) {
+        .arguments => |input| Resident.start(a, prepared, input),
+        .state => |bytes| Resident.restore(a, prepared, bytes),
+    };
+}
+
+fn collectCuts(
+    prepared: *const core.Prepared,
+    origin: Origin,
+    replier: Replier,
+    quantum: u64,
+) !Cuts {
+    var cuts: Cuts = .{};
+    errdefer cuts.deinit();
+    var resident = try open(prepared, origin);
+    defer releaseResident(&resident);
+    var control: protocol.Control = .none;
+    var segment: u64 = 0;
+    for (0..cuts_max) |_| {
+        var published = try resident.publish(.{ .encoded = a }, control, .{
+            .quantum = segment,
+            .checkpoint = .receipt,
+        });
+        defer published.deinit();
+        const cut = try cuts.record(&published, replier);
+        if (cut.terminal()) return cuts;
+        control = cut.next();
+        segment = quantum;
+    }
+    return error.TooManyCuts;
+}
+
+const Guest = struct {
+    image: []u8,
+    input: []u8,
+
+    fn init(kind: workloads.Workload) !Guest {
+        const image = try workloads.image(a, kind);
+        errdefer a.free(image);
+        return .{ .image = image, .input = try workloads.arguments(a, kind, 0) };
+    }
+    fn deinit(self: *Guest) void {
+        a.free(self.image);
+        a.free(self.input);
+    }
+    fn cuts(self: *const Guest, prepared: *const core.Prepared) !Cuts {
+        const origin: Origin = .{ .arguments = self.input };
+        return collectCuts(prepared, origin, .{ .workload = 0 }, fixture_quantum);
+    }
+};
+
+const w6 = struct {
+    const image = @embedFile("../../test/direct/w6/check.bpi3");
+    const state = @embedFile("../../test/direct/w6/check.pst3");
+    const replies = [_][]const u8{
+        @embedFile("../../test/direct/w6/reply-0.ers3"),
+        @embedFile("../../test/direct/w6/reply-1.ers3"),
+        @embedFile("../../test/direct/w6/reply-2.ers3"),
+    };
+    const segment = 256;
+
+    fn cuts(prepared: *const core.Prepared) !Cuts {
+        return collectCuts(prepared, .{ .state = state }, .{ .captured = &replies }, segment);
+    }
+};
+
+const Replies = struct {
+    valid: []u8,
+    wrong_identity: []u8,
+    schema_failing: []u8,
+
+    fn init(valid: []const u8) !Replies {
+        var decoded = try protocol.decode(protocol.Result, a, valid);
+        defer decoded.deinit();
+        const result = decoded.value;
+        var identity = result.request_identity;
+        identity[0] ^= 1;
+        const padded = try std.mem.concat(a, u8, &.{ result.value, &.{0} });
+        defer a.free(padded);
+        const owned = try a.dupe(u8, valid);
+        errdefer a.free(owned);
+        const wrong = try protocol.encodeOwned(protocol.Result, a, .{
+            .request_identity = identity,
+            .value = result.value,
+        });
+        errdefer a.free(wrong);
+        return .{
+            .valid = owned,
+            .wrong_identity = wrong,
+            .schema_failing = try protocol.encodeOwned(protocol.Result, a, .{
+                .request_identity = result.request_identity,
+                .value = padded,
+            }),
+        };
+    }
+    fn deinit(self: *Replies) void {
+        a.free(self.valid);
+        a.free(self.wrong_identity);
+        a.free(self.schema_failing);
+        self.* = undefined;
+    }
+    fn select(self: *const Replies, kind: DrivingControl) protocol.Control {
+        return switch (kind) {
+            .none => .none,
+            .resume_yield => .resume_yield,
+            .cancel_text => .{ .cancel = .{ .text = "driving" } },
+            .cancel_bytes => .{ .cancel = .{ .bytes = &.{ 0, 255, 7 } } },
+            .reply => .{ .reply = self.valid },
+            .wrong_identity => .{ .reply = self.wrong_identity },
+            .schema_failing => .{ .reply = self.schema_failing },
+        };
+    }
+    fn retry(self: *const Replies, kind: DrivingControl, cut: *const Cut) ?protocol.Control {
+        if (cut.reply == null) return null;
+        return switch (kind) {
+            .wrong_identity, .schema_failing => .{ .reply = self.valid },
+            else => null,
+        };
+    }
+};
+
+fn unboundReply() ![]u8 {
+    return protocol.encodeOwned(protocol.Result, a, .{
+        .request_identity = @splat(0),
+        .value = &.{},
+    });
+}
+
+const Transcript = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    accepted: usize = 0,
+    rejected: usize = 0,
+
+    fn deinit(self: *Transcript) void {
+        self.bytes.deinit(a);
+    }
+    fn field(self: *Transcript, value: []const u8) !void {
+        try self.bytes.appendSlice(a, &std.mem.toBytes(@as(u64, value.len)));
+        try self.bytes.appendSlice(a, value);
+    }
+    fn refusal(self: *Transcript, failure: anyerror) !void {
+        self.rejected += 1;
+        try self.field("rejected");
+        try self.field(@errorName(failure));
+    }
+    fn publication(
+        self: *Transcript,
+        published: *const resident_types.Publication,
+        work: u64,
+    ) !void {
+        self.accepted += 1;
+        const receipt = published.checkpoint orelse return error.MissingReceipt;
+        const pending = receipt.pendingStateDigest();
+        try self.field("published");
+        try self.field(published.outcome.encoded);
+        try self.field(receipt.bytes());
+        try self.field(if (pending) |*digest| digest else &.{});
+        try self.field(&std.mem.toBytes(work));
+        try self.field(&try requestIdentity(published.outcome.encoded));
+    }
+    fn describe(self: *const Transcript, run: Run) void {
+        std.debug.print("  {s}:", .{@tagName(run)});
+        var offset: usize = 0;
+        for (0..self.bytes.items.len) |_| {
+            if (offset + 8 > self.bytes.items.len) break;
+            const length: usize = @intCast(std.mem.bytesToValue(
+                u64,
+                self.bytes.items[offset..][0..8],
+            ));
+            const value = self.bytes.items[offset + 8 ..][0..length];
+            offset += 8 + length;
+            if (length <= 32 and printable(value)) {
+                std.debug.print(" [{s}]", .{value});
+            } else if (length == 8) {
+                std.debug.print(" #{d}", .{std.mem.bytesToValue(u64, value[0..8])});
+            } else {
+                std.debug.print(" <{d}:{x}>", .{ length, certification.digest(value)[0..4] });
+            }
+        }
+        std.debug.print("\n", .{});
+    }
+};
+
+fn printable(value: []const u8) bool {
+    for (value) |byte| if (byte < 0x20 or byte > 0x7e) return false;
+    return true;
+}
+
+fn requestIdentity(encoded: []const u8) ![32]u8 {
+    var decoded = try protocol.decode(protocol.Outcome, a, encoded);
+    defer decoded.deinit();
+    const pending = switch (decoded.value) {
+        .requested => |requested| requested,
+        else => return @splat(0),
+    };
+    var request = try protocol.decode(protocol.Request, a, pending.request);
+    defer request.deinit();
+    return request.value.request_identity;
+}
+
+const Preparations = struct {
+    reference: core.Prepared,
+    candidate: core.Prepared,
+    paired: core.Prepared,
+
+    fn init(image: []const u8) !Preparations {
+        var reference = try core.Prepared.initRealization(a, image, .core);
+        errdefer reference.deinit();
+        var candidate = try reference.clone();
+        errdefer candidate.deinit();
+        candidate.realization = .direct;
+        var paired = try reference.clone();
+        paired.realization = .lockstep;
+        return .{ .reference = reference, .candidate = candidate, .paired = paired };
+    }
+    fn deinit(self: *Preparations) void {
+        self.paired.deinit();
+        self.candidate.deinit();
+        self.reference.deinit();
+    }
+    fn of(self: *const Preparations, run: Run) *const core.Prepared {
+        return switch (run) {
+            .core, .two_phase_single, .two_phase_bulk => &self.reference,
+            .direct => &self.candidate,
+            .lockstep => &self.paired,
+        };
+    }
+};
+
+fn publishStep(
+    resident: *Resident,
+    control: protocol.Control,
+    quantum: u64,
+    transcript: *Transcript,
+) !bool {
+    var published = resident.publish(.{ .encoded = a }, control, .{
+        .quantum = quantum,
+        .checkpoint = .receipt,
+    }) catch |err| {
+        try transcript.refusal(err);
+        return false;
+    };
+    defer published.deinit();
+    try transcript.publication(&published, published.guest_work);
+    return true;
+}
+
+fn pumpToCut(resident: *Resident, base: u64) !u64 {
+    for (0..pumps_max) |_| {
+        var pumped = try resident.pump(base);
+        defer pumped.deinit();
+        switch (pumped) {
+            .suspended => {},
+            .event => |event| return switch (event.value) {
+                .cut => |cut| cut.guest_work,
+                else => error.TestUnexpectedResult,
+            },
+            .closed => return error.TestUnexpectedResult,
+        }
+    }
+    return error.TooManyPumps;
+}
+
+fn perform(
+    run: Run,
+    resident: *Resident,
+    control: protocol.Control,
+    quantum: u64,
+    transcript: *Transcript,
+) !bool {
+    const base: u64 = switch (run) {
+        .two_phase_single => base_single,
+        .two_phase_bulk => base_bulk,
+        .core, .direct, .lockstep => return publishStep(resident, control, quantum, transcript),
+    };
+    resident.beginAdvance(control, quantum) catch |err| {
+        try transcript.refusal(err);
+        return false;
+    };
+    const work = try pumpToCut(resident, base);
+    var published = try resident.publish(.{ .encoded = a }, .none, .{
+        .quantum = 0,
+        .checkpoint = .receipt,
+    });
+    defer published.deinit();
+    try std.testing.expectEqual(0, published.guest_work);
+    try transcript.publication(&published, work);
+    return true;
+}
+
+fn observe(
+    run: Run,
+    prepared: *const core.Prepared,
+    origin: Origin,
+    steps: []const Step,
+) !Transcript {
+    var transcript: Transcript = .{};
+    errdefer transcript.deinit();
+    var resident = try open(prepared, origin);
+    defer releaseResident(&resident);
+    for (steps) |step| {
+        if (try perform(run, &resident, step.control, step.quantum, &transcript)) continue;
+        const retry = step.retry orelse continue;
+        if (!try perform(run, &resident, retry, step.quantum, &transcript))
+            return error.RetryRejected;
+    }
+    return transcript;
+}
+
+const Case = struct {
+    label: []const u8,
+    cut: usize = 0,
+    control: []const u8 = "sequence",
+    quantum: u64 = 0,
+};
+
+fn expectAgreement(
+    case: Case,
+    preparations: *const Preparations,
+    origin: Origin,
+    steps: []const Step,
+    runs: []const Run,
+) !Transcript {
+    var reference = try observe(runs[0], preparations.of(runs[0]), origin, steps);
+    errdefer reference.deinit();
+    for (runs[1..]) |run| {
+        var other = try observe(run, preparations.of(run), origin, steps);
+        defer other.deinit();
+        if (std.mem.eql(u8, reference.bytes.items, other.bytes.items)) continue;
+        std.debug.print("driving divergence: {s} cut {d} {s} q{d}\n", .{
+            case.label,
+            case.cut,
+            case.control,
+            case.quantum,
+        });
+        reference.describe(runs[0]);
+        other.describe(run);
+        return error.DrivingDivergence;
+    }
+    return reference;
+}
+
+fn expectAdmission(kind: DrivingControl, cut: *const Cut, transcript: *const Transcript) !void {
+    const bound: usize = @intFromBool(cut.reply != null);
+    switch (kind) {
+        .wrong_identity, .schema_failing => {
+            try std.testing.expectEqual(1, transcript.rejected);
+            try std.testing.expectEqual(bound, transcript.accepted);
+        },
+        .reply => try std.testing.expectEqual(bound, transcript.accepted),
+        .resume_yield => try std.testing.expectEqual(
+            @intFromBool(cut.kind == .yielded),
+            transcript.accepted,
+        ),
+        .none => try std.testing.expectEqual(1, transcript.accepted),
+        .cancel_text, .cancel_bytes => {},
+    }
+}
+
+const Selection = struct {
+    stride: ?usize = 1,
+    requested: bool = false,
+
+    fn admits(
+        self: Selection,
+        seen: *std.EnumSet(OutcomeKind),
+        cut: *const Cut,
+        index: usize,
+    ) bool {
+        if (cut.terminal()) return false;
+        const first = !seen.contains(cut.kind);
+        seen.insert(cut.kind);
+        if (first or (self.requested and cut.kind == .requested)) return true;
+        const stride = self.stride orelse return false;
+        return index % stride == 0;
+    }
+};
+
+fn expectDrivingMatrix(
+    label: []const u8,
+    image: []const u8,
+    cuts: *const Cuts,
+    selection: Selection,
+) !void {
+    var preparations = try Preparations.init(image);
+    defer preparations.deinit();
+    const unbound = try unboundReply();
+    defer a.free(unbound);
+    var seen: std.EnumSet(OutcomeKind) = .empty;
+    for (cuts.items.items, 0..) |*cut, index| {
+        if (!selection.admits(&seen, cut, index)) continue;
+        var replies = try Replies.init(cut.reply orelse unbound);
+        defer replies.deinit();
+        for (std.meta.tags(DrivingControl)) |kind| for (driving_quanta) |quantum| {
+            const steps = [_]Step{.{
+                .control = replies.select(kind),
+                .quantum = quantum,
+                .retry = replies.retry(kind, cut),
+            }};
+            var reference = try expectAgreement(.{
+                .label = label,
+                .cut = index,
+                .control = @tagName(kind),
+                .quantum = quantum,
+            }, &preparations, .{ .state = cut.state }, &steps, runsFor(&steps));
+            defer reference.deinit();
+            try expectAdmission(kind, cut, &reference);
+        };
+    }
+}
+
+const Fixture = struct { workload: workloads.Workload, selection: Selection = .{} };
+const driving_fixtures = [_]Fixture{
+    .{ .workload = .multi_shot },
+    .{ .workload = .long_cleanup, .selection = .{ .stride = 4 } },
+    .{ .workload = .handlers },
+    .{ .workload = .scalar_chain },
+    .{ .workload = .retained_bytes },
+    .{ .workload = .higher_order },
+};
+
+test "every core driving form agrees with publication on the fixtures" {
+    for (driving_fixtures) |fixture| {
+        var guest = try Guest.init(fixture.workload);
+        defer guest.deinit();
+        var prepared = try core.Prepared.initRealization(a, guest.image, .core);
+        defer prepared.deinit();
+        var cuts = try guest.cuts(&prepared);
+        defer cuts.deinit();
+        try expectDrivingMatrix(@tagName(fixture.workload), guest.image, &cuts, fixture.selection);
+    }
+}
+
+const scalar_chain_length = 24;
+const scalar_segment = 3;
+
+fn bitwiseChain() ![]u8 {
+    var b = @import("horos").source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const entry = try b.declare(&.{ e.integer, e.integer, e.integer }, e.integer, &.{}, &.{});
+    const operations = [_]data.program.Opcode{
+        .integer_bit_xor,
+        .integer_bit_and,
+        .integer_bit_or,
+    };
+    var value = try e.param(entry, 0);
+    for (0..scalar_chain_length) |index| {
+        const operand = try e.param(entry, @intCast(1 + index % 2));
+        value = try e.binary(operations[index % operations.len], value, operand);
+    }
+    try b.define(entry, try b.pure(value));
+    return encodeModule(&b, entry, e.unit);
+}
+
+test "every core driving form agrees with publication inside a scalar batch" {
+    const image = try bitwiseChain();
+    defer a.free(image);
+    var prepared = try core.Prepared.initRealization(a, image, .core);
+    defer prepared.deinit();
+    const arguments = std.mem.toBytes([_]u64{ 0x0123456789abcdef, 0xf0f0f0f0f0f0f0f0, 0x5555 });
+    const origin: Origin = .{ .arguments = &arguments };
+    var cuts = try collectCuts(&prepared, origin, .{ .workload = 0 }, scalar_segment);
+    defer cuts.deinit();
+    try std.testing.expect(cuts.items.items.len > scalar_chain_length / scalar_segment);
+    try expectDrivingMatrix("scalar batch", image, &cuts, .{});
+}
+
+test "every core driving form agrees with publication on the captured W6 check" {
+    var prepared = try core.Prepared.initRealization(a, w6.image, .core);
+    defer prepared.deinit();
+    var cuts = try w6.cuts(&prepared);
+    defer cuts.deinit();
+    try std.testing.expectEqual(w6.replies.len, cuts.requests);
+    try std.testing.expectEqual(.completed, cuts.items.getLast().kind);
+    try expectDrivingMatrix("w6", w6.image, &cuts, .{ .stride = null, .requested = true });
+}
+
+fn expectReplyThenCancel(label: []const u8, image: []const u8, cuts: *const Cuts) !usize {
+    var preparations = try Preparations.init(image);
+    defer preparations.deinit();
+    var replied: usize = 0;
+    for (cuts.items.items) |*cut| {
+        const reply = cut.reply orelse continue;
+        const steps = [_]Step{
+            .{ .control = .{ .reply = reply }, .quantum = 0 },
+            .{ .control = .{ .cancel = .{ .text = "driving" } }, .quantum = 256 },
+        };
+        const origin: Origin = .{ .state = cut.state };
+        const case: Case = .{ .label = label };
+        var reference = try expectAgreement(case, &preparations, origin, &steps, runsFor(&steps));
+        defer reference.deinit();
+        try std.testing.expectEqual(steps.len, reference.accepted);
+        replied += 1;
+    }
+    return replied;
+}
+
+test "a reply with no guest work and a later cancellation drive alike in every form" {
+    var replied: usize = 0;
+    for (driving_fixtures) |fixture| {
+        var guest = try Guest.init(fixture.workload);
+        defer guest.deinit();
+        var prepared = try core.Prepared.initRealization(a, guest.image, .core);
+        defer prepared.deinit();
+        var cuts = try guest.cuts(&prepared);
+        defer cuts.deinit();
+        replied += try expectReplyThenCancel(@tagName(fixture.workload), guest.image, &cuts);
+    }
+    try std.testing.expect(replied != 0);
+    var prepared = try core.Prepared.initRealization(a, w6.image, .core);
+    defer prepared.deinit();
+    var cuts = try w6.cuts(&prepared);
+    defer cuts.deinit();
+    try std.testing.expectEqual(w6.replies.len, try expectReplyThenCancel("w6", w6.image, &cuts));
+}
+
+test "a started guest publishes its first cut alike in every form" {
+    for (std.meta.tags(workloads.Workload)) |kind| {
+        var guest = try Guest.init(kind);
+        defer guest.deinit();
+        var preparations = try Preparations.init(guest.image);
+        defer preparations.deinit();
+        const steps = [_]Step{.{ .control = .none, .quantum = 0 }};
+        const origin: Origin = .{ .arguments = guest.input };
+        const case: Case = .{ .label = @tagName(kind) };
+        var reference = try expectAgreement(case, &preparations, origin, &steps, &all_runs);
+        defer reference.deinit();
+        try std.testing.expectEqual(1, reference.accepted);
+    }
+}
+
+fn failingProgram() ![]u8 {
+    var b = @import("horos").source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const entry = try b.declare(&.{e.integer}, e.integer, &.{}, &.{});
+    try b.define(entry, try e.fail());
+    return encodeModule(&b, entry, e.unit);
+}
+
+fn cancelledCut(prepared: *const core.Prepared, cuts: *const Cuts) !Cut {
+    for (cuts.items.items) |*cut| {
+        if (cut.terminal()) continue;
+        var resident = try Resident.restore(a, prepared, cut.state);
+        defer releaseResident(&resident);
+        const control: protocol.Control = .{ .cancel = .{ .bytes = &.{9} } };
+        var published = try resident.publish(.{ .encoded = a }, control, .{
+            .checkpoint = .receipt,
+        });
+        defer published.deinit();
+        var decoded = try protocol.decode(protocol.Outcome, a, published.outcome.encoded);
+        defer decoded.deinit();
+        try std.testing.expectEqual(.cancelled, std.meta.activeTag(decoded.value));
+        return .{ .state = try a.dupe(u8, published.checkpoint.?.bytes()), .kind = .cancelled };
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn expectRepublished(
+    label: []const u8,
+    image: []const u8,
+    cuts: *const Cuts,
+    seen: *std.EnumSet(OutcomeKind),
+) !void {
+    var preparations = try Preparations.init(image);
+    defer preparations.deinit();
+    for (cuts.items.items) |*cut| {
+        const steps = [_]Step{.{ .control = .none, .quantum = 0 }};
+        const runs: []const Run = if (cut.terminal()) &published_runs else &all_runs;
+        const origin: Origin = .{ .state = cut.state };
+        const case: Case = .{ .label = label };
+        var reference = try expectAgreement(case, &preparations, origin, &steps, runs);
+        defer reference.deinit();
+        try std.testing.expectEqual(1, reference.accepted);
+        seen.insert(cut.kind);
+    }
+}
+
+test "a restored cut of every outcome kind republishes alike in every form" {
+    var seen: std.EnumSet(OutcomeKind) = .empty;
+    for ([_]workloads.Workload{ .multi_shot, .scalar_chain }) |kind| {
+        var guest = try Guest.init(kind);
+        defer guest.deinit();
+        var prepared = try core.Prepared.initRealization(a, guest.image, .core);
+        defer prepared.deinit();
+        var cuts = try guest.cuts(&prepared);
+        defer cuts.deinit();
+        try cuts.items.append(a, try cancelledCut(&prepared, &cuts));
+        try expectRepublished(@tagName(kind), guest.image, &cuts, &seen);
+    }
+    const image = try failingProgram();
+    defer a.free(image);
+    var prepared = try core.Prepared.initRealization(a, image, .core);
+    defer prepared.deinit();
+    const origin: Origin = .{ .arguments = &std.mem.toBytes(@as(u64, 3)) };
+    var cuts = try collectCuts(&prepared, origin, .{ .workload = 0 }, fixture_quantum);
+    defer cuts.deinit();
+    try expectRepublished("failing", image, &cuts, &seen);
+    var expected: std.EnumSet(OutcomeKind) = .full;
+    expected.remove(.needs_capacity);
+    try std.testing.expect(seen.eql(expected));
+}
+
+const receipt_quantum = 5;
+
+const ReceiptDrive = struct {
+    transcript: Transcript = .{},
+    reply: ?[]u8 = null,
+    control: ?protocol.Control = .none,
+
+    fn deinit(self: *ReceiptDrive) void {
+        if (self.reply) |bytes| a.free(bytes);
+        self.transcript.deinit();
+    }
+    fn publish(self: *ReceiptDrive, resident: *Resident) !*resident_types.Checkpoint {
+        var published = try resident.publish(.{ .encoded = a }, self.control.?, .{
+            .quantum = receipt_quantum,
+            .checkpoint = .receipt,
+        });
+        defer published.deinit();
+        try self.transcript.publication(&published, published.guest_work);
+        var decoded = try protocol.decode(protocol.Outcome, a, published.outcome.encoded);
+        defer decoded.deinit();
+        if (self.reply) |bytes| a.free(bytes);
+        self.reply = null;
+        self.control = switch (decoded.value) {
+            .progressed => .none,
+            .yielded => .resume_yield,
+            .requested => |pending| requested: {
+                self.reply = try workloads.reply(a, pending.request, 0);
+                break :requested .{ .reply = self.reply.? };
+            },
+            else => null,
+        };
+        return published.takeCheckpoint().?;
+    }
+    fn finish(self: *ReceiptDrive, resident: *Resident) !void {
+        for (0..cuts_max) |_| {
+            const receipt = try self.publish(resident);
+            receipt.deinit();
+            if (self.control == null) return resident.close();
+        }
+        return error.TooManyCuts;
+    }
+};
+
+fn receiptTranscript(prepared: *const core.Prepared, input: []const u8) ![]u8 {
+    var drive: ReceiptDrive = .{};
+    defer drive.deinit();
+    var resident = try Resident.start(a, prepared, input);
+    defer if (resident.live) releaseResident(&resident);
+    try drive.finish(&resident);
+    return drive.transcript.bytes.toOwnedSlice(a);
+}
+
+fn reenter(
+    prepared: *const core.Prepared,
+    input: []const u8,
+    publications: usize,
+    fallback: bool,
+) ![]u8 {
+    var drive: ReceiptDrive = .{};
+    defer drive.deinit();
+    var resident = try Resident.start(a, prepared, input);
+    defer if (resident.live) releaseResident(&resident);
+    var receipt = try drive.publish(&resident);
+    defer receipt.deinit();
+    for (1..publications) |_| {
+        receipt.deinit();
+        receipt = try drive.publish(&resident);
+    }
+    try std.testing.expectEqual(.direct, try resident.realization());
+    if (fallback) {
+        _ = try resident.runtimeBinding();
+        try std.testing.expectEqual(.core, try resident.realization());
+    }
+    try resident.transferCheckpoint(receipt);
+    var resumed = try Resident.restore(a, prepared, receipt.bytes());
+    defer if (resumed.live) releaseResident(&resumed);
+    try std.testing.expectEqual(.direct, try resumed.realization());
+    try drive.finish(&resumed);
+    return drive.transcript.bytes.toOwnedSlice(a);
+}
+
+test "a direct receipt transfers and re-enters direct before and after a forced core fallback" {
+    for ([_]workloads.Workload{ .multi_shot, .long_cleanup }) |kind| {
+        var guest = try Guest.init(kind);
+        defer guest.deinit();
+        var prepared = try core.Prepared.initRealization(a, guest.image, .direct);
+        defer prepared.deinit();
+        const expected = try receiptTranscript(&prepared, guest.input);
+        defer a.free(expected);
+        for ([_]bool{ false, true }) |fallback| for (1..4) |publications| {
+            const resumed = try reenter(&prepared, guest.input, publications, fallback);
+            defer a.free(resumed);
+            try std.testing.expectEqualSlices(u8, expected, resumed);
+        };
+    }
+}
+
+fn expectPublished(published: *const resident_types.Publication, expected: []const u8) !void {
+    var transcript: Transcript = .{};
+    defer transcript.deinit();
+    try transcript.publication(published, published.guest_work);
+    try std.testing.expectEqualSlices(u8, expected, transcript.bytes.items);
+}
+
+fn publishExhausted(
+    allocator: std.mem.Allocator,
+    prepared: *const core.Prepared,
+    state: []const u8,
+    step: Step,
+    expected: []const u8,
+) !void {
+    const failing: *std.testing.FailingAllocator = @ptrCast(@alignCast(allocator.ptr));
+    var resident = try Resident.restore(allocator, prepared, state);
+    const options: resident_types.Publish = .{ .quantum = step.quantum, .checkpoint = .receipt };
+    var published = resident.publish(.{ .encoded = allocator }, step.control, options) catch |err| {
+        failing.fail_index = std.math.maxInt(usize);
+        try std.testing.expectEqual(error.OutOfMemory, err);
+        const unchanged = try resident.checkpoint(a);
+        defer a.free(unchanged);
+        try std.testing.expectEqualSlices(u8, state, unchanged);
+        var retried = try resident.publish(.{ .encoded = allocator }, step.control, options);
+        defer retried.deinit();
+        try expectPublished(&retried, expected);
+        try resident.transferCheckpoint(retried.checkpoint.?);
+        return err;
+    };
+    defer published.deinit();
+    try expectPublished(&published, expected);
+    try resident.transferCheckpoint(published.checkpoint.?);
+}
+
+fn expectExhaustion(preparations: *const Preparations, cut: *const Cut, step: Step) !void {
+    const steps = [_]Step{step};
+    var reference = try observe(.direct, preparations.of(.direct), .{ .state = cut.state }, &steps);
+    defer reference.deinit();
+    try std.testing.expectEqual(1, reference.accepted);
+    try std.testing.checkAllAllocationFailures(a, publishExhausted, .{
+        preparations.of(.direct),
+        cut.state,
+        step,
+        reference.bytes.items,
+    });
+}
+
+test "a direct reply or cancellation exhausted at any allocation leaves its cut retryable" {
+    var exhausted: usize = 0;
+    for ([_]workloads.Workload{ .multi_shot, .long_cleanup }) |kind| {
+        var guest = try Guest.init(kind);
+        defer guest.deinit();
+        var preparations = try Preparations.init(guest.image);
+        defer preparations.deinit();
+        var cuts = try guest.cuts(&preparations.reference);
+        defer cuts.deinit();
+        for (cuts.items.items) |*cut| {
+            const reply = cut.reply orelse continue;
+            for (driving_quanta) |quantum| {
+                const answered: Step = .{ .control = .{ .reply = reply }, .quantum = quantum };
+                try expectExhaustion(&preparations, cut, answered);
+                try expectExhaustion(&preparations, cut, .{ .control = stop, .quantum = quantum });
+                exhausted += 2;
+            }
+        }
+    }
+    try std.testing.expect(exhausted != 0);
 }

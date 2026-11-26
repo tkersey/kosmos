@@ -513,6 +513,8 @@ pub const Summary = struct {
     completed: usize = 0,
     failed: usize = 0,
     cancelled: usize = 0,
+    quiet_replies: usize = 0,
+    cancelled_replies: usize = 0,
 };
 
 const Driver = struct {
@@ -575,6 +577,14 @@ const Driver = struct {
         self.summary.rejections += 1;
     }
 
+    fn settleReply(self: *Driver) !void {
+        _ = try self.execution.run(0);
+        self.summary.quiet_replies += 1;
+        if (self.random.boolean()) return;
+        try self.cancel();
+        self.summary.cancelled_replies += 1;
+    }
+
     fn advance(self: *Driver) !bool {
         const quantum: ?u64 = if (self.stepping != 0) 1 else quanta[
             self.random.uintLessThan(usize, quanta.len)
@@ -594,6 +604,7 @@ const Driver = struct {
             .requested => {
                 self.summary.requests += 1;
                 if (self.chance(8)) try self.cancel() else try self.reply();
+                if (self.stepping == 0 and self.chance(4)) try self.settleReply();
             },
             .completed => {
                 self.summary.completed += 1;
