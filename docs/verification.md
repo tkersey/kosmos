@@ -184,8 +184,9 @@ artifact): the identity must be the digest of the encoded content and the encode
 length its length, and the manifest image and program identity must be those of
 the program the core's executable runs, as each helper's must be its helper
 executable's. The ancestry law relabels the drawn root by a handle literal and
-requires both compilers' approved roots to be its executed identity, and the
-derived artifact to validate against it exactly when it is the packaged parent.
+requires both compilers' approved roots to be its executed identity and to
+refuse a released handle with `InvalidState`, and the derived artifact to
+validate against it exactly when it is the packaged parent.
 Every run records a trace of its program images and events, and a
 recorded trace replays independently of the generator.
 

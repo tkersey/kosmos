@@ -1197,10 +1197,16 @@ const Simulator = struct {
         const root = interpreters.root(header.root);
         const candidate = relabel(root);
         const executed = try root.identity();
+        var released = try root.clone();
+        released.deinit();
         inline for (.{ RuntimeCompiler, RecoveryCompiler }) |Compiler| {
             const approved = try Compiler.approvedRootIdentity(&candidate);
             if (!std.mem.eql(u8, &approved, &executed))
                 return self.violated(.ancestry, "the approved root followed a relabelled handle");
+            if (Compiler.approvedRootIdentity(&released)) |_| {
+                return self.violated(.ancestry, "a released artifact named an approved root");
+            } else |err| if (err != error.InvalidState)
+                return self.violated(.ancestry, "a released artifact was refused otherwise");
         }
         const parent = try interpreters.packaged.identity();
         const valid = interpreters.validates(self.allocator, &candidate, header.root);
