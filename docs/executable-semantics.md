@@ -435,6 +435,24 @@ types expose the checked specialization in `value.evidence.derivation` when
 one was used. The benchmark records Horos's lowering decision as
 `producer_outcome` alongside the rule from the checked proof.
 
+A recovery derivation binds the recovery compiler's identity as its core. That
+identity hashes the `kosmos.source-lower/3` policy, the ordinary core's source
+digest, both Horos package identities and every Kosmos source that the recovery
+emitter and validator import outside the ordinary closure, by path and content.
+The build derives that set from the import graph: it follows every `@import` of a
+`.zig` file from `semantic/recovery_compiler.zig`, including imports made by
+ordinary closure files, whose content the core digest already binds, and hands
+the remaining files to the recovery module. An import of the `runtime_sources.zig`
+aggregator, which the recovery module shares with the ordinary module, binds the
+aggregator itself and follows only the members the importing file names through
+it; any other use of the aggregator follows every member. At this revision the set
+is thirteen files: the six recovery sources, `runtime_sources.zig`,
+`runtime_compiler.zig`, `trusted.zig`, `source_references.zig`,
+`semantic_packaged.zig` and the interpreter's `prepared.zig` and `frame_layouts.zig`.
+An added import or aggregator member joins the hashed set without editing a list.
+`check-recovery-specialization` changes one byte of each hashed source and
+requires the identity to change.
+
 When validating a checked root, Kosmos checks its canonical bytes against the
 retained digest and binds the main image and four helper images to the prepared
 executables used by the driver. For a separately owned ancestor,

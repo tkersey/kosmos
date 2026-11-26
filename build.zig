@@ -536,6 +536,7 @@ fn configureHostModules(b: *std.Build, options: Options, dependencies: Dependenc
         "horos_package",
         options.package.horos_recovery.hash,
     );
+    recovery_options.addOption([]const []const u8, "sources", recoverySources(b));
     dependencies.recovery_kosmos.addOptions("recovery_options", recovery_options);
     dependencies.recovery_kosmos.addImport("horos_recovery", if (recovery_shares_horos)
         public_horos
@@ -1723,4 +1724,214 @@ fn configureQualification(
     check.dependOn(&portable_checks.current_browser.step);
     check.dependOn(&portable_checks.current_codecs.step);
     check.dependOn(&foreign_checks.current_package_check.step);
+}
+
+const recovery_roots = [_][]const u8{"src/semantic/recovery_compiler.zig"};
+const recovery_directory = "src/semantic";
+const runtime_aggregator = "src/runtime_sources.zig";
+const core_closure_list = "src/semantic/source_identity.zig";
+const closure_imports_max = 4096;
+const closure_source_bytes_max = 1 << 22;
+
+const Ast = std.zig.Ast;
+const Names = std.StringHashMapUnmanaged([]const u8);
+
+const Walk = struct {
+    arena: std.mem.Allocator,
+    members: Names,
+    queue: std.ArrayList([]const u8) = .empty,
+
+    fn append(self: *Walk, path: []const u8) !void {
+        try self.queue.append(self.arena, path);
+    }
+
+    fn appendMember(self: *Walk, name: []const u8) !void {
+        try self.append(self.members.get(name) orelse return error.UnknownAggregatorMember);
+    }
+
+    fn appendEveryMember(self: *Walk) !void {
+        var paths = self.members.valueIterator();
+        while (paths.next()) |path| try self.append(path.*);
+    }
+};
+
+fn recoverySources(b: *std.Build) []const []const u8 {
+    return recoveryClosure(b.allocator, b.graph.io, b.root) catch |err|
+        std.debug.panic("recovery source closure: {t}", .{err});
+}
+
+fn recoveryClosure(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    directory: std.Build.Cache.Path,
+) ![]const []const u8 {
+    const covered = try closureLiterals(arena, io, directory, core_closure_list);
+    var walk: Walk = .{
+        .arena = arena,
+        .members = try aggregatorMembers(arena, io, directory, runtime_aggregator),
+    };
+    try walk.queue.appendSlice(arena, &recovery_roots);
+    var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var result: std.ArrayList([]const u8) = .empty;
+    for (0..closure_imports_max) |position| {
+        if (position == walk.queue.items.len) {
+            std.mem.sortUnstable([]const u8, result.items, {}, earlierPath);
+            return result.items;
+        }
+        const path = walk.queue.items[position];
+        if ((try seen.getOrPut(arena, path)).found_existing) continue;
+        if (!std.mem.eql(u8, path, runtime_aggregator))
+            try appendImports(&walk, path, try readSource(arena, io, directory, path));
+        if (covered.contains(path)) continue;
+        try result.append(arena, try relativeTo(arena, recovery_directory, path));
+    }
+    return error.SourceLimit;
+}
+
+fn readSource(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    directory: std.Build.Cache.Path,
+    path: []const u8,
+) ![:0]const u8 {
+    const limit: std.Io.Limit = .limited(closure_source_bytes_max);
+    const source = try directory.join(arena, path);
+    const handle = source.root_dir.handle;
+    return handle.readFileAllocOptions(io, source.sub_path, arena, limit, .of(u8), 0);
+}
+
+fn importedPath(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
+    var buffer: [2]Ast.Node.Index = undefined;
+    const arguments = tree.builtinCallParams(&buffer, node) orelse return null;
+    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return null;
+    if (arguments.len != 1 or tree.nodeTag(arguments[0]) != .string_literal) return null;
+    const literal = tree.tokenSlice(tree.nodeMainToken(arguments[0]));
+    const name = literal[1 .. literal.len - 1];
+    return if (std.mem.endsWith(u8, name, ".zig")) name else null;
+}
+
+fn parsedSource(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    directory: std.Build.Cache.Path,
+    path: []const u8,
+) !Ast {
+    const tree = try Ast.parse(arena, try readSource(arena, io, directory, path), .{});
+    if (tree.errors.len != 0) return error.UnparsedSource;
+    return tree;
+}
+
+fn closureLiterals(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    directory: std.Build.Cache.Path,
+    path: []const u8,
+) !Names {
+    const tree = try parsedSource(arena, io, directory, path);
+    const parent = std.fs.path.dirnamePosix(path) orelse ".";
+    var result: Names = .empty;
+    for (0..tree.tokens.len) |token| {
+        if (tree.tokenTag(@intCast(token)) != .string_literal) continue;
+        const literal = tree.tokenSlice(@intCast(token));
+        const name = literal[1 .. literal.len - 1];
+        if (!std.mem.endsWith(u8, name, ".zig")) continue;
+        const resolved = try resolveImport(arena, parent, name);
+        try result.put(arena, resolved, resolved);
+    }
+    return result;
+}
+
+fn aggregatorMembers(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    directory: std.Build.Cache.Path,
+    path: []const u8,
+) !Names {
+    const tree = try parsedSource(arena, io, directory, path);
+    const parent = std.fs.path.dirnamePosix(path) orelse ".";
+    var result: Names = .empty;
+    for (0..tree.nodes.len) |index| {
+        const declaration = tree.fullVarDecl(@fromBackingInt(@intCast(index))) orelse continue;
+        const initial = declaration.ast.init_node.unwrap() orelse continue;
+        const name = importedPath(&tree, initial) orelse continue;
+        const member = tree.tokenSlice(declaration.ast.mut_token + 1);
+        try result.put(arena, member, try resolveImport(arena, parent, name));
+    }
+    return result;
+}
+
+fn appendImports(walk: *Walk, path: []const u8, text: [:0]const u8) !void {
+    const tree = try Ast.parse(walk.arena, text, .{});
+    if (tree.errors.len != 0) return error.UnparsedSource;
+    const parent = std.fs.path.dirnamePosix(path) orelse ".";
+    for (0..tree.nodes.len) |index| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
+        const name = importedPath(&tree, node) orelse continue;
+        const resolved = try resolveImport(walk.arena, parent, name);
+        try walk.append(resolved);
+        if (std.mem.eql(u8, resolved, runtime_aggregator)) try appendMembers(walk, &tree, node);
+    }
+}
+
+fn appendMembers(walk: *Walk, tree: *const Ast, import: Ast.Node.Index) !void {
+    var alias: ?[]const u8 = null;
+    for (0..tree.nodes.len) |index| {
+        const declaration = tree.fullVarDecl(@fromBackingInt(@intCast(index))) orelse continue;
+        if (declaration.ast.init_node.unwrap() != import) continue;
+        alias = tree.tokenSlice(declaration.ast.mut_token + 1);
+    }
+    var uses: usize = 0;
+    var accesses: usize = 0;
+    for (0..tree.nodes.len) |index| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
+        switch (tree.nodeTag(node)) {
+            .identifier => {
+                if (aliased(tree, node, alias)) uses += 1;
+            },
+            .field_access => {
+                const access = tree.nodeData(node).node_and_token;
+                if (access[0] != import and !aliased(tree, access[0], alias)) continue;
+                accesses += 1;
+                try walk.appendMember(tree.tokenSlice(access[1]));
+            },
+            else => {},
+        }
+    }
+    const opaque_use = if (alias == null) accesses == 0 else uses != accesses;
+    if (opaque_use) try walk.appendEveryMember();
+}
+
+fn aliased(tree: *const Ast, node: Ast.Node.Index, alias: ?[]const u8) bool {
+    const name = alias orelse return false;
+    if (tree.nodeTag(node) != .identifier) return false;
+    return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
+}
+
+fn resolveImport(arena: std.mem.Allocator, parent: []const u8, name: []const u8) ![]const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    var components = std.mem.tokenizeScalar(u8, parent, '/');
+    while (components.next()) |part| try parts.append(arena, part);
+    var relative = std.mem.tokenizeScalar(u8, name, '/');
+    while (relative.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (!std.mem.eql(u8, part, "..")) {
+            try parts.append(arena, part);
+        } else if (parts.pop() == null) return error.SourceOutsideRoot;
+    }
+    return std.mem.join(arena, "/", parts.items);
+}
+
+fn relativeTo(
+    arena: std.mem.Allocator,
+    comptime base: []const u8,
+    path: []const u8,
+) ![]const u8 {
+    const prefix = base ++ "/";
+    if (std.mem.startsWith(u8, path, prefix)) return path[prefix.len..];
+    if (!std.mem.startsWith(u8, path, "src/")) return error.SourceOutsideRoot;
+    return std.mem.concat(arena, u8, &.{ "../", path["src/".len..] });
+}
+
+fn earlierPath(_: void, left: []const u8, right: []const u8) bool {
+    return std.mem.lessThan(u8, left, right);
 }

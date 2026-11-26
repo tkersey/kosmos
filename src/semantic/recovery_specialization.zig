@@ -30,30 +30,34 @@ pub const Derivation = struct {
     }
 };
 
+pub const sources = @import("recovery_options").sources;
+pub const Source = struct { path: []const u8, bytes: []const u8 };
+pub const embedded = embed: {
+    var result: [sources.len]Source = undefined;
+    for (sources, &result) |path, *entry| entry.* = .{ .path = path, .bytes = @embedFile(path) };
+    break :embed result;
+};
+
 pub fn identity() artifact.Digest {
     return identityFromCore(runtime.source_identity.digest());
 }
 
 fn identityFromCore(core: artifact.Digest) artifact.Digest {
+    return identityOver(core, &embedded);
+}
+
+pub fn identityOver(core: artifact.Digest, inputs: []const Source) artifact.Digest {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update(policy);
     hash.update(&core);
     hash.update(runtime.packaged.horos_package);
     hash.update(@import("recovery_options").horos_package);
-    inline for (.{
-        @embedFile("../runtime_sources.zig"),
-        @embedFile("recovery_compiler.zig"),
-        @embedFile("recovery_backend.zig"),
-        @embedFile("recovery_export.zig"),
-        @embedFile("recovery_records.zig"),
-        @embedFile("recovery_specialization.zig"),
-        @embedFile("recovery_roles.zig"),
-    }) |bytes| {
+    for (inputs) |input| inline for (.{ input.path, input.bytes }) |bytes| {
         var length: [8]u8 = undefined;
         std.mem.writeInt(u64, &length, bytes.len, .little);
         hash.update(&length);
         hash.update(bytes);
-    }
+    };
     return hash.finalResult();
 }
 

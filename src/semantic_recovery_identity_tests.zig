@@ -173,3 +173,37 @@ test "specialized scalar recovery binds the guest compiler package and residual 
 test {
     _ = @import("semantic/recovery_specialization.zig");
 }
+
+test "the recovery identity binds every source its emitter and validator import" {
+    for ([_][]const u8{
+        "recovery_compiler.zig",
+        "recovery_backend.zig",
+        "recovery_specialization.zig",
+        "runtime_compiler.zig",
+        "trusted.zig",
+        "../semantic_packaged.zig",
+        "../interpreter_v2/prepared.zig",
+        "../runtime_sources.zig",
+    }) |required| {
+        for (spec.sources) |path| {
+            if (std.mem.eql(u8, path, required)) break;
+        } else return error.UnboundRecoverySource;
+    }
+    for (spec.sources) |path| {
+        try std.testing.expect(!std.mem.eql(u8, path, "compiler.zig"));
+        try std.testing.expect(!std.mem.eql(u8, path, "session.zig"));
+        try std.testing.expect(!std.mem.eql(u8, path, "../direct/session.zig"));
+    }
+    const core = @import("semantic/source_identity.zig").digest();
+    var inputs = spec.embedded;
+    const baseline = spec.identityOver(core, &inputs);
+    try std.testing.expectEqual(spec.identity(), baseline);
+    for (&inputs, spec.embedded) |*input, original| {
+        const edited = try a.dupe(u8, original.bytes);
+        defer a.free(edited);
+        edited[edited.len / 2] ^= 1;
+        input.bytes = edited;
+        try std.testing.expect(!std.mem.eql(u8, &spec.identityOver(core, &inputs), &baseline));
+        input.bytes = original.bytes;
+    }
+}
