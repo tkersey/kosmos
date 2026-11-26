@@ -176,30 +176,35 @@ The direct engine is a native port of exactly one semantic-core artifact and is
 qualified by lockstep against that artifact alone. `direct/qualification.zig`
 pins its SHA-256 identity, and `check-direct` requires that pin to equal
 `semantic_packaged.artifact_sha256`, the digest of the packaged
-`semantic-core.kar`. A `RuntimeArtifact`'s `identity`, `content`, `program`
-and `helpers` fields are writable copies beside the shared core that executes
-it. `semantic/trusted.zig` is the one trusted view of an admitted artifact:
-`View.of` derives it from that reference-counted core alone and refuses an
-artifact without a core with `InvalidState`. The view supplies the identity,
-encoded length, bundle, guest binding, lineage, approved root, program, bridge
-and helpers, and rebuilds a canonical `RuntimeArtifact` from the core for code
-in the semantic source closure. Every public entry point outside that closure
-that makes a trust decision builds the view: `RuntimeCompiler` and
+`semantic-core.kar`. Inside the semantic source closure an admitted artifact is
+an `artifact.Admitted`, whose `identity`, `content`, `program` and `helpers`
+fields are writable copies beside the reference-counted core that executes it.
+The public API does not expose that type. `RuntimeArtifact` is
+`semantic/trusted.zig`'s `Artifact`, a handle whose only field is that core:
+`init` admits encoded bytes against their digest, `clone` retains the core and
+refuses a released handle with `InvalidState`, `deinit` releases it, and its
+identity, encoded length, bundle, guest binding, lineage, approved root,
+program, bridge, helpers and encoding are read from the core. Every public
+function that acts on an artifact takes the handle: `Prepared.initWithRuntime`
+and `initWithGuestAndRuntime`, `Session.startSelected`, `RuntimeCompiler` and
 `kosmos_recovery.RuntimeCompiler` (derivation, validation, ancestry, the
-approved root and source export), `RuntimeExperiment.Experiment.restore`,
-capsule restore and outer-capsule inspection, recovery validation and export,
-`Prepared` construction, direct qualification and the direct fallback.
-Qualification therefore checks the artifact that actually runs, and ancestry is
-judged by the artifacts' executed identities. Writing a label neither qualifies
-a rewritten interpreter, makes a derivation validate against another root,
-restores an experiment record for a guest the executing artifact is not bound
-to, changes a restored experiment's bridge or core identity, nor makes an outer
-capsule inspect against another realization. `approvedRootIdentity` refuses an
-artifact without a core with `InvalidState`. `check-direct` parses every
-public module reachable from `root.zig` and `recovery_root.zig` outside the
-closure and fails on any read of those fields, or of `core`, outside the view,
-and fails when a public namespace exposes a closure function that takes a
-`RuntimeArtifact`. A
+approved root and source export), `RuntimeExperiment.Experiment.init` and
+`restore`, `RuntimeCapsule` restore, rehydration and outer-capsule inspection,
+and `Resident.realize` and `restoreCapsuleSelected`. `Prepared.runtime` is a
+handle. A closure function that needs an `artifact.Admitted` receives one
+rebuilt from the handle's core, never a caller's value, so qualification checks
+the artifact that actually runs and ancestry is judged by executed identities.
+`approvedRootIdentity` cannot fail. Source export results still hold the
+`artifact.Admitted` they admitted from their own canonical bytes.
+`check-direct` walks every public declaration reachable from `root.zig` and
+`recovery_root.zig` and fails when the type of any function parameter reaches
+`artifact.Admitted` through pointers, optionals, arrays, error unions, or struct
+and union fields of Kosmos types, except the receiver of a `deinit`. A generic
+parameter fails too, unless its function is one of five listed session-generic
+functions: `DirectSession.continuation`, which ignores that parameter, and
+`invocation.advance`, `finish`, `finishObserved` and `finishPublication`, which
+drive it as a session. It also requires the handle to have no field but its
+core. A
 direct or lockstep realization starts or restores only for a `Prepared` whose
 runtime artifact has exactly that identity. Every other interpreter artifact,
 including specialized, instrumented and recovery-derived artifacts and every

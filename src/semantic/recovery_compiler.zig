@@ -33,16 +33,16 @@ pub fn compile(a: std.mem.Allocator, options: Options) ![]u8 {
     return legacy.compile(a, original);
 }
 
-pub fn validate(a: std.mem.Allocator, admitted: *const artifact.Admitted) !void {
+pub fn validate(a: std.mem.Allocator, admitted: *const trusted.Artifact) !void {
     return validateWithPolicy(a, admitted, .{});
 }
 
 pub fn validateWithPolicy(
     a: std.mem.Allocator,
-    admitted: *const artifact.Admitted,
+    admitted: *const trusted.Artifact,
     policy: ValidationPolicy,
 ) !void {
-    const view = try trusted.View.of(admitted);
+    const view = admitted.view();
     if (!std.mem.eql(u8, view.bundle().manifest.compiler.policy, recovery_policy))
         return ordinary.validateWithPolicy(a, admitted, policy);
     return backend.validate(a, view);
@@ -50,11 +50,11 @@ pub fn validateWithPolicy(
 
 pub fn validateAgainst(
     a: std.mem.Allocator,
-    candidate: *const artifact.Admitted,
-    ancestor: *const artifact.Admitted,
+    candidate: *const trusted.Artifact,
+    ancestor: *const trusted.Artifact,
 ) !void {
-    const view = try trusted.View.of(candidate);
-    const parent = try trusted.View.of(ancestor);
+    const view = candidate.view();
+    const parent = ancestor.view();
     if (!std.mem.eql(u8, view.bundle().manifest.compiler.policy, recovery_policy))
         return ordinary.validateAgainst(a, candidate, ancestor);
     if (!std.mem.eql(u8, &view.identity(), &parent.identity())) return error.InvalidAncestor;

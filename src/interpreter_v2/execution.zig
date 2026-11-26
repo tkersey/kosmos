@@ -37,7 +37,7 @@ pub const Execution = struct {
     fallback: ?*core.Prepared = null,
 
     pub const Capsule = struct {
-        origin: *const artifact.Admitted,
+        origin: *const trusted.Artifact,
         bytes: []const u8,
         verifier: capsules.Verifier,
     };
@@ -185,9 +185,7 @@ pub const Execution = struct {
             ),
             .direct => |*session| core.Prepared.share(
                 session.prepared,
-                (try trusted.View.of(
-                    &(self.fallback orelse return error.RealizationUnsupported).runtime,
-                )).core,
+                (self.fallback orelse return error.RealizationUnsupported).runtime.view().core,
             ),
         };
     }

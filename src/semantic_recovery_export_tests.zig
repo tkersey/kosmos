@@ -4,6 +4,7 @@ const data = horos.data;
 const compiler = @import("recovery_root.zig").RuntimeCompiler;
 const legacy = @import("semantic/compiler.zig");
 const artifact = @import("semantic/artifact.zig");
+const trusted = @import("semantic/trusted.zig");
 const packaged = @import("semantic_packaged.zig");
 const a = std.testing.allocator;
 
@@ -11,11 +12,11 @@ comptime {
     _ = @import("semantic/recovery_backend.zig");
 }
 
-fn checkSource(exported: anytype, candidate: *const artifact.Admitted) !void {
+fn checkSource(exported: anytype, candidate: *const trusted.Artifact) !void {
     const v = exported.value;
-    const bundle = candidate.content.value;
+    const bundle = candidate.bundle();
     try std.testing.expect(exported.retained.core != candidate.core);
-    try std.testing.expectEqual(candidate.identity, v.realization);
+    try std.testing.expectEqual(candidate.identity(), v.realization);
     try std.testing.expectEqual(bundle.manifest.image, v.image);
     try std.testing.expectEqual(bundle.manifest.source, v.emitter);
     try std.testing.expectEqual(bundle.guest, v.guest);
@@ -25,7 +26,7 @@ fn checkSource(exported: anytype, candidate: *const artifact.Admitted) !void {
         (try compiler.sourceModule(exported.definition.module())).digest,
         v.generic.digest,
     );
-    for (v.helpers, candidate.helpers, exported.definition.helpers) |helper, image, entry| {
+    for (v.helpers, candidate.helpers(), exported.definition.helpers) |helper, image, entry| {
         try std.testing.expectEqual(image.identity(), helper.image);
         try std.testing.expectEqual(entry, helper.source.module.entry);
         try std.testing.expectEqual(
@@ -48,7 +49,7 @@ fn checkSource(exported: anytype, candidate: *const artifact.Admitted) !void {
     ));
     try std.testing.expectEqualSlices(u64, bundle.branch_returns, v.branch_returns);
     try std.testing.expectEqualSlices(u64, bundle.template_entries, v.template_entries);
-    try checkBindings(v.selected.module, v.parameters, candidate.program.program());
+    try checkBindings(v.selected.module, v.parameters, candidate.program().program());
     if (v.evidence.derivation) |d| {
         try std.testing.expect(v.guest != null);
         const digest = (try compiler.sourceModule(d.residual)).digest;
@@ -57,7 +58,7 @@ fn checkSource(exported: anytype, candidate: *const artifact.Admitted) !void {
     } else try std.testing.expectEqual(v.generic.digest, v.selected.digest);
 }
 
-fn checkRecoveryExport(candidate: *const artifact.Admitted) !artifact.Admitted {
+fn checkRecoveryExport(candidate: *const trusted.Artifact) !trusted.Artifact {
     var exported: compiler.ExportedRecoverySource = try compiler.exportRecoverySource(a, candidate);
     defer exported.deinit();
     try checkSource(&exported, candidate);
@@ -72,10 +73,10 @@ fn checkRecoveryExport(candidate: *const artifact.Admitted) !artifact.Admitted {
     try std.testing.expect(!@import("horos_recovery").data.record.overlaps(
         @TypeOf(proof),
         proof,
-        candidate.content.value.evidence,
+        candidate.bundle().evidence,
     ));
     try std.testing.expectEqual(proof.rule == .structural_fallback, proof.witnesses.len == 0);
-    return exported.retained.clone();
+    return (try trusted.View.of(&exported.retained)).retain();
 }
 
 fn checkBindings(
@@ -134,7 +135,7 @@ test "public checked source export preserves ordinary compiler types and lowerin
     try std.testing.expect(@TypeOf(public.exportSource) == @TypeOf(compiler.exportSource));
     const BuiltinExporter = @TypeOf(public.exportBuiltinSource);
     try std.testing.expect(BuiltinExporter == @TypeOf(compiler.exportBuiltinSource));
-    var ordinary = try artifact.Admitted.init(a, packaged.bytes, artifact.digest(packaged.bytes));
+    var ordinary = try trusted.Artifact.init(a, packaged.bytes, artifact.digest(packaged.bytes));
     defer ordinary.deinit();
     inline for (.{ compiler.exportSource, compiler.exportBuiltinSource }) |exporter| {
         var result: compiler.ExportedSource = try exporter(a, &ordinary);
@@ -144,14 +145,14 @@ test "public checked source export preserves ordinary compiler types and lowerin
     }
 }
 
-fn checkDetachedOwners(retained: *artifact.Admitted, bytes: []const u8) !void {
+fn checkDetachedOwners(retained: *trusted.Artifact, bytes: []const u8) !void {
     const canonical = try retained.encode(a);
     defer a.free(canonical);
     try std.testing.expectEqualSlices(u8, bytes, canonical);
-    const approved = try compiler.approvedRootIdentity(retained);
+    const approved = compiler.approvedRootIdentity(retained);
     try std.testing.expectEqual(artifact.digest(bytes), approved);
-    const expected = retained.content.value.manifest.image;
-    const helper_image = retained.helpers[0].identity();
+    const expected = retained.bundle().manifest.image;
+    const helper_image = retained.helpers()[0].identity();
     const core = retained.core.?;
     var prepared = try core.executable.clone();
     defer prepared.deinit();
@@ -163,7 +164,7 @@ fn checkDetachedOwners(retained: *artifact.Admitted, bytes: []const u8) !void {
 }
 
 test "public checked source export retains builtin and specialized recovery source" {
-    var ordinary = try artifact.Admitted.init(a, packaged.bytes, artifact.digest(packaged.bytes));
+    var ordinary = try trusted.Artifact.init(a, packaged.bytes, artifact.digest(packaged.bytes));
     defer ordinary.deinit();
     const image = try @import("semantic/test_support.zig").guestImage();
     defer a.free(image);
@@ -178,9 +179,9 @@ test "public checked source export retains builtin and specialized recovery sour
         defer a.free(bytes);
         var parent = std.testing.FailingAllocator.init(a, .{});
         const identity = artifact.digest(bytes);
-        var candidate = try artifact.Admitted.init(parent.allocator(), bytes, identity);
+        var candidate = try trusted.Artifact.init(parent.allocator(), bytes, identity);
         defer candidate.deinit();
-        var independent = try artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+        var independent = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
         defer independent.deinit();
         try compiler.validateAgainst(a, &candidate, &independent);
         try std.testing.expectError(error.InvalidAncestor, compiler.validateAgainst(
@@ -221,9 +222,9 @@ fn expectOrdinaryRoots(
         .hooks = hooks,
     });
     defer a.free(bytes);
-    var admitted = try artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    var admitted = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer admitted.deinit();
-    var ordinary = try legacy.exportBuiltinSource(a, &admitted);
+    var ordinary = try legacy.exportBuiltinSource(a, &admitted.borrow());
     defer ordinary.deinit();
     const roots = @import("semantic/recovery_roles.zig").roots(&ordinary.definition);
     try std.testing.expect(data.record.equal(@TypeOf(roots), ordinary.value.generic_roles, roots));

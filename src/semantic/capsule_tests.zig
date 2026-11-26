@@ -2,6 +2,7 @@ const std = @import("std");
 const data = @import("horos_data");
 const source = @import("horos").source;
 const artifact = @import("artifact.zig");
+const trusted = @import("trusted.zig");
 const capsule = @import("capsule.zig");
 const projection = @import("projection.zig");
 const driver = @import("driver.zig");
@@ -101,7 +102,7 @@ fn shiftedCacheCapsule(owner: *driver.Driver, original: []const u8) ![]u8 {
 }
 
 fn checkProjectionCacheCapsule(
-    selected: *artifact.Admitted,
+    selected: *trusted.Artifact,
     sequence: bool,
     input: []const u8,
 ) !void {
@@ -155,7 +156,7 @@ fn checkProjectionCacheCapsule(
 fn finishProjectionCacheCapsule(
     owner: *driver.Driver,
     prepared: *base.Prepared,
-    selected: *artifact.Admitted,
+    selected: *trusted.Artifact,
     provenance: capsule.Provenance,
     image: []const u8,
     input: []const u8,
@@ -195,7 +196,7 @@ fn finishProjectionCacheCapsule(
 
 test "outer capsules reject shifted projection ranges before claiming custody" {
     const retained = @import("packaged_runtime").bytes;
-    var runtime = try artifact.Admitted.init(a, retained, artifact.digest(retained));
+    var runtime = try trusted.Artifact.init(a, retained, artifact.digest(retained));
     defer runtime.deinit();
     const record = try projection.encode(CacheProduct, a, .{
         .first = 17,
@@ -214,7 +215,7 @@ test "outer capsules reject shifted projection ranges before claiming custody" {
 
 test "quarantined runtime preserves bounded phase progress without guest custody" {
     const retained = @import("packaged_runtime").bytes;
-    var runtime = try artifact.Admitted.init(a, retained, artifact.digest(retained));
+    var runtime = try trusted.Artifact.init(a, retained, artifact.digest(retained));
     defer runtime.deinit();
     const image = try support.guestImage();
     defer a.free(image);
@@ -312,10 +313,10 @@ test "experimental replies use retained projections without candidate recovery" 
     }
 }
 
-fn failingRecoveryCandidate(image: []const u8) !artifact.Admitted {
-    const compiler = @import("compiler.zig");
+fn failingRecoveryCandidate(image: []const u8) !trusted.Artifact {
+    const compiler = @import("runtime_compiler.zig");
     const retained = @import("packaged_runtime").bytes;
-    var root = try artifact.Admitted.init(a, retained, artifact.digest(retained));
+    var root = try trusted.Artifact.init(a, retained, artifact.digest(retained));
     defer root.deinit();
     var exported = try compiler.exportSource(a, &root);
     defer exported.deinit();
@@ -338,14 +339,14 @@ fn failingRecoveryCandidate(image: []const u8) !artifact.Admitted {
             .layout = .{},
             .input = .program_and_initial,
         },
-    }, .{ .horos_package = root.content.value.manifest.compiler.horos_package });
+    }, .{ .horos_package = root.bundle().manifest.compiler.horos_package });
     defer a.free(bytes);
-    return artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    return trusted.Artifact.init(a, bytes, artifact.digest(bytes));
 }
 
 fn rejectNonprojectionReply(
     image: []const u8,
-    runtime: *const artifact.Admitted,
+    runtime: *const trusted.Artifact,
     ready: []const u8,
 ) !void {
     var observed = try experiment.Experiment.restore(a, image, runtime, ready);
@@ -396,7 +397,7 @@ fn completedSegmentAllocations(
 
 fn rejectMalformedCompletedSegment(
     image: []const u8,
-    runtime: *const artifact.Admitted,
+    runtime: *const trusted.Artifact,
     ready: []const u8,
 ) !void {
     var decoded = try projection.decode(experiment.Record, a, ready);
@@ -452,7 +453,7 @@ fn unitRequestImage() ![]u8 {
 fn checkExperimentCommands(
     candidate: *experiment.Experiment,
     image: []const u8,
-    runtime: *const artifact.Admitted,
+    runtime: *const trusted.Artifact,
 ) !void {
     const service = @import("service.zig");
     const bytes = try candidate.checkpointOuter(a);
@@ -488,7 +489,7 @@ fn checkExperimentCommands(
 fn finishExperiment(
     candidate: *experiment.Experiment,
     image: []const u8,
-    runtime: *const artifact.Admitted,
+    runtime: *const trusted.Artifact,
 ) !experiment.Segment {
     var retained: [5]bool = @splat(false);
     for (0..100_000) |_| {
@@ -543,7 +544,7 @@ const Custody = struct {
 };
 
 fn finishCapsules(
-    selected: *artifact.Admitted,
+    selected: *trusted.Artifact,
     prepared: *base.Prepared,
     input: u64,
     cancelled: bool,
@@ -607,7 +608,7 @@ fn finishCapsules(
     }));
 }
 
-fn advanceRecovery(selected: *artifact.Admitted, prepared: *base.Prepared) !void {
+fn advanceRecovery(selected: *trusted.Artifact, prepared: *base.Prepared) !void {
     var owner = try driver.Driver.start(a, prepared, selected, .{
         .arguments = &std.mem.toBytes(@as(u64, 1)),
     });
@@ -653,7 +654,7 @@ fn advanceRecovery(selected: *artifact.Admitted, prepared: *base.Prepared) !void
 }
 
 test "advance and finish retain recovery at every bounded cut" {
-    var generic = try artifact.Admitted.init(
+    var generic = try trusted.Artifact.init(
         a,
         @import("packaged_runtime").bytes,
         artifact.digest(@import("packaged_runtime").bytes),
@@ -666,13 +667,13 @@ test "advance and finish retain recovery at every bounded cut" {
     const guest = try prepared.acquire();
     defer guest.release();
     const bytes = try @import("compiler.zig").compile(a, .{
-        .horos_package = generic.content.value.manifest.compiler.horos_package,
+        .horos_package = generic.bundle().manifest.compiler.horos_package,
         .guest = guest.admitted(),
     });
     defer a.free(bytes);
-    var specialized = try artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    var specialized = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer specialized.deinit();
-    for ([_]*artifact.Admitted{ &generic, &specialized }) |selected| {
+    for ([_]*trusted.Artifact{ &generic, &specialized }) |selected| {
         try advanceRecovery(selected, &prepared);
         try finishCapsules(selected, &prepared, 1, false, .completed);
         try finishCapsules(selected, &prepared, std.math.maxInt(u64), false, .failed);
@@ -708,7 +709,7 @@ fn restoreTerminatorCut(
     owner: *driver.Driver,
     live: *bool,
     prepared: *base.Prepared,
-    selected: *artifact.Admitted,
+    selected: *trusted.Artifact,
 ) !void {
     try std.testing.expectError(error.GuestCutUnavailable, owner.checkpoint(a));
     const inspected = try @import("realization.zig").inspect(
@@ -753,7 +754,7 @@ fn completeTerminatorCuts(
     owner: *driver.Driver,
     live: *bool,
     prepared: *base.Prepared,
-    selected: *artifact.Admitted,
+    selected: *trusted.Artifact,
 ) !void {
     var cuts: usize = 0;
     for (0..10_000) |_| {
@@ -765,7 +766,7 @@ fn completeTerminatorCuts(
             try std.testing.expectEqual(@as(u64, 1), result.event.value.cut.guest_work);
             try std.testing.expect(cuts > 0);
             std.debug.print("terminator capsule staged={any} cuts={d}\n", .{
-                selected.content.value.guest != null, cuts,
+                selected.guest() != null, cuts,
             });
             return;
         }
@@ -777,7 +778,7 @@ fn completeTerminatorCuts(
 }
 
 fn checkTerminatorCapsules(
-    selected: *artifact.Admitted,
+    selected: *trusted.Artifact,
     prepared: *base.Prepared,
     image: []const u8,
 ) !void {
@@ -828,7 +829,7 @@ fn checkTerminatorCapsules(
 
 test "terminator execution restores every base cut through complete generic and staged guests" {
     const retained = @import("packaged_runtime").bytes;
-    var generic = try artifact.Admitted.init(a, retained, artifact.digest(retained));
+    var generic = try trusted.Artifact.init(a, retained, artifact.digest(retained));
     defer generic.deinit();
     const image = try terminatorOnlyGuest();
     defer a.free(image);
@@ -837,18 +838,18 @@ test "terminator execution restores every base cut through complete generic and 
     const guest = try prepared.acquire();
     defer guest.release();
     const bytes = try @import("compiler.zig").compile(a, .{
-        .horos_package = generic.content.value.manifest.compiler.horos_package,
+        .horos_package = generic.bundle().manifest.compiler.horos_package,
         .guest = guest.admitted(),
     });
     defer a.free(bytes);
-    var specialized = try artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    var specialized = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer specialized.deinit();
-    for ([_]*artifact.Admitted{ &generic, &specialized }) |selected|
+    for ([_]*trusted.Artifact{ &generic, &specialized }) |selected|
         try checkTerminatorCapsules(selected, &prepared, image);
 }
 
 test "outer capsule retains clone microprogress and requires exact consumed custody" {
-    var generic = try artifact.Admitted.init(
+    var generic = try trusted.Artifact.init(
         a,
         @import("packaged_runtime").bytes,
         artifact.digest(@import("packaged_runtime").bytes),
@@ -861,13 +862,13 @@ test "outer capsule retains clone microprogress and requires exact consumed cust
     const guest = try prepared.acquire();
     defer guest.release();
     const bytes = try @import("compiler.zig").compile(a, .{
-        .horos_package = generic.content.value.manifest.compiler.horos_package,
+        .horos_package = generic.bundle().manifest.compiler.horos_package,
         .guest = guest.admitted(),
     });
     defer a.free(bytes);
-    var specialized = try artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    var specialized = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer specialized.deinit();
-    const realizations = [_]*artifact.Admitted{ &generic, &specialized };
+    const realizations = [_]*trusted.Artifact{ &generic, &specialized };
     for (realizations, 0..) |selected, i| try checkCloneCapsules(.{
         .prepared = &prepared,
         .selected = selected,
@@ -877,7 +878,7 @@ test "outer capsule retains clone microprogress and requires exact consumed cust
 
 fn inspectOuterView(
     owner: *driver.Driver,
-    selected: *artifact.Admitted,
+    selected: *trusted.Artifact,
     bytes: []const u8,
 ) !void {
     const before = try owner.outer.checkpoint(a);
@@ -907,7 +908,7 @@ fn inspectOuterView(
         view.value.capsule.guest.identity,
     );
     try std.testing.expectEqualDeep(
-        selected.program.identity(),
+        selected.program().identity(),
         view.value.state.metadata.binding.guest,
     );
     const encoded = try capsule.encodeOuterView(a, view.value);
@@ -1012,7 +1013,7 @@ test "public resident resumes every admitted outer operation and owns its output
 
 fn checkRejectedCustody(
     prepared: *base.Prepared,
-    selected: *artifact.Admitted,
+    selected: *trusted.Artifact,
     bytes: []const u8,
     provenance: capsule.Provenance,
 ) !Custody {
@@ -1656,8 +1657,8 @@ fn mixedCloneRegion(owner: *driver.Driver, regions: []const CloneRegion) !?Clone
 
 const CloneTransfer = struct {
     prepared: *base.Prepared,
-    selected: *artifact.Admitted,
-    other: *artifact.Admitted,
+    selected: *trusted.Artifact,
+    other: *trusted.Artifact,
 };
 
 fn transferCloneRegion(
@@ -1742,7 +1743,7 @@ fn pumpCloneCommand(
 }
 
 fn checkCloneCapsules(transfer: CloneTransfer, image: []const u8) !void {
-    var exported = try @import("compiler.zig").exportSource(a, transfer.selected);
+    var exported = try @import("runtime_compiler.zig").exportSource(a, transfer.selected);
     defer exported.deinit();
     const regions = try cloneRegions(&exported);
     defer a.free(regions);
@@ -1791,7 +1792,7 @@ fn checkCloneCapsules(transfer: CloneTransfer, image: []const u8) !void {
                 "clone recovery staged={any} raw_slots={d} walk={any} " ++
                     "rebase={any} cursor={any}/{any}\n",
                 .{
-                    transfer.selected.content.value.guest != null,
+                    transfer.selected.guest() != null,
                     progress.raw.len,
                     progress.walk,
                     progress.rebase,

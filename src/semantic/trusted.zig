@@ -54,15 +54,8 @@ pub const View = struct {
         return self.core;
     }
 
-    pub fn canonical(self: View) !artifact.Admitted {
-        const core = try self.acquire();
-        return .{
-            .core = core,
-            .content = core.content,
-            .program = core.program,
-            .helpers = core.helpers,
-            .identity = core.identity,
-        };
+    pub fn retain(self: View) !Artifact {
+        return .{ .core = try self.acquire() };
     }
 
     pub fn encode(self: View, a: std.mem.Allocator) ![]u8 {
@@ -70,6 +63,89 @@ pub const View = struct {
     }
 };
 
-pub fn canonical(selected: *const artifact.Admitted) !artifact.Admitted {
-    return (try View.of(selected)).canonical();
+pub const Artifact = struct {
+    core: ?*artifact.Core,
+
+    pub const Digest = artifact.Digest;
+    pub const Bundle = artifact.Bundle;
+    pub const Lineage = artifact.Lineage;
+
+    pub fn init(a: std.mem.Allocator, bytes: []const u8, expected: Digest) !Artifact {
+        const admitted = try artifact.Admitted.init(a, bytes, expected);
+        std.debug.assert(admitted.core != null);
+        return .{ .core = admitted.core };
+    }
+
+    pub fn deinit(self: *Artifact) void {
+        const core = self.core orelse return;
+        self.core = null;
+        core.release();
+    }
+
+    pub fn clone(self: *const Artifact) !Artifact {
+        if (self.core == null) return error.InvalidState;
+        return self.view().retain();
+    }
+
+    pub fn view(self: *const Artifact) View {
+        return .{ .core = self.core.? };
+    }
+
+    pub fn borrow(self: *const Artifact) artifact.Admitted {
+        return borrowed(self.core.?);
+    }
+
+    pub fn identity(self: *const Artifact) Digest {
+        return self.view().identity();
+    }
+
+    pub fn encodedLength(self: *const Artifact) usize {
+        return self.view().encodedLength();
+    }
+
+    pub fn bundle(self: *const Artifact) Bundle {
+        return self.view().bundle();
+    }
+
+    pub fn guest(self: *const Artifact) ?Digest {
+        return self.view().guest();
+    }
+
+    pub fn lineage(self: *const Artifact) ?Lineage {
+        return self.view().lineage();
+    }
+
+    pub fn approvedRoot(self: *const Artifact) Digest {
+        return self.view().approvedRoot();
+    }
+
+    pub fn program(self: *const Artifact) *const data.program_image.Admitted {
+        return self.view().program();
+    }
+
+    pub fn bridge(self: *const Artifact) profile.Bridge {
+        return self.view().bridge();
+    }
+
+    pub fn helpers(self: *const Artifact) [4]*const data.program_image.Admitted {
+        return self.view().helpers();
+    }
+
+    pub fn encode(self: *const Artifact, a: std.mem.Allocator) ![]u8 {
+        return self.view().encode(a);
+    }
+
+    pub fn storageBytes(self: *const Artifact) !usize {
+        return self.core.?.storageBytes();
+    }
+};
+
+fn borrowed(core: *artifact.Core) artifact.Admitted {
+    return .{
+        .core = core,
+        .content = core.content,
+        .program = core.program,
+        .helpers = core.helpers,
+        .identity = core.identity,
+    };
 }

@@ -158,10 +158,10 @@ pub const SwitchOwner = struct {
 pub fn rehydrate(
     a: std.mem.Allocator,
     original: *driver.Driver,
-    target: *const artifact.Admitted,
+    target: *const trusted.Artifact,
 ) !driver.Driver {
     if (original.operation != null or original.closed) return error.GuestCutUnavailable;
-    const lease = try target.acquire();
+    const lease = try target.view().acquire();
     defer lease.release();
     if (!data.record.equal(
         artifact.Requirements,
@@ -193,7 +193,7 @@ pub fn rehydrate(
 pub fn restore(
     a: std.mem.Allocator,
     guest: *const preparation.Prepared,
-    selected: *const artifact.Admitted,
+    selected: *const trusted.Artifact,
     bytes: []const u8,
     verifier: Verifier,
 ) !driver.Driver {
@@ -206,13 +206,13 @@ pub fn restore(
 pub fn restoreSelected(
     a: std.mem.Allocator,
     guest: *const preparation.Prepared,
-    origin: *const artifact.Admitted,
-    target: *const artifact.Admitted,
+    origin: *const trusted.Artifact,
+    target: *const trusted.Artifact,
     bytes: []const u8,
     verifier: Verifier,
 ) !driver.Driver {
-    const selected = try trusted.View.of(origin);
-    const destination = try trusted.View.of(target);
+    const selected = origin.view();
+    const destination = target.view();
     var envelope = try projection.decode(Envelope, a, bytes);
     defer envelope.deinit();
     const value = envelope.value;
@@ -342,7 +342,7 @@ fn validateBindings(
 fn restoreGuestCut(
     a: std.mem.Allocator,
     guest: *const preparation.Prepared,
-    destination: *const artifact.Admitted,
+    destination: *const trusted.Artifact,
     value: Envelope,
 ) !driver.Driver {
     const record = value.record;
@@ -449,13 +449,13 @@ pub const OuterInspection = struct {
 pub fn inspectOuter(
     a: std.mem.Allocator,
     guest: *const data.program_image.Admitted,
-    selected: *const artifact.Admitted,
+    selected: *const trusted.Artifact,
     bytes: []const u8,
     disclosure: @import("views.zig").Disclosure,
     disclosure_identity: artifact.Digest,
 ) !OuterInspection {
     if (disclosure.snapshot) return error.InvalidDisclosure;
-    const view = try trusted.View.of(selected);
+    const view = selected.view();
     var envelope = try read(a, bytes);
     errdefer envelope.deinit();
     const value = envelope.value;

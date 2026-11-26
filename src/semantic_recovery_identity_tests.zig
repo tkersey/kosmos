@@ -4,15 +4,16 @@ const checked = @import("horos_recovery").data;
 const spec = @import("semantic/recovery_specialization.zig");
 const compiler = @import("recovery_root.zig").RuntimeCompiler;
 const artifact = @import("semantic/artifact.zig");
+const trusted = @import("semantic/trusted.zig");
 const records = @import("semantic/recovery_records.zig");
 const packaged = @import("semantic_packaged.zig");
 const a = std.testing.allocator;
 const superseded_horos_package = "horos-8.0.1-flclaJaVVgC6MoQyrPCu39bQWT4ffTRnDxam33dMB2hI";
 
-fn admitted(bundle: artifact.Bundle) !artifact.Admitted {
+fn admitted(bundle: artifact.Bundle) !trusted.Artifact {
     const bytes = try artifact.encode(a, bundle);
     defer a.free(bytes);
-    return artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    return trusted.Artifact.init(a, bytes, artifact.digest(bytes));
 }
 
 fn rejects(bundle: artifact.Bundle, expected: anyerror) !void {
@@ -156,10 +157,10 @@ test "specialized scalar recovery binds the guest compiler package and residual 
         .policy = policy,
     });
     defer a.free(bytes);
-    var candidate = try artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    var candidate = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer candidate.deinit();
     try compiler.validateAgainst(a, &candidate, &candidate);
-    const bundle = candidate.content.value;
+    const bundle = candidate.bundle();
     try std.testing.expectEqualStrings(compiler.recovery_policy, bundle.manifest.compiler.policy);
     try std.testing.expectEqualStrings(
         @import("recovery_options").horos_package,

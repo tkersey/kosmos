@@ -5,6 +5,7 @@ const data = @import("horos_data");
 const base = @import("../base/session.zig");
 const preparation = @import("../interpreter_v2/prepared.zig");
 const artifact = @import("artifact.zig");
+const trusted = @import("trusted.zig");
 const service = @import("service.zig");
 const projection = @import("projection.zig");
 const protocol = data.invocation;
@@ -99,12 +100,12 @@ pub const Driver = struct {
     pub fn start(
         a: std.mem.Allocator,
         guest: *const preparation.Prepared,
-        selected: *const artifact.Admitted,
+        selected: *const trusted.Artifact,
         initial: service.Initial,
     ) !Driver {
         const lease = try guest.acquire();
         errdefer lease.release();
-        const runtime = try selected.acquire();
+        const runtime = try selected.view().acquire();
         errdefer runtime.release();
         if (runtime.content.value.guest) |identity| if (!std.mem.eql(
             u8,

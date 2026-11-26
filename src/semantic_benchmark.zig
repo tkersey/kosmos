@@ -315,7 +315,7 @@ fn measureSelected(
     instrumented: *kosmos.RuntimeArtifact,
     filter: ?Workload,
 ) !void {
-    var bootstrap_prepared = try native.Prepared.init(a, generic.content.value.image);
+    var bootstrap_prepared = try native.Prepared.init(a, generic.bundle().image);
     defer bootstrap_prepared.deinit();
     var producer_meter = meter(a);
     var proposed = try buildProposal(&producer_meter, io, generic, output);
@@ -351,8 +351,8 @@ fn measureGenericConstruction(
             .artifact_bytes = @import("packaged_runtime").bytes.len,
             .live_bytes = generic_meter.live,
             .peak_bytes = generic_meter.peak,
-            .source = std.fmt.bytesToHex(generic.content.value.manifest.source, .lower),
-            .artifact = std.fmt.bytesToHex(generic.identity, .lower),
+            .source = std.fmt.bytesToHex(generic.bundle().manifest.source, .lower),
+            .artifact = std.fmt.bytesToHex(generic.identity(), .lower),
             .zig = @import("builtin").zig_version_string,
             .mode = @tagName(@import(
                 "builtin",
@@ -369,7 +369,7 @@ fn measureGenericConstruction(
         var construction = meter(a);
         start = now(io);
         const rebuilt = try kosmos.RuntimeCompiler.compile(construction.allocator(), .{
-            .horos_package = generic.content.value.manifest.compiler.horos_package,
+            .horos_package = generic.bundle().manifest.compiler.horos_package,
         });
         const build_ns = elapsed(io, start);
         defer construction.allocator().free(rebuilt);
@@ -399,7 +399,7 @@ fn buildInstrumented(
     var start: std.Io.Timestamp = undefined;
     start = now(io);
     const instrumented_bytes = try kosmos.RuntimeCompiler.compile(construction.allocator(), .{
-        .horos_package = generic.content.value.manifest.compiler.horos_package,
+        .horos_package = generic.bundle().manifest.compiler.horos_package,
         .hooks = .{ .control = true, .storage = true },
     });
     const instrumented_compile_ns = elapsed(io, start);
@@ -421,7 +421,7 @@ fn buildInstrumented(
         .independent_validation_ns = elapsed(io, start),
         .construction_peak_bytes = construction.peak,
         .artifact_bytes = instrumented_bytes.len,
-        .artifact = std.fmt.bytesToHex(instrumented.identity, .lower),
+        .artifact = std.fmt.bytesToHex(instrumented.identity(), .lower),
     });
     return .{ .bytes = instrumented_bytes, .artifact = instrumented };
 }
@@ -441,7 +441,7 @@ fn buildSpecialized(
     const specialized_bytes = try kosmos.RuntimeCompiler.compile(
         construction.allocator(),
         .{
-            .horos_package = generic.content.value.manifest.compiler.horos_package,
+            .horos_package = generic.bundle().manifest.compiler.horos_package,
             .guest = guest,
         },
     );
@@ -467,9 +467,9 @@ fn buildSpecialized(
         .independent_validation_ns = validate_ns,
         .construction_peak_bytes = construction.peak,
         .artifact_bytes = specialized_bytes.len,
-        .executable_bytes = specialized.content.value.image.len,
-        .proof_bytes = specialized.content.value.evidence.len,
-        .recovery_anchors = specialized.content.value.recovery.anchors.len,
+        .executable_bytes = specialized.bundle().image.len,
+        .proof_bytes = specialized.bundle().evidence.len,
+        .recovery_anchors = specialized.bundle().recovery.anchors.len,
     });
     try emitSpecializationShape(a, output, &specialized, kind);
     return .{ .bytes = specialized_bytes, .artifact = specialized, .admission_ns = admission_ns };
@@ -484,7 +484,7 @@ fn emitSpecializationShape(
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var reader: data.wire.Reader = .{ .input = specialized.content.value.evidence };
+    var reader: data.wire.Reader = .{ .input = specialized.bundle().evidence };
     const evidence = try data.record.read(
         @import("semantic/compiler.zig").Evidence,
         &reader,
@@ -756,8 +756,8 @@ fn runCut(
             costs.trace_projection_ns += elapsed(io, start);
             costs.trace_bytes += trace_bytes.len;
             a.free(trace_bytes);
-        } else if (prepared.runtime.content.value.hooks.control or
-            prepared.runtime.content.value.hooks.storage) return error.MissingInstrumentation;
+        } else if (prepared.runtime.bundle().hooks.control or
+            prepared.runtime.bundle().hooks.storage) return error.MissingInstrumentation;
     }
     try measureCheckpoint(runtime, prepared, session, context, costs, index, .{
         .control = control.*,
@@ -1018,7 +1018,7 @@ fn buildCandidate(
         context.generic,
         guest,
         context.proposal.*,
-        .{ .horos_package = context.generic.content.value.manifest.compiler.horos_package },
+        .{ .horos_package = context.generic.bundle().manifest.compiler.horos_package },
     );
     errdefer construction.allocator().free(bytes);
     const derive_ns = elapsed(context.io, start);
@@ -1038,9 +1038,9 @@ fn buildCandidate(
         .construction_peak_bytes = construction.peak,
         .validation_peak_bytes = validation.peak,
         .artifact_bytes = bytes.len,
-        .executable_bytes = candidate.content.value.image.len,
-        .proof_bytes = candidate.content.value.evidence.len,
-        .artifact = std.fmt.bytesToHex(candidate.identity, .lower),
+        .executable_bytes = candidate.bundle().image.len,
+        .proof_bytes = candidate.bundle().evidence.len,
+        .artifact = std.fmt.bytesToHex(candidate.identity(), .lower),
     });
     return .{ .bytes = bytes, .artifact = candidate, .admission_ns = admission_ns };
 }

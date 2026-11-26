@@ -37,7 +37,7 @@ pub const Error = Errors(driver.Driver.start) || Errors(driver.Driver.pump) ||
 pub const Prepared = struct {
     pub const Guest = GuestPrepared;
     guest: GuestPrepared,
-    runtime: artifact.Admitted,
+    runtime: trusted.Artifact,
     realization: Realization = runtime_types.default_realization,
     pub fn init(a: std.mem.Allocator, image: []const u8) Error!Prepared {
         return initRealization(a, image, runtime_types.default_realization);
@@ -56,9 +56,9 @@ pub const Prepared = struct {
     pub fn initWithRuntime(
         a: std.mem.Allocator,
         image: []const u8,
-        selected: *const artifact.Admitted,
+        selected: *const trusted.Artifact,
     ) Error!Prepared {
-        var runtime = try trusted.canonical(selected);
+        var runtime = try selected.clone();
         errdefer runtime.deinit();
         var guest = try GuestPrepared.init(a, image);
         errdefer guest.deinit();
@@ -74,17 +74,16 @@ pub const Prepared = struct {
     pub fn initWithGuestAndRuntime(
         _: std.mem.Allocator,
         selected_guest: *const Guest,
-        selected_runtime: *const artifact.Admitted,
+        selected_runtime: *const trusted.Artifact,
     ) Error!Prepared {
-        var runtime = try trusted.canonical(selected_runtime);
+        var runtime = try selected_runtime.clone();
         errdefer runtime.deinit();
         var guest = try selected_guest.clone();
         errdefer guest.deinit();
         return bind(guest, runtime, .core);
     }
-    fn bind(guest: Guest, runtime: artifact.Admitted, selected: Realization) Error!Prepared {
-        const view = try trusted.View.of(&runtime);
-        if (view.guest()) |identity| if (!std.mem.eql(
+    fn bind(guest: Guest, runtime: trusted.Artifact, selected: Realization) Error!Prepared {
+        if (runtime.guest()) |identity| if (!std.mem.eql(
             u8,
             &identity,
             &guest.core.?.admitted().identity(),
@@ -111,7 +110,7 @@ pub const Prepared = struct {
         var shared = try borrowed.clone();
         errdefer shared.deinit();
         const view: trusted.View = .{ .core = runtime };
-        return .{ .guest = shared, .realization = .core, .runtime = try view.canonical() };
+        return .{ .guest = shared, .realization = .core, .runtime = try view.retain() };
     }
     pub fn deinit(self: *Prepared) void {
         self.guest.deinit();
@@ -119,7 +118,7 @@ pub const Prepared = struct {
     }
     pub fn storageBytes(self: *const Prepared) Error!usize {
         return try self.guest.storageBytes() +
-            try (try trusted.View.of(&self.runtime)).core.storageBytes();
+            try self.runtime.storageBytes();
     }
 };
 
@@ -278,7 +277,7 @@ pub const Session = struct {
     pub fn startSelected(
         a: std.mem.Allocator,
         prepared: *const Prepared,
-        selected: *const artifact.Admitted,
+        selected: *const trusted.Artifact,
         initial: service.Initial,
     ) Error!Session {
         var execution = try driver.Driver.start(a, &prepared.guest, selected, initial);
@@ -547,7 +546,7 @@ pub const Session = struct {
     }
 };
 
-fn builtin(a: std.mem.Allocator) Error!artifact.Admitted {
+fn builtin(a: std.mem.Allocator) Error!trusted.Artifact {
     const bytes = @import("packaged_runtime").bytes;
-    return artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    return trusted.Artifact.init(a, bytes, artifact.digest(bytes));
 }

@@ -233,7 +233,7 @@ pub const Resident = struct {
     pub fn restoreCapsuleSelected(
         allocator: std.mem.Allocator,
         prepared: *const runtime.Prepared,
-        origin: *const @import("../semantic/artifact.zig").Admitted,
+        origin: *const @import("../semantic/trusted.zig").Artifact,
         bytes: []const u8,
         verifier: capsules.Verifier,
     ) !Resident {
@@ -560,7 +560,7 @@ pub const Resident = struct {
     pub fn realize(
         self: *Resident,
         expected: capsules.Binding,
-        target: *const @import("../semantic/artifact.zig").Admitted,
+        target: *const @import("../semantic/trusted.zig").Artifact,
         provenance: capsules.Provenance,
         publisher: capsules.SwitchOwner,
     ) !capsules.SwitchDecision {

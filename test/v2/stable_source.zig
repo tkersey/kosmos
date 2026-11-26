@@ -1089,13 +1089,7 @@ fn retainedPreparation(subject: *Session) !@import("kosmos").Prepared {
     const core = subject.driver.selected;
     const borrowed: @import("kosmos").Prepared = .{
         .guest = .{ .core = subject.prepared },
-        .runtime = .{
-            .core = core,
-            .content = core.content,
-            .program = core.program,
-            .helpers = core.helpers,
-            .identity = core.identity,
-        },
+        .runtime = .{ .core = core },
     };
     return borrowed.clone();
 }

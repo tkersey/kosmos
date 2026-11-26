@@ -4,6 +4,8 @@ const data = @import("horos_data");
 const protocol = data.invocation;
 const core = @import("../semantic/session.zig");
 const artifact = @import("../semantic/artifact.zig");
+const trusted = @import("../semantic/trusted.zig");
+const Handle = trusted.Artifact;
 const capsules = @import("../semantic/capsule.zig");
 const residents = @import("../interpreter_v2/resident.zig");
 const runtime_types = @import("../interpreter_v2/runtime_types.zig");
@@ -141,16 +143,17 @@ const provenance: capsules.Provenance = .{
 };
 
 pub const Interpreters = struct {
-    packaged: artifact.Admitted,
-    rewritten: artifact.Admitted,
-    derived: artifact.Admitted,
+    packaged: Handle,
+    rewritten: Handle,
+    derived: Handle,
     foreign: []u8,
     validations: [2][3]?bool = @splat(@splat(null)),
     exports: [2][3]?bool = @splat(@splat(null)),
+    wrappers: [2][3]?bool = @splat(@splat(null)),
 
     pub fn init(allocator: std.mem.Allocator) !Interpreters {
         const builtin = @import("packaged_runtime").bytes;
-        var packaged = try artifact.Admitted.init(allocator, builtin, artifact.digest(builtin));
+        var packaged = try Handle.init(allocator, builtin, artifact.digest(builtin));
         errdefer packaged.deinit();
         var rewritten = try rewrite(allocator);
         errdefer rewritten.deinit();
@@ -172,14 +175,14 @@ pub const Interpreters = struct {
         self.* = undefined;
     }
 
-    fn root(self: *const Interpreters, selected: Root) *const artifact.Admitted {
+    fn root(self: *const Interpreters, selected: Root) *const Handle {
         return switch (selected) {
             .packaged => &self.packaged,
             .rewritten => &self.rewritten,
         };
     }
 
-    fn label(self: *const Interpreters, selected: Label) *const artifact.Admitted {
+    fn label(self: *const Interpreters, selected: Label) *const Handle {
         return switch (selected) {
             .packaged => &self.packaged,
             .rewritten => &self.rewritten,
@@ -198,9 +201,10 @@ pub const Interpreters = struct {
         const root_artifact = self.root(selected_root);
         var forged = try forge(root_artifact, self.label(selected_label));
         defer forged.deinit();
+        const wrapped = wrap(&forged);
         var expected = try RecoveryCompiler.exportSource(allocator, root_artifact);
         defer expected.deinit();
-        var observed = RecoveryCompiler.exportSource(allocator, &forged) catch |err| {
+        var observed = RecoveryCompiler.exportSource(allocator, &wrapped) catch |err| {
             if (runtime_types.resourceFailure(err)) |resource| return resource;
             cached.* = false;
             return false;
@@ -214,7 +218,7 @@ pub const Interpreters = struct {
     fn validates(
         self: *Interpreters,
         allocator: std.mem.Allocator,
-        candidate: *const artifact.Admitted,
+        candidate: *const Handle,
         selected_root: Root,
         selected_label: Label,
     ) bool {
@@ -229,7 +233,26 @@ pub const Interpreters = struct {
         return valid;
     }
 
-    fn runtime(self: *const Interpreters, interpreter: Interpreter) *const artifact.Admitted {
+    fn wrappersAlike(
+        self: *Interpreters,
+        allocator: std.mem.Allocator,
+        selected_root: Root,
+        selected_label: Label,
+    ) !bool {
+        const cached = &self.wrappers[@backingInt(selected_root)][@backingInt(selected_label)];
+        if (cached.*) |alike| return alike;
+        const root_artifact = self.root(selected_root);
+        var forged = try forge(root_artifact, self.label(selected_label));
+        defer forged.deinit();
+        const wrapped = wrap(&forged);
+        const expected = try wrapperDigest(allocator, root_artifact);
+        const observed = try wrapperDigest(allocator, &wrapped);
+        const alike = std.mem.eql(u8, &expected, &observed);
+        cached.* = alike;
+        return alike;
+    }
+
+    fn runtime(self: *const Interpreters, interpreter: Interpreter) *const Handle {
         return if (interpreter == .qualified) &self.packaged else &self.rewritten;
     }
 };
@@ -250,25 +273,75 @@ fn sourceDigest(bundle: RuntimeCompiler.SourceBundle) [32]u8 {
     return digest.finalResult();
 }
 
-fn forge(root: *const artifact.Admitted, label: *const artifact.Admitted) !artifact.Admitted {
-    var forged = try root.clone();
-    forged.identity = label.identity;
-    forged.content = label.content;
-    forged.program = label.helpers[0];
-    forged.helpers = label.helpers;
+fn wrapperDigest(allocator: std.mem.Allocator, runtime: *const Handle) ![32]u8 {
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    try fold(&digest, RuntimeCompiler.validate(allocator, runtime));
+    try fold(&digest, RecoveryCompiler.validate(allocator, runtime));
+    try fold(&digest, exportedDigest(allocator, runtime, &digest));
+    try fold(&digest, startedDigest(allocator, runtime, &digest));
+    return digest.finalResult();
+}
+
+fn exportedDigest(
+    allocator: std.mem.Allocator,
+    runtime: *const Handle,
+    digest: *std.crypto.hash.sha2.Sha256,
+) !void {
+    var exported = try RuntimeCompiler.exportBuiltinSource(allocator, runtime);
+    defer exported.deinit();
+    digest.update(&sourceDigest(exported.value));
+}
+
+fn startedDigest(
+    allocator: std.mem.Allocator,
+    runtime: *const Handle,
+    digest: *std.crypto.hash.sha2.Sha256,
+) !void {
+    const image = try workloads.image(allocator, .scalar);
+    defer allocator.free(image);
+    const input = try workloads.arguments(allocator, .scalar, 0);
+    defer allocator.free(input);
+    var prepared = try core.Prepared.initWithRuntime(allocator, image, runtime);
+    defer prepared.deinit();
+    var session = try core.Session.start(allocator, &prepared, input);
+    defer session.deinit();
+    const saved = try session.checkpoint(allocator);
+    defer allocator.free(saved);
+    digest.update(saved);
+}
+
+fn fold(digest: *std.crypto.hash.sha2.Sha256, result: anyerror!void) !void {
+    if (result) |_| return digest.update("served") else |err| {
+        if (runtime_types.resourceFailure(err)) |resource| return resource;
+        digest.update(@errorName(err));
+    }
+}
+
+fn forge(root: *const Handle, label: *const Handle) !artifact.Admitted {
+    const retained = try root.clone();
+    var forged = retained.borrow();
+    const labelled = label.borrow();
+    forged.identity = labelled.identity;
+    forged.content = labelled.content;
+    forged.program = labelled.helpers[0];
+    forged.helpers = labelled.helpers;
     return forged;
 }
 
-fn rewrite(allocator: std.mem.Allocator) !artifact.Admitted {
+fn wrap(raw: *const artifact.Admitted) Handle {
+    return .{ .core = raw.core.? };
+}
+
+fn rewrite(allocator: std.mem.Allocator) !Handle {
     const bytes = try @import("../semantic/compiler.zig").compile(allocator, .{
         .horos_package = "rewritten-interpreter",
         .hooks = .{ .control = true },
     });
     defer allocator.free(bytes);
-    return artifact.Admitted.init(allocator, bytes, artifact.digest(bytes));
+    return Handle.init(allocator, bytes, artifact.digest(bytes));
 }
 
-fn deriveFrom(allocator: std.mem.Allocator, root: *const artifact.Admitted) !artifact.Admitted {
+fn deriveFrom(allocator: std.mem.Allocator, root: *const Handle) !Handle {
     var exported = try RuntimeCompiler.exportSource(allocator, root);
     defer exported.deinit();
     const image = try workloads.image(allocator, .multi_shot);
@@ -278,9 +351,9 @@ fn deriveFrom(allocator: std.mem.Allocator, root: *const artifact.Admitted) !art
     const bytes = try RuntimeCompiler.derive(allocator, root, guest, .{
         .selected = exported.value.selected.module,
         .steps = &.{},
-    }, .{ .horos_package = root.content.value.manifest.compiler.horos_package });
+    }, .{ .horos_package = root.bundle().manifest.compiler.horos_package });
     defer allocator.free(bytes);
-    return artifact.Admitted.init(allocator, bytes, artifact.digest(bytes));
+    return Handle.init(allocator, bytes, artifact.digest(bytes));
 }
 
 fn foreignCut(allocator: std.mem.Allocator) ![]u8 {
@@ -1239,22 +1312,16 @@ const Simulator = struct {
         const header = self.header;
         const interpreters = self.interpreters;
         const root = interpreters.root(header.root);
-        var candidate = try forge(root, interpreters.label(header.label));
-        defer candidate.deinit();
-        const executed = root.core.?.identity;
-        var detached = candidate;
-        detached.core = null;
+        var forged = try forge(root, interpreters.label(header.label));
+        defer forged.deinit();
+        const candidate = wrap(&forged);
+        const executed = root.identity();
         inline for (.{ RuntimeCompiler, RecoveryCompiler }) |Compiler| {
-            const approved = Compiler.approvedRootIdentity(&candidate) catch
-                return self.violated(.ancestry, "an executing artifact's root was refused");
+            const approved = Compiler.approvedRootIdentity(&candidate);
             if (!std.mem.eql(u8, &approved, &executed))
                 return self.violated(.ancestry, "the approved root followed the label");
-            if (Compiler.approvedRootIdentity(&detached)) |_| {
-                return self.violated(.ancestry, "an artifact without a core had a root");
-            } else |err| if (err != error.InvalidState)
-                return self.violated(.ancestry, "an artifact without a core was refused otherwise");
         }
-        const parent = interpreters.packaged.core.?.identity;
+        const parent = interpreters.packaged.identity();
         const valid = interpreters.validates(self.allocator, &candidate, header.root, header.label);
         if (valid != std.mem.eql(u8, &executed, &parent))
             return self.violated(.ancestry, "a derivation validated against a label");
@@ -1264,6 +1331,8 @@ const Simulator = struct {
         const header = self.header;
         if (!try self.interpreters.exportsAlike(self.allocator, header.root, header.label))
             return self.violated(.label, "a recovery source export followed the label");
+        if (!try self.interpreters.wrappersAlike(self.allocator, header.root, header.label))
+            return self.violated(.label, "a public wrapper handed the label to the closure");
         const root = self.interpreters.root(header.root);
         var experiment = try self.settledExperiment(root);
         defer experiment.deinit();
@@ -1271,7 +1340,7 @@ const Simulator = struct {
         defer self.allocator.free(record);
         try self.restoredAlike(root, record);
         const derived = &self.interpreters.derived;
-        const bound = try rebind(self.allocator, record, derived.core.?.identity);
+        const bound = try rebind(self.allocator, record, derived.identity());
         defer self.allocator.free(bound);
         try self.restoredAlike(derived, bound);
         try self.inspectedAlike(root, &experiment);
@@ -1279,7 +1348,7 @@ const Simulator = struct {
 
     fn settledExperiment(
         self: *Simulator,
-        runtime: *const artifact.Admitted,
+        runtime: *const Handle,
     ) !experiments.Experiment {
         var prepared = try core.Prepared.initWithRuntime(self.allocator, self.image, runtime);
         defer prepared.deinit();
@@ -1297,13 +1366,14 @@ const Simulator = struct {
 
     fn restoredAlike(
         self: *Simulator,
-        runtime: *const artifact.Admitted,
+        runtime: *const Handle,
         record: []const u8,
     ) !void {
         var forged = try forge(runtime, self.interpreters.label(self.header.label));
         defer forged.deinit();
+        const wrapped = wrap(&forged);
         const expected = try self.restoredOutcome(runtime, record);
-        const observed = try self.restoredOutcome(&forged, record);
+        const observed = try self.restoredOutcome(&wrapped, record);
         if (!std.meta.eql(expected, observed)) return self.violatedWith(
             .label,
             "an experiment restored by its label",
@@ -1314,7 +1384,7 @@ const Simulator = struct {
 
     fn restoredOutcome(
         self: *Simulator,
-        runtime: *const artifact.Admitted,
+        runtime: *const Handle,
         record: []const u8,
     ) !Outcome {
         const allocator = self.allocator;
@@ -1336,7 +1406,7 @@ const Simulator = struct {
 
     fn inspectedAlike(
         self: *Simulator,
-        runtime: *const artifact.Admitted,
+        runtime: *const Handle,
         experiment: *experiments.Experiment,
     ) !void {
         const allocator = self.allocator;
@@ -1345,9 +1415,10 @@ const Simulator = struct {
         defer allocator.free(bytes);
         var forged = try forge(runtime, self.interpreters.label(self.header.label));
         defer forged.deinit();
+        const wrapped = wrap(&forged);
         const guest = execution.guest.admitted();
         const expected = try inspectedOutcome(allocator, guest, runtime, bytes);
-        const observed = try inspectedOutcome(allocator, guest, &forged, bytes);
+        const observed = try inspectedOutcome(allocator, guest, &wrapped, bytes);
         if (!std.meta.eql(expected, observed)) return self.violatedWith(
             .label,
             "an outer capsule was inspected by its label",
@@ -1465,7 +1536,7 @@ fn rebind(allocator: std.mem.Allocator, record: []const u8, runtime: artifact.Di
 fn inspectedOutcome(
     allocator: std.mem.Allocator,
     guest: *const data.program_image.Admitted,
-    runtime: *const artifact.Admitted,
+    runtime: *const Handle,
     bytes: []const u8,
 ) !Outcome {
     const inspect = capsules.inspectOuter;
@@ -1691,10 +1762,12 @@ fn prepare(
     trace: Trace,
 ) !core.Prepared {
     const runtime = interpreters.runtime(trace.header.interpreter);
-    var prepared = try core.Prepared.initWithRuntime(allocator, trace.image, runtime);
-    if (trace.header.interpreter == .forged)
-        prepared.runtime.identity = qualification.artifact_sha256;
-    return prepared;
+    if (trace.header.interpreter != .forged)
+        return core.Prepared.initWithRuntime(allocator, trace.image, runtime);
+    var forged = try forge(runtime, &interpreters.packaged);
+    defer forged.deinit();
+    const wrapped = wrap(&forged);
+    return core.Prepared.initWithRuntime(allocator, trace.image, &wrapped);
 }
 
 const Input = struct {
@@ -1786,6 +1859,7 @@ const Programs = struct {
 };
 
 pub const pinned_traces = [_][]const u8{
+    @embedFile("../../test/direct/simulation/carried-label-wrapper.ksim"),
     @embedFile("../../test/direct/simulation/capsule-admission.ksim"),
     @embedFile("../../test/direct/simulation/catalog-cost-and-ancestry.ksim"),
     @embedFile("../../test/direct/simulation/certification-start-refusal.ksim"),
@@ -1806,7 +1880,9 @@ pub const pinned_traces = [_][]const u8{
     @embedFile("../../test/direct/simulation/unprojectable-cut-propagation.ksim"),
     @embedFile("../../test/direct/simulation/unqualified-interpreter.ksim"),
 };
-pub const defect_seeds = [_]u64{ 1000001, 1000047, 1000051, 1000434, 1000983, 5000047, 5003798 };
+pub const defect_seeds = [_]u64{
+    1000001, 1000047, 1000051, 1000434, 1000983, 5000047, 5003798, 7000000,
+};
 
 const magic = "KSIM";
 const trace_version: u8 = 1;

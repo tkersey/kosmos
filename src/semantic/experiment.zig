@@ -53,7 +53,7 @@ pub const Experiment = struct {
     pub fn init(
         a: std.mem.Allocator,
         image: []const u8,
-        runtime: *const artifact.Admitted,
+        runtime: *const trusted.Artifact,
         checkpoint: []const u8,
     ) !Experiment {
         var prepared = try Prepared.init(a, image);
@@ -209,7 +209,7 @@ pub const Experiment = struct {
     pub fn restore(
         a: std.mem.Allocator,
         image: []const u8,
-        runtime: *const artifact.Admitted,
+        runtime: *const trusted.Artifact,
         capsule: []const u8,
     ) !Experiment {
         var record = try projection.decode(Record, a, capsule);
@@ -217,7 +217,7 @@ pub const Experiment = struct {
         const encoded = try projection.encode(Record, a, record.value);
         defer a.free(encoded);
         if (!std.mem.eql(u8, encoded, capsule)) return error.NonCanonicalExperiment;
-        const view = try trusted.View.of(runtime);
+        const view = runtime.view();
         var prepared = try Prepared.init(a, image);
         defer prepared.deinit();
         try validateRecord(a, record.value, view, prepared.core.?.admitted());

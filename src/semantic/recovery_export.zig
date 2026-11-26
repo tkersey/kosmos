@@ -55,9 +55,9 @@ pub const ExportedRecoverySource = struct {
 
 pub fn exportRecoverySource(
     a: Allocator,
-    candidate: *const artifact.Admitted,
+    candidate: *const trusted.Artifact,
 ) !ExportedRecoverySource {
-    var retained = try backend.independentCopy(a, try trusted.View.of(candidate));
+    var retained = try backend.independentCopy(a, candidate.view());
     errdefer retained.deinit();
     const view = try trusted.View.of(&retained);
     const bundle = view.bundle();

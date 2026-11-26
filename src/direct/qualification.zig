@@ -16,7 +16,6 @@ pub const artifact_sha256: artifact.Digest = pinned: {
 pub const Error = error{RealizationUnqualified};
 
 pub fn check(prepared: *const core.Prepared) Error!void {
-    const executed = trusted.View.of(&prepared.runtime) catch return error.RealizationUnqualified;
-    if (!std.mem.eql(u8, &executed.identity(), &artifact_sha256))
+    if (!std.mem.eql(u8, &prepared.runtime.identity(), &artifact_sha256))
         return error.RealizationUnqualified;
 }

@@ -139,7 +139,7 @@ fn timeConstruction(context: Context, options: kosmos.RuntimeCompiler.Options) !
     start = bench.now(context.io);
     try kosmos.RuntimeCompiler.validate(a, &admitted);
     return .{
-        .artifact = admitted.identity,
+        .artifact = admitted.identity(),
         .compile_ns = compile_ns,
         .admission_ns = admission_ns,
         .independent_validation_ns = bench.elapsed(context.io, start),
@@ -168,7 +168,7 @@ fn buildMetered(context: Context, kind: Realization, optimized: bool) !Built {
     var validation = bench.meter(context.a);
     try kosmos.RuntimeCompiler.validate(validation.allocator(), &admitted);
     if (validation.live != 0) return error.LeakedValidation;
-    const bundle = admitted.content.value;
+    const bundle = admitted.bundle();
     const proof = if (optimized) try recoveryShape(context.a, bundle.evidence) else null;
     const rule = if (proof) |p| p.rule else "legacy_structural";
     try bench.emit(context.output, .{
@@ -179,8 +179,8 @@ fn buildMetered(context: Context, kind: Realization, optimized: bool) !Built {
         .optimized = optimized,
         .compiler_policy = bundle.manifest.compiler.policy,
         .horos_package = bundle.manifest.compiler.horos_package,
-        .artifact = std.fmt.bytesToHex(admitted.identity, .lower),
-        .image = std.fmt.bytesToHex(admitted.program.identity(), .lower),
+        .artifact = std.fmt.bytesToHex(admitted.identity(), .lower),
+        .image = std.fmt.bytesToHex(admitted.program().identity(), .lower),
         .artifact_bytes = bytes.len,
         .image_bytes = bundle.image.len,
         .evidence_bytes = bundle.evidence.len,
@@ -212,7 +212,7 @@ fn measureConstruction(context: Context, kind: Realization) ![2]Built {
     for (orders, samples, 0..) |pair, timings, replicate| {
         for (pair, timings, 0..) |selected, sample, order| {
             const runtime = &built[@intFromBool(selected)].prepared.runtime;
-            if (!std.mem.eql(u8, &runtime.identity, &sample.artifact))
+            if (!std.mem.eql(u8, &runtime.identity(), &sample.artifact))
                 return error.ConstructionArtifactChanged;
             try bench.emit(context.output, .{
                 .phase = "recovery-construction-timing",
@@ -221,7 +221,7 @@ fn measureConstruction(context: Context, kind: Realization) ![2]Built {
                 .replicate = replicate,
                 .order = order,
                 .artifact = std.fmt.bytesToHex(sample.artifact, .lower),
-                .horos_package = runtime.content.value.manifest.compiler.horos_package,
+                .horos_package = runtime.bundle().manifest.compiler.horos_package,
                 .compile_ns = sample.compile_ns,
                 .admission_ns = sample.admission_ns,
                 .independent_validation_ns = sample.independent_validation_ns,
@@ -274,7 +274,7 @@ fn measurePair(context: Context, kind: Realization) !void {
             const built = &builds[@intFromBool(selected)];
             const sample = try timed(context, &built.prepared);
             const observed = sample.observed;
-            const manifest = built.prepared.runtime.content.value.manifest;
+            const manifest = built.prepared.runtime.bundle().manifest;
             try bench.emit(context.output, .{
                 .phase = "recovery-execution",
                 .realization = @tagName(kind),
@@ -283,7 +283,7 @@ fn measurePair(context: Context, kind: Realization) !void {
                 .horos_package = manifest.compiler.horos_package,
                 .replicate = replicate,
                 .order = order,
-                .artifact = std.fmt.bytesToHex(built.prepared.runtime.identity, .lower),
+                .artifact = std.fmt.bytesToHex(built.prepared.runtime.identity(), .lower),
                 .checked_cuts = observed.checked_cuts,
                 .guest_work = observed.guest_work,
                 .answer = observed.answer,
@@ -298,14 +298,14 @@ fn measurePair(context: Context, kind: Realization) !void {
         const built = &builds[@intFromBool(selected)];
         const measured = try counted(context, &built.prepared);
         const observed = measured.observed;
-        const manifest = built.prepared.runtime.content.value.manifest;
+        const manifest = built.prepared.runtime.bundle().manifest;
         try bench.emit(context.output, .{
             .phase = "recovery-counters",
             .realization = @tagName(kind),
             .optimized = selected,
             .effective_rule = built.effective_rule,
             .horos_package = manifest.compiler.horos_package,
-            .artifact = std.fmt.bytesToHex(built.prepared.runtime.identity, .lower),
+            .artifact = std.fmt.bytesToHex(built.prepared.runtime.identity(), .lower),
             .checked_cuts = observed.checked_cuts,
             .guest_work = observed.guest_work,
             .answer = observed.answer,

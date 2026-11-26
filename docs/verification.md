@@ -42,10 +42,9 @@ both:
   and freeing the resident slot; linear decoding of encoded collection elements
   and checkpoints that do not re-derive schema facts; a lockstep restore whose
   cut comparison exhausts memory at every allocation; 256 pinned fuzz seeds; 48
-  pinned resident simulation seeds and the 19 recorded traces of re-injected
-  defects (below); public modules outside the semantic closure that read a
-  `RuntimeArtifact`'s writable fields or `core` outside the trusted view, or
-  expose a closure function that takes one; for
+  pinned resident simulation seeds and the 20 recorded traces of re-injected
+  defects (below); public function signatures that accept an
+  `artifact.Admitted` from their caller; for
   an interpreter artifact other than the pinned core, refusal of the direct and
   lockstep realizations by the direct session, lockstep, execution, resident and
   capsule entrances before any allocation or custody consumption, and refusal of
@@ -143,8 +142,8 @@ from one seed. It draws a generated program, whose entry also drains an encoded
 sequence of variants through pops, variant switches and product unpacking, or
 the cleanup-disposal-owned fixture, whose drive steps to a drawn transition
 count and cancels there at quantum zero; an interpreter (the pinned core, a
-rewritten interpreter, or a rewritten interpreter whose label is forged to the
-pin); and a subject realization. A core resident over the same interpreter is the oracle, and both
+rewritten interpreter, or the rewritten interpreter wrapped from an artifact
+whose labels are the pinned core's); and a subject realization. A core resident over the same interpreter is the oracle, and both
 receive the same events: publications of every control at drawn quanta, a
 publication or restore under an injected allocation failure, restores and
 capsule resumptions on a drawn realization, core-only observations,
@@ -160,14 +159,17 @@ each law names its source. The fallback law accepts a direct resident's
 also refuses, and rejects an observation served at a cut the core cannot
 project. A cost law compares evaluation and checkpoint
 projection allocation for the program with and without 64 unused catalog
-schemas. A label law forges every writable field of a drawn root interpreter
-from a drawn label artifact (the program from that label's projector helper,
-whose bridge declares no effect) and requires each public entry point to treat
-the forgery exactly as the executing artifact: both compilers' approved root
-and refusal of an artifact without a core, `kosmos_recovery` source export,
-`Experiment.restore` of the run's own guest under the root and under the
-guest-bound derived artifact, followed by one driven segment, and inspection of
-an outer-execution capsule. Every run records a trace of its program images and events, and a
+schemas. A label law forges every label of a drawn root interpreter's internal
+`artifact.Admitted` from a drawn label artifact (the program from that label's
+projector helper, whose bridge declares no effect), wraps the forgery into the
+public handle as a wrapper can, from its core, and requires each public entry
+point to treat it exactly as the executing artifact: both compilers' approved
+roots, `kosmos_recovery` source export, `Experiment.restore` of the run's own
+guest under the root and under the guest-bound derived artifact, followed by one
+driven segment, and inspection of an outer-execution capsule. Its wrapper form
+requires the same of the wrappers that hand an artifact to a closure function:
+ordinary and recovery validation, built-in source export, and a core session
+started under the artifact through `Prepared.initWithRuntime`. Every run records a trace of its program images and events, and a
 recorded trace replays independently of the generator.
 
 In test builds every core and direct session carries a tenure from
@@ -213,23 +215,26 @@ seed 7; no other law reports it on pinned seeds 1 to 6. Its catch falls at the
 same event of the same run as the lost fallback counters, so
 `fallback-counters.ksim` records both.
 
-The public entry points that trusted a `RuntimeArtifact`'s writable fields were
-restored the same way, each alone: an experiment restore that takes its guest
-binding, outer bridge or core identity from the label, an approved root that
-falls back to the label of an artifact without a core, `kosmos_recovery`
-derivation and source export over the label, and outer-capsule inspection
-against the label. The label and ancestry laws catch each on pinned seed 1, at
-the same event of the same run as the catalog cost and ancestry defects, so
-`catalog-cost-and-ancestry.ksim` records those catches too. The guest binding is
-also caught on pinned
-seed 3 (`guest-bound-experiment.ksim`), where a record of the run's guest is
-restored under the derived artifact bound to another guest, whose forged label
-binds none. The trusted-view rule in `check-direct` flags each restored field
-read at its line, and 53 reads in nine files at the reviewed head `df73781`;
-restoring the raw `kosmos_recovery` re-exports fails its closure-exposure
-check.
+Before the public handle, the entry points that trusted a `RuntimeArtifact`'s
+writable fields were restored the same way, each alone: an experiment restore
+that takes its guest binding, outer bridge or core identity from the label, an
+approved root that falls back to the label of an artifact without a core,
+`kosmos_recovery` derivation and source export over the label, and outer-capsule
+inspection against the label. The label and ancestry laws caught each on pinned
+seed 1, at the same event of the same run as the catalog cost and ancestry
+defects, so `catalog-cost-and-ancestry.ksim` records those catches too. The guest
+binding was also caught on pinned seed 3 (`guest-bound-experiment.ksim`), where a
+record of the run's guest is restored under the derived artifact bound to another
+guest, whose forged label binds none. The handle has no label for those defects
+to read. A handle that carries its caller's raw artifact into the closure,
+restored the same way, fails the public-signature rule in `check-direct`, which
+then reports every function that takes the handle, and the label law: on pinned
+seed 1 through recovery source export, and at sweep seed 7000000 through its
+wrapper form (`carried-label-wrapper.ksim`). In that run the forged and executing
+artifacts are the same rewritten interpreter and only the program label differs,
+so source export agrees and validation does not.
 
-The 19 traces in `test/direct/simulation` are pairwise distinct. Two earlier
+The 20 traces in `test/direct/simulation` are pairwise distinct. Two earlier
 files were byte-identical copies of others, `forged-artifact-labels.ksim` of
 `catalog-cost-and-ancestry.ksim` and `projectable-cut-refusal.ksim` of
 `fallback-counters.ksim`, because each pair recorded two catches at the same

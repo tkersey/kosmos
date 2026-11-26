@@ -1,6 +1,7 @@
 const std = @import("std");
 const facade = @import("session.zig");
 const artifact = @import("artifact.zig");
+const trusted = @import("trusted.zig");
 const support = @import("test_support.zig");
 const packaged = @import("packaged_runtime");
 const a = std.testing.allocator;
@@ -57,7 +58,7 @@ test "admitted guest selection shares owners and rejects unavailable leases" {
     defer a.free(image);
     var guest = try facade.Prepared.Guest.init(a, image);
     defer guest.deinit();
-    var runtime = try artifact.Admitted.init(a, packaged.bytes, artifact.digest(packaged.bytes));
+    var runtime = try trusted.Artifact.init(a, packaged.bytes, artifact.digest(packaged.bytes));
     defer runtime.deinit();
     var prepared = try facade.Prepared.initWithGuestAndRuntime(a, &guest, &runtime);
     defer prepared.deinit();
@@ -83,14 +84,14 @@ test "admitted guest selection preserves runtime guest identity rejection" {
     defer a.free(image);
     var guest = try facade.Prepared.Guest.init(a, image);
     defer guest.deinit();
-    var runtime = try artifact.Admitted.init(a, packaged.bytes, artifact.digest(packaged.bytes));
+    var runtime = try trusted.Artifact.init(a, packaged.bytes, artifact.digest(packaged.bytes));
     defer runtime.deinit();
-    var bundle = runtime.content.value;
+    var bundle = runtime.bundle();
     bundle.guest = @splat(0xa5);
     bundle.specialization = @splat(0x5a);
     const bytes = try artifact.encode(a, bundle);
     defer a.free(bytes);
-    var mismatch = try artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    var mismatch = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer mismatch.deinit();
     try std.testing.expectError(
         error.GuestIdentityMismatch,

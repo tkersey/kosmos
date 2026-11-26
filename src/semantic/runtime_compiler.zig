@@ -32,71 +32,63 @@ pub const anchorsForRoles = legacy.anchorsForRoles;
 
 pub fn derive(
     a: std.mem.Allocator,
-    ancestor: *const artifact.Admitted,
+    ancestor: *const trusted.Artifact,
     guest: *const data.program_image.Admitted,
     proposal: Proposal,
     options: DeriveOptions,
 ) ![]u8 {
-    var executed = try trusted.canonical(ancestor);
-    defer executed.deinit();
+    const executed = ancestor.borrow();
     return legacy.derive(a, &executed, guest, proposal, options);
 }
 
 pub fn deriveRecord(
     a: std.mem.Allocator,
-    ancestor: *const artifact.Admitted,
+    ancestor: *const trusted.Artifact,
     guest: *const data.program_image.Admitted,
     proposal: RecordProposal,
     options: DeriveOptions,
 ) ![]u8 {
-    var executed = try trusted.canonical(ancestor);
-    defer executed.deinit();
+    const executed = ancestor.borrow();
     return legacy.deriveRecord(a, &executed, guest, proposal, options);
 }
 
 pub fn validateAgainst(
     a: std.mem.Allocator,
-    candidate: *const artifact.Admitted,
-    ancestor: *const artifact.Admitted,
+    candidate: *const trusted.Artifact,
+    ancestor: *const trusted.Artifact,
 ) !void {
-    var executed = try trusted.canonical(candidate);
-    defer executed.deinit();
-    var parent = try trusted.canonical(ancestor);
-    defer parent.deinit();
+    const executed = candidate.borrow();
+    const parent = ancestor.borrow();
     return legacy.validateAgainst(a, &executed, &parent);
 }
 
-pub fn approvedRootIdentity(candidate: *const artifact.Admitted) trusted.Error!artifact.Digest {
-    return (try trusted.View.of(candidate)).approvedRoot();
+pub fn approvedRootIdentity(candidate: *const trusted.Artifact) artifact.Digest {
+    return candidate.approvedRoot();
 }
 
-pub fn validate(a: std.mem.Allocator, admitted: *const artifact.Admitted) !void {
-    var executed = try trusted.canonical(admitted);
-    defer executed.deinit();
+pub fn validate(a: std.mem.Allocator, admitted: *const trusted.Artifact) !void {
+    const executed = admitted.borrow();
     return legacy.validate(a, &executed);
 }
 
 pub fn validateWithPolicy(
     a: std.mem.Allocator,
-    admitted: *const artifact.Admitted,
+    admitted: *const trusted.Artifact,
     policy: ValidationPolicy,
 ) !void {
-    var executed = try trusted.canonical(admitted);
-    defer executed.deinit();
+    const executed = admitted.borrow();
     return legacy.validateWithPolicy(a, &executed, policy);
 }
 
-pub fn exportSource(a: std.mem.Allocator, admitted: *const artifact.Admitted) !ExportedSource {
-    var executed = try trusted.canonical(admitted);
-    defer executed.deinit();
+pub fn exportSource(a: std.mem.Allocator, admitted: *const trusted.Artifact) !ExportedSource {
+    const executed = admitted.borrow();
     return legacy.exportSource(a, &executed);
 }
 
 pub fn exportBuiltinSource(
     a: std.mem.Allocator,
-    admitted: *const artifact.Admitted,
+    admitted: *const trusted.Artifact,
 ) !ExportedSource {
-    var executed = try trusted.canonical(admitted);
-    defer executed.deinit();
+    const executed = admitted.borrow();
     return legacy.exportBuiltinSource(a, &executed);
 }

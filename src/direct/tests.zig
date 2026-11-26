@@ -394,18 +394,19 @@ test "direct element access over an encoded collection decodes each element posi
 }
 
 const artifact = @import("../semantic/artifact.zig");
+const trusted = @import("../semantic/trusted.zig");
 const Execution = @import("../interpreter_v2/execution.zig").Execution;
 const DirectSession = @import("session.zig").Session;
 const qualification = @import("qualification.zig");
 const direct_realizations = [_]core.Realization{ .direct, .lockstep };
 
-fn rewrittenRuntime() !artifact.Admitted {
+fn rewrittenRuntime() !trusted.Artifact {
     const bytes = try @import("../semantic/compiler.zig").compile(a, .{
         .horos_package = "rewritten-interpreter",
         .hooks = .{ .control = true },
     });
     defer a.free(bytes);
-    return artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    return trusted.Artifact.init(a, bytes, artifact.digest(bytes));
 }
 
 fn coreCut(prepared: *const core.Prepared, input: []const u8) ![]u8 {
@@ -503,7 +504,7 @@ test "the direct engine pins the packaged semantic core it is qualified against"
     var prepared = try core.Prepared.init(a, image);
     defer prepared.deinit();
     const pinned = &qualification.artifact_sha256;
-    try std.testing.expectEqualSlices(u8, pinned, &prepared.runtime.identity);
+    try std.testing.expectEqualSlices(u8, pinned, &prepared.runtime.identity());
     try std.testing.expectEqualSlices(u8, pinned, &prepared.runtime.core.?.identity);
     const builtin = @import("packaged_runtime").bytes;
     try std.testing.expectEqualSlices(u8, pinned, &artifact.digest(builtin));
@@ -856,12 +857,13 @@ test "qualification follows the executed core and no label beside it" {
     defer a.free(input);
     var rewritten = try rewrittenRuntime();
     defer rewritten.deinit();
-    var prepared = try core.Prepared.initWithRuntime(a, image, &rewritten);
+    var forged = rewritten.borrow();
+    forged.identity = qualification.artifact_sha256;
+    const wrapped: trusted.Artifact = .{ .core = forged.core.? };
+    var prepared = try core.Prepared.initWithRuntime(a, image, &wrapped);
     defer prepared.deinit();
     const saved = try coreCut(&prepared, input);
     defer a.free(saved);
-    if (@hasField(artifact.Admitted, "identity"))
-        prepared.runtime.identity = qualification.artifact_sha256;
     for (direct_realizations) |selected| {
         prepared.realization = selected;
         try expectRefused(a, &prepared, input, saved);
@@ -872,7 +874,7 @@ test "qualification follows the executed core and no label beside it" {
 
 const RuntimeCompiler = @import("../root.zig").RuntimeCompiler;
 
-fn derivedFrom(root: *const artifact.Admitted) !artifact.Admitted {
+fn derivedFrom(root: *const trusted.Artifact) !trusted.Artifact {
     var exported = try RuntimeCompiler.exportSource(a, root);
     defer exported.deinit();
     const image = try workloads.image(a, .multi_shot);
@@ -882,26 +884,27 @@ fn derivedFrom(root: *const artifact.Admitted) !artifact.Admitted {
     const bytes = try RuntimeCompiler.derive(a, root, guest, .{
         .selected = exported.value.selected.module,
         .steps = &.{},
-    }, .{ .horos_package = root.content.value.manifest.compiler.horos_package });
+    }, .{ .horos_package = root.bundle().manifest.compiler.horos_package });
     defer a.free(bytes);
-    return artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    return trusted.Artifact.init(a, bytes, artifact.digest(bytes));
 }
 
 test "a forged identity label cannot validate a derivation against another root" {
     const builtin = @import("packaged_runtime").bytes;
-    var parent = try artifact.Admitted.init(a, builtin, artifact.digest(builtin));
+    var parent = try trusted.Artifact.init(a, builtin, artifact.digest(builtin));
     defer parent.deinit();
     var derived = try derivedFrom(&parent);
     defer derived.deinit();
     try RuntimeCompiler.validateAgainst(a, &derived, &parent);
     var other = try rewrittenRuntime();
     defer other.deinit();
-    const executed = other.core.?.identity;
-    other.identity = parent.identity;
-    try std.testing.expectEqual(executed, try RuntimeCompiler.approvedRootIdentity(&other));
+    var forged = other.borrow();
+    forged.identity = parent.identity();
+    const wrapped: trusted.Artifact = .{ .core = forged.core.? };
+    try std.testing.expectEqual(other.identity(), RuntimeCompiler.approvedRootIdentity(&wrapped));
     try std.testing.expectError(
         error.InvalidAncestor,
-        RuntimeCompiler.validateAgainst(a, &derived, &other),
+        RuntimeCompiler.validateAgainst(a, &derived, &wrapped),
     );
 }
 
@@ -2254,7 +2257,7 @@ fn rejectSwitch(
     return .rejected;
 }
 
-fn expectCoreOnlyRefused(resident: *Resident, target: *const artifact.Admitted) !void {
+fn expectCoreOnlyRefused(resident: *Resident, target: *const trusted.Artifact) !void {
     const refused = error.UnprojectableCut;
     var context: u8 = 0;
     const unbound: capsules.Binding = .{
