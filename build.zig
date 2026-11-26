@@ -43,7 +43,7 @@ pub fn build(b: *std.Build) void {
     const sessions = configureSessions(b, options, dependencies, host_modules, publication);
     const driver = configureDriver(b, host_modules, runtime_modules, baseline);
     configureSemantics(b, storage_checks, host_modules, baseline, sessions, driver);
-    const direct_checks = configureDirect(b, host_modules, runtime_modules);
+    const direct_checks = configureDirect(b, options, host_modules, runtime_modules);
     configurePublicTests(b, host_modules, publication, driver);
     const wasm_modules = configureWasmModules(
         b,
@@ -104,6 +104,7 @@ fn configureCompileOnly(b: *std.Build) void {
 
 const SessionGroup = enum { behavior, ownership, regressions };
 const SourceGroup = enum { first, second, third };
+const DirectGroup = enum { fixed, generated };
 const FixtureProfile = enum { full, prepared_only };
 
 const Options = struct {
@@ -115,6 +116,7 @@ const Options = struct {
     compile_only: bool,
     session_group: ?SessionGroup,
     source_group: ?SourceGroup,
+    direct_group: ?DirectGroup,
     fixture_profile: FixtureProfile,
     economy_workload: ?[]const u8,
     input_capacity: usize,
@@ -186,16 +188,7 @@ fn configureOptions(b: *std.Build) Options {
         "compile-only",
         "Compile what the requested steps run, without running or installing it",
     ) orelse false;
-    const session_group = b.option(
-        SessionGroup,
-        "session-group",
-        "Select independent session qualification cases (default: all)",
-    );
-    const source_group = b.option(
-        SourceGroup,
-        "source-group",
-        "Select one of three disjoint thirds of the source fixtures (default: all)",
-    );
+    const groups = configureGroups(b);
     const fixture_profile = b.option(
         FixtureProfile,
         "fixture-profile",
@@ -225,8 +218,9 @@ fn configureOptions(b: *std.Build) Options {
         .profile = profile,
         .use_packaged_runtime = use_packaged_runtime,
         .compile_only = compile_only,
-        .session_group = session_group,
-        .source_group = source_group,
+        .session_group = groups.session,
+        .source_group = groups.source,
+        .direct_group = groups.direct,
         .fixture_profile = fixture_profile,
         .economy_workload = economy_workload,
         .input_capacity = capacities.input_capacity,
@@ -236,6 +230,32 @@ fn configureOptions(b: *std.Build) Options {
         .package = package,
         .kernel_mode = kernel_mode,
         .kernel_realization = kernel_realization,
+    };
+}
+
+const Groups = struct {
+    session: ?SessionGroup,
+    source: ?SourceGroup,
+    direct: ?DirectGroup,
+};
+
+fn configureGroups(b: *std.Build) Groups {
+    return .{
+        .session = b.option(
+            SessionGroup,
+            "session-group",
+            "Select independent session qualification cases (default: all)",
+        ),
+        .source = b.option(
+            SourceGroup,
+            "source-group",
+            "Select one of three disjoint thirds of the source fixtures (default: all)",
+        ),
+        .direct = b.option(
+            DirectGroup,
+            "direct-group",
+            "Select the fixed or the generated direct realization tests (default: both)",
+        ),
     };
 }
 
@@ -1083,25 +1103,33 @@ fn configureSemantics(
 
 fn configureDirect(
     b: *std.Build,
+    options: Options,
     host_modules: HostModules,
     runtime_modules: RuntimeModules,
 ) *std.Build.Step {
-    const tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("test_direct.zig"),
-        .target = host_modules.target,
-        .optimize = host_modules.host_mode,
-        .imports = &.{
-            .{ .name = "horos_data", .module = host_modules.source_data },
-            .{ .name = "horos", .module = host_modules.horos },
-            .{ .name = "packaged_runtime", .module = runtime_modules.packaged_runtime },
-        },
-    }) });
-    host_modules.bindRecovery(tests.root_module);
-    const run = b.addRunArtifact(tests);
-    run.setCwd(b.path("."));
-    run.has_side_effects = true;
     const check = b.step("check-direct", "Check the direct realization against the semantic core");
-    check.dependOn(&run.step);
+    const roots = std.enums.EnumArray(DirectGroup, []const u8).init(.{
+        .fixed = "test_direct.zig",
+        .generated = "test_direct_generated.zig",
+    });
+    for (std.enums.values(DirectGroup)) |group| {
+        if (options.direct_group) |selected| if (selected != group) continue;
+        const tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(roots.get(group)),
+            .target = host_modules.target,
+            .optimize = host_modules.host_mode,
+            .imports = &.{
+                .{ .name = "horos_data", .module = host_modules.source_data },
+                .{ .name = "horos", .module = host_modules.horos },
+                .{ .name = "packaged_runtime", .module = runtime_modules.packaged_runtime },
+            },
+        }) });
+        host_modules.bindRecovery(tests.root_module);
+        const run = b.addRunArtifact(tests);
+        run.setCwd(b.path("."));
+        run.has_side_effects = true;
+        check.dependOn(&run.step);
+    }
     return check;
 }
 

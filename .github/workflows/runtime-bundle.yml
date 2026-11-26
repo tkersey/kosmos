@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [sessions, session-ownership, source-regressions, native, native-driver, native-recovery, specialization, recovery-specialization, publication, source, source-second, portable, browser, consumer, direct, lockstep, lockstep-second, lockstep-third]
+        lane: [sessions, session-ownership, source-regressions, native, native-driver, native-recovery, specialization, recovery-specialization, publication, source, source-second, portable, browser, consumer, direct, direct-generated, lockstep, lockstep-second, lockstep-third]
         include:
           - {lane: sessions, build: build-session-check -Dsession-group=behavior, tests: 59}
           - {lane: session-ownership, build: build-session-check -Dsession-group=ownership, tests: 17}
@@ -58,7 +58,8 @@ jobs:
           - {lane: portable, build: check-activation-storage-wasm check-kernel check-capacity check-codecs check-package build-runtime}
           - {lane: browser, build: check-browser}
           - {lane: consumer, build: emit-native-input}
-          - {lane: direct, build: check-direct}
+          - {lane: direct, build: check-direct -Ddirect-group=fixed}
+          - {lane: direct-generated, build: check-direct -Ddirect-group=generated}
           - {lane: lockstep, build: check-lockstep-portable -Dsource-group=first}
           - {lane: lockstep-second, build: check-lockstep-portable -Dsource-group=second}
           - {lane: lockstep-third, build: check-lockstep-portable -Dsource-group=third}
@@ -106,7 +107,7 @@ jobs:
           restore-keys: |
             ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane }}/${{ hashFiles('build.zig.zon', 'build-profile.json') }}-
             ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane == 'native-recovery' && 'native-driver' || matrix.lane == 'native-driver' && 'native' || (matrix.lane == 'publication' || matrix.lane == 'recovery-specialization') && 'specialization' || matrix.lane }}/${{ hashFiles('build.zig.zon', 'build-profile.json') }}-
-            ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane == 'source' && 'source-second' || matrix.lane == 'lockstep-third' && 'lockstep-second' || matrix.lane }}/${{ hashFiles('build.zig.zon', 'build-profile.json') }}-
+            ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane == 'source' && 'source-second' || matrix.lane == 'lockstep-third' && 'lockstep-second' || matrix.lane == 'direct-generated' && 'direct' || matrix.lane }}/${{ hashFiles('build.zig.zon', 'build-profile.json') }}-
             ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane }}/
             ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane == 'browser' && 'portable' || (matrix.lane == 'publication' || matrix.lane == 'recovery-specialization') && 'specialization' || matrix.lane }}/
       - name: Record native compiler and restored target identities

@@ -62,6 +62,10 @@ both:
   packaged core keeps the Kosmos 9.3.0 artifact identity, on which an
   outer-execution capsule written by Kosmos 9.3.0, as Protean 9.2.0 writes it,
   restores and continues to the same outcome and receipt bytes.
+  `-Ddirect-group=generated` selects the 256 fuzz seeds and the resident
+  simulation in `test_direct_generated.zig`, `-Ddirect-group=fixed` everything
+  else; CI runs each in its own lane, and `check-direct` without the option runs
+  both.
 - `check-lockstep-portable`: `source_agreement.mjs` and `kernel.mjs` with the
   lockstep realization in both the native peer and the WASM kernel. Every PST3
   restore, quantum-one frontier, cancellation frontier, request, reply,
