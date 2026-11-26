@@ -168,7 +168,7 @@ fn buildMetered(context: Context, kind: Realization, optimized: bool) !Built {
     var validation = bench.meter(context.a);
     try kosmos.RuntimeCompiler.validate(validation.allocator(), &admitted);
     if (validation.live != 0) return error.LeakedValidation;
-    const bundle = admitted.bundle();
+    const bundle = try admitted.bundle();
     const proof = if (optimized) try recoveryShape(context.a, bundle.evidence) else null;
     const rule = if (proof) |p| p.rule else "legacy_structural";
     try bench.emit(context.output, .{
@@ -221,7 +221,7 @@ fn measureConstruction(context: Context, kind: Realization) ![2]Built {
                 .replicate = replicate,
                 .order = order,
                 .artifact = std.fmt.bytesToHex(sample.artifact, .lower),
-                .horos_package = runtime.bundle().manifest.compiler.horos_package,
+                .horos_package = (try runtime.bundle()).manifest.compiler.horos_package,
                 .compile_ns = sample.compile_ns,
                 .admission_ns = sample.admission_ns,
                 .independent_validation_ns = sample.independent_validation_ns,
@@ -274,7 +274,7 @@ fn measurePair(context: Context, kind: Realization) !void {
             const built = &builds[@intFromBool(selected)];
             const sample = try timed(context, &built.prepared);
             const observed = sample.observed;
-            const manifest = built.prepared.runtime.bundle().manifest;
+            const manifest = (try built.prepared.runtime.bundle()).manifest;
             try bench.emit(context.output, .{
                 .phase = "recovery-execution",
                 .realization = @tagName(kind),
@@ -298,7 +298,7 @@ fn measurePair(context: Context, kind: Realization) !void {
         const built = &builds[@intFromBool(selected)];
         const measured = try counted(context, &built.prepared);
         const observed = measured.observed;
-        const manifest = built.prepared.runtime.bundle().manifest;
+        const manifest = (try built.prepared.runtime.bundle()).manifest;
         try bench.emit(context.output, .{
             .phase = "recovery-counters",
             .realization = @tagName(kind),

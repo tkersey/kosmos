@@ -39,7 +39,7 @@ test "downstream packaged core equals independently rebuilt and validated source
     var exported = try @import("semantic/runtime_compiler.zig").exportSource(a, &admitted);
     defer exported.deinit();
     try @import("semantic/analysis_tests.zig").expectDisclosedAnalysis(exported.value);
-    try retained.check(admitted.bundle().manifest.compiler.horos_package);
+    try retained.check((try admitted.bundle()).manifest.compiler.horos_package);
     try std.testing.expectEqualSlices(u8, rebuilt, retained.bytes);
     try std.testing.expectError(
         error.PackagedCompilerMismatch,
@@ -53,16 +53,16 @@ test "artifact admission binds exact content and independently scans its invento
     try std.testing.expectEqualSlices(
         u8,
         &@import("semantic/source_identity.zig").digest(),
-        &admitted.bundle().manifest.source,
+        &(try admitted.bundle()).manifest.source,
     );
-    try std.testing.expect(admitted.bundle().manifest.inventory.instructions > 0);
+    try std.testing.expect((try admitted.bundle()).manifest.inventory.instructions > 0);
     var wrong = artifact.digest(packaged.bytes);
     wrong[0] ^= 1;
     try std.testing.expectError(
         error.ArtifactIdentityMismatch,
         trusted.Artifact.init(a, packaged.bytes, wrong),
     );
-    var bundle = admitted.bundle();
+    var bundle = try admitted.bundle();
     bundle.manifest.inventory.instructions += 1;
     const forged = try artifact.encode(a, bundle);
     defer a.free(forged);
@@ -70,7 +70,7 @@ test "artifact admission binds exact content and independently scans its invento
         error.InvalidInventory,
         trusted.Artifact.init(a, forged, artifact.digest(forged)),
     );
-    bundle = admitted.bundle();
+    bundle = try admitted.bundle();
     bundle.manifest.bridge.identity = "model-authored-bridge";
     const bridge = try artifact.encode(a, bundle);
     defer a.free(bridge);
@@ -78,7 +78,7 @@ test "artifact admission binds exact content and independently scans its invento
         error.UnsupportedArtifact,
         trusted.Artifact.init(a, bridge, artifact.digest(bridge)),
     );
-    bundle = admitted.bundle();
+    bundle = try admitted.bundle();
     const anchors = try a.dupe(artifact.Anchor, bundle.recovery.anchors);
     defer a.free(anchors);
     anchors[0].role = .committed_service;
@@ -99,8 +99,8 @@ fn artifactAdmissionFailure(allocator: std.mem.Allocator, bytes: []const u8) !vo
     var retained = try admitted.clone();
     defer retained.deinit();
     admitted.deinit();
-    try std.testing.expectEqual(@as(usize, 4), retained.helpers().len);
-    try std.testing.expect(retained.program().program().effects.len == 1);
+    try std.testing.expectEqual(@as(usize, 4), (try retained.helpers()).len);
+    try std.testing.expect((try retained.program()).program().effects.len == 1);
 }
 
 test "artifact admission releases all five prepared owners at every allocation failure" {
@@ -143,7 +143,7 @@ test "carried recovery binds admitted image and helpers to reconstructed source"
     const compiler = @import("semantic/runtime_compiler.zig");
     var admitted = try trusted.Artifact.init(a, packaged.bytes, artifact.digest(packaged.bytes));
     defer admitted.deinit();
-    var program = admitted.program().program();
+    var program = (try admitted.program()).program();
     const constants = try a.dupe(data.program.Literal, program.constants);
     defer a.free(constants);
     var changed_literal: [8]u8 = undefined;
@@ -164,7 +164,7 @@ test "carried recovery binds admitted image and helpers to reconstructed source"
 
     const checked = try data.program_image.Admitted.decode(a, image);
     defer checked.deinit();
-    var bundle = admitted.bundle();
+    var bundle = try admitted.bundle();
     bundle.image = image;
     bundle.manifest.image = checked.identity();
     const forged_bytes = try artifact.encode(a, bundle);
@@ -173,7 +173,7 @@ test "carried recovery binds admitted image and helpers to reconstructed source"
     defer forged.deinit();
     try std.testing.expectError(error.InvalidCorrespondence, compiler.validate(a, &forged));
 
-    bundle = admitted.bundle();
+    bundle = try admitted.bundle();
     bundle.recovery.storage = bundle.recovery.projector;
     const helper_bytes = try artifact.encode(a, bundle);
     defer a.free(helper_bytes);
@@ -182,7 +182,7 @@ test "carried recovery binds admitted image and helpers to reconstructed source"
     try std.testing.expectError(error.InvalidRecovery, compiler.validate(a, &helper));
     try std.testing.expectError(error.InvalidRecovery, compiler.exportSource(a, &helper));
 
-    bundle = admitted.bundle();
+    bundle = try admitted.bundle();
     bundle.manifest.compiler.policy = "kosmos.source-lower/1";
     bundle.evidence = &.{};
     const legacy_bytes = try artifact.encode(a, bundle);
@@ -212,7 +212,7 @@ test "source instrumentation preserves cuts and blocks publication without guest
     try expectTracePublication(&prepared, &input);
     var generic = try facade.Prepared.init(a, image);
     defer generic.deinit();
-    var counterfeit = generic.runtime.bundle();
+    var counterfeit = try generic.runtime.bundle();
     counterfeit.hooks = .{ .control = true, .storage = true };
     const forged_bytes = try artifact.encode(a, counterfeit);
     defer a.free(forged_bytes);
@@ -239,7 +239,7 @@ test "packaged specialized realization carries independently checked recovery an
     defer selected.deinit();
     try expectSourceExport(&selected);
     try std.testing.expect(
-        selected.bundle().guest != null and selected.bundle().specialization != null,
+        (try selected.bundle()).guest != null and (try selected.bundle()).specialization != null,
     );
     try switchRealizations(image, &selected);
     for ([_]u64{ 0, 37, std.math.maxInt(u64) - 7 }) |input| {
@@ -262,7 +262,7 @@ test "packaged specialized realization carries independently checked recovery an
         const inspected = try @import("semantic/realization.zig").inspect(
             a,
             &pump.outer,
-            pump.selected,
+            driver.runtime(&pump),
             guest.admitted(),
         );
         try std.testing.expect(inspected.committed > 0);
@@ -452,7 +452,7 @@ test "host pump binds guest ERS3 while retaining private operation microprogress
     try std.testing.expectError(error.InvalidBridge, pump.outer.replyBridge(@splat(0), 0, &.{}));
     try std.testing.expectError(
         error.InvalidBridge,
-        pump.outer.replyBridge(pump.core_identity, 1, &.{}),
+        pump.outer.replyBridge(driver.runtime(&pump).program().identity(), 1, &.{}),
     );
     try expectPumpRollback(&pump, &statistics);
     try expectPumpObservations(&pump, &expected);
@@ -572,7 +572,7 @@ fn expectInstrumentationCuts(image: []const u8, selected: *const trusted.Artifac
             plain.driver.outer.transitions,
             instrumented.driver.outer.transitions,
             packaged.bytes.len,
-            selected.encodedLength(),
+            try selected.encodedLength(),
         },
     );
     try expectEffectTrace(selected);
@@ -727,8 +727,8 @@ fn expectSelectedCapsuleRestore(
     ));
     try std.testing.expect(!custody.consumed);
     custody.target = .{
-        .digest = specialized.identity(),
-        .bytes = specialized.encodedLength(),
+        .digest = try specialized.identity(),
+        .bytes = try specialized.encodedLength(),
     };
     var restored = try facade.Resident.restoreCapsuleSelected(
         a,
@@ -899,9 +899,9 @@ fn expectSourceExport(runtime: *const trusted.Artifact) !void {
     defer exported.deinit();
     const value = exported.value;
     try std.testing.expectEqual(runtime.identity(), value.realization);
-    try std.testing.expectEqual(runtime.bundle().manifest.image, value.image);
-    try std.testing.expectEqual(runtime.bundle().manifest.source, value.emitter);
-    try std.testing.expect(exported.retained.core != runtime.core);
+    try std.testing.expectEqual((try runtime.bundle()).manifest.image, value.image);
+    try std.testing.expectEqual((try runtime.bundle()).manifest.source, value.emitter);
+    try std.testing.expect(!(try trusted.kept(&exported.retained)).same(try trusted.view(runtime)));
     try std.testing.expect(!std.mem.eql(u8, &value.generic.digest, &value.emitter));
     try std.testing.expect(!std.mem.eql(u8, &value.selected.digest, &value.image));
     try expectModuleDigest(value.generic);
@@ -913,7 +913,7 @@ fn expectSourceExport(runtime: *const trusted.Artifact) !void {
     } else if (value.evidence.derivation != null) {
         try std.testing.expect(!std.mem.eql(u8, &value.generic.digest, &value.selected.digest));
     }
-    for (value.helpers, runtime.helpers()) |helper, image| {
+    for (value.helpers, try runtime.helpers()) |helper, image| {
         try expectModuleDigest(helper.source);
         var lowered = try source.lower(a, helper.source.module);
         defer lowered.deinit();
@@ -934,7 +934,7 @@ fn expectSourceExport(runtime: *const trusted.Artifact) !void {
     try std.testing.expect(value.parameters.len != 0);
     try std.testing.expect(data.record.equal(
         []const artifact.Anchor,
-        runtime.bundle().recovery.anchors,
+        (try runtime.bundle()).recovery.anchors,
         value.anchors,
     ));
     for (value.selected_roles) |role| {
@@ -967,14 +967,14 @@ test "source candidates keep exact checked ancestry through retained guest switc
     defer proposed.deinit();
     const proposal = proposed.value;
     const bytes = try compiler.deriveRecord(a, &root, guest, proposal, .{
-        .horos_package = root.bundle().manifest.compiler.horos_package,
+        .horos_package = (try root.bundle()).manifest.compiler.horos_package,
     });
     defer a.free(bytes);
     var candidate = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer candidate.deinit();
     try compiler.validateAgainst(a, &candidate, &root);
     try std.testing.expectEqual(root.identity(), compiler.approvedRootIdentity(&candidate));
-    try std.testing.expect(artifact.hasProgramArgument(candidate.bundle()));
+    try std.testing.expect(artifact.hasProgramArgument(try candidate.bundle()));
     try expectSourceExport(&candidate);
     try switchRealizations(image, &candidate);
     try expectCanonicalDelta(&candidate);
@@ -1008,7 +1008,7 @@ fn identityCandidate(
     const bytes = try compiler.derive(a, root, guest, .{
         .selected = selected,
         .steps = &.{},
-    }, .{ .horos_package = root.bundle().manifest.compiler.horos_package });
+    }, .{ .horos_package = (try root.bundle()).manifest.compiler.horos_package });
     defer a.free(bytes);
     return trusted.Artifact.init(a, bytes, artifact.digest(bytes));
 }
@@ -1043,8 +1043,8 @@ fn expectGuestRestriction(
     var unrelated = try identityCandidate(root, other, selected);
     defer unrelated.deinit();
     try compiler.validateAgainst(a, &unrelated, root);
-    var bundle = unrelated.bundle();
-    bundle.lineage.?.parent = parent.identity();
+    var bundle = try unrelated.bundle();
+    bundle.lineage.?.parent = try parent.identity();
     const bytes = try artifact.encode(a, bundle);
     defer a.free(bytes);
     var reparented = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
@@ -1059,7 +1059,7 @@ fn expectGuestRestriction(
 fn expectRejectedRoleSelectors(
     root: *const trusted.Artifact,
     guest: *const data.program_image.Admitted,
-    exported: *const @import("semantic/compiler.zig").ExportedSource,
+    exported: *const @import("semantic/runtime_compiler.zig").ExportedSource,
 ) !void {
     const compiler = @import("semantic/runtime_compiler.zig");
     const roles = try a.dupe(compiler.SourceRole, exported.value.selected_roles);
@@ -1084,7 +1084,7 @@ fn expectRejectedRoleSelectors(
                 .layout = .{},
                 .input = .program_and_initial,
             },
-        }, .{ .horos_package = root.bundle().manifest.compiler.horos_package }));
+        }, .{ .horos_package = (try root.bundle()).manifest.compiler.horos_package }));
     }
 }
 
@@ -1099,7 +1099,7 @@ fn expectEvidencePolicy(
     const bytes = try compiler.derive(a, root, guest, .{
         .selected = selected,
         .steps = &steps,
-    }, .{ .horos_package = root.bundle().manifest.compiler.horos_package });
+    }, .{ .horos_package = (try root.bundle()).manifest.compiler.horos_package });
     defer a.free(bytes);
     var candidate = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer candidate.deinit();
@@ -1142,7 +1142,7 @@ fn expectSpecializedChain(
             .schema = exported.definition.machine.program,
             .bytes = try projection.programBytes(scratch, guest),
         } }, .dynamic },
-        .context = compiler.contextWithHooks(guest.identity(), parent.bundle().hooks),
+        .context = compiler.contextWithHooks(guest.identity(), (try parent.bundle()).hooks),
         .policy = .{ .work = 8_000_000, .keys_per_function = 1, .depth = 1024 },
     };
     var specialized = try source.specialize.specialize(
@@ -1170,12 +1170,12 @@ fn expectSpecializedChain(
     const bytes = try compiler.deriveRecord(a, parent, guest, .{
         .selected = projected.value.selected,
         .steps = &records,
-    }, .{ .horos_package = parent.bundle().manifest.compiler.horos_package });
+    }, .{ .horos_package = (try parent.bundle()).manifest.compiler.horos_package });
     defer a.free(bytes);
     var candidate = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer candidate.deinit();
     try compiler.validateAgainst(a, &candidate, parent);
-    try std.testing.expect(!artifact.hasProgramArgument(candidate.bundle()));
+    try std.testing.expect(!artifact.hasProgramArgument(try candidate.bundle()));
     try expectCompactEvidence(&candidate);
     try expectSourceExport(&candidate);
     try switchRealizations(image, &candidate);
@@ -1259,7 +1259,7 @@ fn expectGeneratedWork(
     defer proposed.deinit();
     std.debug.print("source_candidate_edits={d}\n", .{proposed.value.steps.len});
     const bytes = try compiler.deriveRecord(a, root, guest, proposed.value, .{
-        .horos_package = root.bundle().manifest.compiler.horos_package,
+        .horos_package = (try root.bundle()).manifest.compiler.horos_package,
     });
     defer a.free(bytes);
     var candidate = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
@@ -1320,7 +1320,7 @@ fn expectLayoutChain(
     }, 1);
     defer proposed.deinit();
     const bytes = try compiler.deriveRecord(a, parent, guest, proposed.value, .{
-        .horos_package = parent.bundle().manifest.compiler.horos_package,
+        .horos_package = (try parent.bundle()).manifest.compiler.horos_package,
     });
     defer a.free(bytes);
     var candidate = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
@@ -1328,7 +1328,7 @@ fn expectLayoutChain(
     try compiler.validateAgainst(a, &candidate, parent);
     try std.testing.expectEqual(
         @as(u64, 1),
-        candidate.bundle().recovery.layout.service_machine,
+        (try candidate.bundle()).recovery.layout.service_machine,
     );
     try expectCompactEvidence(&candidate);
     try expectSourceExport(&candidate);
@@ -1341,7 +1341,7 @@ fn expectCompactEvidence(candidate: *const trusted.Artifact) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const storage = arena.allocator();
-    const stored = candidate.bundle().evidence;
+    const stored = (try candidate.bundle()).evidence;
     var evidence = try construction.decodeEvidence(storage, stored);
     evidence.selected = null;
     var expanded: data.wire.Writer = .{};
@@ -1351,7 +1351,7 @@ fn expectCompactEvidence(candidate: *const trusted.Artifact) !void {
 
 fn expectCanonicalDelta(candidate: *const trusted.Artifact) !void {
     const construction = @import("semantic/construction.zig");
-    const evidence = candidate.bundle().evidence;
+    const evidence = (try candidate.bundle()).evidence;
     var reader: data.wire.Reader = .{ .input = evidence };
     _ = try reader.bytes();
     _ = try reader.bytes();
@@ -1397,7 +1397,7 @@ fn expectDerivedChain(
     const bytes = try compiler.derive(a, parent, guest, .{
         .selected = selected,
         .steps = &.{},
-    }, .{ .horos_package = parent.bundle().manifest.compiler.horos_package });
+    }, .{ .horos_package = (try parent.bundle()).manifest.compiler.horos_package });
     defer a.free(bytes);
     var next = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer next.deinit();
@@ -1406,9 +1406,9 @@ fn expectDerivedChain(
         compiler.approvedRootIdentity(parent),
         compiler.approvedRootIdentity(&next),
     );
-    try std.testing.expectEqual(parent.identity(), next.bundle().lineage.?.parent);
+    try std.testing.expectEqual(parent.identity(), (try next.bundle()).lineage.?.parent);
     try std.testing.expectError(error.InvalidAncestor, compiler.validateAgainst(a, parent, &next));
-    var wrong = next.bundle();
+    var wrong = try next.bundle();
     wrong.recovery.layout.machine_program = 1;
     const forged = try artifact.encode(a, wrong);
     defer a.free(forged);
@@ -1438,7 +1438,7 @@ fn expectRejectedCandidate(
     const bytes = try compiler.derive(a, root, guest, .{
         .selected = selected,
         .steps = &.{},
-    }, .{ .horos_package = root.bundle().manifest.compiler.horos_package });
+    }, .{ .horos_package = (try root.bundle()).manifest.compiler.horos_package });
     defer a.free(bytes);
     var candidate = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer candidate.deinit();

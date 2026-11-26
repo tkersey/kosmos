@@ -118,12 +118,12 @@ pub fn compile(a: Allocator, options: legacy.Options) !Compiled {
     var physical = limits.lowering_bytes;
     var cap: data.AllocationBudget = .{ .parent = a, .remaining = &physical, .accounting = .live };
     const digest = art.digest(result.bytes);
-    var admitted = art.Admitted.init(cap.allocator(), result.bytes, digest) catch |err| {
+    var admitted = trusted.Artifact.init(cap.allocator(), result.bytes, digest) catch |err| {
         if (err == error.OutOfMemory and cap.exhausted) return error.Capacity;
         return err;
     };
     defer admitted.deinit();
-    const view = try trusted.View.of(&admitted);
+    const view = trusted.held(&admitted);
     try preflight(view);
     try validatePrepared(a, view, &definition, &inputs);
     return result;
@@ -339,7 +339,7 @@ const SnapshotAllocator = struct {
     }
 };
 
-pub fn independentCopy(a: Allocator, owned: trusted.View) !art.Admitted {
+pub fn independentCopy(a: Allocator, owned: trusted.View) !trusted.Retained {
     try preflight(owned);
     var physical = limits.lowering_bytes;
     var cap: data.AllocationBudget = .{ .parent = a, .remaining = &physical, .accounting = .live };
@@ -355,7 +355,7 @@ fn admitSnapshot(
     cap: *data.AllocationBudget,
     bytes: []const u8,
     identity: art.Digest,
-) !art.Admitted {
+) !trusted.Retained {
     const storage = cap.allocator().create(SnapshotAllocator) catch |err| {
         if (cap.exhausted) return error.Capacity;
         return err;
@@ -368,7 +368,7 @@ fn admitSnapshot(
     };
     storage.backing = cap.parent;
     storage.release();
-    return result;
+    return trusted.keep(result);
 }
 
 fn canonicalBytes(a: Allocator, owned: trusted.View) ![]u8 {

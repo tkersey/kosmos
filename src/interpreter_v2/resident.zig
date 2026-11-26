@@ -7,6 +7,7 @@ const heap = @import("store.zig");
 const Statistics = @import("runtime_types.zig").Statistics;
 const capsules = @import("../semantic/capsule.zig");
 const runtime = @import("../semantic/session.zig");
+const drivers = @import("../semantic/driver.zig");
 const Execution = @import("execution.zig").Execution;
 const invocation = runtime.invocation;
 pub const Drive = struct { quantum: ?u64 = null, checkpoint: bool = false };
@@ -499,10 +500,11 @@ pub const Resident = struct {
     }
     fn binding(state: *State) Error!capsules.Binding {
         const driver = &(try state.session.coreSession()).driver;
+        const selected = drivers.runtime(driver);
         return .{
             .artifact = .{
-                .digest = driver.selected.identity,
-                .bytes = driver.selected.encoded_length,
+                .digest = selected.identity(),
+                .bytes = selected.encodedLength(),
             },
             .guest_revision = driver.guest_revision,
             .outer_revision = driver.revision,
@@ -522,10 +524,7 @@ pub const Resident = struct {
     pub fn runtimeBytes(self: *Resident, a: std.mem.Allocator) ![]u8 {
         const state = try self.enter();
         defer self.leave();
-        return @import("../semantic/artifact.zig").encode(
-            a,
-            (try state.session.coreSession()).driver.selected.content.value,
-        );
+        return drivers.runtime(&(try state.session.coreSession()).driver).encode(a);
     }
     pub fn runtimeObservation(self: *Resident, a: std.mem.Allocator) !RuntimeObservation {
         const state = try self.enter();

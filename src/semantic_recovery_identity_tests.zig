@@ -160,7 +160,7 @@ test "specialized scalar recovery binds the guest compiler package and residual 
     var candidate = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer candidate.deinit();
     try compiler.validateAgainst(a, &candidate, &candidate);
-    const bundle = candidate.bundle();
+    const bundle = try candidate.bundle();
     try std.testing.expectEqualStrings(compiler.recovery_policy, bundle.manifest.compiler.policy);
     try std.testing.expectEqualStrings(
         @import("recovery_options").horos_package,

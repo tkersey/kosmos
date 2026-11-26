@@ -79,7 +79,8 @@ pub fn publish(
 ) ![]u8 {
     if (pump.closed) return error.InvalidState;
     if (kind == .guest_cut and pump.operation != null) return error.GuestCutUnavailable;
-    const checked = try realization.inspect(a, &pump.outer, pump.selected, pump.guest.admitted());
+    const selected = driver.runtime(pump);
+    const checked = try realization.inspect(a, &pump.outer, selected, pump.guest.admitted());
     if (pump.operation != .initialize and
         checked.committed == 0) return error.MissingRecoveryAnchor;
     const checkpoint = if (kind == .guest_cut)
@@ -89,10 +90,9 @@ pub fn publish(
     defer a.free(checkpoint);
     const guest_bytes = try image(a, pump.guest.admitted());
     defer a.free(guest_bytes);
-    const selected = pump.selected;
     const artifact_ref: Reference = .{
-        .digest = selected.identity,
-        .bytes = selected.encoded_length,
+        .digest = selected.identity(),
+        .bytes = selected.encodedLength(),
     };
     const guest_ref = reference(guest_bytes);
     // A completed initialization is represented by the committed evaluator
@@ -101,17 +101,17 @@ pub fn publish(
     return projection.encode(Envelope, a, .{
         .record = .{
             .kind = kind,
-            .source = selected.content.value.manifest.source,
+            .source = selected.bundle().manifest.source,
             .artifact = artifact_ref,
             .realization = .{
-                .image = reference(selected.content.value.image),
-                .identity = selected.program.identity(),
+                .image = reference(selected.bundle().image),
+                .identity = selected.program().identity(),
             },
             .guest = .{ .image = guest_ref, .identity = pump.guest.admitted().identity() },
             .checkpoint = reference(checkpoint),
             .initial = reference(initial),
             .command = reference(pump.command),
-            .requirements = selected.content.value.manifest.requirements,
+            .requirements = selected.bundle().manifest.requirements,
             .last_cut = pump.last_cut,
             .guest_revision = pump.guest_revision,
             .outer_revision = pump.revision,
@@ -161,12 +161,11 @@ pub fn rehydrate(
     target: *const trusted.Artifact,
 ) !driver.Driver {
     if (original.operation != null or original.closed) return error.GuestCutUnavailable;
-    const lease = try target.view().acquire();
-    defer lease.release();
+    const destination = try trusted.view(target);
     if (!data.record.equal(
         artifact.Requirements,
-        original.selected.content.value.manifest.requirements,
-        lease.content.value.manifest.requirements,
+        driver.runtime(original).bundle().manifest.requirements,
+        destination.bundle().manifest.requirements,
     )) return error.IncompatibleRuntime;
     const revision = try std.math.add(u64, original.revision, 1);
     const before = try original.checkpoint(a);
@@ -211,8 +210,8 @@ pub fn restoreSelected(
     bytes: []const u8,
     verifier: Verifier,
 ) !driver.Driver {
-    const selected = origin.view();
-    const destination = target.view();
+    const selected = try trusted.view(origin);
+    const destination = try trusted.view(target);
     var envelope = try projection.decode(Envelope, a, bytes);
     defer envelope.deinit();
     const value = envelope.value;
@@ -368,8 +367,8 @@ fn restoreOuterExecution(
     value: Envelope,
 ) !driver.Driver {
     const record = value.record;
-    const runtime = try selected.acquire();
-    errdefer runtime.release();
+    var retained = try selected.retain();
+    errdefer retained.deinit();
     const guest_lease = try guest.acquire();
     errdefer guest_lease.release();
     const initial_copy = try a.dupe(
@@ -382,15 +381,13 @@ fn restoreOuterExecution(
     return driver.Driver{
         .allocator = a,
         .guest = guest_lease,
-        .selected = runtime,
+        .selected = retained,
         .outer = try base.Session.restore(
             a,
-            &runtime.executable,
+            selected.executable(),
             value.checkpoint,
             selected.bridge(),
         ),
-        .artifact_identity = selected.identity(),
-        .core_identity = selected.program().identity(),
         .initial = initial_copy,
         .command = command_copy,
         .operation = record.operation,
@@ -405,7 +402,7 @@ fn validateRestored(a: std.mem.Allocator, result: *driver.Driver, record: Record
         const checked = try realization.inspect(
             a,
             &result.outer,
-            result.selected,
+            driver.runtime(result),
             result.guest.admitted(),
         );
         if (result.operation != .initialize and
@@ -414,7 +411,7 @@ fn validateRestored(a: std.mem.Allocator, result: *driver.Driver, record: Record
             var cut = try realization.guestCut(
                 a,
                 &result.outer,
-                result.selected,
+                driver.runtime(result),
                 result.guest.admitted(),
             );
             defer cut.deinit();
@@ -455,7 +452,7 @@ pub fn inspectOuter(
     disclosure_identity: artifact.Digest,
 ) !OuterInspection {
     if (disclosure.snapshot) return error.InvalidDisclosure;
-    const view = selected.view();
+    const view = try trusted.view(selected);
     var envelope = try read(a, bytes);
     errdefer envelope.deinit();
     const value = envelope.value;

@@ -42,7 +42,7 @@ pub fn validateWithPolicy(
     admitted: *const trusted.Artifact,
     policy: ValidationPolicy,
 ) !void {
-    const view = admitted.view();
+    const view = try trusted.view(admitted);
     if (!std.mem.eql(u8, view.bundle().manifest.compiler.policy, recovery_policy))
         return ordinary.validateWithPolicy(a, admitted, policy);
     return backend.validate(a, view);
@@ -53,12 +53,12 @@ pub fn validateAgainst(
     candidate: *const trusted.Artifact,
     ancestor: *const trusted.Artifact,
 ) !void {
-    const view = candidate.view();
-    const parent = ancestor.view();
+    const view = try trusted.view(candidate);
+    const parent = try trusted.view(ancestor);
     if (!std.mem.eql(u8, view.bundle().manifest.compiler.policy, recovery_policy))
         return ordinary.validateAgainst(a, candidate, ancestor);
     if (!std.mem.eql(u8, &view.identity(), &parent.identity())) return error.InvalidAncestor;
-    if (view.core != parent.core) {
+    if (!view.same(parent)) {
         if (view.encodedLength() != parent.encodedLength()) return error.InvalidAncestor;
         var work = recovery_limits.source_work;
         if (!try @import("horos_recovery").data.record.equalWithWork(
@@ -92,7 +92,7 @@ pub const SourceHelper = legacy.SourceHelper;
 pub const PureEntry = legacy.PureEntry;
 pub const SourceEntries = legacy.SourceEntries;
 pub const SourceBundle = legacy.SourceBundle;
-pub const ExportedSource = legacy.ExportedSource;
+pub const ExportedSource = ordinary.ExportedSource;
 pub const exportSource = ordinary.exportSource;
 pub const exportBuiltinSource = ordinary.exportBuiltinSource;
 pub const RecoverySourceBundle = export_source.RecoverySourceBundle;

@@ -6,31 +6,27 @@ const a = std.testing.allocator;
 const kosmos_prefix = "src.";
 const declarations_max = 200_000_000;
 
-const Acceptance = struct { owner: []const u8, function: []const u8, parameter: usize };
 const Generic = struct { owner: type, function: []const u8 };
 
-const session_generic = [_]Generic{
+const listed_generic = [_]Generic{
     .{ .owner = @import("../direct/session.zig").Session, .function = "continuation" },
     .{ .owner = @import("../interpreter_v2/invocation.zig"), .function = "advance" },
     .{ .owner = @import("../interpreter_v2/invocation.zig"), .function = "finish" },
     .{ .owner = @import("../interpreter_v2/invocation.zig"), .function = "finishObserved" },
     .{ .owner = @import("../interpreter_v2/invocation.zig"), .function = "finishPublication" },
+    .{ .owner = @import("author.zig").Author, .function = "literal" },
+    .{ .owner = @import("../interpreter_v2/values.zig").Values, .function = "evaluate" },
+    .{ .owner = @import("../interpreter_v2/store.zig").Store, .function = "collectWith" },
+    .{ .owner = @import("../interpreter_v2/activation_frames.zig").Frames, .function = "apply" },
+    .{
+        .owner = @import("../interpreter_v2/activation_frames.zig").Frames,
+        .function = "rebaseFrame",
+    },
+    .{
+        .owner = @import("../interpreter_v2/element_offsets.zig").ElementOffsets,
+        .function = "seek",
+    },
 };
-
-fn unwrap(comptime T: type) type {
-    comptime var current = T;
-    inline for (0..16) |_| {
-        current = switch (@typeInfo(current)) {
-            .pointer => |info| info.child,
-            .optional => |info| info.child,
-            .array => |info| info.child,
-            .vector => |info| info.child,
-            .error_union => |info| info.payload,
-            else => return current,
-        };
-    }
-    @compileError("type nesting exceeds the walker's unwrap depth");
-}
 
 fn contains(comptime list: []const type, comptime T: type) bool {
     inline for (list) |Known| if (Known == T) return true;
@@ -48,67 +44,94 @@ fn declNames(comptime T: type) []const []const u8 {
     };
 }
 
-fn fieldTypes(comptime T: type) []const type {
+const sealed = [_]type{ artifact.Core, artifact.Admitted, trusted.View };
+
+const Exposure = struct { owner: []const u8, member: []const u8, sealed: []const u8 };
+
+fn walkable(comptime T: type) bool {
     return switch (@typeInfo(T)) {
-        inline .@"struct", .@"union" => |info| info.field_types,
-        else => &.{},
+        .@"struct" => |info| info.is_tuple or kosmos(T),
+        .@"union", .@"enum", .@"opaque" => kosmos(T),
+        else => false,
     };
 }
 
-fn reaches(comptime T: type) bool {
-    @setEvalBranchQuota(declarations_max);
-    comptime var queue: []const type = &.{unwrap(T)};
-    comptime var index = 0;
-    inline while (index < queue.len) : (index += 1) {
-        const Current = queue[index];
-        if (Current == artifact.Admitted) return true;
-        if (!kosmos(Current)) continue;
-        inline for (comptime fieldTypes(Current)) |Field| {
-            const Next = unwrap(Field);
-            if (!comptime contains(queue, Next)) queue = queue ++ &[_]type{Next};
+fn leaves(comptime T: type) []const type {
+    comptime var pending: []const type = &.{T};
+    comptime var found: []const type = &.{};
+    inline for (0..64) |_| {
+        if (pending.len == 0) return found;
+        const Current = pending[0];
+        pending = pending[1..];
+        switch (@typeInfo(Current)) {
+            .pointer => |info| pending = pending ++ &[_]type{info.child},
+            .optional => |info| pending = pending ++ &[_]type{info.child},
+            .array => |info| pending = pending ++ &[_]type{info.child},
+            .vector => |info| pending = pending ++ &[_]type{info.child},
+            .error_union => |info| pending = pending ++ &[_]type{info.payload},
+            .@"fn" => |info| {
+                for (info.param_types) |Parameter| if (Parameter) |P| {
+                    pending = pending ++ &[_]type{P};
+                };
+                if (info.return_type) |R| pending = pending ++ &[_]type{R};
+            },
+            else => found = found ++ &[_]type{Current},
         }
     }
+    @compileError("type nesting exceeds the walker's leaf bound");
+}
+
+fn generic(comptime Function: type) bool {
+    const info = @typeInfo(Function).@"fn";
+    if (info.return_type == null) return true;
+    inline for (info.param_types) |Parameter| if (Parameter == null) return true;
     return false;
 }
 
-fn exempt(comptime name: []const u8, comptime position: usize) bool {
-    return position == 0 and std.mem.eql(u8, name, "deinit");
+const Member = struct { name: []const u8, type: type };
+
+fn members(comptime Owner: type) []const Member {
+    comptime var found: []const Member = &.{};
+    inline for (comptime declNames(Owner)) |name| {
+        const value = @field(Owner, name);
+        const Value = @TypeOf(value);
+        found = found ++ &[_]Member{.{ .name = name, .type = if (Value == type) value else Value }};
+    }
+    switch (@typeInfo(Owner)) {
+        inline .@"struct", .@"union" => |info| inline for (info.field_names, info.field_types) |
+            name,
+            Field,
+        | {
+            found = found ++ &[_]Member{.{ .name = name, .type = Field }};
+        },
+        else => {},
+    }
+    return found;
 }
 
-fn listed(
-    comptime generic: []const Generic,
-    comptime Owner: type,
-    comptime name: []const u8,
-) bool {
-    inline for (generic) |entry|
-        if (entry.owner == Owner and std.mem.eql(u8, entry.function, name)) return true;
-    return false;
-}
-
-fn acceptances(comptime roots: []const type, comptime generic: []const Generic) []const Acceptance {
+fn exposures(comptime roots: []const type, comptime listed: []const Generic) []const Exposure {
     @setEvalBranchQuota(declarations_max);
-    comptime var found: []const Acceptance = &.{};
+    comptime var found: []const Exposure = &.{};
     comptime var queue: []const type = roots;
     comptime var index = 0;
     inline while (index < queue.len) : (index += 1) {
         const Owner = queue[index];
-        inline for (comptime declNames(Owner)) |name| {
-            const value = @field(Owner, name);
-            const Value = @TypeOf(value);
-            if (Value == type) {
-                if (kosmos(value) and !comptime contains(queue, value) and
-                    value != artifact.Admitted) queue = queue ++ &[_]type{value};
-            } else if (@typeInfo(Value) == .@"fn") {
-                inline for (@typeInfo(Value).@"fn".param_types, 0..) |Parameter, position| {
-                    const accepted = if (Parameter) |P|
-                        reaches(P)
-                    else
-                        !listed(generic, Owner, name);
-                    if (accepted and !exempt(name, position)) found = found ++ &[_]Acceptance{.{
+        inline for (comptime members(Owner)) |member| {
+            if (@typeInfo(member.type) == .@"fn" and generic(member.type) and
+                !isListed(listed, Owner, member.name)) found = found ++ &[_]Exposure{.{
+                .owner = @typeName(Owner),
+                .member = member.name,
+                .sealed = "an unresolved generic signature",
+            }};
+            inline for (comptime leaves(member.type)) |Leaf| {
+                if (comptime contains(&sealed, Leaf)) {
+                    found = found ++ &[_]Exposure{.{
                         .owner = @typeName(Owner),
-                        .function = name,
-                        .parameter = position,
+                        .member = member.name,
+                        .sealed = @typeName(Leaf),
                     }};
+                } else if (comptime walkable(Leaf) and !contains(queue, Leaf)) {
+                    queue = queue ++ &[_]type{Leaf};
                 }
             }
         }
@@ -116,59 +139,79 @@ fn acceptances(comptime roots: []const type, comptime generic: []const Generic) 
     return found;
 }
 
-fn report(found: []const Acceptance) void {
-    for (found) |entry| std.debug.print("{s}.{s} parameter {d} accepts an admitted artifact\n", .{
+fn isListed(
+    comptime list: []const Generic,
+    comptime Owner: type,
+    comptime name: []const u8,
+) bool {
+    inline for (list) |entry|
+        if (entry.owner == Owner and std.mem.eql(u8, entry.function, name)) return true;
+    return false;
+}
+
+fn report(found: []const Exposure) void {
+    for (found) |entry| std.debug.print("{s}.{s} exposes {s}\n", .{
         entry.owner,
-        entry.function,
-        entry.parameter,
+        entry.member,
+        entry.sealed,
     });
 }
 
-test "no public function accepts an admitted artifact from its caller" {
+fn sealedPointer(comptime Handle: type) bool {
+    const fields = @typeInfo(Handle).@"struct".field_types;
+    if (fields.len != 1) return false;
+    const Pointer = @typeInfo(fields[0]).optional.child;
+    return @typeInfo(@typeInfo(Pointer).pointer.child) == .@"opaque";
+}
+
+test "no public declaration reaches an artifact core, admitted artifact or view" {
     const roots = [_]type{ @import("../root.zig"), @import("../recovery_root.zig") };
-    const found = comptime acceptances(&roots, &session_generic);
+    const found = comptime exposures(&roots, &listed_generic);
     report(found);
     try std.testing.expectEqual(0, found.len);
     try std.testing.expect(@import("../root.zig").RuntimeArtifact == trusted.Artifact);
     try std.testing.expect(@import("../recovery_root.zig").RuntimeArtifact == trusted.Artifact);
-    try std.testing.expectEqualDeep(
-        @as([]const []const u8, &.{"core"}),
-        @as([]const []const u8, @typeInfo(trusted.Artifact).@"struct".field_names),
-    );
+    try std.testing.expect(comptime sealedPointer(trusted.Artifact));
+    try std.testing.expect(comptime sealedPointer(trusted.Retained));
+    try std.testing.expectEqual(0, @typeInfo(trusted.Retained).@"struct".decl_names.len);
 }
 
 const Fixture = struct {
     pub const Holder = struct { runtime: artifact.Admitted };
+    pub const Pointed = struct { core: *artifact.Core };
+    pub const Optional = struct { core: ?*const artifact.Core };
+    pub const Sliced = struct { cores: []const ?*artifact.Core };
     pub const Choice = union(enum) { label: *const artifact.Admitted, none };
-    pub const Nested = struct {
-        pub fn sliced(_: ?*const []const Holder) void {}
+    pub const Callback = struct { read: *const fn (*artifact.Core) void };
+    pub const Nested = struct { inner: [2]Pointed };
+    pub const Hidden = opaque {
+        pub fn core(_: *Hidden) *artifact.Core {
+            unreachable;
+        }
     };
-    pub const Record = struct {
-        runtime: artifact.Admitted,
-
-        pub fn deinit(_: *Record) void {}
-        pub fn read(_: *const Record) void {}
-    };
+    pub const constant: ?trusted.View = null;
+    pub fn viewed() trusted.View {
+        unreachable;
+    }
+    pub fn failing() error{InvalidState}!artifact.Admitted {
+        return error.InvalidState;
+    }
     pub fn direct(_: *const artifact.Admitted) void {}
-    pub fn optional(_: ?artifact.Admitted) void {}
-    pub fn held(_: Holder) void {}
-    pub fn chosen(_: Choice) void {}
     pub fn generic(_: anytype) void {}
-    pub fn handled(_: *const trusted.Artifact, _: trusted.View) void {}
+    pub fn handled(_: *const trusted.Artifact) trusted.Error!artifact.Digest {
+        return error.InvalidState;
+    }
 };
 
-test "the public-signature rule finds every parameter form that reaches an admitted artifact" {
-    const found = comptime acceptances(&.{Fixture}, &.{});
+test "the exposure rule finds every form that reaches a sealed artifact type" {
+    const found = comptime exposures(&.{Fixture}, &.{});
     const expected = [_][]const u8{
-        "sliced", "read", "direct", "optional", "held", "chosen", "generic",
+        "constant", "viewed", "failing", "direct", "generic", "runtime",
+        "core",     "core",   "cores",   "label",  "read",    "core",
     };
     errdefer report(found);
     try std.testing.expectEqual(expected.len, found.len);
-    for (expected) |name| {
-        for (found) |entry| {
-            if (std.mem.eql(u8, entry.function, name)) break;
-        } else return error.MissedForm;
-    }
+    for (expected, found) |name, entry| try std.testing.expectEqualStrings(name, entry.member);
 }
 
 test "an artifact handle reads identity, bundle and program from the executing core" {
@@ -177,12 +220,12 @@ test "an artifact handle reads identity, bundle and program from the executing c
     defer runtime.deinit();
     var copy = try runtime.clone();
     defer copy.deinit();
-    try std.testing.expectEqual(runtime.core, copy.core);
-    try std.testing.expectEqualSlices(u8, &artifact.digest(bytes), &runtime.identity());
-    try std.testing.expectEqual(bytes.len, runtime.encodedLength());
-    const borrowed = runtime.borrow();
-    try std.testing.expectEqual(runtime.core, borrowed.core);
-    try std.testing.expectEqual(runtime.program(), borrowed.program);
+    try std.testing.expectEqual(runtime.sealed, copy.sealed);
+    try std.testing.expectEqualSlices(u8, &artifact.digest(bytes), &try runtime.identity());
+    try std.testing.expectEqual(bytes.len, try runtime.encodedLength());
+    const borrowed = (try trusted.view(&runtime)).borrow();
+    try std.testing.expectEqual(try runtime.program(), borrowed.program);
+    try std.testing.expectEqual(try runtime.identity(), borrowed.identity);
     const encoded = try runtime.encode(a);
     defer a.free(encoded);
     try std.testing.expectEqualSlices(u8, bytes, encoded);
@@ -192,13 +235,38 @@ test "an artifact handle reads identity, bundle and program from the executing c
     );
 }
 
-test "every listed session-generic entry point remains public and generic" {
-    inline for (session_generic) |entry| {
+fn refusesEveryAccessor(handle: *const trusted.Artifact) !usize {
+    var checked: usize = 0;
+    inline for (comptime declNames(trusted.Artifact)) |name| {
+        const value = @field(trusted.Artifact, name);
+        if (@TypeOf(value) == type) continue;
+        const parameters = @typeInfo(@TypeOf(value)).@"fn".param_types;
+        if (parameters.len == 0 or parameters[0] != *const trusted.Artifact) continue;
+        const result = if (comptime parameters.len == 1) value(handle) else value(handle, a);
+        try std.testing.expectError(error.InvalidState, result);
+        checked += 1;
+    }
+    return checked;
+}
+
+test "a released or null artifact handle refuses every accessor with InvalidState" {
+    const bytes = @import("packaged_runtime").bytes;
+    var released = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
+    released.deinit();
+    released.deinit();
+    try std.testing.expectEqual(12, try refusesEveryAccessor(&released));
+    const absent: trusted.Artifact = .{ .sealed = null };
+    try std.testing.expectEqual(12, try refusesEveryAccessor(&absent));
+    try std.testing.expectError(error.InvalidState, trusted.view(&absent));
+}
+
+test "every listed generic entry point remains public and generic" {
+    inline for (listed_generic) |entry| {
         const Function = @TypeOf(@field(entry.owner, entry.function));
-        comptime var generic = false;
+        comptime var unresolved = false;
         inline for (@typeInfo(Function).@"fn".param_types) |Parameter| {
-            if (Parameter == null) generic = true;
+            if (Parameter == null) unresolved = true;
         }
-        try std.testing.expect(generic);
+        try std.testing.expect(unresolved);
     }
 }

@@ -83,7 +83,7 @@ pub const Prepared = struct {
         return bind(guest, runtime, .core);
     }
     fn bind(guest: Guest, runtime: trusted.Artifact, selected: Realization) Error!Prepared {
-        if (runtime.guest()) |identity| if (!std.mem.eql(
+        if (try runtime.guest()) |identity| if (!std.mem.eql(
             u8,
             &identity,
             &guest.core.?.admitted().identity(),
@@ -101,16 +101,6 @@ pub const Prepared = struct {
             .runtime = try self.runtime.clone(),
             .realization = self.realization,
         };
-    }
-    pub fn share(
-        guest: *@import("../interpreter_v2/prepared.zig").Core,
-        runtime: *artifact.Core,
-    ) Error!Prepared {
-        const borrowed: GuestPrepared = .{ .core = guest };
-        var shared = try borrowed.clone();
-        errdefer shared.deinit();
-        const view: trusted.View = .{ .core = runtime };
-        return .{ .guest = shared, .realization = .core, .runtime = try view.retain() };
     }
     pub fn deinit(self: *Prepared) void {
         self.guest.deinit();
@@ -336,11 +326,11 @@ pub const Session = struct {
     }
     fn attachCounters(self: *Session) void {
         self.driver.outer.entry_counter = if (self.statistics) |statistics| .{
-            .functions = self.driver.selected.content.value.template_entries,
+            .functions = driver.runtime(&self.driver).bundle().template_entries,
             .count = &statistics.multi_templates,
         } else null;
         self.driver.outer.return_counter = if (self.statistics) |statistics| .{
-            .functions = self.driver.selected.content.value.branch_returns,
+            .functions = driver.runtime(&self.driver).bundle().branch_returns,
             .count = &statistics.branch_activations,
         } else null;
     }
@@ -445,8 +435,8 @@ pub const Session = struct {
         if (!self.tenure.current()) return null;
         const cut = self.driver.last_cut orelse return null;
         return .{
-            .source = self.driver.selected.content.value.manifest.source,
-            .realization = self.driver.artifact_identity,
+            .source = driver.runtime(&self.driver).bundle().manifest.source,
+            .realization = driver.runtime(&self.driver).identity(),
             .guest = self.driver.guest.admitted().identity(),
             .guest_revision = self.driver.guest_revision,
             .trace = cut.trace orelse return null,
@@ -538,13 +528,23 @@ pub const Session = struct {
         var state = try realization.guestCut(
             self.allocator,
             &self.driver.outer,
-            self.driver.selected,
+            driver.runtime(&self.driver),
             self.driver.guest.admitted(),
         );
         defer state.deinit();
         return data.state_image.serialize(self.allocator, state.state, destination, hasher);
     }
 };
+
+pub fn share(
+    guest: *@import("../interpreter_v2/prepared.zig").Core,
+    runtime: *const trusted.Artifact,
+) Error!Prepared {
+    const borrowed: GuestPrepared = .{ .core = guest };
+    var shared = try borrowed.clone();
+    errdefer shared.deinit();
+    return .{ .guest = shared, .realization = .core, .runtime = try runtime.clone() };
+}
 
 fn builtin(a: std.mem.Allocator) Error!trusted.Artifact {
     const bytes = @import("packaged_runtime").bytes;

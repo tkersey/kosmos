@@ -43,8 +43,9 @@ both:
   and checkpoints that do not re-derive schema facts; a lockstep restore whose
   cut comparison exhausts memory at every allocation; 256 pinned fuzz seeds; 48
   pinned resident simulation seeds and the 20 recorded traces of re-injected
-  defects (below); public function signatures that accept an
-  `artifact.Admitted` from their caller; for
+  defects (below); public declarations that reach an artifact core,
+  `artifact.Admitted` or `trusted.View`, and three compile-fail controls for the
+  label forgeries a host could write before the handle was sealed; for
   an interpreter artifact other than the pinned core, refusal of the direct and
   lockstep realizations by the direct session, lockstep, execution, resident and
   capsule entrances before any allocation or custody consumption, and refusal of
@@ -152,8 +153,9 @@ from one seed. It draws a generated program, whose entry also drains an encoded
 sequence of variants through pops, variant switches and product unpacking, or
 the cleanup-disposal-owned fixture, whose drive steps to a drawn transition
 count and cancels there at quantum zero; an interpreter (the pinned core, a
-rewritten interpreter, or the rewritten interpreter wrapped from an artifact
-whose labels are the pinned core's); a subject realization; and a preparation:
+rewritten interpreter, or the rewritten interpreter relabelled the only way a
+host can, by a handle literal around its sealed pointer); a subject realization;
+and a preparation:
 from the image through `Prepared.initWithRuntime`, or from one admitted
 `Prepared.Guest`, released before the run, that the oracle shares through
 `Prepared.initWithGuestAndRuntime` and the subject through the same constructor
@@ -175,17 +177,16 @@ each law names its source. The fallback law accepts a direct resident's
 also refuses, and rejects an observation served at a cut the core cannot
 project. A cost law compares evaluation and checkpoint
 projection allocation for the program with and without 64 unused catalog
-schemas. A label law forges every label of a drawn root interpreter's internal
-`artifact.Admitted` from a drawn label artifact (the program from that label's
-projector helper, whose bridge declares no effect), wraps the forgery into the
-public handle as a wrapper can, from its core, and requires each public entry
-point to treat it exactly as the executing artifact: both compilers' approved
-roots, `kosmos_recovery` source export, `Experiment.restore` of the run's own
-guest under the root and under the guest-bound derived artifact, followed by one
-driven segment, and inspection of an outer-execution capsule. Its wrapper form
-requires the same of the wrappers that hand an artifact to a closure function:
-ordinary and recovery validation, built-in source export, and a core session
-started under the artifact through `Prepared.initWithRuntime`. Every run records a trace of its program images and events, and a
+schemas. A label law runs before the first entrance and compares the labels
+every decision reads with the bytes that actually run, for each artifact the run
+uses (the subject's and the oracle's runtime, a drawn root and a drawn label
+artifact): the identity must be the digest of the encoded content and the encoded
+length its length, and the manifest image and program identity must be those of
+the program the core's executable runs, as each helper's must be its helper
+executable's. The ancestry law relabels the drawn root by a handle literal and
+requires both compilers' approved roots to be its executed identity, and the
+derived artifact to validate against it exactly when it is the packaged parent.
+Every run records a trace of its program images and events, and a
 recorded trace replays independently of the generator.
 
 In test builds every core and direct session carries a tenure from

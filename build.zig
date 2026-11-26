@@ -43,7 +43,7 @@ pub fn build(b: *std.Build) void {
     const sessions = configureSessions(b, options, dependencies, host_modules, publication);
     const driver = configureDriver(b, host_modules, runtime_modules, baseline);
     configureSemantics(b, storage_checks, host_modules, baseline, sessions, driver);
-    const direct_checks = configureDirect(b, options, host_modules, runtime_modules);
+    const direct_checks = configureDirect(b, options, host_modules, runtime_modules, publication);
     configurePublicTests(b, host_modules, publication, driver);
     const wasm_modules = configureWasmModules(
         b,
@@ -1106,6 +1106,7 @@ fn configureDirect(
     options: Options,
     host_modules: HostModules,
     runtime_modules: RuntimeModules,
+    publication: Publication,
 ) *std.Build.Step {
     const check = b.step("check-direct", "Check the direct realization against the semantic core");
     const roots = std.enums.EnumArray(DirectGroup, []const u8).init(.{
@@ -1130,7 +1131,49 @@ fn configureDirect(
         run.has_side_effects = true;
         check.dependOn(&run.step);
     }
+    if ((options.direct_group orelse .fixed) == .fixed)
+        configureSealedControls(b, host_modules, publication, check);
     return check;
+}
+
+const SealedControl = struct { name: []const u8, root: []const u8, expected: []const u8 };
+const sealed_controls = [_]SealedControl{
+    .{
+        .name = "core-label-write",
+        .root = "test/compile_fail/core_label_write.zig",
+        .expected = "does not support field access",
+    },
+    .{
+        .name = "driver-label-write",
+        .root = "test/compile_fail/driver_label_write.zig",
+        .expected = "does not support field access",
+    },
+    .{
+        .name = "raw-core-share",
+        .root = "test/compile_fail/raw_core_share.zig",
+        .expected = "has no member named 'share'",
+    },
+};
+
+fn configureSealedControls(
+    b: *std.Build,
+    host_modules: HostModules,
+    publication: Publication,
+    check: *std.Build.Step,
+) void {
+    for (sealed_controls) |control| {
+        const object = b.addObject(.{
+            .name = control.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(control.root),
+                .target = host_modules.target,
+                .optimize = host_modules.host_mode,
+                .imports = &.{.{ .name = "kosmos", .module = publication.host_kosmos }},
+            }),
+        });
+        object.expect_errors = .{ .contains = control.expected };
+        check.dependOn(&object.step);
+    }
 }
 
 fn configureSpecialization(

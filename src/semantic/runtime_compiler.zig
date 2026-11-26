@@ -22,13 +22,40 @@ pub const SourceHelper = legacy.SourceHelper;
 pub const PureEntry = legacy.PureEntry;
 pub const SourceEntries = legacy.SourceEntries;
 pub const SourceBundle = legacy.SourceBundle;
-pub const ExportedSource = legacy.ExportedSource;
 pub const sourceModule = legacy.sourceModule;
 pub const compile = legacy.compile;
 pub const context = legacy.context;
 pub const contextWithHooks = legacy.contextWithHooks;
 pub const SourceRole = legacy.SourceRole;
 pub const anchorsForRoles = legacy.anchorsForRoles;
+
+pub const ExportedSource = struct {
+    arena: *std.heap.ArenaAllocator,
+    value: SourceBundle,
+    retained: trusted.Retained,
+    derived: trusted.Retained,
+    definition: SourceDefinition,
+
+    pub fn deinit(self: *ExportedSource) void {
+        trusted.release(&self.derived);
+        self.definition.deinit();
+        trusted.release(&self.retained);
+        const parent = self.arena.child_allocator;
+        self.arena.deinit();
+        parent.destroy(self.arena);
+        self.* = undefined;
+    }
+};
+
+fn exported(result: legacy.ExportedSource) ExportedSource {
+    return .{
+        .arena = result.arena,
+        .value = result.value,
+        .retained = trusted.keep(result.retained),
+        .derived = if (result.derived) |derived| trusted.keep(derived) else .{},
+        .definition = result.definition,
+    };
+}
 
 pub fn derive(
     a: std.mem.Allocator,
@@ -37,7 +64,7 @@ pub fn derive(
     proposal: Proposal,
     options: DeriveOptions,
 ) ![]u8 {
-    const executed = ancestor.borrow();
+    const executed = (try trusted.view(ancestor)).borrow();
     return legacy.derive(a, &executed, guest, proposal, options);
 }
 
@@ -48,7 +75,7 @@ pub fn deriveRecord(
     proposal: RecordProposal,
     options: DeriveOptions,
 ) ![]u8 {
-    const executed = ancestor.borrow();
+    const executed = (try trusted.view(ancestor)).borrow();
     return legacy.deriveRecord(a, &executed, guest, proposal, options);
 }
 
@@ -57,17 +84,17 @@ pub fn validateAgainst(
     candidate: *const trusted.Artifact,
     ancestor: *const trusted.Artifact,
 ) !void {
-    const executed = candidate.borrow();
-    const parent = ancestor.borrow();
+    const executed = (try trusted.view(candidate)).borrow();
+    const parent = (try trusted.view(ancestor)).borrow();
     return legacy.validateAgainst(a, &executed, &parent);
 }
 
-pub fn approvedRootIdentity(candidate: *const trusted.Artifact) artifact.Digest {
+pub fn approvedRootIdentity(candidate: *const trusted.Artifact) trusted.Error!artifact.Digest {
     return candidate.approvedRoot();
 }
 
 pub fn validate(a: std.mem.Allocator, admitted: *const trusted.Artifact) !void {
-    const executed = admitted.borrow();
+    const executed = (try trusted.view(admitted)).borrow();
     return legacy.validate(a, &executed);
 }
 
@@ -76,19 +103,19 @@ pub fn validateWithPolicy(
     admitted: *const trusted.Artifact,
     policy: ValidationPolicy,
 ) !void {
-    const executed = admitted.borrow();
+    const executed = (try trusted.view(admitted)).borrow();
     return legacy.validateWithPolicy(a, &executed, policy);
 }
 
 pub fn exportSource(a: std.mem.Allocator, admitted: *const trusted.Artifact) !ExportedSource {
-    const executed = admitted.borrow();
-    return legacy.exportSource(a, &executed);
+    const executed = (try trusted.view(admitted)).borrow();
+    return exported(try legacy.exportSource(a, &executed));
 }
 
 pub fn exportBuiltinSource(
     a: std.mem.Allocator,
     admitted: *const trusted.Artifact,
 ) !ExportedSource {
-    const executed = admitted.borrow();
-    return legacy.exportBuiltinSource(a, &executed);
+    const executed = (try trusted.view(admitted)).borrow();
+    return exported(try legacy.exportBuiltinSource(a, &executed));
 }

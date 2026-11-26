@@ -48,7 +48,7 @@ pub fn measure(
         .sample = sample,
         .binding = .{
             .guest = guest.identity(),
-            .core = runtime.bundle().manifest.source,
+            .core = (try runtime.bundle()).manifest.source,
             .realization = runtime.identity(),
             .checkpoint = artifact.digest(checkpoint),
             .execution = @splat(0),

@@ -3,6 +3,7 @@
 const std = @import("std");
 const data = @import("horos_data");
 const artifact = @import("artifact.zig");
+const trusted = @import("trusted.zig");
 const projection = @import("projection.zig");
 const base = @import("../base/session.zig");
 const Values = @import("../interpreter_v2/values.zig").Values;
@@ -17,7 +18,7 @@ pub const Inspection = struct {
 pub fn inspect(
     a: std.mem.Allocator,
     session: *base.Session,
-    selected: *const artifact.Core,
+    selected: trusted.View,
     guest: *const data.program_image.Admitted,
 ) !Inspection {
     var result: Inspection = .{};
@@ -25,7 +26,7 @@ pub fn inspect(
     while (frames.next()) |entry| {
         const frame = entry.value_ptr.*;
         const reader = try session.frames.slots.reader(frame.view);
-        for (selected.content.value.recovery.anchors) |anchor| {
+        for (selected.bundle().recovery.anchors) |anchor| {
             if (anchor.function != frame.function) continue;
             var scratch = std.heap.ArenaAllocator.init(a);
             defer scratch.deinit();
@@ -67,7 +68,7 @@ pub fn inspect(
 pub fn guestCut(
     a: std.mem.Allocator,
     session: *base.Session,
-    selected: *const artifact.Core,
+    selected: trusted.View,
     guest: *const data.program_image.Admitted,
 ) !data.state_image.Owned {
     if (session.status != .parked) return error.GuestCutUnavailable;
@@ -76,7 +77,7 @@ pub fn guestCut(
     )).pending;
     const frame = try session.frames.get(pending.continuation.id);
     const reader = try session.frames.slots.reader(frame.view);
-    for (selected.content.value.recovery.anchors) |anchor| {
+    for (selected.bundle().recovery.anchors) |anchor| {
         if (anchor.function != frame.function or anchor.role != .published_service) continue;
         if (anchor.parameters.len != 1) return error.InvalidRecovery;
         const parameter = anchor.parameters[0];
@@ -93,7 +94,7 @@ pub fn guestCut(
         const machine = try privateField(
             &values,
             saved,
-            selected.content.value.recovery.layout.service_machine,
+            selected.bundle().recovery.layout.service_machine,
         );
         return reify(a, session, selected, guest, &values, machine);
     }
@@ -103,7 +104,7 @@ pub fn guestCut(
 fn reify(
     a: std.mem.Allocator,
     session: *base.Session,
-    selected: *const artifact.Core,
+    selected: trusted.View,
     guest: *const data.program_image.Admitted,
     values: *Values,
     machine: g.Value,
@@ -113,17 +114,17 @@ fn reify(
         values,
         machine,
         guest,
-        selected.content.value.recovery.layout.machine_program,
+        selected.bundle().recovery.layout.machine_program,
     );
     const input = try arguments(
         a,
         session.program.schemas,
         values,
         &.{machine},
-        selected.helpers[0],
+        selected.helpers()[0],
     );
     defer a.free(input);
-    var helper = try base.Session.start(a, &selected.helper_executables[0], input, .{});
+    var helper = try base.Session.start(a, selected.helperExecutable(0), input, .{});
     defer helper.deinit();
     const outcome = try helper.run(null);
     if (outcome != .completed) return error.InvalidRecovery;
@@ -195,7 +196,7 @@ fn arguments(
 fn inspectAnchor(
     temporary: std.mem.Allocator,
     session: *base.Session,
-    selected: *const artifact.Core,
+    selected: trusted.View,
     guest: *const data.program_image.Admitted,
     values: *Values,
     anchor: artifact.Anchor,
@@ -210,7 +211,7 @@ fn inspectAnchor(
                 try privateField(
                     values,
                     parameters[0],
-                    selected.content.value.recovery.layout.service_machine,
+                    selected.bundle().recovery.layout.service_machine,
                 );
             var recovered = try reify(
                 temporary,
@@ -225,7 +226,7 @@ fn inspectAnchor(
         },
         .clone_context, .clone_rebase => {
             const helper_index: usize = if (anchor.role == .clone_context) 2 else 3;
-            const layout = selected.content.value.recovery.layout;
+            const layout = selected.bundle().recovery.layout;
             const machine = if (anchor.role == .clone_context)
                 try privateField(values, parameters[0], layout.clone_machine)
             else
@@ -236,11 +237,11 @@ fn inspectAnchor(
                 session.program.schemas,
                 values,
                 parameters,
-                selected.helpers[helper_index],
+                selected.helpers()[helper_index],
             );
             var validator = try base.Session.start(
                 temporary,
-                &selected.helper_executables[helper_index],
+                selected.helperExecutable(helper_index),
                 bytes,
                 .{},
             );

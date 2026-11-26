@@ -40,14 +40,14 @@ pub const RecoverySourceBundle = struct {
 pub const ExportedRecoverySource = struct {
     arena: Arena,
     value: RecoverySourceBundle,
-    retained: artifact.Admitted,
+    retained: trusted.Retained,
     definition: legacy.SourceDefinition,
     transport: opt.Decoded,
 
     pub fn deinit(self: *ExportedRecoverySource) void {
         self.transport.deinit();
         self.definition.deinit();
-        self.retained.deinit();
+        trusted.release(&self.retained);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -57,9 +57,9 @@ pub fn exportRecoverySource(
     a: Allocator,
     candidate: *const trusted.Artifact,
 ) !ExportedRecoverySource {
-    var retained = try backend.independentCopy(a, candidate.view());
-    errdefer retained.deinit();
-    const view = try trusted.View.of(&retained);
+    var retained = try backend.independentCopy(a, try trusted.view(candidate));
+    errdefer trusted.release(&retained);
+    const view = try trusted.kept(&retained);
     const bundle = view.bundle();
     var definition = try legacy.SourceDefinition.init(a, bundle.guest != null, bundle.hooks);
     errdefer definition.deinit();

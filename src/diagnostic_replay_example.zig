@@ -167,7 +167,7 @@ fn runBounded(a: std.mem.Allocator) !Report {
     var root = try kosmos.RuntimeArtifact.init(a, packaged, artifact.digest(packaged));
     defer root.deinit();
     const instrumented_bytes = try kosmos.RuntimeCompiler.compile(a, .{
-        .horos_package = root.bundle().manifest.compiler.horos_package,
+        .horos_package = (try root.bundle()).manifest.compiler.horos_package,
         .hooks = .{ .control = true, .storage = true },
     });
     defer a.free(instrumented_bytes);
@@ -200,7 +200,7 @@ fn investigations(
     recorded: *const publication.Recording,
 ) !Report {
     const admitted = prepared.guest.core.?.admitted();
-    const bound = origin.viewBinding(admitted.identity(), instrumented.program().identity());
+    const bound = origin.viewBinding(admitted.identity(), (try instrumented.program()).identity());
     const retention_report = try retention(a, admitted, origin.checkpoint(), bound);
     const replay_report = try replay(a, admitted, origin.checkpoint(), recorded, live);
     try inertToolRequests(a, live);

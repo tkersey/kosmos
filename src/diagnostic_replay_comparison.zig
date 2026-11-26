@@ -145,15 +145,15 @@ fn query(a: std.mem.Allocator, c: Comparison) !Report {
     var left_binding = c.bound;
     left_binding.execution = artifact.digest("diagnostic-example/reference-experiment");
     left_binding.disclosure = artifact.digest("diagnostic-example/finite-observations");
-    left_binding.realization = c.reference.identity();
-    left_binding.core = c.reference.program().identity();
+    left_binding.realization = try c.reference.identity();
+    left_binding.core = (try c.reference.program()).identity();
     left_binding.guest_revision = c.left.execution.guest_revision;
     left_binding.realization_revision = c.left.execution.revision;
     var right_binding = c.bound;
     right_binding.execution = artifact.digest("diagnostic-example/candidate-experiment");
     right_binding.disclosure = left_binding.disclosure;
-    right_binding.realization = c.candidate.identity();
-    right_binding.core = c.candidate.program().identity();
+    right_binding.realization = try c.candidate.identity();
+    right_binding.core = (try c.candidate.program()).identity();
     right_binding.guest_revision = c.right.execution.guest_revision;
     right_binding.realization_revision = c.right.execution.revision;
     const input = try projection.encode(queries.DivergenceInput, a, .{
@@ -176,8 +176,8 @@ fn query(a: std.mem.Allocator, c: Comparison) !Report {
     try example.require(std.meta.eql(result.value.left, left_binding));
     try example.require(std.meta.eql(result.value.right, right_binding));
     return .{
-        .reference = c.reference.identity(),
-        .candidate = c.candidate.identity(),
+        .reference = try c.reference.identity(),
+        .candidate = try c.candidate.identity(),
         .conclusion = result.value.conclusion,
         .compared = result.value.compared,
         .left_length = c.lhs.len,
@@ -201,8 +201,8 @@ pub fn wrongObservation(
 ) !kosmos.RuntimeArtifact {
     var definition = try kosmos.RuntimeCompiler.SourceDefinition.init(
         a,
-        root.bundle().guest != null,
-        root.bundle().hooks,
+        (try root.bundle()).guest != null,
+        (try root.bundle()).hooks,
     );
     defer definition.deinit();
     const observe = try @import("semantic/observe.zig").define(
@@ -213,7 +213,7 @@ pub fn wrongObservation(
     const bytes = try kosmos.RuntimeCompiler.derive(a, root, guest, .{
         .selected = definition.module(),
         .steps = &.{},
-    }, .{ .horos_package = root.bundle().manifest.compiler.horos_package });
+    }, .{ .horos_package = (try root.bundle()).manifest.compiler.horos_package });
     defer a.free(bytes);
     var candidate = try kosmos.RuntimeArtifact.init(a, bytes, artifact.digest(bytes));
     errdefer candidate.deinit();

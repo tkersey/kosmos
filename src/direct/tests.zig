@@ -481,8 +481,8 @@ test "the direct engine pins the packaged semantic core it is qualified against"
     var prepared = try core.Prepared.init(a, image);
     defer prepared.deinit();
     const pinned = &qualification.artifact_sha256;
-    try std.testing.expectEqualSlices(u8, pinned, &prepared.runtime.identity());
-    try std.testing.expectEqualSlices(u8, pinned, &prepared.runtime.core.?.identity);
+    try std.testing.expectEqualSlices(u8, pinned, &try prepared.runtime.identity());
+    try std.testing.expectEqualSlices(u8, pinned, &trusted.held(&prepared.runtime).core.identity);
     const builtin = @import("packaged_runtime").bytes;
     try std.testing.expectEqualSlices(u8, pinned, &artifact.digest(builtin));
     try std.testing.expectEqualStrings(
@@ -834,9 +834,9 @@ test "qualification follows the executed core and no label beside it" {
     defer a.free(input);
     var rewritten = try rewrittenRuntime();
     defer rewritten.deinit();
-    var forged = rewritten.borrow();
+    var forged = trusted.held(&rewritten).borrow();
     forged.identity = qualification.artifact_sha256;
-    const wrapped: trusted.Artifact = .{ .core = forged.core.? };
+    const wrapped = trusted.adopt(forged.core.?);
     var prepared = try core.Prepared.initWithRuntime(a, image, &wrapped);
     defer prepared.deinit();
     const saved = try coreCut(&prepared, input);
@@ -861,7 +861,7 @@ fn derivedFrom(root: *const trusted.Artifact) !trusted.Artifact {
     const bytes = try RuntimeCompiler.derive(a, root, guest, .{
         .selected = exported.value.selected.module,
         .steps = &.{},
-    }, .{ .horos_package = root.bundle().manifest.compiler.horos_package });
+    }, .{ .horos_package = (try root.bundle()).manifest.compiler.horos_package });
     defer a.free(bytes);
     return trusted.Artifact.init(a, bytes, artifact.digest(bytes));
 }
@@ -875,10 +875,13 @@ test "a forged identity label cannot validate a derivation against another root"
     try RuntimeCompiler.validateAgainst(a, &derived, &parent);
     var other = try rewrittenRuntime();
     defer other.deinit();
-    var forged = other.borrow();
-    forged.identity = parent.identity();
-    const wrapped: trusted.Artifact = .{ .core = forged.core.? };
-    try std.testing.expectEqual(other.identity(), RuntimeCompiler.approvedRootIdentity(&wrapped));
+    var forged = trusted.held(&other).borrow();
+    forged.identity = try parent.identity();
+    const wrapped = trusted.adopt(forged.core.?);
+    try std.testing.expectEqual(
+        try other.identity(),
+        try RuntimeCompiler.approvedRootIdentity(&wrapped),
+    );
     try std.testing.expectError(
         error.InvalidAncestor,
         RuntimeCompiler.validateAgainst(a, &derived, &wrapped),
@@ -2306,7 +2309,7 @@ test "the packaged semantic core keeps the Kosmos 9.3.0 artifact identity" {
     try std.testing.expectEqualStrings(release_9_3_0.artifact_sha256, &identity);
     var prepared = try core.Prepared.init(a, release_9_3_0.image);
     defer prepared.deinit();
-    const executed = std.fmt.bytesToHex(prepared.runtime.core.?.identity, .lower);
+    const executed = std.fmt.bytesToHex(trusted.held(&prepared.runtime).core.identity, .lower);
     try std.testing.expectEqualStrings(release_9_3_0.artifact_sha256, &executed);
 }
 

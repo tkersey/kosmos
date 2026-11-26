@@ -10,6 +10,7 @@ const base = @import("../base/session.zig");
 const a = std.testing.allocator;
 const support = @import("test_support.zig");
 const experiment = @import("experiment.zig");
+const ExportedSource = @import("runtime_compiler.zig").ExportedSource;
 
 const CacheProduct = struct { first: u64, second: u64, padding: []const u8 };
 
@@ -43,11 +44,11 @@ fn retainedCacheRange(
     const pending = (try outer.store.get(outer.roots.pending.?)).pending;
     const frame = try outer.frames.get(pending.continuation.id);
     const reader = try outer.frames.slots.reader(frame.view);
-    for (owner.selected.content.value.recovery.anchors) |anchor| {
+    for (driver.runtime(owner).bundle().recovery.anchors) |anchor| {
         if (anchor.function != frame.function or anchor.role != .published_service) continue;
         const state = try values.split(try reader.at(@intCast(anchor.parameters[0].slot)));
         const machine = try values.split(state.fields[
-            @intCast(owner.selected.content.value.recovery.layout.service_machine)
+            @intCast(driver.runtime(owner).bundle().recovery.layout.service_machine)
         ]);
         const cache_field = @backingInt(@import("machine.zig").Field.cache);
         const tree = try values.split(machine.fields[cache_field]);
@@ -339,7 +340,7 @@ fn failingRecoveryCandidate(image: []const u8) !trusted.Artifact {
             .layout = .{},
             .input = .program_and_initial,
         },
-    }, .{ .horos_package = root.bundle().manifest.compiler.horos_package });
+    }, .{ .horos_package = (try root.bundle()).manifest.compiler.horos_package });
     defer a.free(bytes);
     return trusted.Artifact.init(a, bytes, artifact.digest(bytes));
 }
@@ -630,7 +631,7 @@ fn advanceRecovery(selected: *trusted.Artifact, prepared: *base.Prepared) !void 
         const inspected = try @import("realization.zig").inspect(
             a,
             &owner.outer,
-            owner.selected,
+            driver.runtime(&owner),
             owner.guest.admitted(),
         );
         try std.testing.expect(inspected.committed != 0);
@@ -667,7 +668,7 @@ test "advance and finish retain recovery at every bounded cut" {
     const guest = try prepared.acquire();
     defer guest.release();
     const bytes = try @import("compiler.zig").compile(a, .{
-        .horos_package = generic.bundle().manifest.compiler.horos_package,
+        .horos_package = (try generic.bundle()).manifest.compiler.horos_package,
         .guest = guest.admitted(),
     });
     defer a.free(bytes);
@@ -715,7 +716,7 @@ fn restoreTerminatorCut(
     const inspected = try @import("realization.zig").inspect(
         a,
         &owner.outer,
-        owner.selected,
+        driver.runtime(owner),
         owner.guest.admitted(),
     );
     try std.testing.expect(inspected.committed > 0);
@@ -766,7 +767,7 @@ fn completeTerminatorCuts(
             try std.testing.expectEqual(@as(u64, 1), result.event.value.cut.guest_work);
             try std.testing.expect(cuts > 0);
             std.debug.print("terminator capsule staged={any} cuts={d}\n", .{
-                selected.guest() != null, cuts,
+                (try selected.guest()) != null, cuts,
             });
             return;
         }
@@ -838,7 +839,7 @@ test "terminator execution restores every base cut through complete generic and 
     const guest = try prepared.acquire();
     defer guest.release();
     const bytes = try @import("compiler.zig").compile(a, .{
-        .horos_package = generic.bundle().manifest.compiler.horos_package,
+        .horos_package = (try generic.bundle()).manifest.compiler.horos_package,
         .guest = guest.admitted(),
     });
     defer a.free(bytes);
@@ -862,7 +863,7 @@ test "outer capsule retains clone microprogress and requires exact consumed cust
     const guest = try prepared.acquire();
     defer guest.release();
     const bytes = try @import("compiler.zig").compile(a, .{
-        .horos_package = generic.bundle().manifest.compiler.horos_package,
+        .horos_package = (try generic.bundle()).manifest.compiler.horos_package,
         .guest = guest.admitted(),
     });
     defer a.free(bytes);
@@ -908,7 +909,7 @@ fn inspectOuterView(
         view.value.capsule.guest.identity,
     );
     try std.testing.expectEqualDeep(
-        selected.program().identity(),
+        (try selected.program()).identity(),
         view.value.state.metadata.binding.guest,
     );
     const encoded = try capsule.encodeOuterView(a, view.value);
@@ -1376,7 +1377,7 @@ const CloneRegion = struct {
     tree: bool,
 };
 
-fn cloneRegions(exported: *const @import("compiler.zig").ExportedSource) ![]CloneRegion {
+fn cloneRegions(exported: *const ExportedSource) ![]CloneRegion {
     const frames = exported.definition.machine.frames;
     var regions: std.ArrayList(CloneRegion) = .empty;
     errdefer regions.deinit(a);
@@ -1404,7 +1405,7 @@ fn cloneRegions(exported: *const @import("compiler.zig").ExportedSource) ![]Clon
 }
 
 fn appendCloneRegions(
-    exported: *const @import("compiler.zig").ExportedSource,
+    exported: *const ExportedSource,
     original: data.program.Id,
     region: CloneRegion,
     regions: *std.ArrayList(CloneRegion),
@@ -1419,7 +1420,7 @@ fn appendCloneRegions(
 }
 
 fn appendCloneBindings(
-    exported: *const @import("compiler.zig").ExportedSource,
+    exported: *const ExportedSource,
     function: data.program.Id,
     region: CloneRegion,
     regions: *std.ArrayList(CloneRegion),
@@ -1615,13 +1616,13 @@ fn inspectCloneCursor(
             &parameters,
             cursor,
             progress,
-            owner.selected.content.value.guest != null,
+            driver.runtime(owner).bundle().guest != null,
         )) return;
         try validateCloneCursor(owner, &values, &parameters, cursor);
         const inspection = try @import("realization.zig").inspect(
             a,
             &owner.outer,
-            owner.selected,
+            driver.runtime(owner),
             owner.guest.admitted(),
         );
         try std.testing.expect(inspection.committed > 0);
@@ -1649,7 +1650,7 @@ fn mixedCloneRegion(owner: *driver.Driver, regions: []const CloneRegion) !?Clone
         };
         const tree = if (region.tree) argument else (try values.split(argument)).fields[2];
         const contents = try rawFrameContents(&values, tree);
-        const raw_present = contents.raw.len > 0 or owner.selected.content.value.guest == null;
+        const raw_present = contents.raw.len > 0 or driver.runtime(owner).bundle().guest == null;
         if (raw_present and contents.references > 0) return region;
     }
     return null;
@@ -1670,7 +1671,7 @@ fn transferCloneRegion(
     const inspection = try @import("realization.zig").inspect(
         a,
         &owner.outer,
-        owner.selected,
+        driver.runtime(owner),
         owner.guest.admitted(),
     );
     try std.testing.expect(inspection.committed > 0);
@@ -1792,7 +1793,7 @@ fn checkCloneCapsules(transfer: CloneTransfer, image: []const u8) !void {
                 "clone recovery staged={any} raw_slots={d} walk={any} " ++
                     "rebase={any} cursor={any}/{any}\n",
                 .{
-                    transfer.selected.guest() != null,
+                    try transfer.selected.guest() != null,
                     progress.raw.len,
                     progress.walk,
                     progress.rebase,
@@ -1815,7 +1816,7 @@ const CloneCursor = struct {
     cursor: union(enum) { slot: artifact.Parameter, known: u64 },
 };
 
-fn cloneCursorBindings(exported: *const @import("compiler.zig").ExportedSource) ![]CloneCursor {
+fn cloneCursorBindings(exported: *const ExportedSource) ![]CloneCursor {
     var cursors: std.ArrayList(CloneCursor) = .empty;
     errdefer cursors.deinit(a);
     const original = exported.definition.clone.rebase;
@@ -1832,7 +1833,7 @@ fn cloneCursorBindings(exported: *const @import("compiler.zig").ExportedSource) 
 }
 
 fn appendCloneCursor(
-    exported: *const @import("compiler.zig").ExportedSource,
+    exported: *const ExportedSource,
     function: data.program.Id,
     knowledge: []const source.specialize.Knowledge,
     cursors: *std.ArrayList(CloneCursor),
@@ -1879,7 +1880,7 @@ fn validateCloneCursor(
     parameters: []const data.graph.Value,
     cursor: u64,
 ) !void {
-    const helper = owner.selected.helpers[3].program();
+    const helper = driver.runtime(owner).helpers()[3].program();
     const entry = helper.functions[@intCast(helper.roots.entry)];
     try std.testing.expectEqual(@as(usize, 4), entry.inputs.len);
     var bytes: std.ArrayList(u8) = .empty;
@@ -1903,7 +1904,7 @@ fn validateCloneCursor(
     try bytes.appendSlice(a, &std.mem.toBytes(cursor));
     var validator = try base.Session.start(
         a,
-        &owner.selected.helper_executables[3],
+        driver.runtime(owner).helperExecutable(3),
         bytes.items,
         .{},
     );

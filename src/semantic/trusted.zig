@@ -5,12 +5,47 @@ const profile = @import("../base/profile.zig");
 
 pub const Error = error{InvalidState};
 
+const Sealed = opaque {};
+
+fn seal(core: *artifact.Core) *Sealed {
+    return @ptrCast(core);
+}
+
+fn unseal(sealed: *Sealed) *artifact.Core {
+    return @ptrCast(@alignCast(sealed));
+}
+
+pub fn view(handle: *const Artifact) Error!View {
+    return .{ .core = unseal(handle.sealed orelse return error.InvalidState) };
+}
+
+pub fn held(handle: *const Artifact) View {
+    std.debug.assert(handle.sealed != null);
+    return .{ .core = unseal(handle.sealed.?) };
+}
+
+pub fn adopt(core: *artifact.Core) Artifact {
+    return .{ .sealed = seal(core) };
+}
+
+pub const Retained = struct { sealed: ?*Sealed = null };
+
+pub fn keep(admitted: artifact.Admitted) Retained {
+    return .{ .sealed = seal(admitted.core.?) };
+}
+
+pub fn kept(retained: *const Retained) Error!View {
+    return .{ .core = unseal(retained.sealed orelse return error.InvalidState) };
+}
+
+pub fn release(retained: *Retained) void {
+    const sealed = retained.sealed orelse return;
+    retained.sealed = null;
+    unseal(sealed).release();
+}
+
 pub const View = struct {
     core: *artifact.Core,
-
-    pub fn of(admitted: *const artifact.Admitted) Error!View {
-        return .{ .core = admitted.core orelse return error.InvalidState };
-    }
 
     pub fn identity(self: View) artifact.Digest {
         return self.core.identity;
@@ -49,22 +84,47 @@ pub const View = struct {
         return self.core.helpers;
     }
 
-    pub fn acquire(self: View) !*artifact.Core {
-        try self.core.retain();
-        return self.core;
+    pub fn executable(self: View) *const @import("../interpreter_v2/prepared.zig").Prepared {
+        return &self.core.executable;
+    }
+
+    pub fn helperExecutable(
+        self: View,
+        index: usize,
+    ) *const @import("../interpreter_v2/prepared.zig").Prepared {
+        return &self.core.helper_executables[index];
+    }
+
+    pub fn same(self: View, other: View) bool {
+        return self.core == other.core;
     }
 
     pub fn retain(self: View) !Artifact {
-        return .{ .core = try self.acquire() };
+        try self.core.retain();
+        return adopt(self.core);
+    }
+
+    pub fn borrow(self: View) artifact.Admitted {
+        return .{
+            .core = self.core,
+            .content = self.core.content,
+            .program = self.core.program,
+            .helpers = self.core.helpers,
+            .identity = self.core.identity,
+        };
     }
 
     pub fn encode(self: View, a: std.mem.Allocator) ![]u8 {
         return artifact.encode(a, self.core.content.value);
     }
+
+    pub fn storageBytes(self: View) !usize {
+        return self.core.storageBytes();
+    }
 };
 
 pub const Artifact = struct {
-    core: ?*artifact.Core,
+    sealed: ?*Sealed,
 
     pub const Digest = artifact.Digest;
     pub const Bundle = artifact.Bundle;
@@ -72,80 +132,60 @@ pub const Artifact = struct {
 
     pub fn init(a: std.mem.Allocator, bytes: []const u8, expected: Digest) !Artifact {
         const admitted = try artifact.Admitted.init(a, bytes, expected);
-        std.debug.assert(admitted.core != null);
-        return .{ .core = admitted.core };
+        return adopt(admitted.core.?);
     }
 
     pub fn deinit(self: *Artifact) void {
-        const core = self.core orelse return;
-        self.core = null;
-        core.release();
+        const sealed = self.sealed orelse return;
+        self.sealed = null;
+        unseal(sealed).release();
     }
 
     pub fn clone(self: *const Artifact) !Artifact {
-        if (self.core == null) return error.InvalidState;
-        return self.view().retain();
+        return (try view(self)).retain();
     }
 
-    pub fn view(self: *const Artifact) View {
-        return .{ .core = self.core.? };
+    pub fn identity(self: *const Artifact) Error!Digest {
+        return (try view(self)).identity();
     }
 
-    pub fn borrow(self: *const Artifact) artifact.Admitted {
-        return borrowed(self.core.?);
+    pub fn encodedLength(self: *const Artifact) Error!usize {
+        return (try view(self)).encodedLength();
     }
 
-    pub fn identity(self: *const Artifact) Digest {
-        return self.view().identity();
+    pub fn bundle(self: *const Artifact) Error!Bundle {
+        return (try view(self)).bundle();
     }
 
-    pub fn encodedLength(self: *const Artifact) usize {
-        return self.view().encodedLength();
+    pub fn guest(self: *const Artifact) Error!?Digest {
+        return (try view(self)).guest();
     }
 
-    pub fn bundle(self: *const Artifact) Bundle {
-        return self.view().bundle();
+    pub fn lineage(self: *const Artifact) Error!?Lineage {
+        return (try view(self)).lineage();
     }
 
-    pub fn guest(self: *const Artifact) ?Digest {
-        return self.view().guest();
+    pub fn approvedRoot(self: *const Artifact) Error!Digest {
+        return (try view(self)).approvedRoot();
     }
 
-    pub fn lineage(self: *const Artifact) ?Lineage {
-        return self.view().lineage();
+    pub fn program(self: *const Artifact) Error!*const data.program_image.Admitted {
+        return (try view(self)).program();
     }
 
-    pub fn approvedRoot(self: *const Artifact) Digest {
-        return self.view().approvedRoot();
+    pub fn bridge(self: *const Artifact) Error!profile.Bridge {
+        return (try view(self)).bridge();
     }
 
-    pub fn program(self: *const Artifact) *const data.program_image.Admitted {
-        return self.view().program();
-    }
-
-    pub fn bridge(self: *const Artifact) profile.Bridge {
-        return self.view().bridge();
-    }
-
-    pub fn helpers(self: *const Artifact) [4]*const data.program_image.Admitted {
-        return self.view().helpers();
+    pub fn helpers(self: *const Artifact) Error![4]*const data.program_image.Admitted {
+        return (try view(self)).helpers();
     }
 
     pub fn encode(self: *const Artifact, a: std.mem.Allocator) ![]u8 {
-        return self.view().encode(a);
+        return (try view(self)).encode(a);
     }
 
     pub fn storageBytes(self: *const Artifact) !usize {
-        return self.core.?.storageBytes();
+        return (try view(self)).storageBytes();
     }
 };
-
-fn borrowed(core: *artifact.Core) artifact.Admitted {
-    return .{
-        .core = core,
-        .content = core.content,
-        .program = core.program,
-        .helpers = core.helpers,
-        .identity = core.identity,
-    };
-}

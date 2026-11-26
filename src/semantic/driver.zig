@@ -27,10 +27,8 @@ pub const ExpectedReply = @import("../interpreter_v2/runtime_types.zig").Expecte
 pub const Driver = struct {
     allocator: std.mem.Allocator,
     guest: *preparation.Core,
-    selected: *artifact.Core,
+    selected: trusted.Artifact,
     outer: base.Session,
-    artifact_identity: artifact.Digest,
-    core_identity: artifact.Digest,
     operation: ?Operation = .initialize,
     /// Retained until the next command, so an outer publication can name the
     /// exact operation whose control has already been consumed once.
@@ -105,15 +103,16 @@ pub const Driver = struct {
     ) !Driver {
         const lease = try guest.acquire();
         errdefer lease.release();
-        const runtime = try selected.view().acquire();
-        errdefer runtime.release();
-        if (runtime.content.value.guest) |identity| if (!std.mem.eql(
+        var retained = try selected.clone();
+        errdefer retained.deinit();
+        const executed = trusted.held(&retained);
+        if (executed.guest()) |identity| if (!std.mem.eql(
             u8,
             &identity,
             &lease.admitted().identity(),
         )) return error.GuestIdentityMismatch;
         try admitInitial(a, lease.admitted(), initial);
-        const program = if (artifact.hasProgramArgument(runtime.content.value))
+        const program = if (artifact.hasProgramArgument(executed.bundle()))
             try projection.programBytes(
                 a,
                 lease.admitted(),
@@ -131,13 +130,9 @@ pub const Driver = struct {
         return .{
             .allocator = a,
             .guest = lease,
-            .selected = runtime,
+            .selected = retained,
             .initial = input,
-            .outer = try base.Session.start(a, &runtime.executable, arguments, .{
-                .effects = runtime.program.program().effects,
-            }),
-            .artifact_identity = runtime.identity,
-            .core_identity = runtime.program.identity(),
+            .outer = try base.Session.start(a, executed.executable(), arguments, executed.bridge()),
         };
     }
     pub fn deinit(self: *Driver) void {
@@ -145,7 +140,7 @@ pub const Driver = struct {
         self.allocator.free(self.initial);
         self.outer.deinit();
         self.guest.release();
-        self.selected.release();
+        self.selected.deinit();
         self.* = undefined;
     }
 
@@ -169,7 +164,7 @@ pub const Driver = struct {
         else
             try self.outer.begin();
         errdefer if (transaction) |*active| active.rollback(&self.outer);
-        try self.outer.replyBridge(self.core_identity, 0, bytes);
+        try self.outer.replyBridge(runtime(self).program().identity(), 0, bytes);
         if (transaction) |*active| active.commit(&self.outer);
         self.allocator.free(self.command);
         self.command = bytes;
@@ -235,7 +230,7 @@ pub const Driver = struct {
 
     fn acceptCut(self: *Driver, event: service.Event, operation: Operation, revision: u64) !void {
         if (event != .cut) return error.InvalidServiceEvent;
-        const hooks = self.selected.content.value.hooks;
+        const hooks = runtime(self).bundle().hooks;
         if (hooks.enabled() != (event.cut.trace != null))
             return error.InvalidServiceEvent;
         if (event.cut.trace) |trace| {
@@ -281,7 +276,7 @@ pub const Driver = struct {
         return @import("realization.zig").guestCut(
             self.allocator,
             &self.outer,
-            self.selected,
+            runtime(self),
             self.guest.admitted(),
         );
     }
@@ -426,6 +421,10 @@ pub const Driver = struct {
         } });
     }
 };
+
+pub fn runtime(execution: *const Driver) trusted.View {
+    return trusted.held(&execution.selected);
+}
 
 pub fn admitInitial(
     a: std.mem.Allocator,

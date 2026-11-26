@@ -190,7 +190,7 @@ pub const Experiment = struct {
         const checkpoint = try self.execution.outer.checkpoint(a);
         defer a.free(checkpoint);
         return projection.encode(Record, a, .{
-            .runtime = self.execution.artifact_identity,
+            .runtime = driver.runtime(&self.execution).identity(),
             .guest = self.execution.guest.admitted().identity(),
             .phase = self.phase,
             .stage = self.stage,
@@ -217,7 +217,7 @@ pub const Experiment = struct {
         const encoded = try projection.encode(Record, a, record.value);
         defer a.free(encoded);
         if (!std.mem.eql(u8, encoded, capsule)) return error.NonCanonicalExperiment;
-        const view = runtime.view();
+        const view = try trusted.view(runtime);
         var prepared = try Prepared.init(a, image);
         defer prepared.deinit();
         try validateRecord(a, record.value, view, prepared.core.?.admitted());
@@ -302,8 +302,8 @@ fn restoreExecution(
 ) !driver.Driver {
     const guest = try prepared.acquire();
     errdefer guest.release();
-    const selected = try runtime.acquire();
-    errdefer selected.release();
+    var selected = try runtime.retain();
+    errdefer selected.deinit();
     const initial = try a.dupe(u8, record.initial);
     errdefer a.free(initial);
     const command = try a.dupe(u8, record.command);
@@ -314,12 +314,10 @@ fn restoreExecution(
         .selected = selected,
         .outer = try base.Session.restore(
             a,
-            &selected.executable,
+            runtime.executable(),
             record.checkpoint,
             runtime.bridge(),
         ),
-        .artifact_identity = runtime.identity(),
-        .core_identity = runtime.program().identity(),
         .initial = initial,
         .command = command,
         .operation = record.operation,

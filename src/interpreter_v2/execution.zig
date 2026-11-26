@@ -178,14 +178,14 @@ pub const Execution = struct {
 
     pub fn retainPrepared(self: *Execution) Error!core.Prepared {
         return switch (self.realized) {
-            .core => |*session| core.Prepared.share(session.prepared, session.driver.selected),
-            .lockstep => |pair| core.Prepared.share(
+            .core => |*session| core.share(session.prepared, &session.driver.selected),
+            .lockstep => |pair| core.share(
                 pair.reference.prepared,
-                pair.reference.driver.selected,
+                &pair.reference.driver.selected,
             ),
-            .direct => |*session| core.Prepared.share(
+            .direct => |*session| core.share(
                 session.prepared,
-                (self.fallback orelse return error.RealizationUnsupported).runtime.view().core,
+                &(self.fallback orelse return error.RealizationUnsupported).runtime,
             ),
         };
     }

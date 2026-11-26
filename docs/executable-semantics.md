@@ -176,35 +176,57 @@ The direct engine is a native port of exactly one semantic-core artifact and is
 qualified by lockstep against that artifact alone. `direct/qualification.zig`
 pins its SHA-256 identity, and `check-direct` requires that pin to equal
 `semantic_packaged.artifact_sha256`, the digest of the packaged
-`semantic-core.kar`. Inside the semantic source closure an admitted artifact is
-an `artifact.Admitted`, whose `identity`, `content`, `program` and `helpers`
-fields are writable copies beside the reference-counted core that executes it.
-The public API does not expose that type. `RuntimeArtifact` is
-`semantic/trusted.zig`'s `Artifact`, a handle whose only field is that core:
-`init` admits encoded bytes against their digest, `clone` retains the core and
-refuses a released handle with `InvalidState`, `deinit` releases it, and its
-identity, encoded length, bundle, guest binding, lineage, approved root,
-program, bridge, helpers and encoding are read from the core. Every public
-function that acts on an artifact takes the handle: `Prepared.initWithRuntime`
-and `initWithGuestAndRuntime`, `Session.startSelected`, `RuntimeCompiler` and
+`semantic-core.kar`. Admission (`artifact.Admitted.init`, inside the semantic
+source closure) is the one function that derives an artifact's identity,
+content, program, helpers and encoded length from its bytes; it stores them in
+the reference-counted core beside the executable prepared from those bytes, and
+nothing writes them afterwards. The core, the closure's `artifact.Admitted` and
+the internal `trusted.View` that reads a core are unreachable from the public
+API. `RuntimeArtifact` is `semantic/trusted.zig`'s `Artifact`, a handle whose
+only field is an optional pointer to an opaque type: a host can copy a handle
+or build a null one, but cannot name the core, read or write a label, or point
+a handle at anything but a core that admission produced. `init` admits encoded
+bytes against their digest, `clone` retains the core, `deinit` releases it and
+leaves the handle null, and every accessor (`clone`, `identity`,
+`encodedLength`, `bundle`, `guest`, `lineage`, `approvedRoot`, `program`,
+`bridge`, `helpers`, `encode` and `storageBytes`) returns a value read from the
+core, or `InvalidState` for a released or null handle. Every public function
+that acts on an artifact takes the handle: `Prepared.initWithRuntime` and
+`initWithGuestAndRuntime`, `Session.startSelected`, `RuntimeCompiler` and
 `kosmos_recovery.RuntimeCompiler` (derivation, validation, ancestry, the
 approved root and source export), `RuntimeExperiment.Experiment.init` and
 `restore`, `RuntimeCapsule` restore, rehydration and outer-capsule inspection,
-and `Resident.realize` and `restoreCapsuleSelected`. `Prepared.runtime` is a
-handle. A closure function that needs an `artifact.Admitted` receives one
+and `Resident.realize` and `restoreCapsuleSelected`. `Prepared.runtime` and a
+running session's `driver.selected` are handles, and the driver derives its
+artifact identity, bridge program identity and hooks from its handle at each
+use rather than keeping copies. Sharing a running session's preparation is the
+internal `session.share`, which takes the session's guest core and handle.
+Source export returns `RuntimeCompiler.ExportedSource`, whose retained and
+derived artifacts are `trusted.Retained`, an opaque reference with no public
+declarations. A closure function that needs an `artifact.Admitted` receives one
 rebuilt from the handle's core, never a caller's value, so qualification checks
 the artifact that actually runs and ancestry is judged by executed identities.
-`approvedRootIdentity` cannot fail. Source export results still hold the
-`artifact.Admitted` they admitted from their own canonical bytes.
+`approvedRootIdentity` fails only with `InvalidState` for a released or null
+handle. A null runtime handle is unqualified.
 `check-direct` walks every public declaration reachable from `root.zig` and
-`recovery_root.zig` and fails when the type of any function parameter reaches
-`artifact.Admitted` through pointers, optionals, arrays, error unions, or struct
-and union fields of Kosmos types, except the receiver of a `deinit`. A generic
-parameter fails too, unless its function is one of five listed session-generic
-functions: `DirectSession.continuation`, which ignores that parameter, and
-`invocation.advance`, `finish`, `finishObserved` and `finishPublication`, which
-drive it as a session. It also requires the handle to have no field but its
-core. A
+`recovery_root.zig`: the type of each declaration, field, function parameter
+and return, through pointers, optionals, arrays, error unions and function
+types, into every Kosmos struct, union, enum and opaque type it reaches. It
+fails when any of them is `artifact.Core`, `artifact.Admitted` or
+`trusted.View`, and when a reachable function has an unresolved generic
+signature that is not one of eleven reviewed entries: `DirectSession.continuation`,
+which ignores that parameter; `invocation.advance`, `finish`, `finishObserved`
+and `finishPublication`, which drive it as a session; `Author.literal`, which
+encodes a value; and the engine's `Values.evaluate`, `Store.collectWith`,
+`Frames.apply`, `Frames.rebaseFrame` and `ElementOffsets.seek`, whose generic
+parameter is a slot reader, visitor or map. A fixture places a sealed type in
+every one of those forms and the rule must report each. The rule also requires
+the handle and `trusted.Retained` to hold only a pointer to an opaque type.
+Three compile-fail controls in `check-direct` require the forgeries a host could
+write before to be rejected by the compiler: writing a label through a handle's
+core, writing a running session's driver hooks through its core, and sharing a
+preparation from a raw core through `Prepared.share`.
+A
 direct or lockstep realization starts or restores only for a `Prepared` whose
 runtime artifact has exactly that identity. Every other interpreter artifact,
 including specialized, instrumented and recovery-derived artifacts and every

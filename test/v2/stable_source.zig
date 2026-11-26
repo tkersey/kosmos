@@ -1086,10 +1086,9 @@ fn checkedCheckpoint(subject: *Session) !void {
 }
 
 fn retainedPreparation(subject: *Session) !@import("kosmos").Prepared {
-    const core = subject.driver.selected;
     const borrowed: @import("kosmos").Prepared = .{
         .guest = .{ .core = subject.prepared },
-        .runtime = .{ .core = core },
+        .runtime = subject.driver.selected,
     };
     return borrowed.clone();
 }
