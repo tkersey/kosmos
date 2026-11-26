@@ -42,7 +42,7 @@ both:
   and freeing the resident slot; linear decoding of encoded collection elements
   and checkpoints that do not re-derive schema facts; a lockstep restore whose
   cut comparison exhausts memory at every allocation; 256 pinned fuzz seeds; 48
-  pinned resident simulation seeds and the 20 recorded traces of re-injected
+  pinned resident simulation seeds and the 24 recorded traces of re-injected
   defects (below); public declarations that reach an artifact core,
   `artifact.Admitted` or `trusted.View`, and three compile-fail controls for the
   label forgeries a host could write before the handle was sealed; for
@@ -261,18 +261,52 @@ binding was also caught on pinned seed 3 (`guest-bound-experiment.ksim`), where 
 record of the run's guest is restored under the derived artifact bound to another
 guest, whose forged label binds none. The handle has no label for those defects
 to read. A handle that carries its caller's raw artifact into the closure,
-restored the same way, fails the public-signature rule in `check-direct`, which
-then reports every function that takes the handle, and the label law: on pinned
-seed 1 through recovery source export, and at sweep seed 7000000 through its
-wrapper form (`carried-label-wrapper.ksim`). In that run the forged and executing
-artifacts are the same rewritten interpreter and only the program label differs,
-so source export agrees and validation does not.
+restored the same way, failed the earlier public-signature rule in
+`check-direct` and the label law: on pinned seed 1 through recovery source
+export, and at sweep seed 7000000 through its wrapper form
+(`carried-label-wrapper.ksim`); the current type rule reports such a field as an
+exposure of `artifact.Admitted`.
 
-The 20 traces in `test/direct/simulation` are pairwise distinct. Two earlier
-files were byte-identical copies of others, `forged-artifact-labels.ksim` of
+That handle still exposed its core. At `b704eac` a host could write a label
+through `RuntimeArtifact.core`, build a handle around any core, share a raw core
+through `Prepared.share`, and reach the core through a session's driver and the
+source export results; the current type rule reports eight such exposures
+there, and the three compile-fail controls above compile there as written
+against that API. Restored in a scratch worktree of `b704eac`, the simulator's
+forged interpreter admits a copy of the rewritten interpreter and writes the
+pinned identity into its core, and the label law compares every artifact's
+labels with the bytes its executable runs. It caught every forged run before
+the first entrance and nothing else: 7 of the 76 pinned runs (the 48 seeds,
+eight defect seeds and 20 traces then pinned), all 7 forged, and 1,201 of 10,000
+sweep runs (seeds 9000000 to 9009999), all 1,201 forged. At this head the
+forgery cannot be written. `core-label-forgery.ksim`, a forged guest-runtime
+run recorded at this head, fails the label law at its first event at `b704eac`
+and replays clean.
+
+Three session misuses were then restored, each alone, at this head in a scratch
+worktree: a host copy of a lockstep resident retired while the original stays
+live (at a stale-candidate event), a pair deinitialized before its reference
+session is moved out to the core (`Lockstep.intoReference`), and
+`Execution.paired` releasing the moved-from pair. The ownership law caught each
+as a released session, with no fault and with the report returned: 11, 9 and 41
+of the 76 pinned runs, and 861, 1,756 and 4,419 of the same 10,000 sweep seeds.
+`copied-resident-release.ksim` (image preparation), `released-reference-move.ksim`
+(guest) and `moved-pair-release.ksim` (guest runtime) are pinned: each is caught
+by the ownership law with its defect restored, replays clean without it, and
+ends in a segmentation fault at `b704eac` with the same defect restored, the
+first two at address `0xaaaaaaaaaaaaaaaa`.
+
+The 24 traces in `test/direct/simulation` are pairwise distinct. The four above
+are this round's; the round before added three, `stale-pair-poisoned-read.ksim`,
+`stale-pair-corrupt-tag.ksim` and `carried-label-wrapper.ksim`, and removed two
+byte-identical copies, `forged-artifact-labels.ksim` of
 `catalog-cost-and-ancestry.ksim` and `projectable-cut-refusal.ksim` of
-`fallback-counters.ksim`, because each pair recorded two catches at the same
-event of the same run. The copies are removed.
+`fallback-counters.ksim`. The 20 earlier traces are version 1 and replay as image
+preparations; the four new ones are version 2 and cover all three preparations.
+`check-direct` decodes and re-encodes every recorded trace, requires a replayed
+version 2 trace to record exactly its input, and requires decoding to refuse a
+guest preparation under another interpreter, an unknown preparation or version,
+and a truncated trace.
 
 The semantic suites share setup in `src/semantic/test_support.zig`, which has
 no test declarations. Each suite retains its own cases and expected results.
