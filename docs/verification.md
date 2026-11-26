@@ -48,7 +48,12 @@ both:
   an interpreter artifact other than the pinned core, refusal of the direct and
   lockstep realizations by the direct session, lockstep, execution, resident and
   capsule entrances before any allocation or custody consumption, and refusal of
-  certification, while the same `Prepared` still runs on the core; that a stored
+  certification, while the same `Prepared` still runs on the core; a
+  `Prepared.Guest` shared through `Prepared.initWithGuest` publishing identical
+  transcripts and receipts on the core, direct and lockstep realizations, and the
+  same guest shared with a rewritten interpreter through
+  `Prepared.initWithGuestAndRuntime` refused by every direct and lockstep
+  entrance with `RealizationUnqualified`; that a stored
   identity label beside the executed core cannot qualify it, nor validate a
   derivation through the public `RuntimeCompiler` against another root; and
   equality of the pin with the builtin artifact's admitted identity and the
@@ -143,17 +148,23 @@ sequence of variants through pops, variant switches and product unpacking, or
 the cleanup-disposal-owned fixture, whose drive steps to a drawn transition
 count and cancels there at quantum zero; an interpreter (the pinned core, a
 rewritten interpreter, or the rewritten interpreter wrapped from an artifact
-whose labels are the pinned core's); and a subject realization. A core resident over the same interpreter is the oracle, and both
-receive the same events: publications of every control at drawn quanta, a
-publication or restore under an injected allocation failure, restores and
-capsule resumptions on a drawn realization, core-only observations,
-certification of recorded segments (genuine, from a foreign start cut, or with
-altered guest work), and, for a lockstep subject, a stale direct candidate.
-After each event executable laws check agreement with the oracle, admission,
-resource failures, ownership (every allocation released once, and every session used and
-released only through its current copy), the fence,
-certification, fallback counters, lockstep statistics, the `ElementOffsets`
-bound of one list per live container, kernel slot close and compiler ancestry;
+whose labels are the pinned core's); a subject realization; and a preparation:
+from the image through `Prepared.initWithRuntime`, or from one admitted
+`Prepared.Guest`, released before the run, that the oracle shares through
+`Prepared.initWithGuestAndRuntime` and the subject through the same constructor
+or, for the pinned core, `Prepared.initWithGuest`. Version 1 traces, recorded
+before that dimension, replay as image preparations. A core resident over the
+same interpreter is the oracle, and both receive the same events: publications
+of every control at drawn quanta, a publication or restore under an injected
+allocation failure, restores and capsule resumptions on a drawn realization,
+core-only observations, certification of recorded segments (genuine, from a
+foreign start cut, or with altered guest work), and, for a lockstep subject, a
+stale direct candidate. After each event executable laws check agreement with
+the oracle, admission (including the realization each constructor selects),
+resource failures, ownership (every allocation released once, and every session
+used and released only through its current copy), the fence, certification,
+fallback counters, lockstep statistics, the `ElementOffsets` bound of one list
+per live container, kernel slot close and compiler ancestry;
 each law names its source. The fallback law accepts a direct resident's
 `UnprojectableCut` exactly when the core resident's projection of the same cut
 also refuses, and rejects an observation served at a cut the core cannot

@@ -73,6 +73,7 @@ pub const Violation = struct {
 pub const Interpreter = enum(u8) { qualified, rewritten, forged };
 pub const Root = enum(u8) { packaged, rewritten };
 pub const Label = enum(u8) { packaged, rewritten, derived };
+pub const Preparation = enum(u8) { image, guest, guest_runtime };
 pub const Control = enum(u8) {
     none,
     resume_yield,
@@ -105,6 +106,7 @@ pub const Header = struct {
     cost_quantum: u64,
     root: Root,
     label: Label,
+    preparation: Preparation,
 };
 
 pub const Trace = struct {
@@ -122,6 +124,7 @@ pub const Report = struct {
     trace: []u8,
     kinds: [kind_count]usize,
     unprojected: usize,
+    preparation: Preparation,
 
     pub fn deinit(self: *Report, allocator: std.mem.Allocator) void {
         allocator.free(self.trace);
@@ -564,11 +567,20 @@ const Simulator = struct {
     violation: ?Violation = null,
 
     fn init(self: *Simulator, allocator: std.mem.Allocator, input: Input) !void {
-        var subject_prepared = try prepare(allocator, input.interpreters, input.trace);
+        var guest: ?core.Prepared.Guest = if (input.trace.header.preparation == .image)
+            null
+        else
+            try core.Prepared.Guest.init(allocator, input.trace.image);
+        defer if (guest) |*admitted| admitted.deinit();
+        const shared = if (guest) |*admitted| admitted else null;
+        var subject_prepared = try prepare(allocator, input.interpreters, input.trace, shared);
         errdefer subject_prepared.deinit();
         const runtime = input.interpreters.runtime(input.trace.header.interpreter);
         const image = input.trace.image;
-        var oracle_prepared = try core.Prepared.initWithRuntime(allocator, image, runtime);
+        var oracle_prepared = try if (shared) |admitted|
+            core.Prepared.initWithGuestAndRuntime(allocator, admitted, runtime)
+        else
+            core.Prepared.initWithRuntime(allocator, image, runtime);
         errdefer oracle_prepared.deinit();
         const epochs = try allocator.alloc(u64, sessions_max);
         errdefer allocator.free(epochs);
@@ -698,6 +710,8 @@ const Simulator = struct {
     }
 
     fn open(self: *Simulator) !void {
+        if (self.subject_prepared.realization != constructed(self.header.preparation))
+            return self.violated(.admission, "a constructor selected another realization");
         self.oracle = try Resident.start(self.allocator, &self.oracle_prepared, self.arguments);
         try self.oracle.?.setStatistics(&self.oracle_statistics);
         try self.enter(.{ .arguments = self.arguments }, self.header.realization, null);
@@ -1578,6 +1592,14 @@ fn restoreEvent(random: std.Random) Restore {
     };
 }
 
+fn preparationEvent(random: std.Random, interpreter: Interpreter) Preparation {
+    return switch (random.uintLessThan(u8, 4)) {
+        0 => if (interpreter == .qualified) .guest else .guest_runtime,
+        1 => .guest_runtime,
+        else => .image,
+    };
+}
+
 fn forgeryEvent(random: std.Random) Forgery {
     return switch (random.uintLessThan(u8, 4)) {
         0 => .foreign_start,
@@ -1760,14 +1782,33 @@ fn prepare(
     allocator: std.mem.Allocator,
     interpreters: *Interpreters,
     trace: Trace,
+    guest: ?*const core.Prepared.Guest,
 ) !core.Prepared {
-    const runtime = interpreters.runtime(trace.header.interpreter);
-    if (trace.header.interpreter != .forged)
-        return core.Prepared.initWithRuntime(allocator, trace.image, runtime);
+    const header = trace.header;
+    std.debug.assert(header.preparation != .guest or header.interpreter == .qualified);
+    const runtime = interpreters.runtime(header.interpreter);
+    if (header.interpreter != .forged) return select(allocator, trace, guest, runtime);
     var forged = try forge(runtime, &interpreters.packaged);
     defer forged.deinit();
     const wrapped = wrap(&forged);
-    return core.Prepared.initWithRuntime(allocator, trace.image, &wrapped);
+    return select(allocator, trace, guest, &wrapped);
+}
+
+fn select(
+    allocator: std.mem.Allocator,
+    trace: Trace,
+    guest: ?*const core.Prepared.Guest,
+    runtime: *const Handle,
+) !core.Prepared {
+    return switch (trace.header.preparation) {
+        .image => core.Prepared.initWithRuntime(allocator, trace.image, runtime),
+        .guest => core.Prepared.initWithGuest(allocator, guest.?),
+        .guest_runtime => core.Prepared.initWithGuestAndRuntime(allocator, guest.?, runtime),
+    };
+}
+
+fn constructed(preparation: Preparation) Realization {
+    return if (preparation == .guest) runtime_types.default_realization else .core;
 }
 
 const Input = struct {
@@ -1805,6 +1846,7 @@ pub fn run(allocator: std.mem.Allocator, interpreters: *Interpreters, plan: Plan
         .trace = try encode(allocator, executed),
         .kinds = simulator.kinds,
         .unprojected = simulator.unprojected,
+        .preparation = trace.header.preparation,
     };
 }
 
@@ -1843,6 +1885,7 @@ const Programs = struct {
                     1 => .rewritten,
                     else => .derived,
                 },
+                .preparation = preparationEvent(random, interpreter),
             },
             .image = if (self.narrow) |program| program.image else disposal_owned,
             .wide = if (self.wide) |program| program.image else disposal_owned,
@@ -1885,7 +1928,8 @@ pub const defect_seeds = [_]u64{
 };
 
 const magic = "KSIM";
-const trace_version: u8 = 1;
+const trace_version: u8 = 2;
+const image_trace_version: u8 = 1;
 
 fn put(out: *std.ArrayList(u8), allocator: std.mem.Allocator, comptime T: type, value: T) !void {
     var bytes: [@sizeOf(T)]u8 = undefined;
@@ -1920,6 +1964,7 @@ pub fn encode(allocator: std.mem.Allocator, trace: Trace) ![]u8 {
         @backingInt(header.realization),
         @backingInt(header.root),
         @backingInt(header.label),
+        @backingInt(header.preparation),
     });
     try put(&out, allocator, u64, header.cost_quantum);
     for ([_][]const u8{ trace.image, trace.wide, trace.arguments }) |bytes|
@@ -2019,15 +2064,19 @@ pub fn decode(
 ) !Trace {
     var reader: Reader = .{ .bytes = bytes };
     if (!std.mem.eql(u8, try reader.take(magic.len), magic)) return error.InvalidTrace;
-    if (try reader.int(u8) != trace_version) return error.InvalidTrace;
+    const version = try reader.int(u8);
+    if (version != trace_version and version != image_trace_version) return error.InvalidTrace;
     const header: Header = .{
         .seed = try reader.int(u64),
         .interpreter = try reader.tag(Interpreter),
         .realization = try reader.tag(Realization),
         .root = try reader.tag(Root),
         .label = try reader.tag(Label),
+        .preparation = if (version == trace_version) try reader.tag(Preparation) else .image,
         .cost_quantum = try reader.int(u64),
     };
+    if (header.preparation == .guest and header.interpreter != .qualified)
+        return error.InvalidTrace;
     const image = try reader.slice();
     const wide = try reader.slice();
     const arguments = try reader.slice();

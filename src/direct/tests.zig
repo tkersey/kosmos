@@ -96,6 +96,7 @@ fn publishAll(
 ) ![]u8 {
     var resident = try Resident.start(a, prepared, input);
     defer if (resident.live) closeResident(&resident);
+    try std.testing.expectEqual(prepared.realization, try resident.realization());
     try resident.setStatistics(statistics);
     var transcript: std.ArrayList(u8) = .empty;
     errdefer transcript.deinit(a);
@@ -268,16 +269,19 @@ test "generated guest programs and controls agree in lockstep for pinned seeds" 
 
 const simulation = @import("simulation.zig");
 const simulated_seeds = 48;
+const preparation_count = @typeInfo(simulation.Preparation).@"enum".field_names.len;
 
 fn expectLawful(
     interpreters: *simulation.Interpreters,
     plan: simulation.Plan,
     kinds: *[simulation.kind_count + 1]usize,
+    preparations: *[preparation_count]usize,
 ) !void {
     var report = try simulation.run(a, interpreters, plan);
     defer report.deinit(a);
     for (kinds[0..simulation.kind_count], report.kinds) |*total, count| total.* += count;
     kinds[simulation.kind_count] += report.unprojected;
+    preparations[@backingInt(report.preparation)] += 1;
     const violation = report.violation orelse return;
     std.debug.print("{s} violated at event {d}: {s} ({?t} {?t})\n{s}\ntrace {x}\n", .{
         @tagName(violation.law),
@@ -295,12 +299,16 @@ test "generated residents satisfy every simulation law for pinned seeds and trac
     var interpreters = try simulation.Interpreters.init(a);
     defer interpreters.deinit(a);
     var kinds: [simulation.kind_count + 1]usize = @splat(0);
-    for (1..simulated_seeds + 1) |seed| try expectLawful(&interpreters, .{ .seed = seed }, &kinds);
-    for (simulation.defect_seeds) |seed| try expectLawful(&interpreters, .{ .seed = seed }, &kinds);
+    var preparations: [preparation_count]usize = @splat(0);
+    for (1..simulated_seeds + 1) |seed|
+        try expectLawful(&interpreters, .{ .seed = seed }, &kinds, &preparations);
+    for (simulation.defect_seeds) |seed|
+        try expectLawful(&interpreters, .{ .seed = seed }, &kinds, &preparations);
     for (simulation.pinned_traces) |trace|
-        try expectLawful(&interpreters, .{ .trace = trace }, &kinds);
-    std.debug.print("simulated events {any}\n", .{kinds});
+        try expectLawful(&interpreters, .{ .trace = trace }, &kinds, &preparations);
+    std.debug.print("simulated events {any} preparations {any}\n", .{ kinds, preparations });
     for (kinds[0..simulation.kind_count]) |count| try std.testing.expect(count != 0);
+    for (preparations) |count| try std.testing.expect(count != 0);
 }
 
 fn closeResident(resident: *Resident) void {
@@ -495,6 +503,47 @@ test "the builtin core still runs the direct and lockstep realizations" {
         var restored = try Execution.restore(a, &prepared, saved);
         defer restored.deinit();
         try std.testing.expectEqual(selected, restored.realization());
+    }
+}
+
+test "a shared admitted guest obeys realization admission under either constructor" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    var guest = try core.Prepared.Guest.init(a, image);
+    defer guest.deinit();
+    var shared = try core.Prepared.initWithGuest(a, &guest);
+    defer shared.deinit();
+    try std.testing.expectEqual(runtime_types.default_realization, shared.realization);
+    var outcomes: [3][]u8 = undefined;
+    var published: usize = 0;
+    defer for (outcomes[0..published]) |bytes| a.free(bytes);
+    for ([_]core.Realization{ .core, .direct, .lockstep }) |selected| {
+        shared.realization = selected;
+        outcomes[published] = try publishAll(&shared, input, null);
+        published += 1;
+    }
+    try std.testing.expectEqualSlices(u8, outcomes[0], outcomes[1]);
+    try std.testing.expectEqualSlices(u8, outcomes[0], outcomes[2]);
+    var packaged = try core.Prepared.initWithGuestAndRuntime(a, &guest, &shared.runtime);
+    defer packaged.deinit();
+    try std.testing.expectEqual(.core, packaged.realization);
+    packaged.realization = .direct;
+    try std.testing.expectEqual(.direct, try Execution.admit(&packaged));
+    var rewritten = try rewrittenRuntime();
+    defer rewritten.deinit();
+    var prepared = try core.Prepared.initWithGuestAndRuntime(a, &guest, &rewritten);
+    defer prepared.deinit();
+    try std.testing.expectEqual(.core, prepared.realization);
+    const saved = try coreCut(&prepared, input);
+    defer a.free(saved);
+    for (direct_realizations) |selected| {
+        prepared.realization = selected;
+        try expectRefused(a, &prepared, input, saved);
+        var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try expectRefused(exhausted.allocator(), &prepared, input, saved);
+        try std.testing.expect(!exhausted.has_induced_failure);
     }
 }
 
