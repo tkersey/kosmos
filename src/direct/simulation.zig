@@ -269,15 +269,15 @@ const Ownership = struct {
     backing: std.mem.Allocator,
     live: std.AutoArrayHashMapUnmanaged(usize, Live) = .empty,
     quarantined: std.ArrayList(Block) = .empty,
-    quarantining: bool = false,
     invalid_releases: usize = 0,
 
+    const poison: u8 = 0xaa;
     const Live = struct { len: usize, alignment: std.mem.Alignment };
     const Block = struct { address: usize, live: Live };
     const vtable: std.mem.Allocator.VTable = .{
         .alloc = alloc,
         .resize = resize,
-        .remap = remap,
+        .remap = std.mem.Allocator.noRemap,
         .free = free,
     };
 
@@ -292,6 +292,8 @@ const Ownership = struct {
     fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
         const self = of(context);
         self.live.ensureUnusedCapacity(self.backing, 1) catch return null;
+        self.quarantined.ensureUnusedCapacity(self.backing, self.live.count() + 1) catch
+            return null;
         const result = self.backing.rawAlloc(len, alignment, ret) orelse return null;
         self.live.putAssumeCapacity(@intFromPtr(result), .{ .len = len, .alignment = alignment });
         return result;
@@ -314,55 +316,22 @@ const Ownership = struct {
         return true;
     }
 
-    fn remap(
-        context: *anyopaque,
-        memory: []u8,
-        alignment: std.mem.Alignment,
-        len: usize,
-        ret: usize,
-    ) ?[*]u8 {
-        const self = of(context);
-        if (!self.live.contains(@intFromPtr(memory.ptr))) {
-            self.invalid_releases += 1;
-            return null;
-        }
-        self.live.ensureUnusedCapacity(self.backing, 1) catch return null;
-        const result = self.backing.rawRemap(memory, alignment, len, ret) orelse return null;
-        std.debug.assert(self.live.swapRemove(@intFromPtr(memory.ptr)));
-        self.live.putAssumeCapacity(@intFromPtr(result), .{ .len = len, .alignment = alignment });
-        return result;
-    }
-
-    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+    fn free(context: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
         const self = of(context);
         const removed = self.live.fetchSwapRemove(@intFromPtr(memory.ptr)) orelse {
             self.invalid_releases += 1;
             return;
         };
-        if (self.quarantining) {
-            if (self.quarantined.append(self.backing, .{
-                .address = removed.key,
-                .live = removed.value,
-            })) |_| return else |_| {}
-        }
-        self.backing.rawFree(memory, alignment, ret);
+        @memset(memory.ptr[0..removed.value.len], poison);
+        self.quarantined.appendAssumeCapacity(.{ .address = removed.key, .live = removed.value });
     }
 
-    fn quarantine(self: *Ownership) void {
-        std.debug.assert(!self.quarantining);
-        self.quarantining = true;
-    }
-
-    fn release(self: *Ownership) void {
+    fn reclaim(self: *Ownership) void {
         for (self.quarantined.items) |block| {
             const memory: [*]u8 = @ptrFromInt(block.address);
             self.backing.rawFree(memory[0..block.live.len], block.live.alignment, 0);
         }
         self.quarantined.clearRetainingCapacity();
-        self.quarantining = false;
-    }
-
-    fn reclaim(self: *Ownership) void {
         var entries = self.live.iterator();
         while (entries.next()) |entry| {
             const memory: [*]u8 = @ptrFromInt(entry.key_ptr.*);
@@ -372,9 +341,8 @@ const Ownership = struct {
     }
 
     fn deinit(self: *Ownership) void {
-        self.release();
-        self.quarantined.deinit(self.backing);
         self.reclaim();
+        self.quarantined.deinit(self.backing);
         self.live.deinit(self.backing);
         self.* = undefined;
     }
@@ -499,6 +467,7 @@ const Simulator = struct {
         };
         self.relocating = .{ .backing = self.ownership.allocator() };
         self.failing = std.testing.FailingAllocator.init(self.relocating.allocator(), .{});
+        self.ledger.install();
     }
 
     fn deinit(self: *Simulator) void {
@@ -509,9 +478,10 @@ const Simulator = struct {
         if (self.last.request) |bytes| self.allocator.free(bytes);
         self.events.deinit(self.allocator);
         self.ownership.deinit();
-        self.allocator.free(self.ledger.epochs);
         self.oracle_prepared.deinit();
         self.subject_prepared.deinit();
+        self.ledger.uninstall();
+        self.allocator.free(self.ledger.epochs);
         self.* = undefined;
     }
 
@@ -552,14 +522,21 @@ const Simulator = struct {
     }
 
     fn simulate(self: *Simulator) !void {
-        self.ledger.install();
-        defer self.ledger.uninstall();
         self.exercise() catch |err| {
             if (self.misused()) |misuse| return self.violated(.ownership, misuse);
             return err;
         };
         if (self.misused()) |misuse| return self.violated(.ownership, misuse);
         if (self.ledger.exhausted) return error.UnboundedSimulation;
+    }
+
+    fn settle(self: *Simulator) !void {
+        retire(&self.subject, self.allocator);
+        retire(&self.oracle, self.allocator);
+        if (self.ledger.exhausted) return error.UnboundedSimulation;
+        if (self.misused()) |misuse| return self.violated(.ownership, misuse);
+        if (self.ownership.invalid_releases != 0)
+            return self.violated(.ownership, "a retired resident released memory twice");
     }
 
     fn misused(self: *const Simulator) ?[]const u8 {
@@ -657,9 +634,7 @@ const Simulator = struct {
         retire(&counted, self.allocator);
         const offset = @as(u64, total) * fraction >> 16;
         self.failing.fail_index = self.failing.alloc_index + @as(usize, @intCast(offset));
-        self.ownership.quarantine();
         var exhausted: ?Resident = self.construct(origin) catch |err| failed: {
-            self.ownership.release();
             self.failing.fail_index = std.math.maxInt(usize);
             if (err != error.OutOfMemory) return self.violatedWith(
                 .resource,
@@ -669,7 +644,6 @@ const Simulator = struct {
             );
             break :failed null;
         };
-        self.ownership.release();
         self.failing.fail_index = std.math.maxInt(usize);
         retire(&exhausted, self.allocator);
         if (self.ownership.invalid_releases != 0)
@@ -729,9 +703,7 @@ const Simulator = struct {
         const first = offset orelse
             return .{ .result = resident.publish(destination, selected, options) };
         self.failing.fail_index = self.failing.alloc_index + first;
-        self.ownership.quarantine();
         const attempt = resident.publish(destination, selected, options);
-        self.ownership.release();
         self.failing.fail_index = std.math.maxInt(usize);
         if (attempt) |_| return .{ .result = attempt } else |err| {
             if (err != error.OutOfMemory) return .{ .result = attempt, .exhausted = err };
@@ -859,8 +831,8 @@ const Simulator = struct {
         const execution = Resident.simulation.execution(&self.subject.?);
         const session: *direct.Session = switch (execution.realized) {
             .core => return,
-            .direct => |*selected| selected,
-            .lockstep => |pair| &pair.candidate,
+            .direct => |*selected| tenure.held(selected) orelse return,
+            .lockstep => |pair| (pair.sessions() orelse return).candidate,
         };
         var blobs: usize = 0;
         for (session.store.blob_alive.items) |alive| blobs += @intFromBool(alive);
@@ -1141,7 +1113,8 @@ const Simulator = struct {
         if (self.fence != null or self.faulted) return;
         const stale = self.stale orelse return;
         if (try self.subject.?.realization() != .lockstep) return;
-        const pair = Resident.simulation.execution(&self.subject.?).realized.lockstep;
+        const shared = Resident.simulation.execution(&self.subject.?).realized.lockstep;
+        const pair = tenure.held(shared) orelse return;
         var replacement = direct.Session.restore(
             self.failing.allocator(),
             &self.subject_prepared,
@@ -1468,7 +1441,7 @@ const CostRun = struct {
     }
 
     fn projection(self: *CostRun) !usize {
-        const session = &self.session;
+        const session = tenure.held(&self.session) orelse return error.InvalidState;
         if (session.store.encoded_sequences.count() == 0) return 0;
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
@@ -1585,6 +1558,7 @@ pub fn run(allocator: std.mem.Allocator, interpreters: *Interpreters, plan: Plan
     });
     defer simulator.deinit();
     simulator.simulate() catch |err| if (err != error.LawViolated) return err;
+    simulator.settle() catch |err| if (err != error.LawViolated) return err;
     var executed = trace;
     executed.events = simulator.events.items;
     return .{

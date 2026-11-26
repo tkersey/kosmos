@@ -7,6 +7,7 @@ const core = @import("../semantic/session.zig");
 const direct = @import("session.zig");
 const qualification = @import("qualification.zig");
 const runtime_types = @import("../interpreter_v2/runtime_types.zig");
+const tenure = @import("../interpreter_v2/tenure.zig");
 const Observation = runtime_types.Observation;
 const ExpectedReply = runtime_types.ExpectedReply;
 const Statistics = runtime_types.Statistics;
@@ -23,6 +24,7 @@ pub const Lockstep = struct {
     divergence: ?Divergence = null,
     rejected: ?anyerror = null,
     poisoned: bool = false,
+    tenure: tenure.Tenure,
 
     pub const Transaction = struct {
         reference: core.Session.Transaction,
@@ -30,11 +32,13 @@ pub const Lockstep = struct {
         poisoned: bool,
 
         pub fn commit(self: *Transaction, owner: *Lockstep) void {
+            if (!owner.tenure.advance()) return;
             self.reference.commit(&owner.reference);
             self.candidate.commit(&owner.candidate);
             self.* = undefined;
         }
         pub fn rollback(self: *Transaction, owner: *Lockstep) void {
+            if (!owner.tenure.advance()) return;
             self.reference.rollback(&owner.reference);
             self.candidate.rollback(&owner.candidate);
             owner.poisoned = self.poisoned;
@@ -100,16 +104,38 @@ pub const Lockstep = struct {
             try resourceFailure(reference_error);
             return error.RealizationDiverged;
         };
-        return .{ .allocator = allocator, .reference = reference, .candidate = candidate };
+        return .{
+            .allocator = allocator,
+            .reference = reference,
+            .candidate = candidate,
+            .tenure = .issue(),
+        };
     }
 
     pub fn deinit(self: *Lockstep) void {
+        if (!self.tenure.current()) return;
         self.candidate.deinit();
         self.reference.deinit();
+        self.retire();
+    }
+
+    pub fn intoReference(self: *Lockstep) Error!core.Session {
+        if (!self.tenure.current()) return error.InvalidState;
+        self.candidate.deinit();
+        const reference = self.reference;
+        self.retire();
+        return reference;
+    }
+
+    fn retire(self: *Lockstep) void {
+        if (!self.tenure.release()) return;
+        const retired = self.tenure;
         self.* = undefined;
+        self.tenure = retired;
     }
 
     pub fn begin(self: *Lockstep) Error!Transaction {
+        if (!self.tenure.advance()) return error.InvalidState;
         var reference = try self.reference.begin();
         errdefer reference.rollback(&self.reference);
         return .{
@@ -119,44 +145,55 @@ pub const Lockstep = struct {
         };
     }
 
-    pub fn transitions(self: *const Lockstep) usize {
-        return self.reference.transitions;
+    pub fn transitions(self: *Lockstep) usize {
+        const owner = tenure.held(self) orelse return 0;
+        const reference = tenure.held(&owner.reference) orelse return 0;
+        return reference.transitions;
     }
 
-    pub fn setStatistics(self: *Lockstep, statistics: ?*Statistics) void {
-        self.reference.setStatistics(statistics);
+    pub fn statistics(self: *Lockstep) ?*Statistics {
+        const owner = tenure.held(self) orelse return null;
+        const reference = tenure.held(&owner.reference) orelse return null;
+        return reference.statistics;
+    }
+
+    pub fn setStatistics(self: *Lockstep, selected: ?*Statistics) void {
+        if (!self.tenure.advance()) return;
+        self.reference.setStatistics(selected);
     }
 
     pub fn isTerminal(self: *const Lockstep) bool {
+        if (!self.tenure.current()) return false;
         return self.reference.isTerminal();
     }
 
     pub fn observe(self: *Lockstep) Error!Observation {
-        try self.usable();
+        try self.enter();
         return self.reference.observe();
     }
 
     pub fn bytes(self: *Lockstep, value: *const g.Value) Error![]const u8 {
+        if (!self.tenure.advance()) return error.InvalidState;
         return self.reference.bytes(value);
     }
 
     pub fn terminalExit(self: *Lockstep) Error!g.Exit {
-        try self.usable();
+        try self.enter();
         return self.reference.terminalExit();
     }
 
     pub fn run(self: *Lockstep, quantum: ?u64) Error!Observation {
-        try self.usable();
+        try self.enter();
         return self.advanced(self.runPaired(quantum));
     }
 
     fn runPaired(self: *Lockstep, quantum: ?u64) Error!Observation {
-        const before = self.reference.transitions;
-        const candidate_before = self.candidate.transitions;
+        const before = try self.work();
         const reference = self.reference.run(quantum);
         const candidate = self.candidate.run(quantum);
         try self.agree(reference, candidate);
-        if (self.reference.transitions -% before != self.candidate.transitions -% candidate_before)
+        const after = try self.work();
+        if (after.reference -% before.reference != after.candidate -% before.candidate)
             return self.fail(.work, null);
         try self.compareCut();
         return self.reference.observe();
@@ -167,7 +204,7 @@ pub const Lockstep = struct {
     }
 
     pub fn resumeYield(self: *Lockstep) Error!void {
-        try self.usable();
+        try self.enter();
         return self.advanced(self.agree(
             self.reference.resumeYield(),
             self.candidate.resumeYield(),
@@ -175,7 +212,7 @@ pub const Lockstep = struct {
     }
 
     pub fn cancel(self: *Lockstep, reason: protocol.Reason) Error!void {
-        try self.usable();
+        try self.enter();
         return self.advanced(self.agree(
             self.reference.cancel(reason),
             self.candidate.cancel(reason),
@@ -183,7 +220,7 @@ pub const Lockstep = struct {
     }
 
     pub fn answer(self: *Lockstep, input: []const u8) Error!void {
-        try self.usable();
+        try self.enter();
         return self.advanced(self.agree(
             self.reference.answer(input),
             self.candidate.answer(input),
@@ -191,7 +228,7 @@ pub const Lockstep = struct {
     }
 
     pub fn answerExpected(self: *Lockstep, input: []const u8, expected: ExpectedReply) Error!void {
-        try self.usable();
+        try self.enter();
         return self.advanced(self.agree(
             self.reference.answerExpected(input, expected),
             self.candidate.answerExpected(input, expected),
@@ -207,7 +244,7 @@ pub const Lockstep = struct {
         allocator: std.mem.Allocator,
         materialize: bool,
     ) Error!core.Pending {
-        try self.usable();
+        try self.enter();
         var reference_result = self.reference.pendingBinding(allocator, materialize);
         errdefer if (reference_result) |*owned| owned.deinit() else |_| {};
         var candidate_result = self.candidate.pendingBinding(allocator, materialize);
@@ -222,7 +259,7 @@ pub const Lockstep = struct {
     }
 
     pub fn checkpoint(self: *Lockstep, allocator: std.mem.Allocator) Error![]u8 {
-        try self.usable();
+        try self.enter();
         const reference_result = self.reference.checkpoint(allocator);
         errdefer if (reference_result) |owned| allocator.free(owned) else |_| {};
         const candidate_result = self.candidate.checkpoint(allocator);
@@ -233,9 +270,38 @@ pub const Lockstep = struct {
         return reference;
     }
 
+    const Work = struct { reference: usize, candidate: usize };
+
+    fn work(self: *Lockstep) Error!Work {
+        const reference = tenure.held(&self.reference) orelse return error.InvalidState;
+        const candidate = tenure.held(&self.candidate) orelse return error.InvalidState;
+        return .{ .reference = reference.transitions, .candidate = candidate.transitions };
+    }
+
+    fn enter(self: *Lockstep) Error!void {
+        if (!self.tenure.advance()) return error.InvalidState;
+        try self.usable();
+    }
+
     pub fn usable(self: *const Lockstep) Error!void {
+        if (!self.tenure.current()) return error.InvalidState;
         if (self.divergence != null) return error.RealizationDiverged;
         if (self.poisoned) return error.InvalidState;
+    }
+
+    pub const Sessions = struct { reference: *core.Session, candidate: *direct.Session };
+
+    pub fn sessions(self: *Lockstep) ?Sessions {
+        const owner = tenure.held(self) orelse return null;
+        return .{
+            .reference = tenure.held(&owner.reference) orelse return null,
+            .candidate = tenure.held(&owner.candidate) orelse return null,
+        };
+    }
+
+    pub fn diverged(self: *Lockstep) bool {
+        const owner = tenure.held(self) orelse return false;
+        return owner.divergence != null;
     }
 
     fn advanced(self: *Lockstep, result: anytype) @TypeOf(result) {
@@ -269,10 +335,11 @@ pub const Lockstep = struct {
     }
 
     fn compareCut(self: *Lockstep) Error!void {
-        if (self.reference.driver.operation != null) return;
-        const statistics = self.reference.statistics;
-        self.reference.setStatistics(null);
-        defer self.reference.setStatistics(statistics);
+        const reference = tenure.held(&self.reference) orelse return error.InvalidState;
+        if (reference.driver.operation != null) return;
+        const counted = reference.statistics;
+        reference.setStatistics(null);
+        defer reference.setStatistics(counted);
         try self.usable();
         if (self.checkpoint(self.allocator)) |saved| {
             self.allocator.free(saved);

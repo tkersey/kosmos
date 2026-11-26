@@ -561,11 +561,16 @@ fn splitLockstep(
         inputs[0],
     );
     errdefer reference.deinit();
-    return .{ .allocator = a, .reference = reference, .candidate = try direct.Session.start(
-        if (failing == .candidate) failing_allocator else a,
-        prepared,
-        inputs[1],
-    ) };
+    return .{
+        .allocator = a,
+        .reference = reference,
+        .candidate = try direct.Session.start(
+            if (failing == .candidate) failing_allocator else a,
+            prepared,
+            inputs[1],
+        ),
+        .tenure = .issue(),
+    };
 }
 
 fn driveToRequest(execution: *Lockstep) !void {

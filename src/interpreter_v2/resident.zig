@@ -8,6 +8,7 @@ const Statistics = @import("runtime_types.zig").Statistics;
 const capsules = @import("../semantic/capsule.zig");
 const runtime = @import("../semantic/session.zig");
 const drivers = @import("../semantic/driver.zig");
+const tenure = @import("tenure.zig");
 const Execution = @import("execution.zig").Execution;
 const invocation = runtime.invocation;
 pub const Drive = struct { quantum: ?u64 = null, checkpoint: bool = false };
@@ -376,11 +377,11 @@ pub const Resident = struct {
 
     fn compactCommitted(session: *Execution) void {
         switch (session.realized) {
-            .core => |*core| compactStore(&core.driver.outer.store),
-            .direct => |*direct| compactStore(&direct.store),
-            .lockstep => |pair| {
-                compactStore(&pair.reference.driver.outer.store);
-                compactStore(&pair.candidate.store);
+            .core => |*core| if (tenure.held(core)) |live| compactStore(&live.driver.outer.store),
+            .direct => |*direct| if (tenure.held(direct)) |live| compactStore(&live.store),
+            .lockstep => |pair| if (pair.sessions()) |live| {
+                compactStore(&live.reference.driver.outer.store);
+                compactStore(&live.candidate.store);
             },
         }
     }
@@ -394,11 +395,12 @@ pub const Resident = struct {
 
     fn endMutableBorrows(session: *Execution) void {
         switch (session.realized) {
-            .core => |*core| core.driver.outer.frames.endMutableBorrows(),
-            .direct => |*direct| direct.frames.endMutableBorrows(),
-            .lockstep => |pair| {
-                pair.reference.driver.outer.frames.endMutableBorrows();
-                pair.candidate.frames.endMutableBorrows();
+            .core => |*core| if (tenure.held(core)) |live|
+                live.driver.outer.frames.endMutableBorrows(),
+            .direct => |*direct| if (tenure.held(direct)) |live| live.frames.endMutableBorrows(),
+            .lockstep => |pair| if (pair.sessions()) |live| {
+                live.reference.driver.outer.frames.endMutableBorrows();
+                live.candidate.frames.endMutableBorrows();
             },
         }
     }
@@ -621,11 +623,12 @@ pub const Resident = struct {
             .committed => {
                 // Swapping leaves the old session in pending for disposal.
                 // The stable identity survives; every old receipt is stale.
-                const current = &state.session.realized.core;
-                std.mem.swap(runtime.Session, current, &pending.candidate);
-                current.setStatistics(pending.candidate.statistics);
-                current.transitions = pending.candidate.transitions;
-                state.generation = pending.generation;
+                if (tenure.held(&state.session.realized.core)) |current| {
+                    std.mem.swap(runtime.Session, current, &pending.candidate);
+                    current.setStatistics(pending.candidate.statistics);
+                    current.transitions = pending.candidate.transitions;
+                    state.generation = pending.generation;
+                }
                 state.switching = null;
                 pending.deinit();
             },
@@ -796,19 +799,28 @@ pub const Resident = struct {
         const state = try self.enter();
         defer self.leave();
         return switch (state.session.realized) {
-            .core => |*core| outerDiagnostics(&core.driver.outer),
-            .lockstep => |pair| outerDiagnostics(&pair.reference.driver.outer),
-            .direct => |*session| .{
-                .frames = session.frames.entries.count(),
-                .nodes = session.store.nodes.items.len,
-                .transitions = session.transitions,
-                .collection_cursors = session.collection_cursors,
-                .pending_blob_collection = session.pending_blob_collection,
-                .imported_backing = session.store.imported != null,
-                .slots = session.frames.slots.statistics,
-                .custody = session.frames.custody.nodes.statistics,
-                .transactions = session.frames.statistics,
-            },
+            .core => |*core| outerDiagnostics(
+                &(tenure.held(core) orelse return error.InvalidState).driver.outer,
+            ),
+            .lockstep => |pair| outerDiagnostics(
+                &(pair.sessions() orelse return error.InvalidState).reference.driver.outer,
+            ),
+            .direct => |*direct| directDiagnostics(
+                tenure.held(direct) orelse return error.InvalidState,
+            ),
+        };
+    }
+    fn directDiagnostics(session: anytype) Diagnostics {
+        return .{
+            .frames = session.frames.entries.count(),
+            .nodes = session.store.nodes.items.len,
+            .transitions = session.transitions,
+            .collection_cursors = session.collection_cursors,
+            .pending_blob_collection = session.pending_blob_collection,
+            .imported_backing = session.store.imported != null,
+            .slots = session.frames.slots.statistics,
+            .custody = session.frames.custody.nodes.statistics,
+            .transactions = session.frames.statistics,
         };
     }
     fn outerDiagnostics(outer: anytype) Diagnostics {

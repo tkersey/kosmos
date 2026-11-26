@@ -11,6 +11,7 @@ const qualification = @import("../direct/qualification.zig");
 const artifact = @import("../semantic/artifact.zig");
 const trusted = @import("../semantic/trusted.zig");
 const capsules = @import("../semantic/capsule.zig");
+const tenure = @import("tenure.zig");
 pub const Realization = runtime_types.Realization;
 pub const Observation = runtime_types.Observation;
 pub const ExpectedReply = runtime_types.ExpectedReply;
@@ -171,23 +172,26 @@ pub const Execution = struct {
 
     pub fn diverged(self: *const Execution) bool {
         return switch (self.realized) {
-            .lockstep => |pair| pair.divergence != null,
+            .lockstep => |pair| pair.diverged(),
             .core, .direct => false,
         };
     }
 
     pub fn retainPrepared(self: *Execution) Error!core.Prepared {
         return switch (self.realized) {
-            .core => |*session| core.share(session.prepared, &session.driver.selected),
-            .lockstep => |pair| core.share(
-                pair.reference.prepared,
-                &pair.reference.driver.selected,
-            ),
+            .core => |*session| shared(session),
+            .lockstep => |pair| shared(&(tenure.held(pair) orelse
+                return error.InvalidState).reference),
             .direct => |*session| core.share(
-                session.prepared,
+                (tenure.held(session) orelse return error.InvalidState).prepared,
                 &(self.fallback orelse return error.RealizationUnsupported).runtime,
             ),
         };
+    }
+
+    fn shared(session: *core.Session) Error!core.Prepared {
+        const live = tenure.held(session) orelse return error.InvalidState;
+        return core.share(live.prepared, &live.driver.selected);
     }
 
     pub fn realization(self: *const Execution) Realization {
@@ -196,7 +200,7 @@ pub const Execution = struct {
 
     pub fn currentCore(self: *Execution) ?*core.Session {
         return switch (self.realized) {
-            .core => |*session| session,
+            .core => |*session| tenure.held(session),
             else => null,
         };
     }
@@ -205,27 +209,30 @@ pub const Execution = struct {
         switch (self.realized) {
             .core => {},
             .lockstep => |pair| {
-                try pair.usable();
-                pair.candidate.deinit();
-                const reference = pair.reference;
-                self.allocator.destroy(pair);
+                const live = tenure.held(pair) orelse return error.InvalidState;
+                try live.usable();
+                const reference = try live.intoReference();
+                self.allocator.destroy(live);
                 self.realized = .{ .core = reference };
             },
-            .direct => |*session| {
-                const prepared = self.fallback orelse return error.RealizationUnsupported;
-                const saved = session.checkpoint(self.allocator) catch |refused|
-                    return unprojectable(refused);
-                defer self.allocator.free(saved);
-                var reference = try core.Session.restore(self.allocator, prepared, saved);
-                reference.setStatistics(session.statistics);
-                reference.transitions = session.transitions;
-                reference.driver.guest_revision = session.cut.guest_revision;
-                if (reference.driver.last_cut) |*cut| cut.guest_work = session.cut.guest_work;
-                session.deinit();
-                self.realized = .{ .core = reference };
-            },
+            .direct => |*session| try self.fallBack(session),
         }
-        return &self.realized.core;
+        return tenure.held(&self.realized.core) orelse error.InvalidState;
+    }
+
+    fn fallBack(self: *Execution, session: *direct.Session) Error!void {
+        const prepared = self.fallback orelse return error.RealizationUnsupported;
+        const saved = session.checkpoint(self.allocator) catch |refused|
+            return unprojectable(refused);
+        defer self.allocator.free(saved);
+        const live = tenure.held(session) orelse return error.InvalidState;
+        var reference = try core.Session.restore(self.allocator, prepared, saved);
+        reference.setStatistics(live.statistics);
+        reference.transitions = live.transitions;
+        reference.driver.guest_revision = live.cut.guest_revision;
+        if (reference.driver.last_cut) |*cut| cut.guest_work = live.cut.guest_work;
+        live.deinit();
+        self.realized = .{ .core = reference };
     }
 
     fn unprojectable(refused: Error) Error {
@@ -240,9 +247,9 @@ pub const Execution = struct {
         switch (self.realized) {
             .core => |*session| session.deinit(),
             .direct => |*session| session.deinit(),
-            .lockstep => |pair| {
-                pair.deinit();
-                self.allocator.destroy(pair);
+            .lockstep => |pair| if (tenure.held(pair)) |live| {
+                live.deinit();
+                self.allocator.destroy(live);
             },
         }
         release(self.allocator, self.fallback);
@@ -261,17 +268,17 @@ pub const Execution = struct {
 
     pub fn transitions(self: *Execution) usize {
         return switch (self.realized) {
-            .core => |*session| session.transitions,
-            .direct => |*session| session.transitions,
+            .core => |*session| (tenure.held(session) orelse return 0).transitions,
+            .direct => |*session| (tenure.held(session) orelse return 0).transitions,
             .lockstep => |pair| pair.transitions(),
         };
     }
 
     pub fn statistics(self: *Execution) ?*Statistics {
         return switch (self.realized) {
-            .core => |*session| session.statistics,
-            .direct => |*session| session.statistics,
-            .lockstep => |pair| pair.reference.statistics,
+            .core => |*session| (tenure.held(session) orelse return null).statistics,
+            .direct => |*session| (tenure.held(session) orelse return null).statistics,
+            .lockstep => |pair| pair.statistics(),
         };
     }
 

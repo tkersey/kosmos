@@ -189,14 +189,30 @@ derived artifact to validate against it exactly when it is the packaged parent.
 Every run records a trace of its program images and events, and a
 recorded trace replays independently of the generator.
 
-In test builds every core and direct session carries a tenure from
-`interpreter_v2/tenure.zig`. While a simulation runs, its ledger gives each new session a
-serial and an epoch. Every driving method, transaction commit or rollback and release
-checks the caller's copy against the ledger before it touches the session's storage, then
-advances the epoch; release retires the serial. A copy whose epoch a newer copy has passed
-is stale, and a retired serial is released. Either is refused before the call reads or
-frees anything, and the ownership law reports the misuse at the event where it occurs.
-Other builds carry an empty tenure whose checks are constant.
+In test builds every core session, direct session and lockstep pair carries a
+tenure from `interpreter_v2/tenure.zig`. A simulation installs its ledger when it
+is constructed and removes it only after it has retired both residents and
+released everything it holds, so the ledger covers construction, every event,
+the final drain and retirement. The ledger gives each new session or pair a
+serial and an epoch. Under an installed ledger a tenure is admitted only when the
+ledger issued its serial and records it live at the tenure's epoch: a retired
+serial, a serial the ledger never issued and the bytes of a freed or overwritten
+owner are refused as released, and a copy whose epoch a newer copy has passed is
+refused as stale. Every driving method, transaction commit or rollback and
+release checks its own tenure and then advances the epoch; release retires the
+serial. Every other reader of session storage obtains the session through one
+checked accessor, `tenure.held`, which returns it only when its tenure is
+current: the resident's divergence check, borrow end, compaction, outer revision
+and diagnostics, the execution's transition count, statistics, prepared sharing,
+core fallback and teardown, the lockstep pair's work comparison, statistics and
+cut comparison, and the simulator's index and stale-candidate events. A refused
+call returns `InvalidState` or a neutral value before it reads or frees anything,
+and the ownership law reports the misuse at the event where it occurs; misuse
+found while retiring the residents after the last event becomes the run's
+ownership violation, so the report still returns. The simulation's subject
+allocator keeps every freed block mapped and filled with `0xaa` until the run
+ends, so reading a stale copy's tenure reads poison instead of faulting. Other
+builds carry an empty tenure whose checks are constant.
 
 Seventeen confirmed defects of the direct realization were each restored alone
 through a re-injection toggle in a scratch worktree, and the simulation's 48

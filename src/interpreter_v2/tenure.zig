@@ -58,14 +58,10 @@ const Tracked = struct {
         return .{ .ledger = ledger.identity, .serial = serial, .epoch = 0 };
     }
 
-    fn holder(self: Tracked) ?*Ledger {
-        const ledger = installed orelse return null;
-        return if (self.ledger == ledger.identity) ledger else null;
-    }
-
     pub fn current(self: Tracked) bool {
-        const ledger = self.holder() orelse return true;
-        if (self.serial >= ledger.issued) return ledger.refuse(.stale);
+        const ledger = installed orelse return true;
+        if (self.ledger != ledger.identity or self.serial >= ledger.issued)
+            return ledger.refuse(.released);
         const epoch = ledger.epochs[self.serial];
         if (epoch == Ledger.released) return ledger.refuse(.released);
         if (epoch != self.epoch) return ledger.refuse(.stale);
@@ -74,7 +70,7 @@ const Tracked = struct {
 
     pub fn advance(self: *Tracked) bool {
         if (!self.current()) return false;
-        const ledger = self.holder() orelse return true;
+        const ledger = installed orelse return true;
         self.epoch += 1;
         ledger.epochs[self.serial] = self.epoch;
         return true;
@@ -82,11 +78,15 @@ const Tracked = struct {
 
     pub fn release(self: *Tracked) bool {
         if (!self.current()) return false;
-        const ledger = self.holder() orelse return true;
+        const ledger = installed orelse return true;
         ledger.epochs[self.serial] = Ledger.released;
         return true;
     }
 };
+
+pub fn held(owner: anytype) ?@TypeOf(owner) {
+    return if (owner.tenure.current()) owner else null;
+}
 
 const Untracked = struct {
     pub fn issue() Untracked {
@@ -130,4 +130,29 @@ test "a ledger refuses a released or stale session copy before it is touched" {
     try std.testing.expect(!ledger.exhausted);
     try std.testing.expectEqual(Tracked.untracked, Tracked.issue());
     try std.testing.expect(ledger.exhausted);
+}
+
+test "an installed ledger refuses every tenure it does not record as live" {
+    var epochs: [2]u64 = undefined;
+    var ledger: Ledger = .init(&epochs);
+    const before = Tracked.issue();
+    ledger.install();
+    defer ledger.uninstall();
+    const Owner = struct { tenure: Tracked };
+    const poisoned: Tracked = .{
+        .ledger = 0xaaaa_aaaa_aaaa_aaaa,
+        .serial = 0xaaaa_aaaa_aaaa_aaaa,
+        .epoch = 0xaaaa_aaaa_aaaa_aaaa,
+    };
+    const unissued: Tracked = .{ .ledger = ledger.identity, .serial = 1, .epoch = 0 };
+    for ([_]Tracked{ before, poisoned, unissued }) |refused| {
+        ledger.misuse = null;
+        var owner: Owner = .{ .tenure = refused };
+        try std.testing.expectEqual(null, held(&owner));
+        try std.testing.expectEqual(Misuse.released, ledger.misuse.?);
+    }
+    ledger.misuse = null;
+    var live: Owner = .{ .tenure = Tracked.issue() };
+    try std.testing.expectEqual(&live, held(&live).?);
+    try std.testing.expectEqual(null, ledger.misuse);
 }
