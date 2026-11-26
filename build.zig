@@ -103,7 +103,7 @@ fn configureCompileOnly(b: *std.Build) void {
 }
 
 const SessionGroup = enum { behavior, ownership, regressions };
-const SourceGroup = enum { first, second };
+const SourceGroup = enum { first, second, third };
 const FixtureProfile = enum { full, prepared_only };
 
 const Options = struct {
@@ -194,7 +194,7 @@ fn configureOptions(b: *std.Build) Options {
     const source_group = b.option(
         SourceGroup,
         "source-group",
-        "Select an exhaustive half of the source fixtures (default: all)",
+        "Select one of three disjoint thirds of the source fixtures (default: all)",
     );
     const fixture_profile = b.option(
         FixtureProfile,

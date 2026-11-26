@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [sessions, session-ownership, source-regressions, native, native-driver, native-recovery, specialization, recovery-specialization, publication, source, source-second, portable, browser, consumer, direct, lockstep, lockstep-second]
+        lane: [sessions, session-ownership, source-regressions, native, native-driver, native-recovery, specialization, recovery-specialization, publication, source, source-second, portable, browser, consumer, direct, lockstep, lockstep-second, lockstep-third]
         include:
           - {lane: sessions, build: build-session-check -Dsession-group=behavior, tests: 59}
           - {lane: session-ownership, build: build-session-check -Dsession-group=ownership, tests: 17}
@@ -51,13 +51,17 @@ jobs:
           - {lane: recovery-specialization, build: check-recovery-specialization}
           - {lane: publication, build: check-publication}
           - {lane: source, build: check-source -Dsource-group=first -Dfixture-profile=prepared_only}
-          - {lane: source-second, build: check-source -Dsource-group=second -Dfixture-profile=prepared_only}
+          - lane: source-second
+            build: |-
+              check-source -Dsource-group=second -Dfixture-profile=prepared_only
+              check-source -Dsource-group=third -Dfixture-profile=prepared_only
           - {lane: portable, build: check-activation-storage-wasm check-kernel check-capacity check-codecs check-package build-runtime}
           - {lane: browser, build: check-browser}
           - {lane: consumer, build: emit-native-input}
           - {lane: direct, build: check-direct}
           - {lane: lockstep, build: check-lockstep-portable -Dsource-group=first}
           - {lane: lockstep-second, build: check-lockstep-portable -Dsource-group=second}
+          - {lane: lockstep-third, build: check-lockstep-portable -Dsource-group=third}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -102,7 +106,7 @@ jobs:
           restore-keys: |
             ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane }}/${{ hashFiles('build.zig.zon', 'build-profile.json') }}-
             ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane == 'native-recovery' && 'native-driver' || matrix.lane == 'native-driver' && 'native' || (matrix.lane == 'publication' || matrix.lane == 'recovery-specialization') && 'specialization' || matrix.lane }}/${{ hashFiles('build.zig.zon', 'build-profile.json') }}-
-            ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane == 'source' && 'source-second' || matrix.lane }}/${{ hashFiles('build.zig.zon', 'build-profile.json') }}-
+            ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane == 'source' && 'source-second' || matrix.lane == 'lockstep-third' && 'lockstep-second' || matrix.lane }}/${{ hashFiles('build.zig.zon', 'build-profile.json') }}-
             ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane }}/
             ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane == 'browser' && 'portable' || (matrix.lane == 'publication' || matrix.lane == 'recovery-specialization') && 'specialization' || matrix.lane }}/
       - name: Record native compiler and restored target identities
@@ -192,11 +196,15 @@ jobs:
           fi
       - name: Compile the lane's qualification without running it
         if: matrix.build
-        run: >-
-          zig build ${{ matrix.build }} -Dcompile-only=true
-          -Dtarget="$KOSMOS_HOST_TARGET" -Dcpu="$KOSMOS_HOST_CPU"
-          -Dhost-target="$KOSMOS_HOST_TARGET" -Dhost-cpu="$KOSMOS_HOST_CPU"
-          -Doptimize=safe -Dpackaged-runtime=true --summary all
+        env:
+          LANE_BUILDS: ${{ matrix.build }}
+        run: |
+          while read -r -a args; do
+            zig build "${args[@]}" -Dcompile-only=true \
+              -Dtarget="$KOSMOS_HOST_TARGET" -Dcpu="$KOSMOS_HOST_CPU" \
+              -Dhost-target="$KOSMOS_HOST_TARGET" -Dhost-cpu="$KOSMOS_HOST_CPU" \
+              -Doptimize=safe -Dpackaged-runtime=true --summary all
+          done <<< "$LANE_BUILDS"
       - name: Set aside what the compilation did not use
         id: compiled
         if: env.KOSMOS_CACHE_SAVE == 'true'
@@ -245,11 +253,15 @@ jobs:
           node test/current/browser-tools/node_modules/playwright-core/cli.js install chromium firefox
       - name: Qualify the lane
         if: matrix.build
-        run: >-
-          zig build ${{ matrix.build }}
-          -Dtarget="$KOSMOS_HOST_TARGET" -Dcpu="$KOSMOS_HOST_CPU"
-          -Dhost-target="$KOSMOS_HOST_TARGET" -Dhost-cpu="$KOSMOS_HOST_CPU"
-          -Doptimize=safe -Dpackaged-runtime=true --summary all
+        env:
+          LANE_BUILDS: ${{ matrix.build }}
+        run: |
+          while read -r -a args; do
+            zig build "${args[@]}" \
+              -Dtarget="$KOSMOS_HOST_TARGET" -Dcpu="$KOSMOS_HOST_CPU" \
+              -Dhost-target="$KOSMOS_HOST_TARGET" -Dhost-cpu="$KOSMOS_HOST_CPU" \
+              -Doptimize=safe -Dpackaged-runtime=true --summary all
+          done <<< "$LANE_BUILDS"
       - name: Check every selected current session fixture
         if: matrix.tests
         run: |

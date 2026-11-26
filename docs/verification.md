@@ -67,7 +67,8 @@ both:
   restore, quantum-one frontier, cancellation frontier, request, reply,
   native/WASM transfer and switch case in those roots therefore also compares
   the core and the direct engine. `-Dsource-group` partitions the source fixtures
-  as for `check-source`.
+  as for `check-source`, and CI runs each of the three groups in its own lockstep
+  lane.
 
 The lockstep realization compares, at every published cut, rejection names,
 guest work, the complete admitted canonical PST3, the outcome and the pending
@@ -367,9 +368,13 @@ portable qualification. The session partitions retain all 90 named cases
 (58 behavior, 16 ownership/failure and 16 source regressions) and the anonymous
 import sentinel. Standalone test executables show each case and require the
 complete selected count. The ordinary `check-sessions` target runs all 91 cases
-together. Source-agreement partitions select disjoint fixture
-sets while retaining every mode, instruction frontier, cancellation and comparison;
-together they execute all 70 fixtures and report their actual observation counts. The native semantic
+together. `-Dsource-group` selects one of three source-agreement partitions by
+fixture position modulo three, splitting the 53 borrow-operand cases the same
+way; each run first checks that the three partitions are disjoint and together
+cover every fixture and case. They retain every mode, instruction frontier,
+cancellation and comparison, and together execute all 70 fixtures and report
+their actual observation counts. One source lane runs the first partition and
+another the second and third. The native semantic
 group rebuilds the source artifact, while specialization and publication use the
 same authenticated packaged artifact. It does not invoke `check-native` and then the
 overlapping `check`. Native test run steps always execute, even when compilation

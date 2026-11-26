@@ -19,13 +19,28 @@ async function readFile(file, ...options) {
 }
 
 const [kernelPath, nativePath, fixtures, oraclePath, group = "all"] = process.argv.slice(2);
-assert(["all", "first", "second"].includes(group));
-const selected = name => {
+const groups = ["first", "second", "third"];
+assert(group === "all" || groups.includes(group));
+const borrowCases = 53;
+const groupOf = name => {
   const index = requiredExamples.indexOf(name);
   assert(index >= 0, `unaccounted source fixture: ${name}`);
-  const parity = name === "queens-dfs" ? 1 : index % 2;
-  return group === "all" || name === "borrow-operands" || parity === (group === "first" ? 0 : 1);
+  return groups[index % groups.length];
 };
+const inGroup = (part, name) => part === "all" || name === "borrow-operands" || groupOf(name) === part;
+const caseInGroup = (part, index) => part === "all" || groups[index % groups.length] === part;
+const selected = name => inGroup(group, name);
+const selectedCase = index => caseInGroup(group, index);
+{
+  const units = part => [
+    ...requiredExamples.filter(name => name !== "borrow-operands" && inGroup(part, name)),
+    ...Array.from({ length: borrowCases }, (_, index) => index)
+      .filter(index => caseInGroup(part, index)).map(index => `borrow-operands/${index}`),
+  ];
+  const partitioned = groups.flatMap(units);
+  assert.equal(new Set(partitioned).size, partitioned.length, "source groups overlap");
+  assert.deepEqual(partitioned.toSorted(), units("all").toSorted(), "source groups omit a fixture");
+}
 const selectedExamples = requiredExamples.filter(selected);
 const { execute } = await import(pathToFileURL(oraclePath).href);
 const { containsServiceTrace } = await import(new URL("./service_interactions.mjs", pathToFileURL(oraclePath)));
@@ -198,8 +213,8 @@ const cleanup = JSON.parse(await readFile(new URL("./cleanup-expectations.json",
   if (selected("borrow-operands")) {
     const source = JSON.parse(await readFile(join(fixtures, "source-borrow-operands.json"), "utf8"));
     const image = new Uint8Array(await readFile(join(fixtures, "source-borrow-operands.bpi3")));
-    for (let index = 0; index < 53; index++) {
-      if (group !== "all" && index % 2 !== (group === "first" ? 0 : 1)) continue;
+    for (let index = 0; index < borrowCases; index++) {
+      if (!selectedCase(index)) continue;
       const oracle = execute(source, [index], index >= 32 ? [[], []] : []);
       const populated = index % 2 === 1, owned = index >= 12;
       const kind = owned || !populated ? "Failed" : "Completed";
