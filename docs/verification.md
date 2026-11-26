@@ -166,15 +166,30 @@ guest-bound derived artifact, followed by one driven segment, and inspection of
 an outer-execution capsule. Every run records a trace of its program images and events, and a
 recorded trace replays independently of the generator.
 
-Each confirmed defect of the direct realization was restored alone and the
-simulation's pinned seeds and a fresh sweep run against it. A law caught every
-behavioral defect except certification bound to a host's `Prepared`, which the
-current `Resident.certify` cannot express because it takes no `Prepared`. A
-lockstep pair that releases stale session copies after an exhausted cut
-comparison is caught by the ownership law when the stale release reaches a
+Seventeen confirmed defects of the direct realization were each restored alone
+through a re-injection toggle in a scratch worktree, and the simulation's 48
+pinned seeds, then a fresh sweep, run against it: an interpreter outside the
+pin entering direct, and the same through a forged identity label; an
+unqualified capsule resuming direct; a diverged lockstep resident that close
+cannot release; an `ElementOffsets` index outgrowing its live containers; a
+one-sided allocation failure reported as divergence; a divergence that a
+rolled-back publication forgets; a fallback that loses the last cut's counters;
+a shared projection refusal ending a lockstep publication; a refused
+certification start that does not fence; direct evaluation and checkpoint
+projection that each re-derive schema facts; lockstep comparison counting
+reference statistics; a label that validates compiler ancestry; a kernel close
+that keeps a fenced resident; a lockstep pair that releases stale session copies
+after an exhausted cut comparison; and a direct resident whose core-only
+operations leak the projection's `InvalidScope` at a cut no engine projects
+instead of refusing with `UnprojectableCut`. A law caught each one. The last is
+caught by the fallback law on the cleanup-disposal-owned fixture, at sweep seed
+1000983 after the pinned seeds missed (`unprojectable-cut-propagation.ksim`).
+The stale pair is caught by the ownership law when the stale release reaches a
 double free first; a scenario that first reads the poisoned released state
-faults instead. The recorded trace of each catch is pinned in
-`test/direct/simulation` and replays in `check-direct`, together with the sweep
+faults instead. Certification bound to a host's `Prepared` was not re-injected:
+the current `Resident.certify` takes no `Prepared` and cannot express it. The
+recorded trace of each catch is pinned in `test/direct/simulation`, fails on its
+defective version, and replays clean in `check-direct`, together with the sweep
 seeds that caught a defect.
 
 The public entry points that trusted a `RuntimeArtifact`'s writable fields were

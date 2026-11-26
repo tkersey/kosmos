@@ -1756,9 +1756,10 @@ pub const pinned_traces = [_][]const u8{
     @embedFile("../../test/direct/simulation/projection-schema-facts.ksim"),
     @embedFile("../../test/direct/simulation/shared-projection-refusal.ksim"),
     @embedFile("../../test/direct/simulation/stale-pair-release.ksim"),
+    @embedFile("../../test/direct/simulation/unprojectable-cut-propagation.ksim"),
     @embedFile("../../test/direct/simulation/unqualified-interpreter.ksim"),
 };
-pub const defect_seeds = [_]u64{ 1000001, 1000047, 1000051, 1000434 };
+pub const defect_seeds = [_]u64{ 1000001, 1000047, 1000051, 1000434, 1000983 };
 
 const magic = "KSIM";
 const trace_version: u8 = 1;
