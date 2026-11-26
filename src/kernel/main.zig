@@ -7,6 +7,7 @@ const runtime = @import("runtime");
 const Arena = runtime.Workspace;
 const Budget = runtime.AllocationBudget;
 const options = @import("kernel_options");
+const slot = @import("slot.zig");
 const realization: runtime.Realization = if (@hasDecl(options, "realization"))
     std.meta.stringToEnum(runtime.Realization, options.realization) orelse
         @compileError("invalid kernel realization")
@@ -274,8 +275,7 @@ pub fn kosmos_close(identity: u64, handle: u64) callconv(.c) u32 {
     defer busy = false;
     if (resident == null or handle == 0 or
         handle != resident_handle) return reject("InvalidHandle");
-    resident.?.close() catch |err| return failed(err);
-    resident = null;
+    slot.close(&resident) catch |err| return failed(err);
     resident_handle = 0;
     return 0;
 }

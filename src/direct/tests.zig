@@ -658,6 +658,50 @@ test "certification fences a start cut the core refuses to restore" {
     try std.testing.expectError(error.CertificationFenced, resident.checkpoint(a));
 }
 
+const kernel_slot = @import("../kernel/slot.zig");
+
+fn fencedSlot(prepared: *const core.Prepared, input: []const u8) !?Resident {
+    var occupied: ?Resident = try Resident.start(a, prepared, input);
+    errdefer releaseResident(&occupied.?);
+    var recorded = try recordDirect(&occupied.?, 2);
+    defer recorded.deinit();
+    const foreign = try foreignCut();
+    defer a.free(foreign);
+    try std.testing.expectError(error.CertificationMismatch, occupied.?.certify(.{
+        .start = foreign,
+        .steps = recorded.steps.items,
+        .end = recorded.end.?,
+    }));
+    return occupied;
+}
+
+test "the kernel's close abandons a fenced resident and frees its slot" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    var prepared = try core.Prepared.initRealization(a, image, .lockstep);
+    defer prepared.deinit();
+    var occupied = try fencedSlot(&prepared, input);
+    defer if (occupied) |*resident| releaseResident(resident);
+    try std.testing.expectError(error.CertificationFenced, occupied.?.close());
+    try kernel_slot.close(&occupied);
+    try std.testing.expectEqual(null, occupied);
+    const scalar = try workloads.image(a, .scalar);
+    defer a.free(scalar);
+    const arguments = try workloads.arguments(a, .scalar, 0);
+    defer a.free(arguments);
+    var terminating = try core.Prepared.initRealization(a, scalar, .lockstep);
+    defer terminating.deinit();
+    occupied = try Resident.start(a, &terminating, arguments);
+    try std.testing.expectError(error.UnfinishedSession, kernel_slot.close(&occupied));
+    try std.testing.expect(occupied.?.live);
+    var completed = try occupied.?.drive(a, .none, .{});
+    completed.deinit();
+    try kernel_slot.close(&occupied);
+    try std.testing.expectEqual(null, occupied);
+}
+
 fn observedStatistics(
     image: []const u8,
     input: []const u8,

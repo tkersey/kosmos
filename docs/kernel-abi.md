@@ -70,8 +70,12 @@ operations and cleanup keep their source order. Published boundaries remain
 checkpointable and portable. WASM retains ordinary execution with the same work
 accounting and logical boundaries.
 Checkpoint publishes PST3, with transfer 1 relinquishing the resident only after
-successful output allocation. Close requires terminal state. Stale/wrong handles,
-wrong instance, malformed controls and reentry reject without advancing State.
+successful output allocation. Close requires terminal state, except for a fenced
+resident: once the lockstep realization has reported `RealizationDiverged`, every
+other command on that session rejects, and close abandons it without publishing
+State and frees the resident slot. The host resumes from a checkpoint it already
+holds. Stale/wrong handles, wrong instance, malformed controls and reentry reject
+without advancing State.
 
 ## Capacity and publication
 

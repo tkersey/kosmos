@@ -38,7 +38,8 @@ both:
   fenced mismatch and recovery from the last certified cut; certification bound
   to the resident's own guest and interpreter; fallback to the core at a guest
   cut; a diverged lockstep refusing every resident operation and the core
-  fallback until `abandonFenced`; linear decoding of encoded collection elements
+  fallback until `abandonFenced`; the kernel's close abandoning a fenced resident
+  and freeing the resident slot; linear decoding of encoded collection elements
   and checkpoints that do not re-derive schema facts; a lockstep restore whose
   cut comparison exhausts memory at every allocation; 256 pinned fuzz seeds; for
   an interpreter artifact other than the pinned core, refusal of the direct and
