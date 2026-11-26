@@ -309,6 +309,38 @@ terminal, a different end cut or different guest work) is a
 `CertificationMismatch` and fences the resident. Kosmos chooses no certification
 policy.
 
+## Driving forms and cut counters
+
+A host drives a resident either by one `publish(c, q)` or in two phases:
+`beginAdvance(c, q)`, `pump` to the cut and `publish(.none, 0)`. Both forms
+publish the same outcome, checkpoint, pending digest, request and guest work, and
+report the same artifact and observation. Two counters that `runtimeBinding` and
+`runtimeObservation` report are form-dependent metadata of how the host split its
+publication into service advance commands:
+
+- The guest revision counts advance commands that changed the guest. Two-phase
+  driving submits one `advance{c, q}`. Publication submits a reply,
+  `resume_yield` or cancellation at quantum zero and runs the quantum as a second
+  advance, so such a publication whose run performs guest work counts two
+  revisions where two-phase driving counts one.
+- `RuntimeObservation.guest_work` is the guest work of the last advance command.
+  `publish(.none, 0)` submits none and republishes the current cut with its work,
+  which is how two-phase driving publishes the cut it pumped to and how a
+  terminal cut is republished. `beginAdvance(.none, 0)` is an advance of zero
+  work, so after it the reported work is zero.
+
+The generation counts the resident's own mutations and the outer revision counts
+the core's exchanges; both depend on the form and on pumping. The direct
+realization settles its cut where core publication does. No consumer compares
+these counters across forms. Kosmos compares a guest revision only with one taken
+from the same resident at the same cut (`realize` and its capsules, a trace and
+its binding), and capsule and experiment restores take the recorded counters
+without recomputing them. Protean 9.2.0 and its direct-driving branch persist
+guest revisions only in capsules and traces taken at one cut, compare them only
+with each other, and persist the guest work of a publication or of the cut event
+of the same advance. A host that compares these counters between two runs must
+drive both in one form. The driving-mode matrix pins both forms' counters.
+
 ## Two checkpoint levels
 
 `Resident.beginAdvance` selects one guest command; `Resident.pump` bounds base

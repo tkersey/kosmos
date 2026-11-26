@@ -1290,13 +1290,44 @@ fn unboundReply() ![]u8 {
     });
 }
 
+const Counters = struct { guest_revision: u64 = 0, guest_work: u64 = 0 };
+
 const Transcript = struct {
     bytes: std.ArrayList(u8) = .empty,
     accepted: usize = 0,
     rejected: usize = 0,
+    publications_length: usize = 0,
+    published: Counters = .{},
+    advanced: Counters = .{},
 
     fn deinit(self: *Transcript) void {
         self.bytes.deinit(a);
+    }
+    fn settle(self: *Transcript, control: protocol.Control, quantum: u64, work: u64) void {
+        const controlled = control != .none;
+        self.published.guest_revision += @as(u64, @intFromBool(controlled)) +
+            @intFromBool(work != 0);
+        if (controlled or quantum != 0) self.published.guest_work = work;
+        self.advanced.guest_revision += @intFromBool(controlled or work != 0);
+        self.advanced.guest_work = work;
+    }
+    fn runtime(self: *Transcript, run: Run, resident: *Resident) !void {
+        self.publications_length = self.bytes.items.len;
+        const binding = try resident.runtimeBinding();
+        var observed = try resident.runtimeObservation(a);
+        defer observed.deinit();
+        try self.field(&binding.artifact.digest);
+        try self.field(&std.mem.toBytes(binding.artifact.bytes));
+        try self.field(observed.observation);
+        try std.testing.expectEqual(binding.guest_revision, observed.binding.guest_revision);
+        const expected = switch (run) {
+            .two_phase_single, .two_phase_bulk => self.advanced,
+            .core, .direct, .lockstep => self.published,
+        };
+        try std.testing.expectEqual(expected, Counters{
+            .guest_revision = binding.guest_revision,
+            .guest_work = observed.guest_work,
+        });
     }
     fn field(self: *Transcript, value: []const u8) !void {
         try self.bytes.appendSlice(a, &std.mem.toBytes(@as(u64, value.len)));
@@ -1406,6 +1437,7 @@ fn publishStep(
     };
     defer published.deinit();
     try transcript.publication(&published, published.guest_work);
+    transcript.settle(control, quantum, published.guest_work);
     return true;
 }
 
@@ -1449,6 +1481,7 @@ fn perform(
     defer published.deinit();
     try std.testing.expectEqual(0, published.guest_work);
     try transcript.publication(&published, work);
+    transcript.settle(control, quantum, work);
     return true;
 }
 
@@ -1468,6 +1501,7 @@ fn observe(
         if (!try perform(run, &resident, retry, step.quantum, &transcript))
             return error.RetryRejected;
     }
+    try transcript.runtime(run, &resident);
     return transcript;
 }
 
@@ -1677,6 +1711,42 @@ test "a reply with no guest work and a later cancellation drive alike in every f
     var cuts = try w6.cuts(&prepared);
     defer cuts.deinit();
     try std.testing.expectEqual(w6.replies.len, try expectReplyThenCancel("w6", w6.image, &cuts));
+}
+
+fn expectRepublishedAfterWork(label: []const u8, image: []const u8, cuts: *const Cuts) !usize {
+    var preparations = try Preparations.init(image);
+    defer preparations.deinit();
+    var settled_apart: usize = 0;
+    const items = cuts.items.items;
+    for (items[0 .. items.len - 1], items[1..]) |*cut, *reached| {
+        if (cut.terminal() or reached.terminal()) continue;
+        const steps = [_]Step{
+            .{ .control = cut.next(), .quantum = fixture_quantum },
+            .{ .control = .none, .quantum = 0 },
+        };
+        const origin: Origin = .{ .state = cut.state };
+        const case: Case = .{ .label = label };
+        var reference = try expectAgreement(case, &preparations, origin, &steps, runsFor(&steps));
+        defer reference.deinit();
+        try std.testing.expectEqual(steps.len, reference.accepted);
+        try std.testing.expectEqual(0, reference.advanced.guest_work);
+        settled_apart += @intFromBool(reference.published.guest_work != 0);
+    }
+    return settled_apart;
+}
+
+test "a zero-quantum republication keeps the last cut's work only in the published form" {
+    var settled_apart: usize = 0;
+    for ([_]workloads.Workload{ .multi_shot, .handlers }) |kind| {
+        var guest = try Guest.init(kind);
+        defer guest.deinit();
+        var prepared = try core.Prepared.initRealization(a, guest.image, .core);
+        defer prepared.deinit();
+        var cuts = try guest.cuts(&prepared);
+        defer cuts.deinit();
+        settled_apart += try expectRepublishedAfterWork(@tagName(kind), guest.image, &cuts);
+    }
+    try std.testing.expect(settled_apart != 0);
 }
 
 test "a started guest publishes its first cut alike in every form" {
@@ -1906,7 +1976,7 @@ fn expectExhaustion(preparations: *const Preparations, cut: *const Cut, step: St
         preparations.of(.direct),
         cut.state,
         step,
-        reference.bytes.items,
+        reference.bytes.items[0..reference.publications_length],
     });
 }
 

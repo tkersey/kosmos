@@ -85,7 +85,11 @@ pumped one base transition at a time takes seconds per cut and is not run. The
 runs must agree byte for byte on the outcome, the receipt checkpoint, its pending
 digest, the request identity, the guest work (for two-phase driving, that of the
 cut event) and every rejection name, and every rejected reply is retried on the
-same resident. Inputs are the cuts of six economy workloads (every fourth of
+same resident. After each run the matrix reads `runtimeBinding` and
+`runtimeObservation`: the artifact reference and the observation must agree
+across forms, and the guest revision and last-cut guest work must equal the
+counts that its driving form defines (see
+[driving forms](executable-semantics.md#driving-forms-and-cut-counters)). Inputs are the cuts of six economy workloads (every fourth of
 `long_cleanup`), a chain of bitwise operations that the direct engine batches,
 and the captured PAREDROS W6 empty check (its PST3, at its first cut and each
 of its three requests answered with the captured ERS3 replies). Cuts are
@@ -93,7 +97,9 @@ collected on the core. The same runs compare a reply at quantum zero
 followed by cancellation at 256, a start followed by `publish(.none, 0)`, and a
 restored cut of every outcome kind followed by `publish(.none, 0)`; terminal
 cuts compare the three publishing realizations, because `beginAdvance` refuses
-a terminal session that publication republishes. Further witnesses transfer a
+a terminal session that publication republishes. A step at quantum 64 followed
+by `publish(.none, 0)` from the multi-shot and handler cuts witnesses the
+last-cut guest work that only the published form keeps. Further witnesses transfer a
 direct receipt and resume it on the direct realization before and after a
 forced core fallback, with an unchanged transcript, and inject every allocation
 failure into a direct reply or cancellation publication and require the cut and
