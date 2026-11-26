@@ -179,8 +179,12 @@ pins its SHA-256 identity, and `check-direct` requires that pin to equal
 `semantic-core.kar`. Qualification, capsule and experiment restores, and
 recovery validation read the identity of the shared core that executes the
 artifact, never the `RuntimeArtifact.identity` label beside it, so qualification
-checks the artifact that actually runs. The label remains a copy for callers;
-writing it does not qualify a rewritten interpreter. A
+checks the artifact that actually runs. Every public `RuntimeCompiler` entry point
+that takes a `RuntimeArtifact` (derivation, validation, ancestry, the approved
+root and source export) works on a clone built from that core, so ancestry is
+judged by the artifacts' executed identities. The label remains a copy for
+callers; writing it neither qualifies a rewritten interpreter nor makes a
+derivation validate against another root. A
 direct or lockstep realization starts or restores only for a `Prepared` whose
 runtime artifact has exactly that identity. Every other interpreter artifact,
 including specialized, instrumented and recovery-derived artifacts and every

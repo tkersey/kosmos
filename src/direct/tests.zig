@@ -788,6 +788,41 @@ test "qualification follows the executed core and no label beside it" {
     try expectCertificationRefused(&prepared, input);
 }
 
+const RuntimeCompiler = @import("../root.zig").RuntimeCompiler;
+
+fn derivedFrom(root: *const artifact.Admitted) !artifact.Admitted {
+    var exported = try RuntimeCompiler.exportSource(a, root);
+    defer exported.deinit();
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const guest = try data.program_image.Admitted.decode(a, image);
+    defer guest.deinit();
+    const bytes = try RuntimeCompiler.derive(a, root, guest, .{
+        .selected = exported.value.selected.module,
+        .steps = &.{},
+    }, .{ .horos_package = root.content.value.manifest.compiler.horos_package });
+    defer a.free(bytes);
+    return artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+}
+
+test "a forged identity label cannot validate a derivation against another root" {
+    const builtin = @import("packaged_runtime").bytes;
+    var parent = try artifact.Admitted.init(a, builtin, artifact.digest(builtin));
+    defer parent.deinit();
+    var derived = try derivedFrom(&parent);
+    defer derived.deinit();
+    try RuntimeCompiler.validateAgainst(a, &derived, &parent);
+    var other = try rewrittenRuntime();
+    defer other.deinit();
+    const executed = other.core.?.identity;
+    other.identity = parent.identity;
+    try std.testing.expectEqual(executed, RuntimeCompiler.approvedRootIdentity(&other));
+    try std.testing.expectError(
+        error.InvalidAncestor,
+        RuntimeCompiler.validateAgainst(a, &derived, &other),
+    );
+}
+
 fn requestedCut(prepared: *const core.Prepared, input: []const u8) ![]u8 {
     var execution = try Lockstep.start(a, prepared, input);
     defer execution.deinit();

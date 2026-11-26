@@ -2,6 +2,7 @@ pub const session = @import("semantic/session.zig");
 pub const artifact = @import("semantic/artifact.zig");
 pub const capsule = @import("semantic/capsule.zig");
 pub const compiler = @import("semantic/compiler.zig");
+pub const runtime_compiler = @import("semantic/runtime_compiler.zig");
 pub const views = @import("semantic/views.zig");
 pub const analysis = @import("semantic/analysis.zig");
 pub const instrumentation = @import("semantic/instrumentation.zig");

@@ -45,8 +45,10 @@ both:
   lockstep realizations by the direct session, lockstep, execution, resident and
   capsule entrances before any allocation or custody consumption, and refusal of
   certification, while the same `Prepared` still runs on the core; that a stored
-  identity label beside the executed core cannot qualify it; and equality of the
-  pin with the builtin artifact's admitted identity and the packaged digest.
+  identity label beside the executed core cannot qualify it, nor validate a
+  derivation through the public `RuntimeCompiler` against another root; and
+  equality of the pin with the builtin artifact's admitted identity and the
+  packaged digest.
   It also witnesses publication as the core's driving form (below), and that the
   packaged core keeps the Kosmos 9.3.0 artifact identity, on which an
   outer-execution capsule written by Kosmos 9.3.0, as Protean 9.2.0 writes it,
