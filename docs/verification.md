@@ -42,8 +42,8 @@ both:
   and freeing the resident slot; linear decoding of encoded collection elements
   and checkpoints that do not re-derive schema facts; a lockstep restore whose
   cut comparison exhausts memory at every allocation; 256 pinned fuzz seeds; 48
-  pinned resident simulation seeds and one recorded trace per re-injected defect
-  (below); public modules outside the semantic closure that read a
+  pinned resident simulation seeds and the 19 recorded traces of re-injected
+  defects (below); public modules outside the semantic closure that read a
   `RuntimeArtifact`'s writable fields or `core` outside the trusted view, or
   expose a closure function that takes one; for
   an interpreter artifact other than the pinned core, refusal of the direct and
@@ -209,22 +209,31 @@ recorded trace of each catch is pinned in `test/direct/simulation`, fails on its
 defective version, and replays clean in `check-direct`, together with the sweep
 seeds that caught a defect. A mutation in which the direct fallback refuses a
 projectable cut with `UnprojectableCut` is caught by the fallback law on pinned
-seed 7 (`projectable-cut-refusal.ksim`); no other law reports it on pinned
-seeds 1 to 6.
+seed 7; no other law reports it on pinned seeds 1 to 6. Its catch falls at the
+same event of the same run as the lost fallback counters, so
+`fallback-counters.ksim` records both.
 
 The public entry points that trusted a `RuntimeArtifact`'s writable fields were
 restored the same way, each alone: an experiment restore that takes its guest
 binding, outer bridge or core identity from the label, an approved root that
 falls back to the label of an artifact without a core, `kosmos_recovery`
 derivation and source export over the label, and outer-capsule inspection
-against the label. The label and ancestry laws catch each on pinned seed 1
-(`forged-artifact-labels.ksim`). The guest binding is also caught on pinned
+against the label. The label and ancestry laws catch each on pinned seed 1, at
+the same event of the same run as the catalog cost and ancestry defects, so
+`catalog-cost-and-ancestry.ksim` records those catches too. The guest binding is
+also caught on pinned
 seed 3 (`guest-bound-experiment.ksim`), where a record of the run's guest is
 restored under the derived artifact bound to another guest, whose forged label
 binds none. The trusted-view rule in `check-direct` flags each restored field
 read at its line, and 53 reads in nine files at the reviewed head `df73781`;
 restoring the raw `kosmos_recovery` re-exports fails its closure-exposure
 check.
+
+The 19 traces in `test/direct/simulation` are pairwise distinct. Two earlier
+files were byte-identical copies of others, `forged-artifact-labels.ksim` of
+`catalog-cost-and-ancestry.ksim` and `projectable-cut-refusal.ksim` of
+`fallback-counters.ksim`, because each pair recorded two catches at the same
+event of the same run. The copies are removed.
 
 The semantic suites share setup in `src/semantic/test_support.zig`, which has
 no test declarations. Each suite retains its own cases and expected results.
