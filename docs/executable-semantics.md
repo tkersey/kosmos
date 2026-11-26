@@ -252,13 +252,23 @@ counts the core's own exchanges, starts again at the restore.
 
 Neither realization publishes some cuts, such as the cancellation cut of an
 in-flight owned disposal (`InvalidScope`). A lockstep resident at such a cut
-falls back by dropping its candidate, as at any other cut. A direct resident
-reaches one only through a publication without a checkpoint, and its fallback
-then fails with that refusal although a core resident at the same cut still
-runs core-only operations. Closing that gap needs either a projection per
-publication without a checkpoint or a retained earlier cut, and each conflicts
-with a qualified law (no projection without a checkpoint; bounded cuts reclaim
-dead blobs).
+falls back by dropping its candidate, as at any other cut.
+
+This is a known difference between the realizations. A direct resident reaches
+such a cut only through a publication without a checkpoint, and its fallback
+cannot project the cut. Every core-only operation (`runtimeBinding`,
+`runtimeObservation`, `runtimeBytes`, `realize`, `beginAdvance`, `pump` and
+`publishCapsule`) is then refused with `UnprojectableCut`, and the resident stays
+on the direct realization with its cut unchanged, so later publications continue
+it as before. A core resident at the same cut still reports its binding,
+observation and artifact bytes and drives in two phases; neither realization can
+publish a capsule of that cut. The difference is unreachable for a host that
+publishes every cut with a checkpoint, because that publication is refused and
+rolled back before the resident reaches the cut, and for the ABI 3 kernel, which
+has no core-only operation. Closing it needs either a projection per publication
+without a checkpoint or a retained earlier cut, and each conflicts with a
+qualified law (no projection without a checkpoint; bounded cuts reclaim dead
+blobs).
 
 The `lockstep` realization runs the core as reference and the direct engine as
 candidate on every operation. At each published cut it compares rejection names,

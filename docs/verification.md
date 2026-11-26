@@ -102,7 +102,10 @@ A direct resident's runtime observation after fallback must equal a core
 resident's with the same history, and a lockstep resident must publish and
 leave, through core-only operations, the cancellation cut of an in-flight owned
 disposal that neither engine publishes, exactly as a core resident does, reached
-from its restored predecessor and from the start without receipts.
+from its restored predecessor and from the start without receipts. At that cut a
+direct resident must refuse every core-only operation with `UnprojectableCut` and
+then finish exactly as the core resident, which serves its binding, observation,
+artifact bytes and two-phase driving.
 
 Five further mutations were each caught before being reverted: a direct reply
 that charged one transition (the matrix, on guest work); a direct scalar batch

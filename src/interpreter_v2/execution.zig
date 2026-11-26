@@ -14,7 +14,7 @@ pub const Realization = runtime_types.Realization;
 pub const Observation = runtime_types.Observation;
 pub const ExpectedReply = runtime_types.ExpectedReply;
 pub const Statistics = runtime_types.Statistics;
-pub const Error = lockstep.Error || error{RealizationUnsupported};
+pub const Error = lockstep.Error || error{ RealizationUnsupported, UnprojectableCut };
 
 fn Resolved(comptime Pointer: type) type {
     const Child = @typeInfo(Pointer).pointer.child;
@@ -213,7 +213,8 @@ pub const Execution = struct {
             },
             .direct => |*session| {
                 const prepared = self.fallback orelse return error.RealizationUnsupported;
-                const saved = try session.checkpoint(self.allocator);
+                const saved = session.checkpoint(self.allocator) catch |refused|
+                    return unprojectable(refused);
                 defer self.allocator.free(saved);
                 var reference = try core.Session.restore(self.allocator, prepared, saved);
                 reference.setStatistics(session.statistics);
@@ -225,6 +226,14 @@ pub const Execution = struct {
             },
         }
         return &self.realized.core;
+    }
+
+    fn unprojectable(refused: Error) Error {
+        if (runtime_types.resourceFailure(refused)) |resource| return resource;
+        return switch (refused) {
+            error.InvalidState => error.InvalidState,
+            else => error.UnprojectableCut,
+        };
     }
 
     pub fn deinit(self: *Execution) void {

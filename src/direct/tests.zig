@@ -2080,6 +2080,85 @@ test "a lockstep resident publishes and leaves a cut that neither engine publish
     }
 }
 
+fn unprojectableResident(prepared: *const core.Prepared, frontier: *const Frontier) !Resident {
+    var resident = try open(prepared, frontier.origin);
+    errdefer retire(&resident);
+    for (frontier.steps) |step| {
+        const options: resident_types.Publish = .{ .quantum = step.quantum };
+        var published = try resident.publish(.{ .encoded = a }, step.control, options);
+        published.deinit();
+    }
+    var cancelled = try resident.publish(.{ .encoded = a }, stop, .{ .quantum = 0 });
+    cancelled.deinit();
+    return resident;
+}
+
+fn rejectSwitch(
+    _: *anyopaque,
+    _: capsules.Binding,
+    _: []const u8,
+    _: []const u8,
+) capsules.SwitchDecision {
+    return .rejected;
+}
+
+fn expectCoreOnlyRefused(resident: *Resident, target: *const artifact.Admitted) !void {
+    const refused = error.UnprojectableCut;
+    var context: u8 = 0;
+    const unbound: capsules.Binding = .{
+        .artifact = .{ .digest = @splat(0), .bytes = 0 },
+        .guest_revision = 0,
+        .outer_revision = 0,
+        .generation = 0,
+    };
+    try std.testing.expectError(refused, resident.runtimeBinding());
+    try std.testing.expectError(refused, resident.runtimeObservation(a));
+    try std.testing.expectError(refused, resident.runtimeBytes(a));
+    try std.testing.expectError(refused, resident.realize(unbound, target, provenance, .{
+        .context = &context,
+        .publish = rejectSwitch,
+    }));
+    try std.testing.expectError(refused, resident.beginAdvance(.none, 1));
+    try std.testing.expectError(refused, resident.pump(base_bulk));
+    try std.testing.expectError(refused, resident.publishCapsule(a, .outer_execution, provenance));
+    try std.testing.expectEqual(.direct, try resident.realization());
+}
+
+fn expectCoreOnlyServed(resident: *Resident) !void {
+    _ = try resident.runtimeBinding();
+    var observed = try resident.runtimeObservation(a);
+    observed.deinit();
+    a.free(try resident.runtimeBytes(a));
+    try std.testing.expectError(
+        error.InvalidScope,
+        resident.publishCapsule(a, .outer_execution, provenance),
+    );
+    try resident.beginAdvance(.none, 1);
+    _ = try pumpToCut(resident, base_bulk);
+    try std.testing.expectEqual(.core, try resident.realization());
+}
+
+test "only a direct resident refuses core-only operations at a cut no engine projects" {
+    var preparations = try Preparations.init(disposal_owned);
+    defer preparations.deinit();
+    var found = try Frontier.find(&preparations.reference);
+    defer found.deinit();
+    const frontiers = [_]Frontier{ found.restored(), found.started() };
+    for (&frontiers) |*reached| {
+        var reference = try unprojectableResident(&preparations.reference, reached);
+        defer if (reference.live) retire(&reference);
+        try expectCoreOnlyServed(&reference);
+        const expected = try drainToEnd(&reference);
+        defer a.free(expected);
+        var candidate = try unprojectableResident(&preparations.candidate, reached);
+        defer if (candidate.live) retire(&candidate);
+        try expectCoreOnlyRefused(&candidate, &preparations.candidate.runtime);
+        const observed = try drainToEnd(&candidate);
+        defer a.free(observed);
+        try std.testing.expectEqualSlices(u8, expected, observed);
+    }
+}
+
 const release_9_3_0 = struct {
     const artifact_sha256 = "07f2541d7237f57c684f7654eebba77339831ecc39ba8ae4b3a9142bd4c4e761";
     const image = @embedFile("../../test/direct/release-9.3.0/loop.bpi3");
