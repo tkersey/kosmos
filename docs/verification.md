@@ -41,7 +41,8 @@ both:
   fallback until `abandonFenced`; the kernel's close abandoning a fenced resident
   and freeing the resident slot; linear decoding of encoded collection elements
   and checkpoints that do not re-derive schema facts; a lockstep restore whose
-  cut comparison exhausts memory at every allocation; 256 pinned fuzz seeds; for
+  cut comparison exhausts memory at every allocation; 256 pinned fuzz seeds; 48
+  pinned resident simulation seeds (below); for
   an interpreter artifact other than the pinned core, refusal of the direct and
   lockstep realizations by the direct session, lockstep, execution, resident and
   capsule entrances before any allocation or custody consumption, and refusal of
@@ -67,11 +68,13 @@ request, and fails with `RealizationDiverged`. The fuzz generator composes
 checked arithmetic, conditionals, bounded recursion, helper calls, external
 requests, yields, deep linear and multi-shot handlers, clause disposal,
 protected bodies with effectful cleanup, product unpacking, distinct linear
-computations held across a request, and failures. Its driver draws quanta
+computations held across a request, an encoded sequence of variants drained by
+pops, switches and product unpacking, and failures. Its driver draws quanta
 (including zero, one and unbounded), replies, malformed and misbound replies,
 cancellations at progressed, yielded and requested cuts followed by quantum-one
 unwinding, replies published at quantum zero and sometimes cancelled before
-their continuation runs, and restores. Seeds 1 through 256 are pinned.
+their continuation runs, and restores, and counts cuts that neither engine
+projects. Seeds 1 through 256 are pinned.
 
 Protean drives roots either by one `publish(c, q)` or in two phases. The
 driving-mode matrix in `check-direct` restores a cut and compares four runs of
@@ -131,6 +134,27 @@ frame's owned values (fuzzing), and an off-by-one field binding in
 the earlier corpus, where discarded frames held at most one distinguishable
 owned value; the generator's distinct held computations and quantum-one
 unwinding make that order part of the compared canonical cuts.
+
+The resident simulation in `src/direct/simulation.zig` drives real residents
+from one seed. It draws a generated program, whose entry also drains an encoded
+sequence of variants through pops, variant switches and product unpacking, or
+the cleanup-disposal-owned fixture, whose drive steps to a drawn transition
+count and cancels there at quantum zero; an interpreter (the pinned core, a
+rewritten interpreter, or a rewritten interpreter whose label is forged to the
+pin); and a subject realization. A core resident over the same interpreter is the oracle, and both
+receive the same events: publications of every control at drawn quanta, a
+publication or restore under an injected allocation failure, restores and
+capsule resumptions on a drawn realization, core-only observations,
+certification of recorded segments (genuine, from a foreign start cut, or with
+altered guest work), and, for a lockstep subject, a stale direct candidate.
+After each event executable laws check agreement with the oracle, admission,
+resource failures, ownership (every allocation released once), the fence,
+certification, fallback counters, lockstep statistics, the `ElementOffsets`
+bound of one list per live container, kernel slot close and compiler ancestry;
+each law names its source. A cost law compares evaluation and checkpoint
+projection allocation for the program with and without 64 unused catalog
+schemas. Every run records a trace of its program images and events, and a
+recorded trace replays independently of the generator.
 
 The semantic suites share setup in `src/semantic/test_support.zig`, which has
 no test declarations. Each suite retains its own cases and expected results.

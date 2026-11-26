@@ -30,10 +30,14 @@ const Kind = enum {
     unpack,
     hold,
     fail,
+    drain,
 };
-const weights = [_]u8{ 14, 6, 6, 4, 6, 4, 4, 2, 2, 4, 4, 6, 1 };
+const weights = [_]u8{ 14, 6, 6, 4, 6, 4, 4, 2, 2, 4, 4, 6, 1, 4 };
 const helpers_max = 3;
 const statements_max = 10;
+const elements_max = 160;
+pub const padding_narrow = 1;
+pub const padding_wide = 1 + 64;
 
 const Shapes = struct {
     capability: Id,
@@ -46,6 +50,10 @@ const Shapes = struct {
     protected: Id,
     cleanup: Id,
     exit_info: Id,
+    item: Id,
+    items: Id,
+    parts: Id,
+    popped: Id,
 };
 
 const Effects = struct { request: Id, finalize: Id, ask: Id, choose: Id };
@@ -69,6 +77,8 @@ const Generator = struct {
     cleanup: Id = undefined,
     body: Id = undefined,
     choice_body: Id = undefined,
+    drain: Id = undefined,
+    items: ?Id = null,
 
     fn integerLiteral(self: *Generator) source.Error!Id {
         const interesting = [_]u64{ 0, 1, 2, 7, 255, 1 << 32, std.math.maxInt(u64) };
@@ -153,7 +163,14 @@ const Generator = struct {
             .unpack => self.unpack(variables),
             .hold => self.hold(variables),
             .fail => self.e.fail(),
+            .drain => self.drained(variables),
         };
+    }
+
+    fn drained(self: *Generator, variables: []const Id) source.Error!Id {
+        const items = self.items orelse return self.b.pure(try self.arith(variables));
+        self.items = null;
+        return self.e.call(self.drain, &.{ try self.b.reference(items), try self.pick(variables) });
     }
 
     fn hold(self: *Generator, variables: []const Id) source.Error!Id {
@@ -225,9 +242,32 @@ const Generator = struct {
         try self.b.define(declared, try self.sequence(&parameters, count));
         return declared;
     }
+
+    fn entry(self: *Generator, padding_depth: usize) source.Error!Id {
+        std.debug.assert(padding_depth >= padding_narrow);
+        const integer = self.e.integer;
+        var padding = integer;
+        for (0..padding_depth) |_| padding = try self.b.schema(.{ .seq = padding });
+        const declared = try self.b.declare(
+            &.{ integer, integer, self.shapes.items, padding },
+            integer,
+            self.ordinary,
+            &.{},
+        );
+        const parameters = [_]Id{ self.b.parameter(declared, 0), self.b.parameter(declared, 1) };
+        self.items = self.b.parameter(declared, 2);
+        defer self.items = null;
+        const count = 1 + self.random.uintLessThan(usize, statements_max);
+        try self.b.define(declared, try self.sequence(&parameters, count));
+        return declared;
+    }
 };
 
 pub fn generate(allocator: std.mem.Allocator, seed: u64) !Program {
+    return generatePadded(allocator, seed, padding_narrow);
+}
+
+pub fn generatePadded(allocator: std.mem.Allocator, seed: u64, padding_depth: usize) !Program {
     var prng = std.Random.DefaultPrng.init(seed);
     var b = source.Builder.init(allocator);
     defer b.deinit();
@@ -250,16 +290,35 @@ pub fn generate(allocator: std.mem.Allocator, seed: u64) !Program {
         generator.helpers[generator.helper_count] = helper;
         generator.helper_count += 1;
     }
-    const entry = try generator.function();
+    const entry = try generator.entry(padding_depth);
     var compiled = try source.lower(allocator, b.module(entry, e.unit));
     defer compiled.deinit();
     const image = try allocator.alloc(u8, try data.program_image.encodedLength(compiled.program));
     errdefer allocator.free(image);
     _ = try compiled.encode(allocator, image);
-    const arguments = try allocator.alloc(u8, 16);
-    std.mem.writeInt(u64, arguments[0..8], prng.random().int(u64), .little);
-    std.mem.writeInt(u64, arguments[8..16], prng.random().int(u64) % 1024, .little);
-    return .{ .image = image, .arguments = arguments };
+    return .{ .image = image, .arguments = try encodeArguments(allocator, prng.random()) };
+}
+
+fn encodeArguments(allocator: std.mem.Allocator, random: std.Random) ![]u8 {
+    const scalars = [2]u64{ random.int(u64), random.int(u64) % 1024 };
+    const count = random.uintLessThan(usize, elements_max + 1);
+    var size: data.wire.Writer = .{};
+    try size.natural(count);
+    for (0..count) |_| try size.natural(1);
+    try size.natural(0);
+    const arguments = try allocator.alloc(u8, 16 + size.position + count * 8);
+    errdefer allocator.free(arguments);
+    std.mem.writeInt(u64, arguments[0..8], scalars[0], .little);
+    std.mem.writeInt(u64, arguments[8..16], scalars[1], .little);
+    var writer: data.wire.Writer = .{ .output = arguments[16..] };
+    try writer.natural(count);
+    for (0..count) |_| {
+        try writer.natural(random.uintLessThan(u8, 2));
+        try writer.fixed(u64, random.int(u64));
+    }
+    try writer.natural(0);
+    std.debug.assert(writer.position == arguments.len - 16);
+    return arguments;
 }
 
 fn declareEffects(b: *source.Builder, e: Author) source.Error!Effects {
@@ -295,7 +354,14 @@ fn declareShapes(b: *source.Builder, e: Author, effects: Effects) source.Error!S
     const exit_info = try source.library.cleanup.exitInfo(b, e.unit);
     const capability = try b.schema(.{ .internal = .{ .capability = effects.ask } });
     const choice_capability = try b.schema(.{ .internal = .{ .capability = effects.choose } });
+    const item = try b.schema(.{ .sum = &.{ e.integer, e.integer } });
+    const items = try b.schema(.{ .seq = item });
+    const parts = try b.schema(.{ .product = &.{ item, items } });
     return .{
+        .item = item,
+        .items = items,
+        .parts = parts,
+        .popped = try b.schema(.{ .sum = &.{ e.unit, parts } }),
         .capability = capability,
         .choice_capability = choice_capability,
         .linear = try b.schema(.{ .internal = .{ .resumption = .{
@@ -352,7 +418,45 @@ fn defineFixed(generator: *Generator) source.Error!void {
     try defineLoop(generator);
     try defineProtected(generator);
     try defineBodies(generator);
+    try defineDrain(generator);
     try defineHandlers(generator);
+}
+
+fn defineDrain(generator: *Generator) source.Error!void {
+    const b = generator.b;
+    const e = generator.e;
+    const shapes = generator.shapes;
+    const drain = try b.declare(&.{ shapes.items, e.integer }, e.integer, &.{}, &.{});
+    const head = try b.variable(shapes.item);
+    const rest = try b.variable(shapes.items);
+    const left = try b.variable(e.integer);
+    const right = try b.variable(e.integer);
+    const mask = try b.constant(u64, 0xffff);
+    const masked = try e.binary(.integer_bit_and, try b.reference(right), mask);
+    const chosen = try b.term(.{ .match_sum = .{
+        .value = try b.reference(head),
+        .cases = &.{ .{ .variable = left, .body = try e.call(drain, &.{
+            try b.reference(rest),
+            try e.binary(.integer_bit_xor, try e.param(drain, 1), try b.reference(left)),
+        }) }, .{ .variable = right, .body = try e.call(drain, &.{
+            try b.reference(rest),
+            try e.binary(.integer_bit_or, try e.param(drain, 1), masked),
+        }) } },
+    } });
+    const empty = try b.variable(e.unit);
+    const split = try b.variable(shapes.parts);
+    try b.define(drain, try b.term(.{ .match_sum = .{
+        .value = try b.primitive(shapes.popped, .sequence_pop, &.{try e.param(drain, 0)}, 0),
+        .cases = &.{ .{ .variable = empty, .body = try b.pure(try e.param(drain, 1)) }, .{
+            .variable = split,
+            .body = try b.term(.{ .unpack_product = .{
+                .value = try b.reference(split),
+                .variables = &.{ head, rest },
+                .body = chosen,
+            } }),
+        } },
+    } }));
+    generator.drain = drain;
 }
 
 fn defineLoop(generator: *Generator) source.Error!void {
@@ -515,6 +619,7 @@ pub const Summary = struct {
     cancelled: usize = 0,
     quiet_replies: usize = 0,
     cancelled_replies: usize = 0,
+    unprojected: usize = 0,
 };
 
 const Driver = struct {
@@ -530,7 +635,13 @@ const Driver = struct {
     }
 
     fn restore(self: *Driver) !void {
-        const saved = try self.execution.checkpoint(self.allocator);
+        const saved = self.execution.checkpoint(self.allocator) catch |err| switch (err) {
+            error.RealizationDiverged, error.OutOfMemory, error.Capacity => return err,
+            else => {
+                self.summary.unprojected += 1;
+                return;
+            },
+        };
         defer self.allocator.free(saved);
         var restored = try Lockstep.restore(self.allocator, self.prepared, saved);
         std.mem.swap(Lockstep, &self.execution, &restored);

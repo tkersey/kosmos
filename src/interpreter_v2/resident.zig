@@ -263,6 +263,20 @@ pub const Resident = struct {
     fn owner(self: *Resident) *State {
         return @ptrCast(&self.storage);
     }
+    pub const simulation = if (@import("builtin").is_test) struct {
+        pub fn execution(resident: *Resident) *Execution {
+            std.debug.assert(resident.live);
+            return &resident.owner().session;
+        }
+        pub fn discard(resident: *Resident) void {
+            std.debug.assert(resident.live);
+            const state = resident.owner();
+            state.session.deinit();
+            state.identity.release();
+            state.expected = null;
+            resident.live = false;
+        }
+    } else struct {};
     fn enter(self: *Resident) Error!*State {
         if (self.gate.cmpxchgStrong(
             false,
