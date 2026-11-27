@@ -7,6 +7,7 @@ const artifact = @import("../semantic/artifact.zig");
 const trusted = @import("../semantic/trusted.zig");
 const Handle = trusted.Artifact;
 const contract = @import("../boundary/host.zig");
+const sites = @import("../boundary/sites.zig");
 const Host = contract.Host;
 const capsules = @import("../semantic/capsule.zig");
 const residents = @import("../interpreter_v2/resident.zig");
@@ -400,7 +401,7 @@ const Simulator = struct {
         self.events.deinit(self.allocator);
         self.oracle_prepared.deinit();
         self.subject_prepared.deinit();
-        if (self.handles) |*held| held.deinit();
+        if (self.handles) |*held| held.deinit(self.allocator);
         _ = self.debug.deinit();
         self.* = undefined;
     }
@@ -1012,14 +1013,15 @@ const Simulator = struct {
     }
 
     fn misuse(self: *Simulator, kind: Misuse) !void {
-        if (self.handles == null) self.handles = try Handles.init(self.allocator, self.image);
+        if (self.handles == null)
+            self.handles = try Handles.init(self.allocator, self.image, self.arguments);
         const handles = &self.handles.?;
-        try handles.arrange(self.allocator, self.image, self.arguments, kind);
-        const before = try handles.states(self.allocator);
-        defer for (before) |state| if (state) |bytes| self.allocator.free(bytes);
-        if (handles.apply(self.allocator, self.arguments, kind)) |_| {
+        try handles.arrange(self.allocator, kind);
+        var before = try handles.observe(self.allocator);
+        defer before.deinit(self.allocator);
+        if (handles.apply(self.allocator, kind)) |_| {} else |err| if (err == error.HandleAccepted) {
             return self.violated(.handle, "a handle that names no live object was accepted");
-        } else |err| if (err != error.InvalidHandle) return self.violatedWith(
+        } else return self.violatedWith(
             .handle,
             "a handle that names no live object was refused otherwise",
             null,
@@ -1537,39 +1539,72 @@ pub fn run(allocator: std.mem.Allocator, interpreters: *Interpreters, plan: Plan
     };
 }
 
-const residents_max = 2;
+const kinds = sites.handles(Host);
+
+fn kindOf(comptime Object: type) usize {
+    inline for (kinds, 0..) |Known, index| if (Known == Object) return index;
+    @compileError(@typeName(Object) ++ " is not a Host handle");
+}
+
+const Observed = struct {
+    states: [2]?[]u8 = @splat(null),
+    experiments: [2]?contract.ExperimentStatus = @splat(null),
+
+    fn deinit(self: *Observed, allocator: std.mem.Allocator) void {
+        for (self.states) |state| if (state) |bytes| allocator.free(bytes);
+        self.* = undefined;
+    }
+};
 
 const Handles = struct {
     host: *Host,
     foreign: *Host,
-    prepared: Host.Prepared,
-    alien: Host.Prepared,
-    live: [residents_max]Host.Resident = undefined,
-    count: usize = 0,
-    retired: ?Host.Resident = null,
-    released: ?Host.Prepared = null,
-    applied: usize = 0,
+    image: []const u8,
+    arguments: []const u8,
+    state: []u8,
+    live: [kinds.len]u64,
+    alien: [kinds.len]u64,
+    spare: [kinds.len]?u64 = @splat(null),
+    consumed: [kinds.len]?u64 = @splat(null),
 
     const capacities: Host.Capacities = .{
         .prepared = 2,
-        .resident = residents_max + 1,
-        .runtime = 1,
+        .resident = 2,
+        .runtime = 2,
+        .experiment = 2,
     };
 
-    fn init(allocator: std.mem.Allocator, image: []const u8) !Handles {
+    fn init(allocator: std.mem.Allocator, image: []const u8, arguments: []const u8) !Handles {
         const host = try Host.create(allocator, capacities);
         errdefer destroy(host);
         const foreign = try Host.create(allocator, capacities);
         errdefer destroy(foreign);
-        return .{
+        var self: Handles = .{
             .host = host,
             .foreign = foreign,
-            .prepared = try host.prepare(allocator, image, .core),
-            .alien = try foreign.prepare(allocator, image, .core),
+            .image = image,
+            .arguments = arguments,
+            .state = &.{},
+            .live = undefined,
+            .alien = undefined,
         };
+        try self.populate(allocator, host, &self.live);
+        errdefer allocator.free(self.state);
+        try self.populate(allocator, foreign, &self.alien);
+        return self;
     }
 
-    fn deinit(self: *Handles) void {
+    fn populate(self: *Handles, allocator: std.mem.Allocator, host: *Host, live: *[kinds.len]u64) !void {
+        live[kindOf(Host.Prepared)] = @backingInt(try host.prepare(allocator, self.image, .core));
+        live[kindOf(Host.RuntimeArtifact)] = @backingInt(try self.create(allocator, host, Host.RuntimeArtifact));
+        live[kindOf(Host.Resident)] = @backingInt(try self.create(allocator, host, Host.Resident));
+        if (self.state.len == 0)
+            self.state = try host.checkpoint(self.owned(host, Host.Resident), allocator);
+        live[kindOf(Host.Experiment)] = @backingInt(try self.create(allocator, host, Host.Experiment));
+    }
+
+    fn deinit(self: *Handles, allocator: std.mem.Allocator) void {
+        allocator.free(self.state);
         destroy(self.foreign);
         destroy(self.host);
         self.* = undefined;
@@ -1579,105 +1614,164 @@ const Handles = struct {
         host.destroy() catch |err| std.debug.panic("{s}", .{@errorName(err)});
     }
 
-    fn start(self: *Handles, allocator: std.mem.Allocator, arguments: []const u8) !void {
-        std.debug.assert(self.count < residents_max);
-        self.live[self.count] = try self.host.start(self.prepared, allocator, arguments);
-        self.count += 1;
+    fn owned(self: *const Handles, host: *Host, comptime Object: type) Object {
+        const live = if (host == self.host) self.live else self.alien;
+        return @fromBackingInt(live[kindOf(Object)]);
     }
 
-    fn retire(self: *Handles, allocator: std.mem.Allocator) !void {
-        std.debug.assert(self.count > 0);
-        self.count -= 1;
-        const resident = self.live[self.count];
-        allocator.free(try self.host.takeCheckpoint(resident, allocator));
-        self.retired = resident;
-    }
-
-    fn release(self: *Handles, allocator: std.mem.Allocator, image: []const u8) !void {
-        const prepared = try self.host.prepare(allocator, image, .core);
-        try self.host.releasePrepared(prepared);
-        self.released = prepared;
-    }
-
-    fn arrange(
+    fn create(
         self: *Handles,
         allocator: std.mem.Allocator,
-        image: []const u8,
-        arguments: []const u8,
-        kind: Misuse,
-    ) !void {
-        switch (kind) {
-            .stale => {
-                if (self.count == residents_max) try self.retire(allocator);
-                try self.start(allocator, arguments);
-                try self.retire(allocator);
-                try self.start(allocator, arguments);
-            },
-            .released => try self.release(allocator, image),
-            .slot, .serial, .cross_type => if (self.count == 0)
-                try self.start(allocator, arguments),
-            .foreign => {},
-        }
-    }
-
-    fn apply(
-        self: *Handles,
-        allocator: std.mem.Allocator,
-        arguments: []const u8,
-        kind: Misuse,
-    ) !void {
-        const prepared = switch (kind) {
-            .released => self.released.?,
-            .foreign => self.alien,
-            else => null,
+        host: *Host,
+        comptime Object: type,
+    ) !Object {
+        return switch (Object) {
+            Host.Prepared => host.prepare(allocator, self.image, .core),
+            Host.Resident => host.start(self.owned(host, Host.Prepared), allocator, self.arguments),
+            Host.RuntimeArtifact => host.retainRuntime(self.owned(host, Host.Prepared)),
+            Host.Experiment => host.startExperiment(
+                self.owned(host, Host.RuntimeArtifact),
+                allocator,
+                self.image,
+                self.state,
+            ),
+            else => @compileError("no misuse fixture creates " ++ @typeName(Object)),
         };
-        defer self.applied += 1;
+    }
+
+    fn consume(self: *Handles, allocator: std.mem.Allocator, handle: anytype) !void {
         const host = self.host;
-        if (prepared) |target| return usePrepared(host, self.applied, allocator, arguments, target);
-        const live = @backingInt(self.live[0]);
-        const target: Host.Resident = switch (kind) {
-            .stale => self.retired.?,
-            .slot => @fromBackingInt(live ^ 1),
-            .serial => @fromBackingInt(live +% (1 << 16)),
-            .cross_type => @fromBackingInt(@backingInt(self.prepared)),
-            .released, .foreign => unreachable,
+        switch (@TypeOf(handle)) {
+            Host.Prepared => try host.releasePrepared(handle),
+            Host.Resident => allocator.free(try host.takeCheckpoint(handle, allocator)),
+            Host.RuntimeArtifact => try host.releaseRuntime(handle),
+            Host.Experiment => try host.releaseExperiment(handle),
+            else => @compileError("no misuse fixture consumes " ++ @typeName(@TypeOf(handle))),
+        }
+    }
+
+    fn arrange(self: *Handles, allocator: std.mem.Allocator, kind: Misuse) !void {
+        if (kind != .stale and kind != .released) return;
+        inline for (kinds, 0..) |Object, index| {
+            if (self.spare[index]) |spare| try self.consume(allocator, @as(Object, @fromBackingInt(spare)));
+            self.spare[index] = null;
+            const consumed = try self.create(allocator, self.host, Object);
+            try self.consume(allocator, consumed);
+            self.consumed[index] = @backingInt(consumed);
+            if (kind == .stale)
+                self.spare[index] = @backingInt(try self.create(allocator, self.host, Object));
+        }
+    }
+
+    fn misused(self: *const Handles, kind: Misuse, comptime Object: type) Object {
+        const index = kindOf(Object);
+        const live = self.live[index];
+        return @fromBackingInt(switch (kind) {
+            .stale, .released => self.consumed[index].?,
+            .slot => live ^ 1,
+            .serial => live +% (1 << 16),
+            .cross_type => self.live[(index + 1) % kinds.len],
+            .foreign => self.alien[index],
+        });
+    }
+
+    fn apply(self: *Handles, allocator: std.mem.Allocator, kind: Misuse) anyerror!void {
+        inline for (kinds) |Object| try self.refuse(allocator, Object, self.misused(kind, Object));
+    }
+
+    fn refuse(
+        self: *Handles,
+        allocator: std.mem.Allocator,
+        comptime Object: type,
+        handle: Object,
+    ) anyerror!void {
+        inline for (comptime sites.sites(Host)) |site| {
+            if (comptime site.handle != Object) continue;
+            const operation = @field(Host, site.operation);
+            var arguments: std.meta.ArgsTuple(@TypeOf(operation)) = undefined;
+            inline for (&arguments, 0..) |*argument, position| {
+                argument.* = if (comptime position == site.position)
+                    handle
+                else
+                    self.fill(@TypeOf(argument.*), allocator);
+            }
+            if (@call(.auto, operation, arguments)) |_| {
+                return error.HandleAccepted;
+            } else |err| if (err != error.InvalidHandle) return err;
+        }
+    }
+
+    fn fill(self: *Handles, comptime T: type, allocator: std.mem.Allocator) T {
+        return switch (T) {
+            *Host => self.host,
+            std.mem.Allocator => allocator,
+            []const u8 => self.arguments,
+            Host.Prepared, Host.Resident, Host.RuntimeArtifact, Host.Experiment => self.owned(self.host, T),
+            contract.Destination => .{ .encoded = allocator },
+            contract.Control, contract.ExperimentControl => .none,
+            contract.Views.Disclosure => .{},
+            contract.Capsule.Provenance => provenance,
+            contract.Capsule.Verifier => .{ .context = self, .claim = Unused.claim },
+            contract.Capsule.SwitchOwner => .{ .context = self, .publish = Unused.publish },
+            else => std.mem.zeroes(T),
         };
-        return useResident(self.host, self.applied, allocator, target);
     }
 
-    fn states(self: *Handles, allocator: std.mem.Allocator) ![residents_max]?[]u8 {
-        var result: [residents_max]?[]u8 = @splat(null);
-        errdefer for (result) |state| if (state) |bytes| allocator.free(bytes);
-        for (self.live[0..self.count], result[0..self.count]) |resident, *state|
-            state.* = try self.host.checkpoint(resident, allocator);
-        return result;
+    fn observe(self: *Handles, allocator: std.mem.Allocator) !Observed {
+        var observed: Observed = .{};
+        errdefer observed.deinit(allocator);
+        const holders = [_]?u64{ self.live[kindOf(Host.Resident)], self.spare[kindOf(Host.Resident)] };
+        for (holders, &observed.states) |resident, *state| if (resident) |bits| {
+            state.* = try self.host.checkpoint(@fromBackingInt(bits), allocator);
+        };
+        const trials = [_]?u64{ self.live[kindOf(Host.Experiment)], self.spare[kindOf(Host.Experiment)] };
+        for (trials, &observed.experiments) |trial, *status| if (trial) |bits| {
+            status.* = try self.host.experimentStatus(@fromBackingInt(bits));
+        };
+        return observed;
     }
 
-    fn agrees(self: *Handles, allocator: std.mem.Allocator, before: [residents_max]?[]u8) !bool {
+    fn agrees(self: *Handles, allocator: std.mem.Allocator, before: Observed) !bool {
+        var counts: [kinds.len]usize = undefined;
+        for (&counts, self.spare) |*total, spare| total.* = @as(usize, 1) + @intFromBool(spare != null);
         const census = try self.host.census();
-        if (census.prepared != 1 or census.resident != self.count or census.runtime != 0)
-            return false;
-        const foreign = try self.foreign.census();
-        if (!std.meta.eql(foreign, .{ .prepared = 1, .resident = 0, .runtime = 0 }))
-            return false;
-        var after = try self.states(allocator);
-        defer for (after) |state| if (state) |bytes| allocator.free(bytes);
-        for (before[0..self.count], after[0..self.count]) |expected, observed| {
-            if (!std.mem.eql(u8, expected.?, observed.?)) return false;
+        const expected: Host.Census = .{
+            .prepared = counts[kindOf(Host.Prepared)],
+            .resident = counts[kindOf(Host.Resident)],
+            .runtime = counts[kindOf(Host.RuntimeArtifact)],
+            .experiment = counts[kindOf(Host.Experiment)],
+        };
+        if (!std.meta.eql(census, expected)) return false;
+        const alone: Host.Census = .{ .prepared = 1, .resident = 1, .runtime = 1, .experiment = 1 };
+        if (!std.meta.eql(try self.foreign.census(), alone)) return false;
+        var after = try self.observe(allocator);
+        defer after.deinit(allocator);
+        for (before.states, after.states) |expected_state, observed| {
+            if ((expected_state == null) != (observed == null)) return false;
+            if (expected_state) |bytes| if (!std.mem.eql(u8, bytes, observed.?)) return false;
         }
-        if (self.retired) |stale| {
-            const result = self.host.checkpoint(stale, allocator);
-            if (result) |bytes| allocator.free(bytes) else |_| {}
-            if (!refusesHandle(result)) return false;
-        }
-        if (self.released) |stale| return refusesHandle(self.host.preparedRealization(stale));
-        return true;
+        return std.meta.eql(before.experiments, after.experiments);
     }
 };
 
-fn refusesHandle(result: anytype) bool {
-    return if (result) |_| false else |err| err == error.InvalidHandle;
-}
+const Unused = struct {
+    fn claim(
+        _: *anyopaque,
+        _: contract.Capsule.Reference,
+        _: contract.Capsule.Record,
+        _: contract.Capsule.Reference,
+    ) anyerror!void {
+        @panic("a refused handle ran its verifier");
+    }
+    fn publish(
+        _: *anyopaque,
+        _: contract.Capsule.Binding,
+        _: []const u8,
+        _: []const u8,
+    ) contract.Capsule.SwitchDecision {
+        @panic("a refused handle ran its switch owner");
+    }
+};
 
 fn misuseEvent(random: std.Random) Misuse {
     return random.enumValue(Misuse);
@@ -1929,99 +2023,4 @@ pub fn decode(
         .arguments = arguments,
         .events = events.items,
     };
-}
-
-const unused_scope: contract.Views.Scope = .{
-    .checkpoint = @splat(0),
-    .execution = @splat(0),
-    .guest_revision = 0,
-    .realization_revision = 0,
-    .disclosure = @splat(0),
-};
-
-fn usePrepared(
-    host: *Host,
-    applied: usize,
-    allocator: std.mem.Allocator,
-    bytes: []const u8,
-    target: Host.Prepared,
-) !void {
-    switch (applied % 12) {
-        0 => _ = try host.start(target, allocator, bytes),
-        1 => _ = try host.restore(target, allocator, bytes),
-        2 => try host.releasePrepared(target),
-        3 => _ = try host.derive(target, .core),
-        4 => _ = try host.preparedRealization(target),
-        5 => _ = try host.hooksEnabled(target),
-        6 => _ = try host.runtimeIdentity(target),
-        7 => _ = try host.retainRuntime(target),
-        8 => _ = try host.prepareGuest(target, allocator, bytes),
-        9 => allocator.free(try host.inspect(target, allocator, bytes, unused_scope, null)),
-        10 => allocator.free(try host.inspectDetailed(target, allocator, bytes, unused_scope, .{})),
-        11 => allocator.free(try host.inspectOuter(target, allocator, bytes, .{}, @splat(0))),
-        else => unreachable,
-    }
-}
-
-const Unused = struct {
-    fn publish(
-        _: *anyopaque,
-        _: contract.Capsule.Binding,
-        _: []const u8,
-        _: []const u8,
-    ) contract.Capsule.SwitchDecision {
-        @panic("a refused handle ran its switch owner");
-    }
-};
-
-fn useResident(
-    host: *Host,
-    applied: usize,
-    allocator: std.mem.Allocator,
-    target: Host.Resident,
-) !void {
-    var context: u8 = 0;
-    const owner: contract.Capsule.SwitchOwner = .{
-        .context = &context,
-        .publish = Unused.publish,
-    };
-    const ticket: contract.Ticket = .{
-        .issuer = 0,
-        .generation = 0,
-        .outer_revision = null,
-        .kind = null,
-    };
-    const receipt: contract.Checkpoint = .{
-        .state = &.{},
-        .pending_digest = null,
-        .ticket = ticket,
-    };
-    const binding: contract.Capsule.Binding = .{
-        .artifact = .{ .digest = @splat(0), .bytes = 0 },
-        .guest_revision = 0,
-        .outer_revision = 0,
-        .generation = 0,
-    };
-    switch (applied % 19) {
-        0 => allocator.free(try host.takeCheckpoint(target, allocator)),
-        1 => allocator.free(try host.checkpoint(target, allocator)),
-        2 => try host.close(target),
-        3 => try host.abandon(target),
-        4 => allocator.free(try host.drive(target, allocator, .none, .{})),
-        5 => _ = try host.publish(target, .{ .encoded = allocator }, .none, .{}),
-        6 => try host.beginAdvance(target, .none, 0),
-        7 => _ = try host.pump(target, 0),
-        8 => _ = try host.residentRealization(target),
-        9 => _ = try host.runtimeBinding(target),
-        10 => allocator.free(try host.runtimeBytes(target, allocator)),
-        11 => _ = try host.runtimeObservation(target, allocator),
-        12 => _ = try host.publishCapsule(target, allocator, .guest_cut, provenance),
-        13 => try host.observeStatistics(target),
-        14 => _ = try host.statistics(target),
-        15 => try host.transferCheckpoint(target, receipt),
-        16 => try host.transferCapsule(target, .{ .capsule = &.{}, .ticket = ticket }, .guest_cut),
-        17 => _ = try host.resolveRealization(target, owner),
-        18 => _ = try host.realize(target, binding, @fromBackingInt(0), provenance, owner),
-        else => unreachable,
-    }
 }
