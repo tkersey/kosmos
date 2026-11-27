@@ -240,20 +240,23 @@ and releases the quarantine only after removing the ledger. Transactions do not
 rely on the precondition: each binds its issuer's tenure identity, because a
 value-typed issuer's stack slot is reused whatever the allocator.
 
-That a handle comes from `tenure.seal` is decided by `tenure` at the handle's
-use. The quarantine keeps the set of addresses `tenure.seal` sealed while its
-ledger was installed, live or freed, until the quarantine is released. In test
-builds under an installed ledger, `tenure.seal` asserts that the storage is a
-live allocation of the quarantine whose address is not in the set, and adds
-it, so an allocator layered over the quarantine that hands a sealed storage to
+That a handle comes from `tenure.seal` as its own type is decided by `tenure`
+at the handle's use. The quarantine records each address `tenure.seal` sealed
+while its ledger was installed, live or freed, with the handle type it was
+sealed as, until the quarantine is released. In test builds under an installed
+ledger, `tenure.seal` asserts that the storage is a live allocation of the
+quarantine whose address is not recorded, and records it with its handle type,
+so an allocator layered over the quarantine that hands a sealed storage to
 another receipt stops there; and `tenure.unseal`, the one operation through
 which Kosmos turns a handle into its storage (every receipt accessor, both
-transfers and both releases), asserts that the handle's address is in the set.
-A handle made any other way, by a cast in any file, a cast to an alias of its
-type, an `extern union` reinterpretation or from storage outside the
-quarantine, therefore stops at its first use under the ledger, before its
-storage is read. A stale handle whose sealed storage was freed passes the
-assertion, since its address stays in the set, and its tenure, read from the
+transfers and both releases), asserts that the handle's address is recorded
+with the handle's own type. A handle made any other way, by a cast in any
+file, a cast to an alias of its type, an `extern union` reinterpretation, from
+storage outside the quarantine, or from a handle or storage sealed as another
+handle type (a `*Checkpoint` made from a sealed `*CapsuleReceipt`, or the
+reverse), therefore stops at its first use under the ledger, before its storage
+is read. A stale handle whose sealed storage was freed passes the assertion,
+since its address stays recorded with its type, and its tenure, read from the
 poison, is refused as released. Kosmos seals receipts at two sites in
 `resident.zig`; `check-direct` publishes a capsule receipt and a checkpoint
 receipt under the ledger, reads and releases both and transfers the checkpoint
@@ -261,11 +264,13 @@ receipt, and the simulator publishes capsule receipts but never a checkpoint
 receipt. Not covered: builds and tests without an installed ledger, including
 every production build; a handle made another way on a path no test or
 simulation drives under the ledger; a cast from a handle to an unrelated type,
-which reaches the storage without `tenure.unseal`; and an allocator layered
-over the quarantine that gives a sealed storage's memory to a holder that is
-never sealed. The custody rule's cast check (below) is kept as a backstop: it
-reports at compile time a cast written to a handle or its `Storage` in the
-handle's own file, and does not decide where a handle comes from.
+which reaches the storage without `tenure.unseal`; a storage cast to another
+handle type's `Storage` and sealed as that type, which `tenure.seal` records as
+the type it is given; and an allocator layered over the quarantine that gives a
+sealed storage's memory to a holder that is never sealed. The custody rule's
+cast check (below) is kept as a backstop: it reports at compile time a cast
+written to a handle or its `Storage` in the handle's own file, and does not
+decide where a handle comes from.
 
 The custody set is derived from what types hold, not from what they declare.
 `check-direct`'s custody rule walks every public declaration reachable from
@@ -299,7 +304,7 @@ is decided by a predicate:
   a cast in another file, a cast to an alias of the handle's type, a cast
   from a handle to an unrelated type and a reinterpretation with no cast, such
   as an `extern union`, all pass it. Under the ledger `tenure.unseal` stops
-  every handle `tenure.seal` did not make at its first use.
+  every handle `tenure.seal` did not make as its own type at its first use.
 - Outside the contract: an untenured holder absent from the contract walk
   (below), so reachable only through fields of Kosmos-owned objects.
 - Caller-owned result, listed by type: it holds Kosmos custody only as whole
@@ -368,20 +373,13 @@ accessors are module functions, so no public declaration reaches an execution,
 a direct session or a lockstep pair, their transactions, or the direct engine's
 callbacks; a law requires both.
 
-The host contract is the public declarations reachable by name from `root.zig`
-and `recovery_root.zig` and their methods, with the fields of every value that
-is not a Kosmos-owned object.
+The host contract, the fields outside it and the ownership boundary are stated
+once, in [executable semantics](executable-semantics.md#ownership-boundary).
 
-The ownership boundary, which objects the ownership law guarantees refusal for
-and what holds of caller-owned results, is stated once, in
-[executable semantics](executable-semantics.md#ownership-boundary).
-
-Reading or writing a field of a Kosmos-owned object, and reflecting on such a
-field's type (`@FieldType`, or `@typeInfo` of its fields), are outside the
-contract, as in any Zig library. `check-direct` derives the contract's types
-with a second walk from the same roots that crosses every declaration, function
-parameter and return, and the fields of every type except a Kosmos-owned
-object, so the custody rule's outside category is derived rather than asserted;
+`check-direct` derives the contract's types with a second walk from the same
+roots that crosses every declaration, function parameter and return, and the
+fields of every type except a Kosmos-owned object, so the custody rule's
+outside category is derived rather than asserted;
 the surface law also requires the outer session (`base.Session`) and the guest
 core to be absent. The outer session is therefore not host API: a host reaches
 it only through fields such as `Session.driver.outer`, or by naming their types
@@ -412,7 +410,7 @@ core is now selected by its receiver):
 | Outer session storage (store, frames, guest lease), internal | `base.Session` (`Driver.outer`) | `begin`, its transaction's `commit` and `rollback`, `deinit` | the outer session's tenure: `begin` and a settle advance it, `deinit` releases it |
 | Execution fallback preparation (heap) and lockstep pair (heap `Lockstep`), internal | `Execution` (inside `Resident`, `invocation`) | every dispatch, `retainPrepared`, `coreSession` (which destroys the pair or the direct session, and refuses while a transaction is open), `deinit` | the execution's tenure, as before |
 | Resident state (execution, issuer identity, switch storage) | `Resident` | every operation through `enter`, `resolveRealization` and `abandonFenced`; retirement by `takeCheckpoint`, `close`, both transfers, `abandonFenced` | the resident's tenure, checked by every entrance, which also requires the execution's tenure, and released by retirement |
-| Checkpoint and capsule receipt storage (heap, holding an issuer reference) | receipt pointers, `Publication.checkpoint` | `bytes`, `pendingStateDigest`, `kind`, both transfers, `deinit` | a tenure in the storage each handle declares as `Storage`, since the pointer is the whole handle; under the ledger `tenure.seal` requires the storage to be live in the quarantine and its address never sealed before, and `tenure.unseal`, through which every accessor, transfer and release reaches the storage, requires the handle's address to be one `tenure.seal` sealed, so a handle made any other way stops at its first use and a released receipt's tenure reads the quarantined poison. As a backstop, the custody rule selects both opaque handles by their receivers and requires their declared storage to carry the tenure, their bodies to cast nothing, and no cast in `resident.zig` to be written to them |
+| Checkpoint and capsule receipt storage (heap, holding an issuer reference) | receipt pointers, `Publication.checkpoint` | `bytes`, `pendingStateDigest`, `kind`, both transfers, `deinit` | a tenure in the storage each handle declares as `Storage`, since the pointer is the whole handle; under the ledger `tenure.seal` requires the storage to be live in the quarantine and its address never sealed before, and records the handle type it seals as, and `tenure.unseal`, through which every accessor, transfer and release reaches the storage, requires the handle's address to be one `tenure.seal` sealed as the handle's own type, so a handle made any other way, including from a receipt of the other type, stops at its first use and a released receipt's tenure reads the quarantined poison. As a backstop, the custody rule selects both opaque handles by their receivers and requires their declared storage to carry the tenure, their bodies to cast nothing, and no cast in `resident.zig` to be written to them |
 | Caller-owned results (arenas, owned bytes, a pending request's bytes; a receipt or handles as whole Kosmos-owned objects) | `Prepared`, `Publication`, `RuntimeObservation`, `invocation.Outcome`, `base.Pending`, `Experiment.Segment`, `results.Owned` (`RuntimeCapsule.read` and `readCommand`, `RuntimeViews.capture`, `decodeReplayOutput`, the driver's events), `OuterInspection`, `views.Detailed`, `source_references.Owned` | `deinit`, `Publication.takeCheckpoint` | none of their own: plain owned values the caller releases once. A Kosmos-owned object a result holds is released through its own tenure, and the result predicate keeps every other Kosmos custody out of results |
 | Driver parts (guest handle, artifact handle, outer session, command and initial bytes) | `Driver` (`Session.driver`, `Experiment.execution`, capsule restore and rehydration results) | `begin`, `submit`, `pump`, `exchange`, `checkpoint`, `pendingBinding`, `prepareProjectedReply`, `reply`, `replyExpected`, `driver.runtime`, `deinit` | the driver's tenure, advanced by every method and released by `deinit`; `driver.runtime` is `tenure.held` then `trusted.view` |
 | Experiment driver and observation bytes | `RuntimeExperiment.Experiment` | `begin`, `pump`, `completedSegment`, `checkpointOuter`, `deinit` | the experiment's tenure |
@@ -740,7 +738,42 @@ assertion for each of the four mints at `32257f6`, in `CapsuleReceipt.kind` or
 the simulator stops only the capsule mints, in runs that the existing seeds and
 traces already make, and `check-direct` covers the checkpoint mints through the
 receipt test. A 1,000-seed sweep (18000000 to 18000999) ran clean at
-`32257f6`, which differs from this head only in documentation.
+`32257f6`.
+
+The review of `50ee6cf` found that the quarantine recorded only addresses, so
+`tenure.unseal` let through a handle of one receipt type made from a sealed
+handle of the other: a `*Checkpoint` made from a live capsule receipt in another
+file passed the assertion and its storage was read as `Checkpoint.Storage`, and
+was refused, as released, only because the two storages place their tenures at
+different offsets. This round records each sealed address with the handle type
+it was sealed as, and `tenure.unseal` requires the handle's own type. The
+tenure unit test seals a handle of each of two types with identical storage and
+requires that neither address is taken as the other type, live or freed; with
+`tenure.unseal`'s type comparison removed, or with the per-type mark declared
+without naming the handle type, so that Zig gives every handle type the same
+mark, it fails. Two cross-type mints were restored, each alone, behind a runtime
+toggle in scratch worktrees of `d3e85f7` and of `50ee6cf`: the capsule
+receipt's storage sealed as a checkpoint receipt and handed out as a
+`*CapsuleReceipt` through an `extern union`, in `publishCapsule`, and the
+reverse in `makeReceipt`. Over the 103 pinned simulation runs the capsule mint
+makes 108 receipts in 34 runs. At `50ee6cf` all 103 runs are lawful. At
+`d3e85f7`, each run in its own process, exactly those 34 runs stop at
+`tenure.unseal`'s assertion at the receipt's first use, in `transferCapsule`,
+and the other 69 are lawful. The checkpoint mint makes none in the simulator,
+and all 103 runs are lawful at both heads. The receipt test's publications and
+uses, run in the harness, stop at `tenure.unseal`'s assertion for each mint at
+`d3e85f7`, in `CapsuleReceipt.kind` or `Checkpoint.bytes`, and run silently
+for each at `50ee6cf`, recording no misuse. The harness also makes the
+reviewer's handles from live receipts sealed as their own type, through an
+`extern union` in another file: a `*Checkpoint` from a capsule receipt and a
+`*CapsuleReceipt` from a checkpoint receipt. At `d3e85f7` each stops at
+`tenure.unseal`'s assertion at its first use, in `Checkpoint.bytes` or
+`CapsuleReceipt.kind`; at `50ee6cf` each passes the assertion, reads its
+tenure at the other storage's offset and is refused as released, and its
+transfer returns `InvalidState`. The four mints of the previous round also stop
+at `d3e85f7`, and the control is lawful at both heads. No trace is pinned, for
+the previous round's reason. A 1,000-seed sweep (19000000 to 19000999) ran
+clean at `d3e85f7`, which differs from this head only in documentation.
 
 The 47 traces in `test/direct/simulation` are pairwise distinct. The five pinned
 in the `f39b7d0` round are `foreign-issuer-transaction.ksim`,
