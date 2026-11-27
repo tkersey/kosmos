@@ -42,7 +42,7 @@ both:
   and freeing the resident slot; linear decoding of encoded collection elements
   and checkpoints that do not re-derive schema facts; a lockstep restore whose
   cut comparison exhausts memory at every allocation; 256 pinned fuzz seeds; 48
-  pinned resident simulation seeds and the 33 recorded traces of re-injected
+  pinned resident simulation seeds and the 47 recorded traces of re-injected
   defects (below); public declarations that reach an artifact core,
   `artifact.Admitted` or `trusted.View`, and three compile-fail controls for the
   label forgeries a host could write before the handle was sealed; the custody
@@ -681,10 +681,27 @@ tenure, and that the README and `transferCheckpoint`'s comment called a
 transferred receipt caller-owned: the predicate's description now says what it
 checks, and both say the caller holds the receipt. A 1,000-seed sweep (16000000
 to 16000999, 487 `transact` events) ran clean at `0654689`, which differs from
-this head only in comments, documentation and the layout of one statement in
-`trusted_tests.zig`.
+this head only in comments, documentation, the layout of one statement in
+`trusted_tests.zig` and the five traces pinned below. A 10,000-seed sweep
+(17000000 to 17009999, 4,943 `transact` events) ran clean at `f39b7d0`.
 
-The 42 traces in `test/direct/simulation` are pairwise distinct. The nine pinned in the
+Each misuse from the last four rounds was restored alone in a scratch worktree
+of `f39b7d0` and of `8588c4e` and run over the 98 pinned runs. A transaction
+settled on a non-issuer, one settled after its issuer was replaced in the same
+variable, and a driver's outer session released through a copy and the original
+are each reported by the ownership law in 58 of the 98 runs at `f39b7d0`; at
+`8588c4e` each ends the process at its first firing, on a null value or on
+poisoned memory. A receipt released twice whose storage an allocator outside the
+quarantine reuses, and a sealed address recycled by an allocator layered over
+the quarantine, each stop at `tenure.seal`'s assertion at `f39b7d0`. At
+`8588c4e` the stale release records no misuse and releases the receipt that took
+its address; the ownership law reports only when that receipt's rightful holder
+releases it, and so names the holder rather than the stale release.
+
+The 47 traces in `test/direct/simulation` are pairwise distinct. The five pinned
+in the `f39b7d0` round are `foreign-issuer-transaction.ksim`,
+`replaced-issuer-transaction.ksim`, `reused-receipt-address.ksim`,
+`recycled-sealed-receipt.ksim` and `copied-outer-session.ksim`; the nine pinned in the
 `8588c4e` round are named above; the round before added nine, from `copied-direct-resident.ksim`
 to `released-capsule-receipt.ksim`, the round before that four,
 `core-label-forgery.ksim`, `copied-resident-release.ksim`,
@@ -693,7 +710,7 @@ before that three, `stale-pair-poisoned-read.ksim`, `stale-pair-corrupt-tag.ksim
 and `carried-label-wrapper.ksim`, and removed two byte-identical copies,
 `forged-artifact-labels.ksim` of `catalog-cost-and-ancestry.ksim` and
 `projectable-cut-refusal.ksim` of `fallback-counters.ksim`. The 20 earliest
-traces are version 1 and replay as image preparations; the 22 later ones are
+traces are version 1 and replay as image preparations; the 27 later ones are
 version 2 and cover all three preparations. The simulator's `transact` event
 adds a tag to version 2 without changing any earlier event's encoding.
 `check-direct` decodes and re-encodes every recorded trace, requires a replayed
