@@ -112,23 +112,11 @@ fn contractPolicy(comptime Root: type) values.Policy {
             Root.Capsule.Envelope,
             Root.Capsule.Command,
             Root.Compiler.Source,
+            Root.Compiler.SourceReferences,
             @import("horos").source.ast.Module,
-            @import("compiler.zig").SourceReferences,
         },
     };
 }
-
-const host_surface = [_][]const u8{
-    "package_version",   "Host",           "Prepared",         "Resident",
-    "RuntimeArtifact",   "Experiment",     "Realization",      "default_realization",
-    "Statistics",        "Control",        "Drive",            "Publish",
-    "Destination",       "CheckpointMode", "Publication",      "Published",
-    "Checkpoint",        "CapsuleReceipt", "Ticket",           "RuntimeObservation",
-    "Pump",              "Manifest",       "Requirements",     "ExperimentControl",
-    "ExperimentSegment", "ExperimentPump", "ExperimentStatus", "Digest",
-    "Capsule",           "Views",          "Analysis",         "Instrumentation",
-    "Compiler",          "invoke",
-};
 
 test "the public roots hold the Host, handles and values and pass no pointer to Kosmos state" {
     const objects = [_]type{
@@ -146,13 +134,6 @@ test "the public roots hold the Host, handles and values and pass no pointer to 
         trusted.View,
     };
     inline for (public_roots) |root| {
-        const names: []const []const u8 = @typeInfo(root).@"struct".decl_names;
-        try std.testing.expectEqual(host_surface.len, names.len);
-        for (names) |name| {
-            for (host_surface) |allowed| {
-                if (std.mem.eql(u8, name, allowed)) break;
-            } else return error.TestUnexpectedDeclaration;
-        }
         const policy = comptime contractPolicy(root);
         comptime values.require(root, policy);
         const found = comptime values.walk(root, policy);

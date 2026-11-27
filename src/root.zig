@@ -1,6 +1,7 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const boundary = @import("boundary/host.zig");
 const functions = @import("boundary/functions.zig");
+const compiler = @import("semantic/runtime_compiler.zig");
 pub const package_version = "9.4.0";
 pub const Host = boundary.Host;
 pub const Prepared = Host.Prepared;
@@ -23,7 +24,6 @@ pub const Ticket = boundary.Ticket;
 pub const RuntimeObservation = boundary.RuntimeObservation;
 pub const Pump = boundary.Pump;
 pub const Manifest = boundary.Manifest;
-pub const Requirements = boundary.Requirements;
 pub const ExperimentControl = boundary.ExperimentControl;
 pub const ExperimentSegment = boundary.ExperimentSegment;
 pub const ExperimentPump = boundary.ExperimentPump;
@@ -32,6 +32,7 @@ pub const Digest = boundary.Digest;
 pub const Capsule = functions.Capsule;
 pub const Views = functions.Views;
 pub const Analysis = functions.Analysis;
+pub const Transformation = functions.Transformation;
 pub const Instrumentation = functions.Instrumentation;
-pub const Compiler = functions.Compiler;
+pub const Compiler = functions.Compiler(compiler, compiler.exportSource);
 pub const invoke = functions.invoke;

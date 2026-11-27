@@ -5,10 +5,13 @@ const capsules = @import("../semantic/capsule.zig");
 const views = @import("../semantic/views.zig");
 const view_queries = @import("../semantic/view_queries.zig");
 const examples = @import("../semantic_examples.zig");
+const analysis = @import("../semantic/analysis.zig");
+const transformation = @import("../semantic/transformation.zig");
 const service = @import("../semantic/service.zig");
 const instrumentation = @import("../semantic/instrumentation.zig");
-const compiler = @import("../semantic/runtime_compiler.zig");
+const artifact = @import("../semantic/artifact.zig");
 const trusted = @import("../semantic/trusted.zig");
+const packaged = @import("../semantic_packaged.zig");
 const preparation = @import("../interpreter_v2/prepared.zig");
 const invocation = @import("../interpreter_v2/invocation.zig");
 const runtime_types = @import("../interpreter_v2/runtime_types.zig");
@@ -28,6 +31,7 @@ pub const Capsule = struct {
     pub const SwitchDecision = capsules.SwitchDecision;
     pub const Envelope = capsules.Envelope;
     pub const Command = service.Command;
+    pub const OuterView = capsules.OuterView;
 
     pub fn reference(bytes: []const u8) Reference {
         return capsules.reference(bytes);
@@ -48,6 +52,12 @@ pub const Views = struct {
     pub const ValueAccess = views.ValueAccess;
     pub const FieldSelection = views.FieldSelection;
     pub const BlobRange = views.BlobRange;
+    pub const Binding = views.Binding;
+    pub const Node = views.Node;
+    pub const Coverage = views.Coverage;
+    pub const GuestView = views.GuestView;
+    pub const DetailedView = views.DetailedView;
+    pub const RetentionResult = view_queries.RetentionResult;
     pub const Scope = struct {
         checkpoint: Digest,
         execution: Digest,
@@ -73,9 +83,31 @@ pub const Views = struct {
 };
 
 pub const Analysis = struct {
+    pub const InterpretationInput = analysis.InterpretationInput;
+    pub const InterpretationOutput = analysis.InterpretationOutput;
+    pub const State = @FieldType(InterpretationOutput, "state");
+
     pub fn example(arena: Allocator) !source.ast.Module {
         var builder = source.Builder.init(arena);
         return examples.example(&builder);
+    }
+    pub fn interpretation(
+        arena: Allocator,
+        guest: []const u8,
+        snapshot: ?State,
+    ) !source.ast.Module {
+        var program = try preparation.Prepared.init(arena, guest);
+        var builder = source.Builder.init(arena);
+        return analysis.interpretation(&builder, try program.admitted(), snapshot);
+    }
+};
+
+pub const Transformation = struct {
+    pub const ConsumerInput = transformation.ConsumerInput;
+
+    pub fn consumer(arena: Allocator) !source.ast.Module {
+        var builder = source.Builder.init(arena);
+        return transformation.consumer(&builder);
     }
 };
 
@@ -85,48 +117,57 @@ pub const Instrumentation = struct {
     pub const Output = instrumentation.Output;
 };
 
-pub const Compiler = struct {
-    pub const checker_identity = compiler.checker_identity;
-    pub const Policy = @FieldType(compiler.Options, "policy");
-    pub const Options = struct {
-        horos_package: []const u8,
-        hooks: Instrumentation.Hooks = .{},
-        policy: Policy = (compiler.Options{ .horos_package = "" }).policy,
-    };
-    pub const RecordProposal = compiler.RecordProposal;
-    pub const DeriveOptions = compiler.DeriveOptions;
-    pub const SourceModule = compiler.SourceModule;
-    pub const SourceHelper = compiler.SourceHelper;
-    pub const Lineage = @import("../semantic/artifact.zig").Lineage;
-    pub const Source = struct {
-        realization: Digest,
-        image: Digest,
-        guest: ?Digest,
-        generic: SourceModule,
-        selected: SourceModule,
-        helpers: [4]SourceHelper,
-        lineage: ?Lineage,
-    };
-    pub const SourceReferences = compiler.SourceReferences;
+pub fn Compiler(comptime backend: type, comptime exporter: anytype) type {
+    const Exported = @typeInfo(@typeInfo(@TypeOf(exporter)).@"fn".return_type.?).error_union.payload;
+    return struct {
+        pub const checker_identity = backend.checker_identity;
+        pub const Policy = @FieldType(backend.Options, "policy");
+        pub const Options = if (@hasField(backend.Options, "scalar_field_reuse")) struct {
+            horos_package: []const u8 = packaged.horos_package,
+            hooks: Instrumentation.Hooks = .{},
+            policy: Policy = default_policy,
+            scalar_field_reuse: bool = false,
+        } else struct {
+            horos_package: []const u8 = packaged.horos_package,
+            hooks: Instrumentation.Hooks = .{},
+            policy: Policy = default_policy,
+        };
+        pub const RecordProposal = backend.RecordProposal;
+        pub const DeriveOptions = backend.DeriveOptions;
+        pub const SourceModule = backend.SourceModule;
+        pub const SourceHelper = backend.SourceHelper;
+        pub const SourceReferences = backend.SourceReferences;
+        pub const Lineage = artifact.Lineage;
+        pub const Source = @FieldType(Exported, "value");
 
-    pub fn compile(output: Allocator, guest: ?[]const u8, options: Options) ![]u8 {
-        var program = if (guest) |image| try preparation.Prepared.init(output, image) else null;
-        defer if (program) |*value| value.deinit();
-        return compiler.compile(output, .{
-            .horos_package = options.horos_package,
-            .guest = if (program) |*value| try value.admitted() else null,
-            .hooks = options.hooks,
-            .policy = options.policy,
-        });
-    }
-    pub fn sourceReferences(arena: Allocator, module: source.ast.Module) !SourceReferences {
-        return (try compiler.sourceReferences(arena, module)).value;
-    }
-    pub fn exportSource(arena: Allocator, runtime: []const u8, identity: Digest) !Source {
-        var admitted = try trusted.Artifact.init(arena, runtime, identity);
-        return sourceOf((try compiler.exportSource(arena, &admitted)).value);
-    }
-};
+        const default_policy = (backend.Options{ .horos_package = "" }).policy;
+
+        pub fn compile(output: Allocator, guest: ?[]const u8, options: Options) ![]u8 {
+            var program = if (guest) |image| try preparation.Prepared.init(output, image) else null;
+            defer if (program) |*value| value.deinit();
+            var selected: backend.Options = .{
+                .horos_package = options.horos_package,
+                .guest = if (program) |*value| try value.admitted() else null,
+            };
+            inline for (comptime std.meta.fieldNames(Options)) |name| {
+                @field(selected, name) = @field(options, name);
+            }
+            return backend.compile(output, selected);
+        }
+        pub fn validate(scratch: Allocator, runtime: []const u8, identity: Digest) !void {
+            var admitted = try trusted.Artifact.init(scratch, runtime, identity);
+            defer admitted.deinit();
+            return backend.validate(scratch, &admitted);
+        }
+        pub fn sourceReferences(arena: Allocator, module: source.ast.Module) !SourceReferences {
+            return (try backend.sourceReferences(arena, module)).value;
+        }
+        pub fn exportSource(arena: Allocator, runtime: []const u8, identity: Digest) !Source {
+            var admitted = try trusted.Artifact.init(arena, runtime, identity);
+            return (try exporter(arena, &admitted)).value;
+        }
+    };
+}
 
 pub fn invoke(
     scratch: Allocator,
@@ -137,14 +178,46 @@ pub fn invoke(
     return invocation.invokeBytesSelected(scratch, output, command, realization);
 }
 
-pub fn sourceOf(bundle: anytype) Compiler.Source {
-    return .{
-        .realization = bundle.realization,
-        .image = bundle.image,
-        .guest = bundle.guest,
-        .generic = bundle.generic,
-        .selected = bundle.selected,
-        .helpers = bundle.helpers,
-        .lineage = if (@hasField(@TypeOf(bundle), "lineage")) bundle.lineage else null,
+pub fn requireSurface(comptime ordinary: type, comptime checked: type) void {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        sameNames(ordinary, checked);
+        sameNames(ordinary.Host, checked.Host);
+        sameNames(ordinary.Compiler, checked.Compiler);
+        var fields: []const []const u8 = &.{"scalar_field_reuse"};
+        for (std.meta.fieldNames(ordinary.Compiler.Options)) |name| fields = fields ++ .{name};
+        if (!equalNames(fields, std.meta.fieldNames(checked.Compiler.Options)))
+            @compileError("the checked Compiler options differ beyond scalar_field_reuse");
+        for (@typeInfo(ordinary).@"struct".decl_names) |name| {
+            if (std.mem.eql(u8, name, "Host") or std.mem.eql(u8, name, "Compiler")) continue;
+            const Ordinary = @TypeOf(@field(ordinary, name));
+            if (Ordinary != @TypeOf(@field(checked, name)) or
+                (Ordinary == type and @field(ordinary, name) != @field(checked, name)))
+                @compileError("the checked root declares " ++ name ++ " differently");
+        }
+    }
+}
+
+fn sameNames(comptime ordinary: type, comptime checked: type) void {
+    const names = declNames(ordinary);
+    if (!equalNames(names, declNames(checked)))
+        @compileError("the checked surface differs from the ordinary surface in " ++
+            @typeName(ordinary));
+}
+
+fn declNames(comptime T: type) []const []const u8 {
+    return switch (@typeInfo(T)) {
+        inline .@"struct", .@"opaque" => |info| info.decl_names,
+        else => unreachable,
     };
+}
+
+fn equalNames(comptime left: []const []const u8, comptime right: []const []const u8) bool {
+    if (left.len != right.len) return false;
+    for (left) |name| {
+        for (right) |other| {
+            if (std.mem.eql(u8, name, other)) break;
+        } else return false;
+    }
+    return true;
 }

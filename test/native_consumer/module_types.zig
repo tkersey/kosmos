@@ -11,6 +11,8 @@ test "checked generic source compiles, validates and exports through ordinary ad
     defer host.destroy() catch |err| std.debug.panic("{s}", .{@errorName(err)});
     const admitted = try host.admitRuntime(a, bytes, digest);
     try std.testing.expectEqual(digest, try host.artifactIdentity(admitted));
+    try host.validateRuntime(admitted, a);
+    try host.validateRuntimeAgainst(admitted, admitted, a);
     try host.releaseRuntime(admitted);
     try checked.Compiler.validate(a, bytes, digest);
     var arena = std.heap.ArenaAllocator.init(a);

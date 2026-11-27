@@ -354,12 +354,16 @@ test "a host serves runtime, view, capsule and experiment values" {
     const encoded = try host.encodeRuntime(copy, a);
     defer a.free(encoded);
     try std.testing.expectEqual(identity, Capsule.reference(encoded).digest);
-    const manifest = try host.runtimeManifest(copy);
-    try std.testing.expect(!manifest.derived);
-    try std.testing.expectEqual(encoded.len > manifest.code_bytes, true);
-    const required = try host.runtimeRequirements(copy, a);
-    defer for ([_][]u8{ required.base, required.admission, required.bridge }) |text| a.free(text);
-    try std.testing.expect(required.base.len > 0);
+    const manifest = try host.runtimeManifest(copy, a);
+    defer a.free(manifest.text);
+    try std.testing.expect(manifest.lineage == null);
+    try std.testing.expect(encoded.len > manifest.code_bytes + manifest.evidence_bytes);
+    try std.testing.expect(manifest.requirements.base.len > 0);
+    try std.testing.expect(manifest.policy.len > 0 and manifest.horos_package.len > 0);
+    const owned = manifest.horos_package.len + manifest.zig.len + manifest.policy.len +
+        manifest.requirements.base.len + manifest.requirements.admission.len +
+        manifest.requirements.bridge.len;
+    try std.testing.expectEqual(owned, manifest.text.len);
     try host.releaseRuntime(copy);
     const state = try host.checkpoint(resident, a);
     defer a.free(state);
@@ -380,6 +384,8 @@ test "a host serves runtime, view, capsule and experiment values" {
     const envelope = try Capsule.read(arena.allocator(), cut.capsule);
     try std.testing.expectEqual(.guest_cut, envelope.record.kind);
     try std.testing.expectEqualSlices(u8, state, envelope.checkpoint);
+    const analysis = try kosmos.Analysis.interpretation(arena.allocator(), fixture.program, null);
+    try std.testing.expect(analysis.functions.len > 0);
     const experiment = try host.startExperiment(runtime, a, fixture.program, state);
     const segment = for (0..1024) |_| switch (try host.pumpExperiment(experiment, 31)) {
         .suspended => {},
@@ -405,11 +411,13 @@ test "the compiler, view and analysis functions return values the caller owns" {
     const runtime = try host.admitRuntime(a, bytes, digest);
     try host.validateRuntime(runtime, a);
     try host.validateRuntimeAgainst(runtime, runtime, a);
+    try kosmos.Compiler.validate(a, bytes, digest);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const source = try kosmos.Compiler.exportSource(arena.allocator(), bytes, digest);
     try std.testing.expectEqual(digest, source.realization);
-    try std.testing.expect(source.guest == null);
+    try std.testing.expect(source.guest == null and source.lineage == null);
+    try std.testing.expect(!std.mem.allEqual(u8, &source.emitter, 0));
     const module = source.generic.module;
     const references = try kosmos.Compiler.sourceReferences(arena.allocator(), module);
     try std.testing.expectEqual(source.generic.digest, references.source);
@@ -417,6 +425,8 @@ test "the compiler, view and analysis functions return values the caller owns" {
     try std.testing.expect(query.functions.len > 0);
     const example = try kosmos.Analysis.example(arena.allocator());
     try std.testing.expect(example.functions.len > 0);
+    const consumer = try kosmos.Transformation.consumer(arena.allocator());
+    try std.testing.expect(consumer.functions.len > 0);
     const schema = try kosmos.Views.schema(a);
     defer a.free(schema);
     try std.testing.expect(schema.len > 0);

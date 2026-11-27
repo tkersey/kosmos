@@ -1,5 +1,6 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
+const assert = std.debug.assert;
 const protocol = @import("horos_data").invocation;
 const registry = @import("registry.zig");
 const session = @import("../semantic/session.zig");
@@ -11,9 +12,9 @@ const views = @import("../semantic/views.zig");
 const service = @import("../semantic/service.zig");
 const instrumentation = @import("../semantic/instrumentation.zig");
 const experiments = @import("../semantic/experiment.zig");
-const compiler = @import("../semantic/runtime_compiler.zig");
 const preparation = @import("../interpreter_v2/prepared.zig");
 const runtime_types = @import("../interpreter_v2/runtime_types.zig");
+const artifact = @import("../semantic/artifact.zig");
 
 pub const Error = registry.Error;
 pub const Realization = runtime_types.Realization;
@@ -59,9 +60,24 @@ pub const Manifest = struct {
     specialization: ?Digest,
     hooks: Hooks,
     code_bytes: u64,
-    derived: bool,
+    evidence_bytes: u64,
+    horos_package: []u8,
+    zig: []u8,
+    policy: []u8,
+    requirements: Requirements,
+    lineage: ?Lineage,
+    text: []u8,
+
+    pub const Requirements = struct { base: []u8, admission: []u8, bridge: []u8 };
+    pub const Lineage = struct {
+        root: Digest,
+        parent: Digest,
+        generic_source: Digest,
+        selected_source: Digest,
+        checker: []u8,
+        input: @FieldType(artifact.Lineage, "input"),
+    };
 };
-pub const Requirements = struct { base: []u8, admission: []u8, bridge: []u8 };
 
 pub const Capsule = functions.Capsule;
 pub const Views = functions.Views;
@@ -148,551 +164,554 @@ const State = struct {
     objects: Objects,
 };
 
-pub const Host = opaque {
-    pub const Prepared = registry.Handle(session.Prepared);
-    pub const Resident = registry.Handle(Running);
-    pub const RuntimeArtifact = registry.Handle(trusted.Artifact);
-    pub const Experiment = registry.Handle(Trial);
-    pub const Capacities = struct {
-        prepared: u16,
-        resident: u16,
-        runtime: u16,
-        experiment: u16 = 0,
+pub const Host = HostOf(@import("../semantic/runtime_compiler.zig"));
+
+pub fn HostOf(comptime compiler: type) type {
+    return opaque {
+        const Self = @This();
+
+        pub const Prepared = registry.Handle(session.Prepared);
+        pub const Resident = registry.Handle(Running);
+        pub const RuntimeArtifact = registry.Handle(trusted.Artifact);
+        pub const Experiment = registry.Handle(Trial);
+        pub const Capacities = struct {
+            prepared: u16,
+            resident: u16,
+            runtime: u16,
+            experiment: u16 = 0,
+        };
+        pub const Census = struct {
+            prepared: usize,
+            resident: usize,
+            runtime: usize,
+            experiment: usize = 0,
+        };
+
+        fn objects(self: *Self) *Objects {
+            const owner: *State = @ptrCast(@alignCast(self));
+            return &owner.objects;
+        }
+
+        pub fn create(
+            allocator: std.mem.Allocator,
+            capacities: Capacities,
+        ) std.mem.Allocator.Error!*Self {
+            const owner = try allocator.create(State);
+            errdefer allocator.destroy(owner);
+            owner.* = .{ .allocator = allocator, .objects = try .init(allocator, .{
+                capacities.prepared,
+                capacities.resident,
+                capacities.runtime,
+                capacities.experiment,
+            }) };
+            return @ptrCast(owner);
+        }
+        pub fn destroy(self: *Self) error{Busy}!void {
+            const owner: *State = @ptrCast(@alignCast(self));
+            const allocator = owner.allocator;
+            try owner.objects.deinit(allocator);
+            allocator.destroy(owner);
+        }
+        pub fn census(self: *Self) error{Busy}!Census {
+            const table = self.objects();
+            try table.enter();
+            defer table.leave();
+            return .{
+                .prepared = table.live(session.Prepared),
+                .resident = table.live(Running),
+                .runtime = table.live(trusted.Artifact),
+                .experiment = table.live(Trial),
+            };
+        }
+
+        pub fn admitRuntime(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            bytes: []const u8,
+            expected: Digest,
+        ) !RuntimeArtifact {
+            const table = self.objects();
+            try table.enter();
+            defer table.leave();
+            const arguments = .{ allocator, bytes, expected };
+            return table.create(trusted.Artifact, trusted.Artifact.init, arguments);
+        }
+        pub fn copyRuntime(self: *Self, runtime: RuntimeArtifact) !RuntimeArtifact {
+            const table = self.objects();
+            const held = try table.lease(trusted.Artifact, runtime);
+            defer held.leave();
+            return table.create(trusted.Artifact, trusted.Artifact.clone, .{held.object});
+        }
+        pub fn releaseRuntime(self: *Self, runtime: RuntimeArtifact) Error!void {
+            return self.objects().consume(trusted.Artifact, runtime, trusted.Artifact.discard, .{});
+        }
+        pub fn artifactIdentity(self: *Self, runtime: RuntimeArtifact) !Digest {
+            return self.objects().call(trusted.Artifact, runtime, trusted.Artifact.identity, .{});
+        }
+        pub fn encodeRuntime(
+            self: *Self,
+            runtime: RuntimeArtifact,
+            output: std.mem.Allocator,
+        ) ![]u8 {
+            return self.objects().call(trusted.Artifact, runtime, trusted.Artifact.encode, .{output});
+        }
+        pub fn runtimeManifest(
+            self: *Self,
+            runtime: RuntimeArtifact,
+            output: std.mem.Allocator,
+        ) !Manifest {
+            return self.objects().call(trusted.Artifact, runtime, readManifest, .{output});
+        }
+        pub fn approvedRootIdentity(self: *Self, runtime: RuntimeArtifact) !Digest {
+            const approved = compiler.approvedRootIdentity;
+            return self.objects().call(trusted.Artifact, runtime, approved, .{});
+        }
+        pub fn validateRuntime(
+            self: *Self,
+            runtime: RuntimeArtifact,
+            scratch: std.mem.Allocator,
+        ) !void {
+            const held = try self.objects().lease(trusted.Artifact, runtime);
+            defer held.leave();
+            return compiler.validate(scratch, held.object);
+        }
+        pub fn validateRuntimeAgainst(
+            self: *Self,
+            candidate: RuntimeArtifact,
+            ancestor: RuntimeArtifact,
+            scratch: std.mem.Allocator,
+        ) !void {
+            const table = self.objects();
+            const held = try table.lease(trusted.Artifact, candidate);
+            defer held.leave();
+            const parent = try table.resolve(trusted.Artifact, ancestor);
+            return compiler.validateAgainst(scratch, held.object, parent);
+        }
+        pub fn deriveRecord(
+            self: *Self,
+            ancestor: RuntimeArtifact,
+            output: std.mem.Allocator,
+            guest: []const u8,
+            proposal: compiler.RecordProposal,
+            options: compiler.DeriveOptions,
+        ) ![]u8 {
+            const held = try self.objects().lease(trusted.Artifact, ancestor);
+            defer held.leave();
+            var program = try preparation.Prepared.init(output, guest);
+            defer program.deinit();
+            const admitted = try program.admitted();
+            return compiler.deriveRecord(output, held.object, admitted, proposal, options);
+        }
+
+        pub fn prepare(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            image: []const u8,
+            realization: Realization,
+        ) !Prepared {
+            const table = self.objects();
+            try table.enter();
+            defer table.leave();
+            return table.create(
+                session.Prepared,
+                session.Prepared.initRealization,
+                .{ allocator, image, realization },
+            );
+        }
+        pub fn prepareWithRuntime(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            image: []const u8,
+            runtime: RuntimeArtifact,
+        ) !Prepared {
+            const table = self.objects();
+            const held = try table.lease(trusted.Artifact, runtime);
+            defer held.leave();
+            return table.create(
+                session.Prepared,
+                session.Prepared.initWithRuntime,
+                .{ allocator, image, held.object },
+            );
+        }
+        pub fn prepareGuest(
+            self: *Self,
+            prepared: Prepared,
+            allocator: std.mem.Allocator,
+            image: []const u8,
+        ) !Prepared {
+            const table = self.objects();
+            const held = try table.lease(session.Prepared, prepared);
+            defer held.leave();
+            return table.create(
+                session.Prepared,
+                session.Prepared.initWithRuntime,
+                .{ allocator, image, &held.object.runtime },
+            );
+        }
+        pub fn derive(self: *Self, prepared: Prepared, selected: Realization) !Prepared {
+            const table = self.objects();
+            const held = try table.lease(session.Prepared, prepared);
+            defer held.leave();
+            return table.create(session.Prepared, deriveFrom, .{ held.object, selected });
+        }
+        pub fn releasePrepared(self: *Self, prepared: Prepared) Error!void {
+            return self.objects().consume(session.Prepared, prepared, session.Prepared.discard, .{});
+        }
+        pub fn preparedRealization(self: *Self, prepared: Prepared) Error!Realization {
+            return self.objects().call(session.Prepared, prepared, readRealization, .{});
+        }
+        pub fn hooksEnabled(self: *Self, prepared: Prepared) !bool {
+            return self.objects().call(session.Prepared, prepared, readHooks, .{});
+        }
+        pub fn runtimeIdentity(self: *Self, prepared: Prepared) !Digest {
+            return self.objects().call(session.Prepared, prepared, readIdentity, .{});
+        }
+        pub fn retainRuntime(self: *Self, prepared: Prepared) !RuntimeArtifact {
+            const table = self.objects();
+            const held = try table.lease(session.Prepared, prepared);
+            defer held.leave();
+            return table.create(trusted.Artifact, trusted.Artifact.clone, .{&held.object.runtime});
+        }
+        pub fn inspect(
+            self: *Self,
+            prepared: Prepared,
+            output: std.mem.Allocator,
+            state: []const u8,
+            scope: Views.Scope,
+            nodes: ?[]const bool,
+        ) ![]u8 {
+            const held = try self.objects().lease(session.Prepared, prepared);
+            defer held.leave();
+            const guest = try held.object.guest.admitted();
+            const binding = try viewBinding(held.object, guest, scope);
+            var view = try views.capture(output, guest, state, binding, nodes);
+            defer view.deinit();
+            return views.encode(output, view.value);
+        }
+        pub fn inspectDetailed(
+            self: *Self,
+            prepared: Prepared,
+            output: std.mem.Allocator,
+            state: []const u8,
+            scope: Views.Scope,
+            disclosure: Views.Disclosure,
+        ) ![]u8 {
+            const held = try self.objects().lease(session.Prepared, prepared);
+            defer held.leave();
+            const guest = try held.object.guest.admitted();
+            const binding = try viewBinding(held.object, guest, scope);
+            var view = try views.captureDetailed(output, guest, state, binding, disclosure);
+            defer view.deinit();
+            return views.encodeDetailed(output, view.value);
+        }
+        pub fn inspectOuter(
+            self: *Self,
+            prepared: Prepared,
+            output: std.mem.Allocator,
+            capsule: []const u8,
+            disclosure: Views.Disclosure,
+            disclosure_identity: Digest,
+        ) ![]u8 {
+            const held = try self.objects().lease(session.Prepared, prepared);
+            defer held.leave();
+            const guest = try held.object.guest.admitted();
+            const runtime = &held.object.runtime;
+            const identity = disclosure_identity;
+            var view = try capsules.inspectOuter(output, guest, runtime, capsule, disclosure, identity);
+            defer view.deinit();
+            return capsules.encodeOuterView(output, view.value);
+        }
+
+        pub fn start(
+            self: *Self,
+            prepared: Prepared,
+            allocator: std.mem.Allocator,
+            arguments: []const u8,
+        ) !Resident {
+            const table = self.objects();
+            const held = try table.lease(session.Prepared, prepared);
+            defer held.leave();
+            return table.create(Running, Running.start, .{ allocator, held.object, arguments });
+        }
+        pub fn restore(
+            self: *Self,
+            prepared: Prepared,
+            allocator: std.mem.Allocator,
+            state: []const u8,
+        ) !Resident {
+            const table = self.objects();
+            const held = try table.lease(session.Prepared, prepared);
+            defer held.leave();
+            return table.create(Running, Running.restore, .{ allocator, held.object, state });
+        }
+        pub fn restoreCapsule(
+            self: *Self,
+            prepared: Prepared,
+            allocator: std.mem.Allocator,
+            bytes: []const u8,
+            verifier: Capsule.Verifier,
+        ) !Resident {
+            const table = self.objects();
+            const held = try table.lease(session.Prepared, prepared);
+            defer held.leave();
+            const arguments = .{ allocator, held.object, bytes, verifier };
+            return table.create(Running, Running.restoreCapsule, arguments);
+        }
+
+        pub fn drive(
+            self: *Self,
+            resident: Resident,
+            output: std.mem.Allocator,
+            control: Control,
+            options: Drive,
+        ) ![]u8 {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            return held.object.resident.driveEncoded(output, control, options);
+        }
+        pub fn publish(
+            self: *Self,
+            resident: Resident,
+            destination: Destination,
+            control: Control,
+            options: Publish,
+        ) !Publication {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            const selected: residents.Destination = switch (destination) {
+                .encoded => |allocator| .{ .encoded = allocator },
+                .buffer => |buffer| .{ .buffer = buffer },
+            };
+            const published = try held.object.resident.publish(selected, control, options);
+            return .{
+                .outcome = switch (published.outcome) {
+                    .encoded => |bytes| .{ .encoded = bytes },
+                    .buffer => |bytes| .{ .buffer = bytes.len },
+                    .record => unreachable,
+                },
+                .checkpoint = if (published.checkpoint) |receipt| checkpointOf(receipt) else null,
+                .trace = published.trace,
+                .guest_work = published.guest_work,
+            };
+        }
+        pub fn beginAdvance(
+            self: *Self,
+            resident: Resident,
+            control: Control,
+            guest_quantum: u64,
+        ) !void {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            return held.object.resident.beginAdvance(control, guest_quantum);
+        }
+        pub fn pump(self: *Self, resident: Resident, base_quantum: u64) !Pump {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            var progress = try held.object.resident.pump(base_quantum);
+            defer progress.deinit();
+            return switch (progress) {
+                .suspended => .suspended,
+                .closed => .closed,
+                .event => |event| switch (event.value) {
+                    .cut => |cut| .{ .cut = cut },
+                    .observation => .observation,
+                    .projection => .projection,
+                },
+            };
+        }
+        pub fn checkpoint(self: *Self, resident: Resident, output: std.mem.Allocator) ![]u8 {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            return held.object.resident.checkpoint(output);
+        }
+        pub fn residentRealization(self: *Self, resident: Resident) !Realization {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            return held.object.resident.realization();
+        }
+        pub fn runtimeBinding(self: *Self, resident: Resident) !Capsule.Binding {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            return held.object.resident.runtimeBinding();
+        }
+        pub fn runtimeBytes(self: *Self, resident: Resident, output: std.mem.Allocator) ![]u8 {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            return held.object.resident.runtimeBytes(output);
+        }
+        pub fn runtimeObservation(
+            self: *Self,
+            resident: Resident,
+            output: std.mem.Allocator,
+        ) !RuntimeObservation {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            const observed = try held.object.resident.runtimeObservation(output);
+            return .{
+                .observation = observed.observation,
+                .guest_work = observed.guest_work,
+                .binding = observed.binding,
+            };
+        }
+        pub fn publishCapsule(
+            self: *Self,
+            resident: Resident,
+            output: std.mem.Allocator,
+            kind: Capsule.Kind,
+            provenance: Capsule.Provenance,
+        ) !CapsuleReceipt {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            const receipt = try held.object.resident.publishCapsule(output, kind, provenance);
+            return .{ .capsule = receipt.capsule, .ticket = receipt.ticket };
+        }
+        pub fn realize(
+            self: *Self,
+            resident: Resident,
+            expected: Capsule.Binding,
+            target: RuntimeArtifact,
+            provenance: Capsule.Provenance,
+            publisher: Capsule.SwitchOwner,
+        ) !Capsule.SwitchDecision {
+            const table = self.objects();
+            const held = try table.lease(Running, resident);
+            defer held.leave();
+            const selected = try table.resolve(trusted.Artifact, target);
+            return held.object.resident.realize(expected, selected, provenance, publisher);
+        }
+        pub fn resolveRealization(
+            self: *Self,
+            resident: Resident,
+            publisher: Capsule.SwitchOwner,
+        ) !Capsule.SwitchDecision {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            return held.object.resident.resolveRealization(publisher);
+        }
+        pub fn observeStatistics(self: *Self, resident: Resident) !void {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            return held.object.resident.setStatistics(&held.object.counters);
+        }
+        pub fn statistics(self: *Self, resident: Resident) Error!Statistics {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            return held.object.counters;
+        }
+
+        pub fn takeCheckpoint(self: *Self, resident: Resident, output: std.mem.Allocator) ![]u8 {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            const state = try held.object.resident.takeCheckpoint(output);
+            held.retire();
+            return state;
+        }
+        pub fn transferCheckpoint(self: *Self, resident: Resident, receipt: Checkpoint) !void {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            try held.object.resident.transfer(receipt.ticket, null);
+            held.retire();
+        }
+        pub fn transferCapsule(
+            self: *Self,
+            resident: Resident,
+            receipt: CapsuleReceipt,
+            kind: Capsule.Kind,
+        ) !void {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            try held.object.resident.transfer(receipt.ticket, kind);
+            held.retire();
+        }
+        pub fn close(self: *Self, resident: Resident) !void {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            try held.object.resident.close();
+            held.retire();
+        }
+        pub fn abandon(self: *Self, resident: Resident) !void {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            try held.object.resident.abandonFenced();
+            held.retire();
+        }
+
+        pub fn startExperiment(
+            self: *Self,
+            runtime: RuntimeArtifact,
+            allocator: std.mem.Allocator,
+            image: []const u8,
+            checkpoint_bytes: []const u8,
+        ) !Experiment {
+            const table = self.objects();
+            const held = try table.lease(trusted.Artifact, runtime);
+            defer held.leave();
+            const arguments = .{ allocator, image, held.object, checkpoint_bytes };
+            return table.create(Trial, Trial.start, arguments);
+        }
+        pub fn restoreExperiment(
+            self: *Self,
+            runtime: RuntimeArtifact,
+            allocator: std.mem.Allocator,
+            image: []const u8,
+            capsule: []const u8,
+        ) !Experiment {
+            const table = self.objects();
+            const held = try table.lease(trusted.Artifact, runtime);
+            defer held.leave();
+            return table.create(Trial, Trial.restore, .{ allocator, image, held.object, capsule });
+        }
+        pub fn beginExperiment(
+            self: *Self,
+            experiment: Experiment,
+            control: ExperimentControl,
+            guest_quantum: u64,
+        ) !void {
+            const held = try self.objects().lease(Trial, experiment);
+            defer held.leave();
+            return held.object.experiment.begin(control, guest_quantum);
+        }
+        pub fn pumpExperiment(
+            self: *Self,
+            experiment: Experiment,
+            base_quantum: u64,
+        ) !ExperimentPump {
+            const held = try self.objects().lease(Trial, experiment);
+            defer held.leave();
+            return switch (try held.object.experiment.pump(base_quantum)) {
+                .suspended => .suspended,
+                .complete => |segment| .{ .complete = segmentOf(segment) },
+            };
+        }
+        pub fn experimentSegment(
+            self: *Self,
+            experiment: Experiment,
+            output: std.mem.Allocator,
+        ) !ExperimentSegment {
+            const held = try self.objects().lease(Trial, experiment);
+            defer held.leave();
+            return segmentOf(try held.object.experiment.completedSegment(output));
+        }
+        pub fn checkpointExperiment(
+            self: *Self,
+            experiment: Experiment,
+            output: std.mem.Allocator,
+        ) ![]u8 {
+            const held = try self.objects().lease(Trial, experiment);
+            defer held.leave();
+            return held.object.experiment.checkpointOuter(output);
+        }
+        pub fn experimentStatus(self: *Self, experiment: Experiment) Error!ExperimentStatus {
+            const held = try self.objects().lease(Trial, experiment);
+            defer held.leave();
+            const value = &held.object.experiment;
+            return .{ .phase = value.phase, .stage = value.stage, .guest_work = value.guest_work };
+        }
+        pub fn releaseExperiment(self: *Self, experiment: Experiment) Error!void {
+            return self.objects().consume(Trial, experiment, Trial.discard, .{});
+        }
     };
-    pub const Census = struct {
-        prepared: usize,
-        resident: usize,
-        runtime: usize,
-        experiment: usize = 0,
-    };
-
-    fn objects(self: *Host) *Objects {
-        const owner: *State = @ptrCast(@alignCast(self));
-        return &owner.objects;
-    }
-
-    pub fn create(
-        allocator: std.mem.Allocator,
-        capacities: Capacities,
-    ) std.mem.Allocator.Error!*Host {
-        const owner = try allocator.create(State);
-        errdefer allocator.destroy(owner);
-        owner.* = .{ .allocator = allocator, .objects = try .init(allocator, .{
-            capacities.prepared,
-            capacities.resident,
-            capacities.runtime,
-            capacities.experiment,
-        }) };
-        return @ptrCast(owner);
-    }
-    pub fn destroy(self: *Host) error{Busy}!void {
-        const owner: *State = @ptrCast(@alignCast(self));
-        const allocator = owner.allocator;
-        try owner.objects.deinit(allocator);
-        allocator.destroy(owner);
-    }
-    pub fn census(self: *Host) error{Busy}!Census {
-        const table = self.objects();
-        try table.enter();
-        defer table.leave();
-        return .{
-            .prepared = table.live(session.Prepared),
-            .resident = table.live(Running),
-            .runtime = table.live(trusted.Artifact),
-            .experiment = table.live(Trial),
-        };
-    }
-
-    pub fn admitRuntime(
-        self: *Host,
-        allocator: std.mem.Allocator,
-        bytes: []const u8,
-        expected: Digest,
-    ) !RuntimeArtifact {
-        const table = self.objects();
-        try table.enter();
-        defer table.leave();
-        const arguments = .{ allocator, bytes, expected };
-        return table.create(trusted.Artifact, trusted.Artifact.init, arguments);
-    }
-    pub fn copyRuntime(self: *Host, runtime: RuntimeArtifact) !RuntimeArtifact {
-        const table = self.objects();
-        const held = try table.lease(trusted.Artifact, runtime);
-        defer held.leave();
-        return table.create(trusted.Artifact, trusted.Artifact.clone, .{held.object});
-    }
-    pub fn releaseRuntime(self: *Host, runtime: RuntimeArtifact) Error!void {
-        return self.objects().consume(trusted.Artifact, runtime, trusted.Artifact.discard, .{});
-    }
-    pub fn artifactIdentity(self: *Host, runtime: RuntimeArtifact) !Digest {
-        return self.objects().call(trusted.Artifact, runtime, trusted.Artifact.identity, .{});
-    }
-    pub fn encodeRuntime(
-        self: *Host,
-        runtime: RuntimeArtifact,
-        output: std.mem.Allocator,
-    ) ![]u8 {
-        return self.objects().call(trusted.Artifact, runtime, trusted.Artifact.encode, .{output});
-    }
-    pub fn runtimeManifest(self: *Host, runtime: RuntimeArtifact) !Manifest {
-        return self.objects().call(trusted.Artifact, runtime, readManifest, .{});
-    }
-    pub fn runtimeRequirements(
-        self: *Host,
-        runtime: RuntimeArtifact,
-        output: std.mem.Allocator,
-    ) !Requirements {
-        return self.objects().call(trusted.Artifact, runtime, readRequirements, .{output});
-    }
-    pub fn approvedRootIdentity(self: *Host, runtime: RuntimeArtifact) !Digest {
-        const approved = compiler.approvedRootIdentity;
-        return self.objects().call(trusted.Artifact, runtime, approved, .{});
-    }
-    pub fn validateRuntime(
-        self: *Host,
-        runtime: RuntimeArtifact,
-        scratch: std.mem.Allocator,
-    ) !void {
-        const held = try self.objects().lease(trusted.Artifact, runtime);
-        defer held.leave();
-        return compiler.validate(scratch, held.object);
-    }
-    pub fn validateRuntimeAgainst(
-        self: *Host,
-        candidate: RuntimeArtifact,
-        ancestor: RuntimeArtifact,
-        scratch: std.mem.Allocator,
-    ) !void {
-        const table = self.objects();
-        const held = try table.lease(trusted.Artifact, candidate);
-        defer held.leave();
-        const parent = try table.resolve(trusted.Artifact, ancestor);
-        return compiler.validateAgainst(scratch, held.object, parent);
-    }
-    pub fn deriveRecord(
-        self: *Host,
-        ancestor: RuntimeArtifact,
-        output: std.mem.Allocator,
-        guest: []const u8,
-        proposal: compiler.RecordProposal,
-        options: compiler.DeriveOptions,
-    ) ![]u8 {
-        const held = try self.objects().lease(trusted.Artifact, ancestor);
-        defer held.leave();
-        var program = try preparation.Prepared.init(output, guest);
-        defer program.deinit();
-        const admitted = try program.admitted();
-        return compiler.deriveRecord(output, held.object, admitted, proposal, options);
-    }
-
-    pub fn prepare(
-        self: *Host,
-        allocator: std.mem.Allocator,
-        image: []const u8,
-        realization: Realization,
-    ) !Prepared {
-        const table = self.objects();
-        try table.enter();
-        defer table.leave();
-        return table.create(
-            session.Prepared,
-            session.Prepared.initRealization,
-            .{ allocator, image, realization },
-        );
-    }
-    pub fn prepareWithRuntime(
-        self: *Host,
-        allocator: std.mem.Allocator,
-        image: []const u8,
-        runtime: RuntimeArtifact,
-    ) !Prepared {
-        const table = self.objects();
-        const held = try table.lease(trusted.Artifact, runtime);
-        defer held.leave();
-        return table.create(
-            session.Prepared,
-            session.Prepared.initWithRuntime,
-            .{ allocator, image, held.object },
-        );
-    }
-    pub fn prepareGuest(
-        self: *Host,
-        prepared: Prepared,
-        allocator: std.mem.Allocator,
-        image: []const u8,
-    ) !Prepared {
-        const table = self.objects();
-        const held = try table.lease(session.Prepared, prepared);
-        defer held.leave();
-        return table.create(
-            session.Prepared,
-            session.Prepared.initWithRuntime,
-            .{ allocator, image, &held.object.runtime },
-        );
-    }
-    pub fn derive(self: *Host, prepared: Prepared, selected: Realization) !Prepared {
-        const table = self.objects();
-        const held = try table.lease(session.Prepared, prepared);
-        defer held.leave();
-        return table.create(session.Prepared, deriveFrom, .{ held.object, selected });
-    }
-    pub fn releasePrepared(self: *Host, prepared: Prepared) Error!void {
-        return self.objects().consume(session.Prepared, prepared, session.Prepared.discard, .{});
-    }
-    pub fn preparedRealization(self: *Host, prepared: Prepared) Error!Realization {
-        return self.objects().call(session.Prepared, prepared, readRealization, .{});
-    }
-    pub fn hooksEnabled(self: *Host, prepared: Prepared) !bool {
-        return self.objects().call(session.Prepared, prepared, readHooks, .{});
-    }
-    pub fn runtimeIdentity(self: *Host, prepared: Prepared) !Digest {
-        return self.objects().call(session.Prepared, prepared, readIdentity, .{});
-    }
-    pub fn retainRuntime(self: *Host, prepared: Prepared) !RuntimeArtifact {
-        const table = self.objects();
-        const held = try table.lease(session.Prepared, prepared);
-        defer held.leave();
-        return table.create(trusted.Artifact, trusted.Artifact.clone, .{&held.object.runtime});
-    }
-    pub fn inspect(
-        self: *Host,
-        prepared: Prepared,
-        output: std.mem.Allocator,
-        state: []const u8,
-        scope: Views.Scope,
-        nodes: ?[]const bool,
-    ) ![]u8 {
-        const held = try self.objects().lease(session.Prepared, prepared);
-        defer held.leave();
-        const guest = try held.object.guest.admitted();
-        const binding = try viewBinding(held.object, guest, scope);
-        var view = try views.capture(output, guest, state, binding, nodes);
-        defer view.deinit();
-        return views.encode(output, view.value);
-    }
-    pub fn inspectDetailed(
-        self: *Host,
-        prepared: Prepared,
-        output: std.mem.Allocator,
-        state: []const u8,
-        scope: Views.Scope,
-        disclosure: Views.Disclosure,
-    ) ![]u8 {
-        const held = try self.objects().lease(session.Prepared, prepared);
-        defer held.leave();
-        const guest = try held.object.guest.admitted();
-        const binding = try viewBinding(held.object, guest, scope);
-        var view = try views.captureDetailed(output, guest, state, binding, disclosure);
-        defer view.deinit();
-        return views.encodeDetailed(output, view.value);
-    }
-    pub fn inspectOuter(
-        self: *Host,
-        prepared: Prepared,
-        output: std.mem.Allocator,
-        capsule: []const u8,
-        disclosure: Views.Disclosure,
-        disclosure_identity: Digest,
-    ) ![]u8 {
-        const held = try self.objects().lease(session.Prepared, prepared);
-        defer held.leave();
-        const guest = try held.object.guest.admitted();
-        const runtime = &held.object.runtime;
-        const identity = disclosure_identity;
-        var view = try capsules.inspectOuter(output, guest, runtime, capsule, disclosure, identity);
-        defer view.deinit();
-        return capsules.encodeOuterView(output, view.value);
-    }
-
-    pub fn start(
-        self: *Host,
-        prepared: Prepared,
-        allocator: std.mem.Allocator,
-        arguments: []const u8,
-    ) !Resident {
-        const table = self.objects();
-        const held = try table.lease(session.Prepared, prepared);
-        defer held.leave();
-        return table.create(Running, Running.start, .{ allocator, held.object, arguments });
-    }
-    pub fn restore(
-        self: *Host,
-        prepared: Prepared,
-        allocator: std.mem.Allocator,
-        state: []const u8,
-    ) !Resident {
-        const table = self.objects();
-        const held = try table.lease(session.Prepared, prepared);
-        defer held.leave();
-        return table.create(Running, Running.restore, .{ allocator, held.object, state });
-    }
-    pub fn restoreCapsule(
-        self: *Host,
-        prepared: Prepared,
-        allocator: std.mem.Allocator,
-        bytes: []const u8,
-        verifier: Capsule.Verifier,
-    ) !Resident {
-        const table = self.objects();
-        const held = try table.lease(session.Prepared, prepared);
-        defer held.leave();
-        const arguments = .{ allocator, held.object, bytes, verifier };
-        return table.create(Running, Running.restoreCapsule, arguments);
-    }
-
-    pub fn drive(
-        self: *Host,
-        resident: Resident,
-        output: std.mem.Allocator,
-        control: Control,
-        options: Drive,
-    ) ![]u8 {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        return held.object.resident.driveEncoded(output, control, options);
-    }
-    pub fn publish(
-        self: *Host,
-        resident: Resident,
-        destination: Destination,
-        control: Control,
-        options: Publish,
-    ) !Publication {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        const selected: residents.Destination = switch (destination) {
-            .encoded => |allocator| .{ .encoded = allocator },
-            .buffer => |buffer| .{ .buffer = buffer },
-        };
-        const published = try held.object.resident.publish(selected, control, options);
-        return .{
-            .outcome = switch (published.outcome) {
-                .encoded => |bytes| .{ .encoded = bytes },
-                .buffer => |bytes| .{ .buffer = bytes.len },
-                .record => unreachable,
-            },
-            .checkpoint = if (published.checkpoint) |receipt| checkpointOf(receipt) else null,
-            .trace = published.trace,
-            .guest_work = published.guest_work,
-        };
-    }
-    pub fn beginAdvance(
-        self: *Host,
-        resident: Resident,
-        control: Control,
-        guest_quantum: u64,
-    ) !void {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        return held.object.resident.beginAdvance(control, guest_quantum);
-    }
-    pub fn pump(self: *Host, resident: Resident, base_quantum: u64) !Pump {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        var progress = try held.object.resident.pump(base_quantum);
-        defer progress.deinit();
-        return switch (progress) {
-            .suspended => .suspended,
-            .closed => .closed,
-            .event => |event| switch (event.value) {
-                .cut => |cut| .{ .cut = cut },
-                .observation => .observation,
-                .projection => .projection,
-            },
-        };
-    }
-    pub fn checkpoint(self: *Host, resident: Resident, output: std.mem.Allocator) ![]u8 {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        return held.object.resident.checkpoint(output);
-    }
-    pub fn residentRealization(self: *Host, resident: Resident) !Realization {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        return held.object.resident.realization();
-    }
-    pub fn runtimeBinding(self: *Host, resident: Resident) !Capsule.Binding {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        return held.object.resident.runtimeBinding();
-    }
-    pub fn runtimeBytes(self: *Host, resident: Resident, output: std.mem.Allocator) ![]u8 {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        return held.object.resident.runtimeBytes(output);
-    }
-    pub fn runtimeObservation(
-        self: *Host,
-        resident: Resident,
-        output: std.mem.Allocator,
-    ) !RuntimeObservation {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        const observed = try held.object.resident.runtimeObservation(output);
-        return .{
-            .observation = observed.observation,
-            .guest_work = observed.guest_work,
-            .binding = observed.binding,
-        };
-    }
-    pub fn publishCapsule(
-        self: *Host,
-        resident: Resident,
-        output: std.mem.Allocator,
-        kind: Capsule.Kind,
-        provenance: Capsule.Provenance,
-    ) !CapsuleReceipt {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        const receipt = try held.object.resident.publishCapsule(output, kind, provenance);
-        return .{ .capsule = receipt.capsule, .ticket = receipt.ticket };
-    }
-    pub fn realize(
-        self: *Host,
-        resident: Resident,
-        expected: Capsule.Binding,
-        target: RuntimeArtifact,
-        provenance: Capsule.Provenance,
-        publisher: Capsule.SwitchOwner,
-    ) !Capsule.SwitchDecision {
-        const table = self.objects();
-        const held = try table.lease(Running, resident);
-        defer held.leave();
-        const selected = try table.resolve(trusted.Artifact, target);
-        return held.object.resident.realize(expected, selected, provenance, publisher);
-    }
-    pub fn resolveRealization(
-        self: *Host,
-        resident: Resident,
-        publisher: Capsule.SwitchOwner,
-    ) !Capsule.SwitchDecision {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        return held.object.resident.resolveRealization(publisher);
-    }
-    pub fn observeStatistics(self: *Host, resident: Resident) !void {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        return held.object.resident.setStatistics(&held.object.counters);
-    }
-    pub fn statistics(self: *Host, resident: Resident) Error!Statistics {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        return held.object.counters;
-    }
-
-    pub fn takeCheckpoint(self: *Host, resident: Resident, output: std.mem.Allocator) ![]u8 {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        const state = try held.object.resident.takeCheckpoint(output);
-        held.retire();
-        return state;
-    }
-    pub fn transferCheckpoint(self: *Host, resident: Resident, receipt: Checkpoint) !void {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        try held.object.resident.transfer(receipt.ticket, null);
-        held.retire();
-    }
-    pub fn transferCapsule(
-        self: *Host,
-        resident: Resident,
-        receipt: CapsuleReceipt,
-        kind: Capsule.Kind,
-    ) !void {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        try held.object.resident.transfer(receipt.ticket, kind);
-        held.retire();
-    }
-    pub fn close(self: *Host, resident: Resident) !void {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        try held.object.resident.close();
-        held.retire();
-    }
-    pub fn abandon(self: *Host, resident: Resident) !void {
-        const held = try self.objects().lease(Running, resident);
-        defer held.leave();
-        try held.object.resident.abandonFenced();
-        held.retire();
-    }
-
-    pub fn startExperiment(
-        self: *Host,
-        runtime: RuntimeArtifact,
-        allocator: std.mem.Allocator,
-        image: []const u8,
-        checkpoint_bytes: []const u8,
-    ) !Experiment {
-        const table = self.objects();
-        const held = try table.lease(trusted.Artifact, runtime);
-        defer held.leave();
-        const arguments = .{ allocator, image, held.object, checkpoint_bytes };
-        return table.create(Trial, Trial.start, arguments);
-    }
-    pub fn restoreExperiment(
-        self: *Host,
-        runtime: RuntimeArtifact,
-        allocator: std.mem.Allocator,
-        image: []const u8,
-        capsule: []const u8,
-    ) !Experiment {
-        const table = self.objects();
-        const held = try table.lease(trusted.Artifact, runtime);
-        defer held.leave();
-        return table.create(Trial, Trial.restore, .{ allocator, image, held.object, capsule });
-    }
-    pub fn beginExperiment(
-        self: *Host,
-        experiment: Experiment,
-        control: ExperimentControl,
-        guest_quantum: u64,
-    ) !void {
-        const held = try self.objects().lease(Trial, experiment);
-        defer held.leave();
-        return held.object.experiment.begin(control, guest_quantum);
-    }
-    pub fn pumpExperiment(
-        self: *Host,
-        experiment: Experiment,
-        base_quantum: u64,
-    ) !ExperimentPump {
-        const held = try self.objects().lease(Trial, experiment);
-        defer held.leave();
-        return switch (try held.object.experiment.pump(base_quantum)) {
-            .suspended => .suspended,
-            .complete => |segment| .{ .complete = segmentOf(segment) },
-        };
-    }
-    pub fn experimentSegment(
-        self: *Host,
-        experiment: Experiment,
-        output: std.mem.Allocator,
-    ) !ExperimentSegment {
-        const held = try self.objects().lease(Trial, experiment);
-        defer held.leave();
-        return segmentOf(try held.object.experiment.completedSegment(output));
-    }
-    pub fn checkpointExperiment(
-        self: *Host,
-        experiment: Experiment,
-        output: std.mem.Allocator,
-    ) ![]u8 {
-        const held = try self.objects().lease(Trial, experiment);
-        defer held.leave();
-        return held.object.experiment.checkpointOuter(output);
-    }
-    pub fn experimentStatus(self: *Host, experiment: Experiment) Error!ExperimentStatus {
-        const held = try self.objects().lease(Trial, experiment);
-        defer held.leave();
-        const value = &held.object.experiment;
-        return .{ .phase = value.phase, .stage = value.stage, .guest_work = value.guest_work };
-    }
-    pub fn releaseExperiment(self: *Host, experiment: Experiment) Error!void {
-        return self.objects().consume(Trial, experiment, Trial.discard, .{});
-    }
-};
+}
 
 fn checkpointOf(receipt: residents.Checkpoint) Checkpoint {
     return .{
@@ -742,27 +761,52 @@ fn readHooks(prepared: *const session.Prepared) trusted.Error!bool {
 fn readIdentity(prepared: *const session.Prepared) trusted.Error!Digest {
     return prepared.runtime.identity();
 }
-fn readManifest(runtime: *const trusted.Artifact) trusted.Error!Manifest {
+fn readManifest(
+    runtime: *const trusted.Artifact,
+    output: std.mem.Allocator,
+) (trusted.Error || std.mem.Allocator.Error)!Manifest {
     const bundle = try runtime.bundle();
+    const declared = bundle.manifest;
+    const parts = [_][]const u8{
+        declared.compiler.horos_package,
+        declared.compiler.zig,
+        declared.compiler.policy,
+        declared.requirements.base,
+        declared.requirements.admission,
+        declared.requirements.bridge,
+        if (bundle.lineage) |lineage| lineage.checker else "",
+    };
+    var length: usize = 0;
+    for (parts) |part| length += part.len;
+    const text = try output.alloc(u8, length);
+    var copied: [parts.len][]u8 = undefined;
+    var at: usize = 0;
+    for (parts, &copied) |part, *slot| {
+        slot.* = text[at..][0..part.len];
+        @memcpy(slot.*, part);
+        at += part.len;
+    }
+    assert(at == text.len);
     return .{
-        .image = bundle.manifest.image,
-        .source = bundle.manifest.source,
+        .image = declared.image,
+        .source = declared.source,
         .guest = bundle.guest,
         .specialization = bundle.specialization,
         .hooks = bundle.hooks,
         .code_bytes = bundle.image.len,
-        .derived = bundle.lineage != null,
+        .evidence_bytes = bundle.evidence.len,
+        .horos_package = copied[0],
+        .zig = copied[1],
+        .policy = copied[2],
+        .requirements = .{ .base = copied[3], .admission = copied[4], .bridge = copied[5] },
+        .lineage = if (bundle.lineage) |lineage| .{
+            .root = lineage.root,
+            .parent = lineage.parent,
+            .generic_source = lineage.generic_source,
+            .selected_source = lineage.selected_source,
+            .checker = copied[6],
+            .input = lineage.input,
+        } else null,
+        .text = text,
     };
-}
-fn readRequirements(
-    runtime: *const trusted.Artifact,
-    output: std.mem.Allocator,
-) (trusted.Error || std.mem.Allocator.Error)!Requirements {
-    const required = (try runtime.bundle()).manifest.requirements;
-    const base = try output.dupe(u8, required.base);
-    errdefer output.free(base);
-    const admission = try output.dupe(u8, required.admission);
-    errdefer output.free(admission);
-    const bridge = try output.dupe(u8, required.bridge);
-    return .{ .base = base, .admission = admission, .bridge = bridge };
 }
