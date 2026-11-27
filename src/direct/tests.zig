@@ -348,7 +348,7 @@ fn rewrittenRuntime() !trusted.Artifact {
 fn coreCut(prepared: *const core.Prepared, input: []const u8) ![]u8 {
     var execution = try Execution.start(a, prepared, input);
     defer execution.deinit();
-    try std.testing.expectEqual(.core, execution.realization());
+    try std.testing.expectEqual(.core, try execution.realization());
     _ = try execution.run(3);
     try std.testing.expect(execution.realized.core.trace() != null);
     return execution.checkpoint(a);
@@ -424,13 +424,13 @@ test "the builtin core still runs the direct and lockstep realizations" {
         defer prepared.deinit();
         var execution = try Execution.start(a, &prepared, input);
         defer execution.deinit();
-        try std.testing.expectEqual(selected, execution.realization());
+        try std.testing.expectEqual(selected, try execution.realization());
         _ = try execution.run(3);
         const saved = try execution.checkpoint(a);
         defer a.free(saved);
         var restored = try Execution.restore(a, &prepared, saved);
         defer restored.deinit();
-        try std.testing.expectEqual(selected, restored.realization());
+        try std.testing.expectEqual(selected, try restored.realization());
     }
 }
 
@@ -1080,11 +1080,15 @@ test "a diverged lockstep refuses to become a core session" {
         owned.* = try splitLockstep(&prepared, .{ first, second }, null, a);
         break :pair owned;
     };
-    var execution: Execution = .{ .allocator = a, .realized = .{ .lockstep = pair } };
+    var execution: Execution = .{
+        .allocator = a,
+        .realized = .{ .lockstep = pair },
+        .tenure = .issue(),
+    };
     defer execution.deinit();
     try std.testing.expectError(error.RealizationDiverged, execution.run(16));
     try std.testing.expectError(error.RealizationDiverged, execution.coreSession());
-    try std.testing.expectEqual(.lockstep, execution.realization());
+    try std.testing.expectEqual(.lockstep, try execution.realization());
 }
 
 test {

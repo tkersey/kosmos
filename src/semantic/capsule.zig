@@ -172,7 +172,9 @@ pub fn rehydrate(
     defer a.free(before);
     var decoded = try data.state_image.decodeGraph(a, before);
     defer decoded.deinit();
-    const guest: preparation.Prepared = .{ .core = original.guest };
+    try original.guest.retain();
+    var guest: preparation.Prepared = .{ .core = original.guest, .tenure = .issue() };
+    defer guest.deinit();
     var candidate = try driver.Driver.start(a, &guest, target, .{ .state = decoded.state });
     errdefer candidate.deinit();
     var event = try candidate.pump(null);
@@ -394,6 +396,7 @@ fn restoreOuterExecution(
         .last_cut = record.last_cut,
         .revision = record.outer_revision,
         .guest_revision = record.guest_revision,
+        .tenure = .issue(),
     };
 }
 

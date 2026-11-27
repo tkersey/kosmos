@@ -1,6 +1,7 @@
 const std = @import("std");
 const artifact = @import("artifact.zig");
 const trusted = @import("trusted.zig");
+const tenure = @import("../interpreter_v2/tenure.zig");
 const a = std.testing.allocator;
 
 const kosmos_prefix = "src.";
@@ -158,9 +159,9 @@ fn report(found: []const Exposure) void {
 }
 
 fn sealedPointer(comptime Handle: type) bool {
-    const fields = @typeInfo(Handle).@"struct".field_types;
-    if (fields.len != 1) return false;
-    const Pointer = @typeInfo(fields[0]).optional.child;
+    const info = @typeInfo(Handle).@"struct";
+    if (info.field_types.len != 2 or info.field_types[1] != tenure.Tenure) return false;
+    const Pointer = @typeInfo(info.field_types[0]).optional.child;
     return @typeInfo(@typeInfo(Pointer).pointer.child) == .@"opaque";
 }
 
@@ -255,7 +256,7 @@ test "a released or null artifact handle refuses every accessor with InvalidStat
     released.deinit();
     released.deinit();
     try std.testing.expectEqual(12, try refusesEveryAccessor(&released));
-    const absent: trusted.Artifact = .{ .sealed = null };
+    const absent: trusted.Artifact = .{ .sealed = null, .tenure = .issue() };
     try std.testing.expectEqual(12, try refusesEveryAccessor(&absent));
     try std.testing.expectError(error.InvalidState, trusted.view(&absent));
 }

@@ -3,6 +3,7 @@
 const std = @import("std");
 const data = @import("horos_data");
 const Layouts = @import("frame_layouts.zig").Layouts;
+const tenure = @import("tenure.zig");
 pub const Error = data.program_image.Error || error{InvalidState};
 pub const Contract = struct { payload: []const u8, resume_value: []const u8 };
 
@@ -71,6 +72,7 @@ pub const Core = opaque {
 /// when their allocators, including this preparation's allocator, support it.
 pub const Prepared = struct {
     core: ?*Core,
+    tenure: tenure.Tenure,
 
     pub fn init(allocator: std.mem.Allocator, image: []const u8) Error!Prepared {
         const admitted = try data.program_image.Admitted.decode(allocator, image);
@@ -97,25 +99,29 @@ pub const Prepared = struct {
             .contracts = contracts,
             .layouts = layouts,
         };
-        return .{ .core = @ptrCast(core) };
+        return .{ .core = @ptrCast(core), .tenure = .issue() };
     }
 
     pub fn clone(self: *const Prepared) Error!Prepared {
-        return .{ .core = try self.acquire() };
+        return .{ .core = try self.acquire(), .tenure = .issue() };
     }
     pub fn acquire(self: *const Prepared) Error!*Core {
-        const core = self.core orelse return error.InvalidState;
+        const core = try self.live();
         try core.retain();
         return core;
     }
+    pub fn live(self: *const Prepared) Error!*Core {
+        const owner = tenure.held(self) orelse return error.InvalidState;
+        return owner.core orelse error.InvalidState;
+    }
     pub fn deinit(self: *Prepared) void {
-        const core = self.core orelse return;
-        self.core = null;
+        const owner = tenure.released(self) orelse return;
+        const core = owner.core orelse return;
+        owner.core = null;
         core.release();
     }
     pub fn storageBytes(self: *const Prepared) Error!usize {
-        const core = self.core orelse return error.InvalidState;
-        return core.storageBytes();
+        return (try self.live()).storageBytes();
     }
 };
 

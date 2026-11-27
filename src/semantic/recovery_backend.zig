@@ -387,12 +387,12 @@ fn canonicalBytes(a: Allocator, owned: trusted.View) ![]u8 {
 }
 
 fn bindImage(
-    handle: @FieldType(art.Core, "executable"),
+    handle: *const @FieldType(art.Core, "executable"),
     mirror: *const old.program_image.Admitted,
     bytes: []const u8,
     work: *u64,
 ) !void {
-    const core = handle.core orelse return error.InvalidState;
+    const core = try handle.live();
     const admitted = core.admitted();
     if (admitted != mirror) return error.ArtifactIdentityMismatch;
     try data.admission.spend(work, bytes.len);
@@ -406,13 +406,13 @@ fn bindImage(
 pub fn bindOwners(owned: trusted.View, work: *u64) !void {
     const core = owned.core;
     const bundle = owned.bundle();
-    try bindImage(core.executable, core.program, bundle.image, work);
+    try bindImage(&core.executable, core.program, bundle.image, work);
     if (!std.mem.eql(u8, &core.program.identity(), &bundle.manifest.image))
         return error.ArtifactIdentityMismatch;
     const recovery = bundle.recovery;
-    for (core.helper_executables, core.helpers, [_]art.Helper{
+    for (&core.helper_executables, core.helpers, [_]art.Helper{
         recovery.projector, recovery.storage, recovery.clone_context, recovery.clone_rebase,
-    }) |handle, mirror, helper| try bindImage(handle, mirror, helper.image, work);
+    }) |*handle, mirror, helper| try bindImage(handle, mirror, helper.image, work);
 }
 
 pub fn preflight(admitted: trusted.View) !void {

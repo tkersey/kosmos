@@ -18,15 +18,6 @@ pub const ExpectedReply = runtime_types.ExpectedReply;
 pub const Statistics = runtime_types.Statistics;
 pub const Error = lockstep.Error || error{ RealizationUnsupported, UnprojectableCut };
 
-fn Resolved(comptime Pointer: type) type {
-    const Child = @typeInfo(Pointer).pointer.child;
-    return if (@typeInfo(Child) == .pointer) Child else Pointer;
-}
-
-fn resolve(pointer: anytype) Resolved(@TypeOf(pointer)) {
-    return if (comptime @typeInfo(@TypeOf(pointer.*)) == .pointer) pointer.* else pointer;
-}
-
 comptime {
     std.debug.assert(@sizeOf(Execution) <= @sizeOf(core.Session) + 64);
 }
@@ -36,6 +27,7 @@ pub const Execution = struct {
     allocator: std.mem.Allocator,
     realized: Realized,
     fallback: ?*core.Prepared = null,
+    tenure: tenure.Tenure,
 
     pub const Capsule = struct {
         origin: *const trusted.Artifact,
@@ -55,17 +47,19 @@ pub const Execution = struct {
         lockstep: lockstep.Lockstep.Transaction,
 
         pub fn commit(self: *Transaction, owner: *Execution) void {
+            const selected = owner.engine() orelse return;
             switch (self.*) {
                 inline else => |*transaction, tag| transaction.commit(
-                    resolve(&@field(owner.realized, @tagName(tag))),
+                    @field(selected, @tagName(tag)),
                 ),
             }
             self.* = undefined;
         }
         pub fn rollback(self: *Transaction, owner: *Execution) void {
+            const selected = owner.engine() orelse return;
             switch (self.*) {
                 inline else => |*transaction, tag| transaction.rollback(
-                    resolve(&@field(owner.realized, @tagName(tag))),
+                    @field(selected, @tagName(tag)),
                 ),
             }
             self.* = undefined;
@@ -116,7 +110,11 @@ pub const Execution = struct {
         prepared: *const core.Prepared,
         realized: Realized,
     ) Error!Execution {
-        var result: Execution = .{ .allocator = allocator, .realized = realized };
+        var result: Execution = .{
+            .allocator = allocator,
+            .realized = realized,
+            .tenure = .issue(),
+        };
         errdefer result.deinit();
         result.fallback = try fallbackFor(allocator, prepared);
         return result;
@@ -167,24 +165,45 @@ pub const Execution = struct {
         return .{
             .allocator = allocator,
             .realized = .{ .core = core.Session.fromDriver(restored) },
+            .tenure = .issue(),
         };
     }
 
-    pub fn diverged(self: *const Execution) bool {
-        return switch (self.realized) {
+    const Engine = union(Realization) {
+        core: *core.Session,
+        direct: *direct.Session,
+        lockstep: *lockstep.Lockstep,
+    };
+
+    fn engine(self: *Execution) ?Engine {
+        const live = tenure.held(self) orelse return null;
+        return switch (live.realized) {
+            .core => |*session| .{ .core = session },
+            .direct => |*session| .{ .direct = session },
+            .lockstep => |pair| .{ .lockstep = pair },
+        };
+    }
+
+    fn custody(self: *Execution) Error!*Execution {
+        return tenure.held(self) orelse error.InvalidState;
+    }
+
+    pub fn diverged(self: *Execution) bool {
+        return switch (self.engine() orelse return false) {
             .lockstep => |pair| pair.diverged(),
             .core, .direct => false,
         };
     }
 
     pub fn retainPrepared(self: *Execution) Error!core.Prepared {
-        return switch (self.realized) {
+        const live = try self.custody();
+        return switch (live.realized) {
             .core => |*session| shared(session),
             .lockstep => |pair| shared(&(tenure.held(pair) orelse
                 return error.InvalidState).reference),
             .direct => |*session| core.share(
                 (tenure.held(session) orelse return error.InvalidState).prepared,
-                &(self.fallback orelse return error.RealizationUnsupported).runtime,
+                &(live.fallback orelse return error.RealizationUnsupported).runtime,
             ),
         };
     }
@@ -194,19 +213,19 @@ pub const Execution = struct {
         return core.share(live.prepared, &live.driver.selected);
     }
 
-    pub fn realization(self: *const Execution) Realization {
-        return std.meta.activeTag(self.realized);
+    pub fn realization(self: *Execution) Error!Realization {
+        return std.meta.activeTag(self.engine() orelse return error.InvalidState);
     }
 
     pub fn currentCore(self: *Execution) ?*core.Session {
-        return switch (self.realized) {
-            .core => |*session| tenure.held(session),
+        return switch (self.engine() orelse return null) {
+            .core => |session| tenure.held(session),
             else => null,
         };
     }
 
     pub fn coreSession(self: *Execution) Error!*core.Session {
-        switch (self.realized) {
+        switch (self.engine() orelse return error.InvalidState) {
             .core => {},
             .lockstep => |pair| {
                 const live = tenure.held(pair) orelse return error.InvalidState;
@@ -214,8 +233,12 @@ pub const Execution = struct {
                 const reference = try live.intoReference();
                 self.allocator.destroy(live);
                 self.realized = .{ .core = reference };
+                _ = self.tenure.advance();
             },
-            .direct => |*session| try self.fallBack(session),
+            .direct => |session| {
+                try self.fallBack(session);
+                _ = self.tenure.advance();
+            },
         }
         return tenure.held(&self.realized.core) orelse error.InvalidState;
     }
@@ -244,95 +267,98 @@ pub const Execution = struct {
     }
 
     pub fn deinit(self: *Execution) void {
-        switch (self.realized) {
+        const live = tenure.released(self) orelse return;
+        switch (live.realized) {
             .core => |*session| session.deinit(),
             .direct => |*session| session.deinit(),
-            .lockstep => |pair| if (tenure.held(pair)) |live| {
-                live.deinit();
-                self.allocator.destroy(live);
+            .lockstep => |pair| if (tenure.held(pair)) |owned| {
+                owned.deinit();
+                live.allocator.destroy(owned);
             },
         }
-        release(self.allocator, self.fallback);
-        self.* = undefined;
+        release(live.allocator, live.fallback);
+        const retired = live.tenure;
+        live.* = undefined;
+        live.tenure = retired;
     }
 
     pub fn begin(self: *Execution) Error!Transaction {
-        return switch (self.realized) {
-            inline else => |*session, tag| @unionInit(
+        return switch (self.engine() orelse return error.InvalidState) {
+            inline else => |session, tag| @unionInit(
                 Transaction,
                 @tagName(tag),
-                try resolve(session).begin(),
+                try session.begin(),
             ),
         };
     }
 
     pub fn transitions(self: *Execution) usize {
-        return switch (self.realized) {
-            .core => |*session| (tenure.held(session) orelse return 0).transitions,
-            .direct => |*session| (tenure.held(session) orelse return 0).transitions,
+        return switch (self.engine() orelse return 0) {
+            .core => |session| (tenure.held(session) orelse return 0).transitions,
+            .direct => |session| (tenure.held(session) orelse return 0).transitions,
             .lockstep => |pair| pair.transitions(),
         };
     }
 
     pub fn statistics(self: *Execution) ?*Statistics {
-        return switch (self.realized) {
-            .core => |*session| (tenure.held(session) orelse return null).statistics,
-            .direct => |*session| (tenure.held(session) orelse return null).statistics,
+        return switch (self.engine() orelse return null) {
+            .core => |session| (tenure.held(session) orelse return null).statistics,
+            .direct => |session| (tenure.held(session) orelse return null).statistics,
             .lockstep => |pair| pair.statistics(),
         };
     }
 
     pub fn setStatistics(self: *Execution, value: ?*Statistics) void {
-        switch (self.realized) {
-            inline else => |*session| resolve(session).setStatistics(value),
+        switch (self.engine() orelse return) {
+            inline else => |session| session.setStatistics(value),
         }
     }
 
     pub fn isTerminal(self: *Execution) bool {
-        return switch (self.realized) {
-            inline else => |*session| resolve(session).isTerminal(),
+        return switch (self.engine() orelse return false) {
+            inline else => |session| session.isTerminal(),
         };
     }
 
     pub fn observe(self: *Execution) Error!Observation {
-        return switch (self.realized) {
-            inline else => |*session| resolve(session).observe(),
+        return switch (self.engine() orelse return error.InvalidState) {
+            inline else => |session| session.observe(),
         };
     }
 
     pub fn run(self: *Execution, quantum: ?u64) Error!Observation {
-        return switch (self.realized) {
-            inline else => |*session| resolve(session).run(quantum),
+        return switch (self.engine() orelse return error.InvalidState) {
+            inline else => |session| session.run(quantum),
         };
     }
 
     pub fn step(self: *Execution) Error!void {
-        return switch (self.realized) {
-            inline else => |*session| resolve(session).step(),
+        return switch (self.engine() orelse return error.InvalidState) {
+            inline else => |session| session.step(),
         };
     }
 
     pub fn resumeYield(self: *Execution) Error!void {
-        return switch (self.realized) {
-            inline else => |*session| resolve(session).resumeYield(),
+        return switch (self.engine() orelse return error.InvalidState) {
+            inline else => |session| session.resumeYield(),
         };
     }
 
     pub fn cancel(self: *Execution, reason: protocol.Reason) Error!void {
-        return switch (self.realized) {
-            inline else => |*session| resolve(session).cancel(reason),
+        return switch (self.engine() orelse return error.InvalidState) {
+            inline else => |session| session.cancel(reason),
         };
     }
 
     pub fn answer(self: *Execution, input: []const u8) Error!void {
-        return switch (self.realized) {
-            inline else => |*session| resolve(session).answer(input),
+        return switch (self.engine() orelse return error.InvalidState) {
+            inline else => |session| session.answer(input),
         };
     }
 
     pub fn answerExpected(self: *Execution, input: []const u8, expected: ExpectedReply) Error!void {
-        return switch (self.realized) {
-            inline else => |*session| resolve(session).answerExpected(input, expected),
+        return switch (self.engine() orelse return error.InvalidState) {
+            inline else => |session| session.answerExpected(input, expected),
         };
     }
 
@@ -341,8 +367,8 @@ pub const Execution = struct {
         allocator: std.mem.Allocator,
         materialize: bool,
     ) Error!core.Pending {
-        return switch (self.realized) {
-            inline else => |*session| resolve(session).pendingBinding(allocator, materialize),
+        return switch (self.engine() orelse return error.InvalidState) {
+            inline else => |session| session.pendingBinding(allocator, materialize),
         };
     }
 
@@ -351,20 +377,20 @@ pub const Execution = struct {
     }
 
     pub fn checkpoint(self: *Execution, allocator: std.mem.Allocator) Error![]u8 {
-        return switch (self.realized) {
-            inline else => |*session| resolve(session).checkpoint(allocator),
+        return switch (self.engine() orelse return error.InvalidState) {
+            inline else => |session| session.checkpoint(allocator),
         };
     }
 
     pub fn bytes(self: *Execution, value: *const g.Value) Error![]const u8 {
-        return switch (self.realized) {
-            inline else => |*session| resolve(session).bytes(value),
+        return switch (self.engine() orelse return error.InvalidState) {
+            inline else => |session| session.bytes(value),
         };
     }
 
     pub fn terminalExit(self: *Execution) Error!g.Exit {
-        return switch (self.realized) {
-            inline else => |*session| resolve(session).terminalExit(),
+        return switch (self.engine() orelse return error.InvalidState) {
+            inline else => |session| session.terminalExit(),
         };
     }
 };

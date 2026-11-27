@@ -66,22 +66,24 @@ const CheckpointStorage = struct {
     generation: u64,
     outer_revision: ?u64 = null,
     transferable: bool = true,
+    tenure: tenure.Tenure,
 };
 
 /// Owning and non-copyable by contract. Only Resident can mint transfer
 /// authorization. Bytes survive transfer and may outlive the issuing Resident.
 pub const Checkpoint = opaque {
-    fn owner(self: *const Checkpoint) *CheckpointStorage {
-        return @ptrCast(@alignCast(@constCast(self)));
+    fn owner(self: *const Checkpoint) ?*CheckpointStorage {
+        return tenure.held(@as(*CheckpointStorage, @ptrCast(@alignCast(@constCast(self)))));
     }
     pub fn bytes(self: *const Checkpoint) []const u8 {
-        return self.owner().bytes;
+        return (self.owner() orelse return &.{}).bytes;
     }
     pub fn pendingStateDigest(self: *const Checkpoint) ?[32]u8 {
-        return self.owner().pending_digest;
+        return (self.owner() orelse return null).pending_digest;
     }
     pub fn deinit(self: *Checkpoint) void {
-        const storage = self.owner();
+        const storage = tenure.released(@as(*CheckpointStorage, @ptrCast(@alignCast(self)))) orelse
+            return;
         const allocator = storage.allocator;
         storage.issuer.release();
         allocator.free(storage.bytes);
@@ -97,19 +99,21 @@ const CapsuleStorage = struct {
     generation: u64,
     outer_revision: u64,
     transferable: bool = true,
+    tenure: tenure.Tenure,
 };
 pub const CapsuleReceipt = opaque {
-    fn owner(self: *const CapsuleReceipt) *CapsuleStorage {
-        return @ptrCast(@alignCast(@constCast(self)));
+    fn owner(self: *const CapsuleReceipt) ?*CapsuleStorage {
+        return tenure.held(@as(*CapsuleStorage, @ptrCast(@alignCast(@constCast(self)))));
     }
     pub fn bytes(self: *const CapsuleReceipt) []const u8 {
-        return self.owner().bytes;
+        return (self.owner() orelse return &.{}).bytes;
     }
-    pub fn kind(self: *const CapsuleReceipt) capsules.Kind {
-        return self.owner().kind;
+    pub fn kind(self: *const CapsuleReceipt) ?capsules.Kind {
+        return (self.owner() orelse return null).kind;
     }
     pub fn deinit(self: *CapsuleReceipt) void {
-        const storage = self.owner();
+        const storage = tenure.released(@as(*CapsuleStorage, @ptrCast(@alignCast(self)))) orelse
+            return;
         const allocator = storage.allocator;
         storage.issuer.release();
         allocator.free(storage.bytes);
@@ -209,6 +213,7 @@ pub const Resident = struct {
     storage: [@sizeOf(State)]u8 align(@alignOf(State)) = undefined,
     live: bool = false,
     gate: std.atomic.Value(bool) = .init(false),
+    tenure: tenure.Tenure,
 
     pub fn start(
         allocator: std.mem.Allocator,
@@ -257,7 +262,7 @@ pub const Resident = struct {
         identity.* = .{ .allocator = allocator };
         const session = try entrance(allocator, prepared, input);
         // No fallible work follows successful custody consumption.
-        var result: Resident = .{};
+        var result: Resident = .{ .tenure = .issue() };
         result.owner().* = .{ .session = session, .identity = identity };
         result.live = true;
         return result;
@@ -272,6 +277,7 @@ pub const Resident = struct {
         }
         pub fn discard(resident: *Resident) void {
             std.debug.assert(resident.live);
+            if (!resident.tenure.release()) return;
             const state = resident.owner();
             state.session.deinit();
             state.identity.release();
@@ -286,10 +292,16 @@ pub const Resident = struct {
             .acquire,
             .monotonic,
         ) != null) return error.Busy;
+        if (!self.tenure.advance()) {
+            self.gate.store(false, .release);
+            return error.InvalidState;
+        }
         if (self.live) {
             const state = self.owner();
-            if (state.fence == null and state.switching == null) return state;
+            if (tenure.held(&state.session) != null and
+                state.fence == null and state.switching == null) return state;
             self.gate.store(false, .release);
+            if (tenure.held(&state.session) == null) return error.InvalidState;
             if (state.fence) |fence| return fence.refusal();
             return error.PublicationUncertain;
         }
@@ -375,7 +387,8 @@ pub const Resident = struct {
         };
     }
 
-    fn compactCommitted(session: *Execution) void {
+    fn compactCommitted(execution: *Execution) void {
+        const session = tenure.held(execution) orelse return;
         switch (session.realized) {
             .core => |*core| if (tenure.held(core)) |live| compactStore(&live.driver.outer.store),
             .direct => |*direct| if (tenure.held(direct)) |live| compactStore(&live.store),
@@ -393,7 +406,8 @@ pub const Resident = struct {
         };
     }
 
-    fn endMutableBorrows(session: *Execution) void {
+    fn endMutableBorrows(execution: *Execution) void {
+        const session = tenure.held(execution) orelse return;
         switch (session.realized) {
             .core => |*core| if (tenure.held(core)) |live|
                 live.driver.outer.frames.endMutableBorrows(),
@@ -454,6 +468,7 @@ pub const Resident = struct {
                 .issuer = state.identity,
                 .generation = generation,
                 .outer_revision = outerRevision(session),
+                .tenure = .issue(),
             };
             receipt = @ptrCast(storage);
             finished.checkpoint = null;
@@ -516,7 +531,7 @@ pub const Resident = struct {
     pub fn realization(self: *Resident) Error!@import("execution.zig").Realization {
         const state = try self.enter();
         defer self.leave();
-        return state.session.realization();
+        return try state.session.realization();
     }
     pub fn runtimeBinding(self: *Resident) Error!capsules.Binding {
         const state = try self.enter();
@@ -602,6 +617,10 @@ pub const Resident = struct {
             .acquire,
             .monotonic,
         ) != null) return error.Busy;
+        if (!self.tenure.advance()) {
+            self.gate.store(false, .release);
+            return error.InvalidState;
+        }
         defer self.leave();
         if (!self.live or self.owner().switching == null) return error.InvalidState;
         return settleSwitch(self.owner(), publisher);
@@ -623,7 +642,7 @@ pub const Resident = struct {
             .committed => {
                 // Swapping leaves the old session in pending for disposal.
                 // The stable identity survives; every old receipt is stale.
-                if (tenure.held(&state.session.realized.core)) |current| {
+                if (state.session.currentCore()) |current| {
                     std.mem.swap(runtime.Session, current, &pending.candidate);
                     current.setStatistics(pending.candidate.statistics);
                     current.transitions = pending.candidate.transitions;
@@ -690,6 +709,7 @@ pub const Resident = struct {
             .issuer = state.identity,
             .generation = state.generation,
             .outer_revision = driver.revision,
+            .tenure = .issue(),
         };
         return @ptrCast(storage);
     }
@@ -700,26 +720,20 @@ pub const Resident = struct {
     ) Error!void {
         const state = try self.enter();
         defer self.leave();
-        const saved = receipt.owner();
+        const saved = receipt.owner() orelse return error.InvalidState;
         if (!saved.transferable or
             saved.kind != expected_kind or
             saved.issuer != state.identity or
             saved.generation != state.generation or
             saved.outer_revision != outerRevision(&state.session)) return error.InvalidState;
         saved.transferable = false;
-        state.session.deinit();
-        state.identity.release();
-        state.expected = null;
-        self.live = false;
+        self.retire();
     }
     pub fn takeCheckpoint(self: *Resident, output: std.mem.Allocator) Error![]u8 {
         const state = try self.enter();
         defer self.leave();
         const bytes = try state.session.checkpoint(output);
-        state.session.deinit();
-        state.identity.release();
-        state.expected = null;
-        self.live = false;
+        self.retire();
         return bytes;
     }
     /// Consume only the transfer authorization; the caller still owns the
@@ -727,7 +741,7 @@ pub const Resident = struct {
     pub fn transferCheckpoint(self: *Resident, receipt: *Checkpoint) Error!void {
         const state = try self.enter();
         defer self.leave();
-        const checkpoint_owner = receipt.owner();
+        const checkpoint_owner = receipt.owner() orelse return error.InvalidState;
         if (!checkpoint_owner.transferable or
             checkpoint_owner.issuer != state.identity or
             checkpoint_owner.generation != state.generation)
@@ -736,10 +750,7 @@ pub const Resident = struct {
             if (outerRevision(&state.session) != revision) return error.InvalidState;
         }
         checkpoint_owner.transferable = false;
-        state.session.deinit();
-        state.identity.release();
-        state.expected = null;
-        self.live = false;
+        self.retire();
     }
     pub fn certify(self: *Resident, segment: Segment) Error!Certificate {
         const state = try self.enter();
@@ -770,12 +781,9 @@ pub const Resident = struct {
             .monotonic,
         ) != null) return error.Busy;
         defer self.gate.store(false, .release);
+        if (!self.tenure.current()) return error.InvalidState;
         if (!self.live or self.owner().fence == null) return error.InvalidState;
-        const state = self.owner();
-        state.session.deinit();
-        state.identity.release();
-        state.expected = null;
-        self.live = false;
+        self.retire();
     }
     /// Physical release is permitted only after terminal observation. Unfinished
     /// execution must complete cancellation/cleanup or transfer a checkpoint.
@@ -783,6 +791,12 @@ pub const Resident = struct {
         const state = try self.enter();
         defer self.leave();
         if (!state.session.isTerminal()) return error.UnfinishedSession;
+        self.retire();
+    }
+
+    fn retire(self: *Resident) void {
+        if (!self.tenure.release()) return;
+        const state = self.owner();
         state.session.deinit();
         state.identity.release();
         state.expected = null;
@@ -798,7 +812,8 @@ pub const Resident = struct {
     pub fn diagnostics(self: *Resident) Error!Diagnostics {
         const state = try self.enter();
         defer self.leave();
-        return switch (state.session.realized) {
+        const session = tenure.held(&state.session) orelse return error.InvalidState;
+        return switch (session.realized) {
             .core => |*core| outerDiagnostics(
                 &(tenure.held(core) orelse return error.InvalidState).driver.outer,
             ),

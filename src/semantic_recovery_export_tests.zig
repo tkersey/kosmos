@@ -159,8 +159,8 @@ fn checkDetachedOwners(retained: *trusted.Artifact, bytes: []const u8) !void {
     var helper = try executed.helperExecutable(0).clone();
     defer helper.deinit();
     retained.deinit();
-    try std.testing.expectEqual(expected, prepared.core.?.admitted().identity());
-    try std.testing.expectEqual(helper_image, helper.core.?.admitted().identity());
+    try std.testing.expectEqual(expected, (try prepared.live()).admitted().identity());
+    try std.testing.expectEqual(helper_image, (try helper.live()).admitted().identity());
 }
 
 test "public checked source export retains builtin and specialized recovery source" {

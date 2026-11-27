@@ -81,7 +81,7 @@ pub fn executeWithLimits(
     var working: kosmos.AllocationBudget = .{ .parent = a, .limit = limits.working_bytes };
     var prepared = try base.Prepared.init(working.allocator(), image);
     defer prepared.deinit();
-    if (prepared.core.?.admitted().program().effects.len != 0) return error.ImpureDiagnostic;
+    if ((try prepared.live()).admitted().program().effects.len != 0) return error.ImpureDiagnostic;
     var session = try base.Session.start(working.allocator(), &prepared, input, .{});
     defer session.deinit();
     for (0..limits.pumps) |_| {
@@ -199,7 +199,7 @@ fn investigations(
     live: *publication.Origin,
     recorded: *const publication.Recording,
 ) !Report {
-    const admitted = prepared.guest.core.?.admitted();
+    const admitted = (try prepared.guest.live()).admitted();
     const bound = origin.viewBinding(admitted.identity(), (try instrumented.program()).identity());
     const retention_report = try retention(a, admitted, origin.checkpoint(), bound);
     const replay_report = try replay(a, admitted, origin.checkpoint(), recorded, live);

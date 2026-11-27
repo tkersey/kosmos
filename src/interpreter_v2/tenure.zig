@@ -60,6 +60,7 @@ const Tracked = struct {
 
     pub fn current(self: Tracked) bool {
         const ledger = installed orelse return true;
+        if (std.meta.eql(self, untracked)) return true;
         if (self.ledger != ledger.identity or self.serial >= ledger.issued)
             return ledger.refuse(.released);
         const epoch = ledger.epochs[self.serial];
@@ -86,6 +87,10 @@ const Tracked = struct {
 
 pub fn held(owner: anytype) ?@TypeOf(owner) {
     return if (owner.tenure.current()) owner else null;
+}
+
+pub fn released(owner: anytype) ?@TypeOf(owner) {
+    return if (owner.tenure.release()) owner else null;
 }
 
 const Untracked = struct {
@@ -134,6 +139,11 @@ test "a ledger refuses a released or stale session copy before it is touched" {
 
 test "an installed ledger refuses every tenure it does not record as live" {
     var epochs: [2]u64 = undefined;
+    var earlier_epochs: [1]u64 = undefined;
+    var earlier: Ledger = .init(&earlier_epochs);
+    earlier.install();
+    const foreign = Tracked.issue();
+    earlier.uninstall();
     var ledger: Ledger = .init(&epochs);
     const before = Tracked.issue();
     ledger.install();
@@ -145,14 +155,21 @@ test "an installed ledger refuses every tenure it does not record as live" {
         .epoch = 0xaaaa_aaaa_aaaa_aaaa,
     };
     const unissued: Tracked = .{ .ledger = ledger.identity, .serial = 1, .epoch = 0 };
-    for ([_]Tracked{ before, poisoned, unissued }) |refused| {
+    for ([_]Tracked{ foreign, poisoned, unissued }) |refused| {
         ledger.misuse = null;
         var owner: Owner = .{ .tenure = refused };
         try std.testing.expectEqual(null, held(&owner));
+        try std.testing.expectEqual(null, released(&owner));
         try std.testing.expectEqual(Misuse.released, ledger.misuse.?);
     }
     ledger.misuse = null;
+    var predating: Owner = .{ .tenure = before };
+    try std.testing.expectEqual(&predating, held(&predating).?);
     var live: Owner = .{ .tenure = Tracked.issue() };
     try std.testing.expectEqual(&live, held(&live).?);
-    try std.testing.expectEqual(null, ledger.misuse);
+    var copy = live;
+    try std.testing.expectEqual(&copy, released(&copy).?);
+    try std.testing.expectEqual(null, held(&live));
+    try std.testing.expectEqual(null, released(&live));
+    try std.testing.expectEqual(Misuse.released, ledger.misuse.?);
 }

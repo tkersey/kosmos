@@ -86,7 +86,7 @@ pub const Prepared = struct {
         if (try runtime.guest()) |identity| if (!std.mem.eql(
             u8,
             &identity,
-            &guest.core.?.admitted().identity(),
+            &(try guest.live()).admitted().identity(),
         )) return error.GuestIdentityMismatch;
         return .{ .guest = guest, .runtime = runtime, .realization = selected };
     }
@@ -544,8 +544,8 @@ pub fn share(
     guest: *@import("../interpreter_v2/prepared.zig").Core,
     runtime: *const trusted.Artifact,
 ) Error!Prepared {
-    const borrowed: GuestPrepared = .{ .core = guest };
-    var shared = try borrowed.clone();
+    try guest.retain();
+    var shared: GuestPrepared = .{ .core = guest, .tenure = .issue() };
     errdefer shared.deinit();
     return .{ .guest = shared, .realization = .core, .runtime = try runtime.clone() };
 }

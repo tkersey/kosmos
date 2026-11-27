@@ -132,7 +132,7 @@ pub const Report = struct {
 
 pub const kind_count = @typeInfo(EventKind).@"enum".field_names.len;
 const events_max = 48;
-const sessions_max = 4096;
+const tenures_max = 1 << 16;
 const cuts_max = 4096;
 const containers_per_blob = 3;
 const quanta = [_]?u64{ null, 0, 1, 1, 2, 3, 5, 17, 256 };
@@ -212,20 +212,20 @@ pub const Interpreters = struct {
 };
 
 fn relabel(executed: *const Handle) Handle {
-    return .{ .sealed = executed.sealed };
+    return .{ .sealed = executed.sealed, .tenure = executed.tenure };
 }
 
 fn executesItsLabels(allocator: std.mem.Allocator, handle: *const Handle) !bool {
     const view = try trusted.view(handle);
     const encoded = try view.encode(allocator);
     defer allocator.free(encoded);
-    const executed = view.executable().core.?.admitted().identity();
+    const executed = (try view.executable().live()).admitted().identity();
     if (encoded.len != view.encodedLength() or
         !std.mem.eql(u8, &view.identity(), &artifact.digest(encoded)) or
         !std.mem.eql(u8, &view.bundle().manifest.image, &executed) or
         !std.mem.eql(u8, &view.program().identity(), &executed)) return false;
     for (view.helpers(), 0..) |helper, index| {
-        const helper_executed = view.helperExecutable(index).core.?.admitted().identity();
+        const helper_executed = (try view.helperExecutable(index).live()).admitted().identity();
         if (!std.mem.eql(u8, &helper.identity(), &helper_executed)) return false;
     }
     return true;
@@ -431,6 +431,11 @@ const Simulator = struct {
     violation: ?Violation = null,
 
     fn init(self: *Simulator, allocator: std.mem.Allocator, input: Input) !void {
+        const epochs = try allocator.alloc(u64, tenures_max);
+        errdefer allocator.free(epochs);
+        self.ledger = .init(epochs);
+        self.ledger.install();
+        errdefer self.ledger.uninstall();
         var guest: ?core.Prepared.Guest = if (input.trace.header.preparation == .image)
             null
         else
@@ -446,8 +451,7 @@ const Simulator = struct {
         else
             core.Prepared.initWithRuntime(allocator, image, runtime);
         errdefer oracle_prepared.deinit();
-        const epochs = try allocator.alloc(u64, sessions_max);
-        errdefer allocator.free(epochs);
+        const ledger = self.ledger;
         self.* = .{
             .allocator = allocator,
             .interpreters = input.interpreters,
@@ -461,13 +465,12 @@ const Simulator = struct {
             .subject_prepared = subject_prepared,
             .oracle_prepared = oracle_prepared,
             .ownership = .{ .backing = allocator },
-            .ledger = .init(epochs),
+            .ledger = ledger,
             .relocating = undefined,
             .failing = undefined,
         };
         self.relocating = .{ .backing = self.ownership.allocator() };
         self.failing = std.testing.FailingAllocator.init(self.relocating.allocator(), .{});
-        self.ledger.install();
     }
 
     fn deinit(self: *Simulator) void {
@@ -541,8 +544,8 @@ const Simulator = struct {
 
     fn misused(self: *const Simulator) ?[]const u8 {
         return switch (self.ledger.misuse orelse return null) {
-            .released => "a released session was used or released again",
-            .stale => "a stale session copy was used or released",
+            .released => "released custody was used or released again",
+            .stale => "a stale copy of custody was used or released",
         };
     }
 
@@ -828,7 +831,7 @@ const Simulator = struct {
 
     fn indexed(self: *Simulator) !void {
         if (self.fence != null) return;
-        const execution = Resident.simulation.execution(&self.subject.?);
+        const execution = tenure.held(Resident.simulation.execution(&self.subject.?)) orelse return;
         const session: *direct.Session = switch (execution.realized) {
             .core => return,
             .direct => |*selected| tenure.held(selected) orelse return,
@@ -1113,8 +1116,8 @@ const Simulator = struct {
         if (self.fence != null or self.faulted) return;
         const stale = self.stale orelse return;
         if (try self.subject.?.realization() != .lockstep) return;
-        const shared = Resident.simulation.execution(&self.subject.?).realized.lockstep;
-        const pair = tenure.held(shared) orelse return;
+        const execution = tenure.held(Resident.simulation.execution(&self.subject.?)) orelse return;
+        const pair = tenure.held(execution.realized.lockstep) orelse return;
         var replacement = direct.Session.restore(
             self.failing.allocator(),
             &self.subject_prepared,
@@ -1199,13 +1202,17 @@ const Simulator = struct {
         const executed = try root.identity();
         var released = try root.clone();
         released.deinit();
+        if (self.misused()) |misuse| return self.violated(.ownership, misuse);
         inline for (.{ RuntimeCompiler, RecoveryCompiler }) |Compiler| {
             const approved = try Compiler.approvedRootIdentity(&candidate);
             if (!std.mem.eql(u8, &approved, &executed))
                 return self.violated(.ancestry, "the approved root followed a relabelled handle");
-            if (Compiler.approvedRootIdentity(&released)) |_| {
+            const refused = Compiler.approvedRootIdentity(&released);
+            const probed = self.ledger.misuse;
+            self.ledger.misuse = null;
+            if (refused) |_| {
                 return self.violated(.ancestry, "a released artifact named an approved root");
-            } else |err| if (err != error.InvalidState)
+            } else |err| if (err != error.InvalidState or probed != .released)
                 return self.violated(.ancestry, "a released artifact was refused otherwise");
         }
         const parent = try interpreters.packaged.identity();

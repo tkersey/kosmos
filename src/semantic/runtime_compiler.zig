@@ -3,6 +3,7 @@ const data = @import("horos_data");
 const artifact = @import("artifact.zig");
 const legacy = @import("compiler.zig");
 const trusted = @import("trusted.zig");
+const tenure = @import("../interpreter_v2/tenure.zig");
 
 pub const checker_identity = legacy.checker_identity;
 pub const Proposal = legacy.Proposal;
@@ -35,8 +36,10 @@ pub const ExportedSource = struct {
     retained: trusted.Retained,
     derived: trusted.Retained,
     definition: SourceDefinition,
+    tenure: tenure.Tenure,
 
     pub fn deinit(self: *ExportedSource) void {
+        if (!self.tenure.release()) return;
         trusted.release(&self.derived);
         self.definition.deinit();
         trusted.release(&self.retained);
@@ -52,8 +55,9 @@ fn exported(result: legacy.ExportedSource) ExportedSource {
         .arena = result.arena,
         .value = result.value,
         .retained = trusted.keep(result.retained),
-        .derived = if (result.derived) |derived| trusted.keep(derived) else .{},
+        .derived = trusted.keep(result.derived),
         .definition = result.definition,
+        .tenure = .issue(),
     };
 }
 

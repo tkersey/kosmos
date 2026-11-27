@@ -299,7 +299,7 @@ fn switchRealizations(image: []const u8, specialized: *const trusted.Artifact) !
         provenance,
         publisher.owner(),
     ));
-    try replayWhileFenced(prepared.guest.core.?.admitted(), cut.checkpoint.?.bytes());
+    try replayWhileFenced((try prepared.guest.live()).admitted(), cut.checkpoint.?.bytes());
     try std.testing.expectError(error.PublicationUncertain, resident.drive(a, .none, .{}));
     try std.testing.expectError(
         error.PublicationUncertain,
@@ -557,7 +557,8 @@ fn expectInstrumentationCuts(image: []const u8, selected: *const trusted.Artifac
         try std.testing.expectEqualSlices(u8, expected, actual);
         const trace = instrumented.trace().?;
         try std.testing.expectEqualDeep(selected.identity(), trace.realization);
-        try std.testing.expectEqualDeep(prepared.guest.core.?.admitted().identity(), trace.guest);
+        const guest = (try prepared.guest.live()).admitted();
+        try std.testing.expectEqualDeep(guest.identity(), trace.guest);
         try std.testing.expect(trace.trace.storage.?.node_slots != 0);
         try std.testing.expectEqual(
             instrumented.driver.last_cut.?.status,

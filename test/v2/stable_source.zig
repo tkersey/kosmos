@@ -1087,7 +1087,7 @@ fn checkedCheckpoint(subject: *Session) !void {
 
 fn retainedPreparation(subject: *Session) !@import("kosmos").Prepared {
     const borrowed: @import("kosmos").Prepared = .{
-        .guest = .{ .core = subject.prepared },
+        .guest = .{ .core = subject.prepared, .tenure = .issue() },
         .runtime = subject.driver.selected,
     };
     return borrowed.clone();
@@ -3094,9 +3094,9 @@ test "ownership: prepared contracts retain encoded bytes without canonicalizatio
     defer testing.allocator.free(image);
     var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
     defer prepared.deinit();
-    const admitted = prepared.guest.core.?.admitted();
+    const admitted = (try prepared.guest.live()).admitted();
     const program = admitted.program();
-    const contract = try prepared.guest.core.?.contract(0);
+    const contract = try (try prepared.guest.live()).contract(0);
     const expected = try horos.data.schema.encodeOwned(
         testing.allocator,
         program.schemas,
