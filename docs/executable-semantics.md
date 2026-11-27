@@ -256,8 +256,15 @@ results returned to the host (`Prepared`, `Publication`, `Pending`, outcomes,
 observations, segments, inspections, decoded definitions and views) are plain
 owned values under Zig convention: the caller releases each exactly once, and a
 copy is an alias; double release of a copy is undefined, like any Zig owned
-value. Kosmos's own code never releases a caller-owned result twice; that is
-what the simulator's laws check.
+value. The ledger, which enforces the ownership law, sees Kosmos-owned objects
+only; Kosmos's own handling of caller-owned results is plain Zig ownership. A
+simulation produces only some kinds of result, and there a second release of a
+result's memory is noticed only by the simulation's quarantining allocator,
+which never reuses a freed block and fills it with `0xaa`: a block the result
+frees itself is counted as an invalid release, which the ownership law reports as
+memory released twice, and a release that first reads freed memory, as an
+arena's `deinit` reads its buffer list, reads the `0xaa` poison and the run
+fails with no report.
 
 Every Kosmos-owned object carries a tenure; reading or writing its fields, and
 reflecting on their types with `@FieldType` or `@typeInfo`, are outside the
