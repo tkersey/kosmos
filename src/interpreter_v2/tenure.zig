@@ -27,6 +27,12 @@ pub const Result = struct {
     }
 };
 
+comptime {
+    if (!builtin.is_test) std.debug.assert(
+        @sizeOf(Tenure) == 0 and @sizeOf(Identity) == 0 and @sizeOf(Result) == 0,
+    );
+}
+
 pub const Ledger = struct {
     epochs: []u64,
     identity: u64,
