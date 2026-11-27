@@ -83,10 +83,9 @@ pub const Checkpoint = opaque {
     }
     pub fn deinit(self: *Checkpoint) void {
         const live = tenure.released(tenure.unseal(Checkpoint, self)) orelse return;
-        const allocator = live.allocator;
         live.issuer.release();
-        allocator.free(live.bytes);
-        allocator.destroy(live);
+        live.allocator.free(live.bytes);
+        tenure.destroy(Checkpoint, live);
     }
 };
 
@@ -113,10 +112,9 @@ pub const CapsuleReceipt = opaque {
     }
     pub fn deinit(self: *CapsuleReceipt) void {
         const live = tenure.released(tenure.unseal(CapsuleReceipt, self)) orelse return;
-        const allocator = live.allocator;
         live.issuer.release();
-        allocator.free(live.bytes);
-        allocator.destroy(live);
+        live.allocator.free(live.bytes);
+        tenure.destroy(CapsuleReceipt, live);
     }
 };
 

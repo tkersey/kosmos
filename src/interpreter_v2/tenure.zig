@@ -82,6 +82,10 @@ pub const Quarantine = struct {
             !self.seals.contains(address);
     }
 
+    fn freed(self: *const Quarantine, address: usize) bool {
+        return !self.live.contains(address);
+    }
+
     fn kind(comptime Handle: type) Kind {
         return &struct {
             const sealed = Handle;
@@ -280,6 +284,13 @@ pub fn create(
     return @ptrCast(storage);
 }
 
+pub fn destroy(comptime Handle: type, storage: *Handle.Storage) void {
+    const address = @intFromPtr(storage);
+    const allocator = storage.allocator;
+    allocator.destroy(storage);
+    if (guard()) |quarantine| std.debug.assert(quarantine.freed(address));
+}
+
 inline fn guard() ?*Quarantine {
     if (builtin.is_test) if (installed) |ledger| return ledger.quarantine.?;
     return null;
@@ -458,12 +469,12 @@ test "a quarantined sealed storage is never reused, so a stale release is refuse
     const allocator = quarantine.allocator();
     const handle = try create(Handle, allocator, .{});
     const first = unseal(Handle, handle);
-    allocator.destroy(released(first).?);
+    destroy(Handle, released(first).?);
     const second = unseal(Handle, try create(Handle, allocator, .{}));
     try std.testing.expect(second != first);
     try std.testing.expectEqual(null, released(unseal(Handle, handle)));
     try std.testing.expectEqual(Misuse.released, ledger.misuse.?);
-    allocator.destroy(released(second).?);
+    destroy(Handle, released(second).?);
     try std.testing.expectEqual(0, quarantine.invalid_releases);
 }
 
@@ -521,11 +532,11 @@ test "tenure.create seals only the exact block the quarantine allocates in the c
     try std.testing.expect(!quarantine.sealable(Storage, later, serial));
     const sealed = unseal(Handle, try create(Handle, allocator, .{}));
     try std.testing.expect(!quarantine.sealable(Storage, sealed, quarantine.allocated - 1));
-    allocator.destroy(released(sealed).?);
+    destroy(Handle, released(sealed).?);
     try std.testing.expect(!quarantine.sealable(Storage, sealed, quarantine.allocated - 1));
 }
 
-test "tenure.create issues a fresh tenure and keeps the allocator it allocated through" {
+test "create issues a fresh tenure, keeps its allocator, and destroy must reach the quarantine" {
     var quarantine: Quarantine = .{ .backing = std.testing.allocator };
     defer quarantine.deinit();
     var epochs: [4]u64 = undefined;
@@ -542,9 +553,15 @@ test "tenure.create issues a fresh tenure and keeps the allocator it allocated t
     try std.testing.expectEqual(0, first.tenure.serial);
     try std.testing.expectEqual(1, second.tenure.serial);
     try std.testing.expectEqual(2, second.value);
-    failing.allocator().destroy(released(first).?);
+    const address = @intFromPtr(first);
+    destroy(Handle, released(first).?);
+    try std.testing.expect(quarantine.freed(address));
     try std.testing.expectEqual(&second.tenure, &held(second).?.tenure);
-    failing.allocator().destroy(released(second).?);
+    destroy(Handle, released(second).?);
+    var pool: Pool = .{ .backing = quarantine.allocator() };
+    const pooled = unseal(Handle, try create(Handle, pool.allocator(), .{ .value = 3 }));
+    pool.allocator().destroy(released(pooled).?);
+    try std.testing.expect(!quarantine.freed(@intFromPtr(pooled)));
     try std.testing.expectEqual(null, ledger.misuse);
     try std.testing.expectEqual(0, quarantine.invalid_releases);
 }
@@ -598,8 +615,8 @@ test "an installed ledger lets unseal take only a handle that tenure.create made
     const other = try create(Other, allocator, .{});
     try std.testing.expect(quarantine.sealedAs(Other, other));
     try std.testing.expect(!quarantine.sealedAs(Handle, (Cross{ .other = other }).handle));
-    allocator.destroy(released(unseal(Handle, handle)).?);
-    allocator.destroy(released(unseal(Other, other)).?);
+    destroy(Handle, released(unseal(Handle, handle)).?);
+    destroy(Other, released(unseal(Other, other)).?);
     try std.testing.expect(quarantine.sealedAs(Handle, handle));
     try std.testing.expect(!quarantine.sealedAs(Other, (Cross{ .handle = handle }).other));
     try std.testing.expect(!quarantine.sealedAs(Handle, (Cross{ .other = other }).handle));
