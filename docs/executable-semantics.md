@@ -183,9 +183,8 @@ content, program, helpers and encoded length from its bytes; it stores them in
 the reference-counted core beside the executable prepared from those bytes, and
 nothing writes them afterwards. The core, the closure's `artifact.Admitted` and
 the internal `trusted.View` that reads a core are unreachable from the public
-API. `RuntimeArtifact` is `semantic/trusted.zig`'s `Artifact`, a handle whose
-fields are an optional pointer to an opaque type and its tenure, which is empty
-outside test builds: a host can copy a handle or build a null one, but cannot
+API. The internal `RuntimeArtifact` is `semantic/trusted.zig`'s `Artifact`, a handle
+whose one field is an optional pointer to an opaque type: a host can copy a handle or build a null one, but cannot
 name the core, read or write a label, or point a handle at anything but a core
 that admission produced. `init` admits encoded bytes against their digest,
 `clone` retains the core under a new handle, `deinit` releases the handle's
@@ -193,15 +192,11 @@ reference and leaves that handle null, and every accessor (`clone`, `identity`,
 `encodedLength`, `bundle`, `guest`, `lineage`, `approvedRoot`, `program`,
 `bridge`, `helpers`, `encode` and `storageBytes`) returns a value read from the
 core, or `InvalidState` for the handle `deinit` released or a null handle. A
-copy of a handle made before `deinit` still holds the core pointer: outside
-the simulator, using or releasing that copy after the original is released is
-undefined, exactly as for any other copied owner. Under the simulator's ledger
-the copy shares the released handle's tenure, so every accessor and `deinit`
-refuse it as released before they read or release the core, and the ownership
-law reports it (see [verification](verification.md)). `trusted.Retained` has
-the same two fields, so substituting a host's handle into an
-`ExportedSource` copies that handle's tenure, and the host's later release of
-its own handle is refused the same way. Every public function
+copy of a handle made before `deinit` still holds the core pointer: using or
+releasing that copy after the original is released is undefined, as for any
+other copied owner. The Host keeps its runtime artifacts in its registry, so a
+host holding a public `RuntimeArtifact` handle cannot make such a copy.
+`trusted.Retained` has the same one field. Every public function
 that acts on an artifact takes the handle: `Prepared.initWithRuntime` and
 `initWithGuestAndRuntime`, `Session.startSelected`, `RuntimeCompiler` and
 `kosmos_recovery.RuntimeCompiler` (derivation, validation, ancestry, the
@@ -223,8 +218,7 @@ handle. A null runtime handle is unqualified.
 
 Every driver path that reads the runtime artifact goes through
 `driver.runtime`, which returns `InvalidState` for a released or null handle
-(and, under the ledger, for a released driver or handle copy) instead of
-asserting: starting, submitting, pumping (including the cut check), checkpoint
+instead of asserting: starting, submitting, pumping (including the cut check), checkpoint
 and state projection, pending bindings, capsule publication, rehydration and
 inspection, the resident's runtime binding, bytes and observation, and the
 experiment's outer record. `Session.trace` returns null, and a session whose
@@ -234,14 +228,9 @@ Qualification guarantees one thing at construction: `Execution.admit`, the
 direct session and lockstep constructors, and every `Resident` constructor read
 the `Prepared`'s runtime handle when the execution is built, so the execution
 starts on the direct engine only if that handle's executing core is the pinned
-core. No admission decision reads a handle again. The engines are internal: the
-public roots export only the host surface (`package_version`, `Session`,
-`Prepared`, `Resident`, `Realization`, `default_realization`, `Checkpoint`,
-`Publication`, `RuntimeObservation`, `CapsuleReceipt`, `RuntimeArtifact`, the
-`Runtime*` namespaces, `invocation`, `Workspace`, `AllocationBudget` and
-`Statistics`), and no public declaration reaches `Execution`, the direct
-session or `Lockstep`, so their transactions and the direct engine's callbacks
-are not host operations.
+core. No admission decision reads a handle again. The engines are internal: no
+contract value reaches `Execution`, the direct session or `Lockstep`, so their
+transactions and the direct engine's callbacks are not host operations.
 
 An open transaction pins its execution's realization. `coreSession` is the one
 operation that replaces an execution's engine (the direct fallback, or a
@@ -250,10 +239,8 @@ journals whether a transaction is open and, if one is, refuses with
 `InvalidState` and leaves the engine and the transaction as they were. An
 execution's transaction settled after its execution changed realization is
 refused and leaves the engine unchanged. Every engine transaction records the
-owner its `begin` was called on and that owner's tenure identity, and `commit`
-and `rollback` take no owner: a transaction settles only on its issuer, and under
-the ledger a transaction whose issuer is released, or whose issuer's address now
-holds another owner, is refused before anything is settled. The simulator's
+owner its `begin` was called on, and `commit` and `rollback` take no owner: a
+transaction settles only on its issuer. The simulator's
 `transact` event opens a transaction on the subject and the oracle, attempts the
 switch, and commits or rolls back both under the transaction law.
 `check-direct` walks every public declaration reachable from `root.zig` and
@@ -269,11 +256,10 @@ session; `Author.literal`, which encodes a value; and the outer session's
 parameter is a visitor or map. Every reviewed entry must stay public, generic
 and reachable. A fixture places a sealed type in every one of those forms and
 the rule must report each. The rule also requires the handle and
-`trusted.Retained` to hold only a pointer to an opaque type and a tenure, and
-the guest core, which a guest handle's public field points to, to declare only
-`admitted`: its count is retained and released only inside
-`interpreter_v2/prepared.zig`, so a host releases a guest core only by
-releasing a handle, under that handle's tenure.
+`trusted.Retained` to hold only a pointer to an opaque type, and the guest core,
+which a guest handle's public field points to, to declare only `admitted`: its
+count is retained and released only inside `interpreter_v2/prepared.zig`, so a
+host releases a guest core only by releasing a handle.
 Three compile-fail controls in `check-direct` require the forgeries a host could
 write before to be rejected by the compiler: writing a label through a handle's
 core, writing a running session's driver hooks through its core, and sharing a
@@ -405,47 +391,34 @@ policy.
 
 ## Ownership boundary
 
-The host contract is exactly the public declarations reachable by name from
-`root.zig` and `recovery_root.zig` and their methods: each declaration's type,
-the parameter and return types of its functions, and the fields of every value
-that is not a Kosmos-owned object (caller-owned results and borrowed inputs
-such as `Resident.publish`'s options).
+The host contract is the public declarations of `root.zig` and
+`recovery_root.zig` other than `internal`. Only values and handles cross it. The
+one pointer is `*Host`, which the host creates with `Host.create` and destroys
+with `Host.destroy`, which discards every object still live. Preparations,
+residents and runtime artifacts live in the Host's registry and cross as
+`Prepared`, `Resident` and `RuntimeArtifact` handles: a 16-bit slot and a 48-bit
+serial that is never issued twice. Results are values or bytes allocated with
+the caller's allocator. A checkpoint or capsule receipt is caller-owned bytes
+and a ticket naming the state that issued it, and a transfer succeeds only for
+the live state the ticket names, once. `Capsule.Verifier` and
+`Capsule.SwitchOwner` are lent for the one call that runs them. `check-direct`
+refuses at compile time any contract value that reaches Kosmos state except
+`*Host` (see [verification](verification.md)).
 
-The ownership law, which the simulator's ledger enforces in test builds,
-guarantees refusal for Kosmos-owned objects only, those whose custody Kosmos
-manages: sessions, drivers, residents, experiments, transactions, sealed
-receipts, artifact and guest handles, and exported sources. Under an installed
-ledger a released or stale use of one through its operations is refused before
-anything is read, written or freed, and the simulator reports it. Caller-owned
-results returned to the host (`Prepared`, `Publication`, `Pending`, outcomes,
-observations, segments, inspections, decoded definitions and views) are plain
-owned values under Zig convention: the caller releases each exactly once, a
-copy is an alias, and releasing a copy as well is undefined, like any Zig owned
-value. The ledger sees no caller-owned result, and nothing guarantees that a
-second release of one is refused or reported. The simulation's quarantining
-allocator, which never reuses a freed block and fills it with `0xaa`, counts a
-release of a block it does not hold live, or of another length or alignment
-than the block's, as an invalid release, and the simulator reports any invalid
-release as a violation of the ownership law, so this check may also report some
-double frees of caller-owned results. That is a side effect, not a guarantee: a
-second release that first reads freed memory, as an arena's `deinit` reads its
-buffer list, reads the poison and the run fails with no report, and the
-simulator never produces most kinds of result.
+Every call resolves its handle in every build, with one bounds check, one load
+and one compare. A stale, released, forged, cross-type or foreign handle is
+refused with `InvalidHandle` and changes nothing; a call made while another call
+on the same Host runs, such as one from a callback or an allocator, is refused
+with `Busy`; a full table refuses with `RegistryFull`. A failed creation takes no
+slot, and a consuming operation retires its object only when it succeeds.
 
-Every Kosmos-owned object carries a tenure; reading or writing its fields, and
-reflecting on their types with `@FieldType` or `@typeInfo`, are outside the
-contract, as in any Zig library. `Session.driver`, `driver.selected`,
-`driver.outer` and `Experiment.execution` are such fields: a host that rewrites
-one, or names the outer session's type through them, has left the contract, and
-no guarantee in this document describes what the object then does. A
-Kosmos-owned object that a caller-owned result holds, such as a `Publication`'s
-checkpoint receipt or a `Prepared`'s handles, is released through its own tenure
-when the result is released. `check-direct` derives the contract's types,
-requires the outer session and the guest core to be outside them, and places
-every custody holder it reaches in exactly one category: Kosmos-owned,
-caller-owned result, borrowed input, host allocator, or outside the contract
-(see [verification](verification.md)). `Resident` keeps its execution in
-private storage and has none of these fields.
+What remains the host's contract: one thread at a time per Host; no use of a
+Host after `destroy`; an allocator passed to an operation outlives the objects
+and results made with it; each caller-owned result is released once, as any Zig
+owned value. A handle is not a secret: a guessed value equal to a live handle of
+the right type acts on that object. `kosmos.internal` hands out pointers to
+Kosmos state and is outside the contract; nothing in this document describes
+what a host that uses it, or reads a Kosmos object's fields, gets.
 
 ## Driving forms and cut counters
 
@@ -750,7 +723,7 @@ Changing a fingerprint without rebuilding cannot pass the byte comparison.
 semantic runtime, plus differential comparisons with the immutable native oracle;
 `check-semantic-driver` covers artifact admission, recovery, capsule custody and
 resident switching. `check-publication` retains the historical public byte,
-large-state and allocator-failure obligations. `check-kernel` compares ABI3 native
+large-state and allocator-failure obligations. `check-kernel` compares ABI 4 native
 and WASM boundaries and includes native-specialized to generic-WASM continuation.
 
 The shipped WASM default and qualification harness allow 128 MiB of working

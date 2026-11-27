@@ -43,36 +43,42 @@ The same entry point loads directly in a real browser Worker without Node import
 or a bundler. Inputs and returned buffers have explicit ownership; old image,
 checkpoint and envelope families reject.
 
-`prepare`, `start`/`restore`, `drive`, `checkpoint`, `close`, and
-`releasePrepared` expose prepared/resident execution through the same evaluator.
-Resident checkpoints are explicit; `checkpoint(session, { transfer: true })`
-exports and releases only after successful output publication. `close` requires
-terminal control. Cancellation and cleanup are executable operations, not physical
-handle destruction. Use `setLimits` to select input, working and output budgets.
+`prepare`, `start`/`restore`, `drive`, `checkpoint`, `close`, `abandon` and
+`releasePrepared` expose prepared/resident execution through the same evaluator;
+one kernel instance holds many preparations and residents. Resident checkpoints
+are explicit; `checkpoint(session, { transfer: true })` exports and releases only
+after successful output publication. `close` requires terminal control, and
+`abandon` releases only a resident that lockstep fenced. Cancellation and cleanup
+are executable operations, not physical handle destruction. Use `setLimits` to
+select input, working and output budgets.
 
-Native consumers import `kosmos.Session`, `kosmos.Prepared`, `kosmos.Resident`, and
-`kosmos.invocation`. Execution admits ordinary bytes through Horos's data
-module. Build-time artifact generation uses Horos authoring and specialization.
+Native consumers create a `kosmos.Host` with fixed capacities and call its
+operations with `Prepared`, `Resident` and `RuntimeArtifact` handles. Every call
+resolves its handle, so a stale, released, forged or foreign handle is refused
+with `InvalidHandle`. Results are values or bytes in the caller's allocator; the
+[ownership boundary](docs/executable-semantics.md#ownership-boundary) states the
+rest. `kosmos.internal` keeps the former pointer-based declarations outside that
+contract. Execution admits ordinary bytes through Horos's data module.
+Build-time artifact generation uses Horos authoring and specialization.
 
-`Resident.publish(destination, control, options)` is the native publication
+`host.publish(resident, destination, control, options)` is the native publication
 transaction. Destinations select a record, encoded bytes, or a caller buffer.
 Checkpoint mode `.none` streams the pending-state digest without allocating
 checkpoint output; `.inline_state` preserves existing PKO3 state fields;
-`.receipt` returns a separate owning `Checkpoint`, including terminal states.
-The outcome and receipt are produced before the same commit fence. Existing
-`drive`, `driveEncoded`, and `driveInto` delegate to it.
+`.receipt` returns a separate `Checkpoint`, including terminal states.
+The outcome and receipt are produced before the same commit fence. `host.drive`
+delegates to it.
 
-Move a receipt out with `Publication.takeCheckpoint()` before destroying its
-publication. Its bytes are immutable, and the caller holds the receipt after
-`Resident.transferCheckpoint(receipt)`: it is Kosmos-owned and released through
-its tenure by `deinit`. Transfer checks the exact issuer and
-committed generation, then retires the Resident without another serialization.
-Successful drives stale earlier receipts; failed drives preserve them. Ordinary
-checkpoint inspection does not change generation. `takeCheckpoint` remains the
-fresh-snapshot fallback, and `close` remains terminal-only. A receipt retains
-one complete checkpoint buffer plus its small owner and shared identity cell.
-Receipts use the Resident's allocator, which must outlive them; temporary
-outcome allocators can be released independently. A receipt establishes local custody only, not durable
+Move a receipt out with `Publication.takeCheckpoint()` before releasing its
+publication. A receipt is caller-owned bytes and a ticket naming the state and
+committed generation that issued it. `host.transferCheckpoint(resident, receipt)`
+transfers only when the ticket names that resident's live state, then retires the
+resident without another serialization, so a transfer happens once. Successful
+drives stale earlier receipts; failed drives preserve them. Ordinary checkpoint
+inspection does not change generation. `takeCheckpoint` remains the
+fresh-snapshot fallback, and `close` remains terminal-only. Receipts use the
+resident's allocator, which must outlive them; temporary outcome allocators can
+be released independently. A receipt establishes local custody only, not durable
 storage commit or exclusive execution of copied snapshots.
 
 ## Build, package and command line
