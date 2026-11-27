@@ -461,7 +461,7 @@ const Simulator = struct {
         if (self.ledger.exhausted) return error.UnboundedSimulation;
         if (self.misused()) |misuse| return self.violated(.ownership, misuse);
         if (self.ownership.invalid_releases != 0)
-            return self.violated(.ownership, "a retired resident released memory twice");
+            return self.violated(.ownership, "a retired resident made an invalid release");
     }
 
     fn misused(self: *const Simulator) ?[]const u8 {
@@ -481,7 +481,7 @@ const Simulator = struct {
             if (self.misused()) |misuse| return self.violated(.ownership, misuse);
             if (self.ledger.exhausted) return error.UnboundedSimulation;
             if (self.ownership.invalid_releases != 0)
-                return self.violated(.ownership, "an allocation was released twice");
+                return self.violated(.ownership, "an event made an invalid release");
         }
         try self.finish();
         try self.costLaw();
@@ -574,7 +574,7 @@ const Simulator = struct {
         self.failing.fail_index = std.math.maxInt(usize);
         retire(&exhausted, self.allocator);
         if (self.ownership.invalid_releases != 0)
-            return self.violated(.ownership, "an exhausted entrance released memory twice");
+            return self.violated(.ownership, "an exhausted entrance made an invalid release");
     }
 
     fn control(self: *Simulator, arena: std.mem.Allocator, event: Publish) !protocol.Control {

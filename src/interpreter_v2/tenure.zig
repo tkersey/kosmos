@@ -123,12 +123,14 @@ pub const Quarantine = struct {
         return true;
     }
 
-    fn free(context: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, _: usize) void {
         const self = of(context);
         const removed = self.live.fetchSwapRemove(@intFromPtr(memory.ptr)) orelse {
             self.invalid_releases += 1;
             return;
         };
+        if (removed.value.len != memory.len or removed.value.alignment != alignment)
+            self.invalid_releases += 1;
         @memset(memory.ptr[0..removed.value.len], poison);
         self.quarantined.appendAssumeCapacity(.{ .address = removed.key, .live = removed.value });
     }
@@ -424,6 +426,25 @@ test "tenure.create seals exactly one live storage of the quarantine, and each a
     try std.testing.expect(!quarantine.sealable(Handle.Storage, sealed));
     allocator.destroy(released(sealed).?);
     try std.testing.expect(!quarantine.sealable(Handle.Storage, sealed));
+}
+
+test "a quarantine counts a release unlike its allocation as invalid" {
+    var quarantine: Quarantine = .{ .backing = std.testing.allocator };
+    defer quarantine.deinit();
+    const Storage = struct { value: u64 };
+    const Outer = struct { storage: Storage, extra: [64]u8 };
+    const allocator = quarantine.allocator();
+    const exact = try allocator.create(Storage);
+    allocator.destroy(exact);
+    try std.testing.expectEqual(0, quarantine.invalid_releases);
+    const outer = try allocator.create(Outer);
+    allocator.destroy(@as(*Storage, @ptrCast(outer)));
+    try std.testing.expectEqual(1, quarantine.invalid_releases);
+    const wide = try allocator.alignedAlloc(u8, .@"16", 8);
+    allocator.free(@as([]u8, wide));
+    try std.testing.expectEqual(2, quarantine.invalid_releases);
+    allocator.destroy(exact);
+    try std.testing.expectEqual(3, quarantine.invalid_releases);
 }
 
 test "an installed ledger lets unseal take only a handle that tenure.create made as its type" {
