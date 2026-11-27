@@ -86,13 +86,13 @@ const PreparedPeer = struct {
             self.image = image;
             self.prepared = prepared;
         }
-        var session = switch (command.value.instance) {
-            .initial_args => |args| try runtime.Execution.start(a, &self.prepared.?, args),
-            .state => |state| try runtime.Execution.restore(a, &self.prepared.?, state),
-        };
-        defer session.deinit();
-        _ = try runtime.invocation.advance(&session, command.value.control, command.value.quantum);
-        var result = try runtime.invocation.finish(a, &session, true);
+        var result = try runtime.invocation.invokePrepared(
+            a,
+            &self.prepared.?,
+            command.value.instance,
+            command.value.control,
+            command.value.quantum,
+        );
         defer result.deinit();
         return data.invocation.encodeOwned(data.invocation.Outcome, a, result.record);
     }

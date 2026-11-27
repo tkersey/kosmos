@@ -204,6 +204,22 @@ pub const Diagnostics = struct {
     transactions: @import("activation_frames.zig").Frames.Statistics,
 };
 
+pub const simulation = if (@import("builtin").is_test) struct {
+    pub fn execution(resident: *Resident) *Execution {
+        std.debug.assert(resident.live);
+        return &resident.owner().session;
+    }
+    pub fn discard(resident: *Resident) void {
+        std.debug.assert(resident.live);
+        if (!resident.tenure.release()) return;
+        const state = resident.owner();
+        state.session.deinit();
+        state.identity.release();
+        state.expected = null;
+        resident.live = false;
+    }
+} else struct {};
+
 /// Owning, non-copyable by contract. Caller keeps this handle at a stable address
 /// while operations are in flight; the gate rejects concurrent/reentrant calls.
 pub const Resident = struct {
@@ -270,21 +286,6 @@ pub const Resident = struct {
     fn owner(self: *Resident) *State {
         return @ptrCast(&self.storage);
     }
-    pub const simulation = if (@import("builtin").is_test) struct {
-        pub fn execution(resident: *Resident) *Execution {
-            std.debug.assert(resident.live);
-            return &resident.owner().session;
-        }
-        pub fn discard(resident: *Resident) void {
-            std.debug.assert(resident.live);
-            if (!resident.tenure.release()) return;
-            const state = resident.owner();
-            state.session.deinit();
-            state.identity.release();
-            state.expected = null;
-            resident.live = false;
-        }
-    } else struct {};
     fn enter(self: *Resident) Error!*State {
         if (self.gate.cmpxchgStrong(
             false,

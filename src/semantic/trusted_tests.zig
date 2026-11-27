@@ -11,22 +11,16 @@ const declarations_max = 200_000_000;
 const Generic = struct { owner: type, function: []const u8 };
 
 const listed_generic = [_]Generic{
-    .{ .owner = @import("../direct/session.zig").Session, .function = "continuation" },
     .{ .owner = @import("../interpreter_v2/invocation.zig"), .function = "advance" },
     .{ .owner = @import("../interpreter_v2/invocation.zig"), .function = "finish" },
     .{ .owner = @import("../interpreter_v2/invocation.zig"), .function = "finishObserved" },
     .{ .owner = @import("../interpreter_v2/invocation.zig"), .function = "finishPublication" },
     .{ .owner = @import("author.zig").Author, .function = "literal" },
-    .{ .owner = @import("../interpreter_v2/values.zig").Values, .function = "evaluate" },
     .{ .owner = @import("../interpreter_v2/store.zig").Store, .function = "collectWith" },
     .{ .owner = @import("../interpreter_v2/activation_frames.zig").Frames, .function = "apply" },
     .{
         .owner = @import("../interpreter_v2/activation_frames.zig").Frames,
         .function = "rebaseFrame",
-    },
-    .{
-        .owner = @import("../interpreter_v2/element_offsets.zig").ElementOffsets,
-        .function = "seek",
     },
 };
 
@@ -166,9 +160,10 @@ fn sealedPointer(comptime Handle: type) bool {
     return @typeInfo(@typeInfo(Pointer).pointer.child) == .@"opaque";
 }
 
+const public_roots = [_]type{ @import("../root.zig"), @import("../recovery_root.zig") };
+
 test "no public declaration reaches an artifact core, admitted artifact or view" {
-    const roots = [_]type{ @import("../root.zig"), @import("../recovery_root.zig") };
-    const found = comptime exposures(&roots, &listed_generic);
+    const found = comptime exposures(&public_roots, &listed_generic);
     report(found);
     try std.testing.expectEqual(0, found.len);
     try std.testing.expect(@import("../root.zig").RuntimeArtifact == trusted.Artifact);
@@ -226,7 +221,6 @@ const classified = [_]Classified{
     .{ .owner = "src.base.session.Session", .custody = .component },
     .{ .owner = "src.interpreter_v2.store.Store", .custody = .component },
     .{ .owner = "src.interpreter_v2.activation_frames.Frames", .custody = .component },
-    .{ .owner = "src.interpreter_v2.element_offsets.ElementOffsets", .custody = .component },
     .{ .owner = "src.interpreter_v2.frame_layouts.Layouts", .custody = .component },
     .{ .owner = "src.interpreter_v2.custody.Custody", .custody = .component },
     .{ .owner = "src.interpreter_v2.activation_slots.Slots(", .custody = .component },
@@ -284,9 +278,6 @@ test "every public owner holds its custody under a tenure or a listed custody cl
     const expected = [_][]const u8{
         "src.semantic.session.Session",
         "src.interpreter_v2.resident.Resident",
-        "src.interpreter_v2.execution.Execution",
-        "src.direct.session.Session",
-        "src.direct.lockstep.Lockstep",
         "src.semantic.trusted.Artifact",
         "src.semantic.driver.Driver",
         "src.interpreter_v2.prepared.Prepared",
@@ -301,6 +292,32 @@ test "every public owner holds its custody under a tenure or a listed custody cl
         try std.testing.expect(present);
     }
     try std.testing.expectEqual(expected.len, found.tenured.len);
+}
+
+const host_surface = [_][]const u8{
+    "package_version",        "Session",           "Prepared",
+    "Resident",               "Realization",       "default_realization",
+    "Checkpoint",             "Publication",       "RuntimeObservation",
+    "CapsuleReceipt",         "RuntimeArtifact",   "RuntimeCapsule",
+    "RuntimeCompiler",        "RuntimeViews",      "RuntimeAnalysis",
+    "RuntimeInstrumentation", "RuntimeExperiment", "RuntimeTransformation",
+    "invocation",             "Workspace",         "AllocationBudget",
+    "Statistics",
+};
+
+test "the public roots export the host surface and reach no engine" {
+    inline for (public_roots) |root| {
+        const names = @typeInfo(root).@"struct".decl_names;
+        try std.testing.expectEqual(host_surface.len, names.len);
+        for (host_surface, names) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+    }
+    const found = comptime reachable(&public_roots);
+    const engines = [_]type{
+        @import("../interpreter_v2/execution.zig").Execution,
+        @import("../direct/session.zig").Session,
+        @import("../direct/lockstep.zig").Lockstep,
+    };
+    inline for (engines) |Engine| try std.testing.expect(comptime !contains(found, Engine));
 }
 
 const Fixture = struct {
@@ -387,7 +404,9 @@ test "a released or null artifact handle refuses every accessor with InvalidStat
     try std.testing.expectError(error.InvalidState, trusted.view(&absent));
 }
 
-test "every listed generic entry point remains public and generic" {
+test "every listed generic entry point remains public, generic and reachable" {
+    const found = comptime reachable(&public_roots);
+    var unreached: usize = 0;
     inline for (listed_generic) |entry| {
         const Function = @TypeOf(@field(entry.owner, entry.function));
         comptime var unresolved = false;
@@ -395,5 +414,13 @@ test "every listed generic entry point remains public and generic" {
             if (Parameter == null) unresolved = true;
         }
         try std.testing.expect(unresolved);
+        if (comptime !contains(found, entry.owner)) {
+            std.debug.print("{s}.{s} is listed but unreachable\n", .{
+                @typeName(entry.owner),
+                entry.function,
+            });
+            unreached += 1;
+        }
     }
+    try std.testing.expectEqual(0, unreached);
 }

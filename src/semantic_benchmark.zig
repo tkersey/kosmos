@@ -13,7 +13,7 @@ const arguments = workloads.arguments;
 const reply = workloads.reply;
 const protocol = data.invocation;
 const direct_runtime = struct {
-    pub const Session = kosmos.DirectSession;
+    pub const Session = @import("direct/session.zig").Session;
     pub const Prepared = kosmos.Prepared;
     pub const invocation = kosmos.invocation;
 };

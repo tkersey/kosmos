@@ -7,7 +7,7 @@ const heap = @import("store.zig");
 const runtime = @import("../semantic/session.zig");
 const execution = @import("execution.zig");
 const runtime_types = @import("runtime_types.zig");
-pub const Execution = execution.Execution;
+const Execution = execution.Execution;
 pub const Realization = runtime_types.Realization;
 pub const Error = execution.Error;
 pub const Outcome = struct {
@@ -43,12 +43,23 @@ fn execute(
     try protocol.validate(protocol.Input, allocator, input);
     var prepared = try runtime.Prepared.initRealization(allocator, input.image, realization);
     defer prepared.deinit();
-    var session = switch (input.instance) {
-        .initial_args => |args| try Execution.start(allocator, &prepared, args),
-        .state => |state| try Execution.restore(allocator, &prepared, state),
+    return invokePrepared(allocator, &prepared, input.instance, input.control, input.quantum);
+}
+
+/// Run one fresh invocation of an instance on a preparation the caller keeps.
+pub fn invokePrepared(
+    allocator: std.mem.Allocator,
+    prepared: *const runtime.Prepared,
+    instance: protocol.Instance,
+    control: protocol.Control,
+    quantum: ?u64,
+) Error!Outcome {
+    var session = switch (instance) {
+        .initial_args => |args| try Execution.start(allocator, prepared, args),
+        .state => |state| try Execution.restore(allocator, prepared, state),
     };
     defer session.deinit();
-    _ = try advance(&session, input.control, input.quantum);
+    _ = try advance(&session, control, quantum);
     return finish(allocator, &session, true);
 }
 

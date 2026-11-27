@@ -831,7 +831,8 @@ const Simulator = struct {
 
     fn indexed(self: *Simulator) !void {
         if (self.fence != null) return;
-        const execution = tenure.held(Resident.simulation.execution(&self.subject.?)) orelse return;
+        const resident = residents.simulation.execution(&self.subject.?);
+        const execution = tenure.held(resident) orelse return;
         const session: *direct.Session = switch (execution.realized) {
             .core => return,
             .direct => |*selected| tenure.held(selected) orelse return,
@@ -1116,7 +1117,8 @@ const Simulator = struct {
         if (self.fence != null or self.faulted) return;
         const stale = self.stale orelse return;
         if (try self.subject.?.realization() != .lockstep) return;
-        const execution = tenure.held(Resident.simulation.execution(&self.subject.?)) orelse return;
+        const resident = residents.simulation.execution(&self.subject.?);
+        const execution = tenure.held(resident) orelse return;
         const pair = tenure.held(execution.realized.lockstep) orelse return;
         var replacement = direct.Session.restore(
             self.failing.allocator(),
@@ -1349,7 +1351,7 @@ fn retire(slot: *?Resident, allocator: std.mem.Allocator) void {
     if (resident.takeCheckpoint(allocator)) |bytes| return allocator.free(bytes) else |_| {}
     if (resident.close()) |_| return else |_| {}
     if (drainResident(resident, allocator)) |_| return else |_| {}
-    Resident.simulation.discard(resident);
+    residents.simulation.discard(resident);
 }
 
 fn drainResident(resident: *Resident, allocator: std.mem.Allocator) !void {
