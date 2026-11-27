@@ -40,6 +40,7 @@ pub const Law = enum {
     slot,
     ancestry,
     label,
+    transaction,
 
     pub fn source(law: Law) []const u8 {
         return switch (law) {
@@ -56,6 +57,7 @@ pub const Law = enum {
             .slot => kernel ++ "close abandons a fenced resident and frees the slot",
             .ancestry => semantics ++ "ancestry is judged by the artifacts' executed identities",
             .label => semantics ++ "a public entry point reads an artifact through its core",
+            .transaction => semantics ++ "an open transaction pins its execution's realization",
         };
     }
 };
@@ -85,6 +87,7 @@ pub const Publish = struct { control: Control, value: u64, quantum: ?u64 };
 pub const Exhaust = struct { publish: Publish, offset: u32 };
 pub const Restore = struct { realization: Realization, fraction: ?u16 };
 pub const Forgery = enum(u8) { none, foreign_start, guest_work };
+pub const Settle = enum(u8) { commit, rollback };
 pub const Event = union(enum(u8)) {
     publish: Publish,
     exhaust: Exhaust,
@@ -94,6 +97,7 @@ pub const Event = union(enum(u8)) {
     certify: Forgery,
     capsule: Realization,
     fault,
+    transact: Settle,
 };
 pub const EventKind = std.meta.Tag(Event);
 
@@ -132,7 +136,7 @@ pub const Report = struct {
 
 pub const kind_count = @typeInfo(EventKind).@"enum".field_names.len;
 const events_max = 48;
-const tenures_max = 1 << 16;
+const tenures_max = 1 << 20;
 const cuts_max = 4096;
 const containers_per_blob = 3;
 const quanta = [_]?u64{ null, 0, 1, 1, 2, 3, 5, 17, 256 };
@@ -581,6 +585,7 @@ const Simulator = struct {
             .certify => |forgery| try self.certify(forgery),
             .capsule => |selected| try self.capsule(selected),
             .fault => try self.fault(),
+            .transact => |closing| try self.transact(closing),
         }
     }
 
@@ -1113,6 +1118,39 @@ const Simulator = struct {
         self.faulted = false;
     }
 
+    fn transact(self: *Simulator, closing: Settle) !void {
+        if (self.fence != null) return;
+        const subject = tenure.held(residents.simulation.execution(&self.subject.?)) orelse return;
+        const oracle = tenure.held(residents.simulation.execution(&self.oracle.?)) orelse return;
+        const before = try subject.realization();
+        var opened = subject.begin() catch return;
+        var reference = oracle.begin() catch |err| {
+            opened.rollback(subject);
+            return self.violatedWith(.transaction, "the oracle refused a transaction", err, null);
+        };
+        if (subject.coreSession()) |_| {
+            if (before != .core)
+                return self.violated(.transaction, "a realization switched under a transaction");
+        } else |err| if (before == .core or err != error.InvalidState) return self.violatedWith(
+            .transaction,
+            "a switch under a transaction failed otherwise",
+            null,
+            err,
+        );
+        if (try subject.realization() != before)
+            return self.violated(.transaction, "an open transaction lost its realization");
+        switch (closing) {
+            .commit => {
+                opened.commit(subject);
+                reference.commit(oracle);
+            },
+            .rollback => {
+                opened.rollback(subject);
+                reference.rollback(oracle);
+            },
+        }
+    }
+
     fn fault(self: *Simulator) !void {
         if (self.fence != null or self.faulted) return;
         const stale = self.stale orelse return;
@@ -1253,6 +1291,7 @@ const Simulator = struct {
             17, 18 => if (self.segment == null) .mark else .{ .certify = forgeryEvent(random) },
             19 => .{ .capsule = realizationEvent(random) },
             20, 21 => .fault,
+            22 => .{ .transact = if (random.boolean()) .commit else .rollback },
             else => .{ .publish = self.nextPublish() },
         };
     }
@@ -1744,6 +1783,7 @@ fn encodeEvent(out: *std.ArrayList(u8), allocator: std.mem.Allocator, event: Eve
         .observe, .mark, .fault => {},
         .certify => |forgery| try out.append(allocator, @backingInt(forgery)),
         .capsule => |selected| try out.append(allocator, @backingInt(selected)),
+        .transact => |closing| try out.append(allocator, @backingInt(closing)),
     }
 }
 
@@ -1801,6 +1841,7 @@ const Reader = struct {
             .certify => .{ .certify = try self.tag(Forgery) },
             .capsule => .{ .capsule = try self.tag(Realization) },
             .fault => .fault,
+            .transact => .{ .transact = try self.tag(Settle) },
         };
     }
 };

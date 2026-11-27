@@ -2386,6 +2386,33 @@ test "an outer execution capsule written by Protean 9.2.0 restores and continues
     }
 }
 
+test "a realization never switches under an open transaction on any arm" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    for (direct_realizations) |selected| for ([_]bool{ false, true }) |committed| {
+        var prepared = try core.Prepared.initRealization(a, image, selected);
+        defer prepared.deinit();
+        var execution = try Execution.start(a, &prepared, input);
+        defer execution.deinit();
+        _ = try execution.run(4);
+        var transaction = try execution.begin();
+        try std.testing.expectError(error.InvalidState, execution.coreSession());
+        try std.testing.expectEqual(selected, try execution.realization());
+        var outlived = transaction;
+        if (committed) transaction.commit(&execution) else transaction.rollback(&execution);
+        _ = try execution.coreSession();
+        try std.testing.expectEqual(.core, try execution.realization());
+        if (committed) outlived.commit(&execution) else outlived.rollback(&execution);
+        var finishing = try execution.begin();
+        _ = try execution.run(null);
+        finishing.commit(&execution);
+        const saved = try execution.checkpoint(a);
+        a.free(saved);
+    };
+}
+
 const tenures = @import("../interpreter_v2/tenure.zig");
 const drivers = @import("../semantic/driver.zig");
 

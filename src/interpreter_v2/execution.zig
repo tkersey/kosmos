@@ -52,6 +52,7 @@ pub const Execution = struct {
         pub fn commit(self: *Transaction, owner: *Execution) void {
             const live = tenure.released(self) orelse return;
             const selected = owner.engine() orelse return;
+            if (std.meta.activeTag(selected) != std.meta.activeTag(live.engine)) return;
             switch (live.engine) {
                 inline else => |*transaction, tag| transaction.commit(
                     @field(selected, @tagName(tag)),
@@ -62,6 +63,7 @@ pub const Execution = struct {
         pub fn rollback(self: *Transaction, owner: *Execution) void {
             const live = tenure.released(self) orelse return;
             const selected = owner.engine() orelse return;
+            if (std.meta.activeTag(selected) != std.meta.activeTag(live.engine)) return;
             switch (live.engine) {
                 inline else => |*transaction, tag| transaction.rollback(
                     @field(selected, @tagName(tag)),
@@ -230,22 +232,42 @@ pub const Execution = struct {
     }
 
     pub fn coreSession(self: *Execution) Error!*core.Session {
-        switch (self.engine() orelse return error.InvalidState) {
-            .core => {},
+        const selected = self.engine() orelse return error.InvalidState;
+        if (selected != .core) try self.switchToCore(selected);
+        return tenure.held(&self.realized.core) orelse error.InvalidState;
+    }
+
+    fn switchToCore(self: *Execution, selected: Engine) Error!void {
+        if (transacting(selected)) return error.InvalidState;
+        switch (selected) {
+            .core => unreachable,
             .lockstep => |pair| {
                 const live = tenure.held(pair) orelse return error.InvalidState;
                 try live.usable();
                 const reference = try live.intoReference();
                 self.allocator.destroy(live);
                 self.realized = .{ .core = reference };
-                _ = self.tenure.advance();
             },
-            .direct => |session| {
-                try self.fallBack(session);
-                _ = self.tenure.advance();
-            },
+            .direct => |session| try self.fallBack(session),
         }
-        return tenure.held(&self.realized.core) orelse error.InvalidState;
+        _ = self.tenure.advance();
+    }
+
+    fn transacting(selected: Engine) bool {
+        return switch (selected) {
+            .core => |session| if (tenure.held(session)) |live|
+                live.driver.transaction_active
+            else
+                false,
+            .direct => |session| if (tenure.held(session)) |live|
+                live.store.journal != null
+            else
+                false,
+            .lockstep => |pair| if (pair.sessions()) |live|
+                live.reference.driver.transaction_active or live.candidate.store.journal != null
+            else
+                false,
+        };
     }
 
     fn fallBack(self: *Execution, session: *direct.Session) Error!void {
