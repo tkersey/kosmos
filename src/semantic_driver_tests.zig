@@ -132,7 +132,7 @@ test "artifact admission releases all five prepared owners at every allocation f
     try @import("../test/v2/allocation_testing.zig").check(a, artifactAdmissionFailure, .{bytes});
 }
 
-fn complete(pump: *driver.Driver) !projection.Owned(@import("semantic/service.zig").Event) {
+fn complete(pump: *driver.Driver) !driver.Event {
     return switch (try pump.pump(null)) {
         .event => |event| event,
         else => error.UnexpectedPumpResult,

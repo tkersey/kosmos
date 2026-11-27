@@ -132,20 +132,23 @@ pub const Publication = struct {
     allocator: ?std.mem.Allocator,
     trace: ?@import("../semantic/instrumentation.zig").Output = null,
     guest_work: u64 = 0,
+    tenure: tenure.Result,
 
     pub fn takeCheckpoint(self: *Publication) ?*Checkpoint {
+        if (!self.tenure.advance()) return null;
         const receipt = self.checkpoint;
         self.checkpoint = null;
         return receipt;
     }
     pub fn deinit(self: *Publication) void {
-        if (self.checkpoint) |receipt| receipt.deinit();
-        switch (self.outcome) {
+        const live = tenure.released(self) orelse return;
+        if (live.checkpoint) |receipt| receipt.deinit();
+        switch (live.outcome) {
             .record => |*record| record.deinit(),
-            .encoded => |bytes| self.allocator.?.free(bytes),
+            .encoded => |bytes| live.allocator.?.free(bytes),
             .buffer => {},
         }
-        self.* = undefined;
+        tenure.retire(live);
     }
 };
 
@@ -154,10 +157,12 @@ pub const RuntimeObservation = struct {
     observation: []u8,
     guest_work: u64,
     binding: capsules.Binding,
+    tenure: tenure.Result,
 
     pub fn deinit(self: *RuntimeObservation) void {
-        self.allocator.free(self.observation);
-        self.* = undefined;
+        const live = tenure.released(self) orelse return;
+        live.allocator.free(live.observation);
+        tenure.retire(live);
     }
 };
 
@@ -390,6 +395,7 @@ pub const Resident = struct {
             .allocator = if (destination == .encoded) destination.encoded else null,
             .trace = trace,
             .guest_work = @intCast(session.transitions() -% transitions_before),
+            .tenure = .issue(),
         };
     }
 
@@ -577,6 +583,7 @@ pub const Resident = struct {
             .observation = bytes,
             .guest_work = session.driver.last_cut.?.guest_work,
             .binding = try binding(state),
+            .tenure = .issue(),
         };
     }
     pub fn realize(

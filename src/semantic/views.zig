@@ -3,6 +3,8 @@
 const std = @import("std");
 const data = @import("horos_data");
 const projection = @import("projection.zig");
+const results = @import("results.zig");
+const tenure = @import("../interpreter_v2/tenure.zig");
 const artifact = @import("artifact.zig");
 const g = data.graph;
 
@@ -28,7 +30,7 @@ pub const GuestView = struct {
     roots: []const Root,
     edges: []const Edge,
 };
-pub const Owned = projection.Owned(GuestView);
+pub const Owned = results.Owned(GuestView);
 pub const queries = @import("view_queries.zig");
 pub const FieldSelection = struct { node: u64, field: []const u8 };
 pub const ValueAccess = union(enum) {
@@ -72,11 +74,13 @@ pub const Detailed = struct {
     arena: std.heap.ArenaAllocator,
     value: DetailedView,
     snapshot_owner: ?data.state_image.Owned = null,
+    tenure: tenure.Result,
 
     pub fn deinit(self: *Detailed) void {
-        if (self.snapshot_owner) |*owner| owner.deinit();
-        self.arena.deinit();
-        self.* = undefined;
+        const live = tenure.released(self) orelse return;
+        if (live.snapshot_owner) |*owner| owner.deinit();
+        live.arena.deinit();
+        tenure.retire(live);
     }
 };
 
@@ -122,7 +126,7 @@ pub fn capture(
     var state = try admittedCut(a, guest, checkpoint, binding);
     defer state.deinit();
     const captured = try captureState(a, state.state, binding, .{ .nodes = allowed });
-    return .{ .arena = captured.arena, .value = captured.metadata };
+    return .{ .arena = captured.arena, .value = captured.metadata, .tenure = .issue() };
 }
 
 fn admittedCut(
@@ -231,7 +235,7 @@ pub fn captureDetailed(
         try data.state_image.decodeGraph(a, checkpoint)
     else
         null;
-    return .{ .arena = captured.arena, .snapshot_owner = snapshot, .value = .{
+    return .{ .arena = captured.arena, .snapshot_owner = snapshot, .tenure = .issue(), .value = .{
         .metadata = captured.metadata,
         .value_coverage = captured.value_coverage,
         .values = captured.values,

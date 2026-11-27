@@ -83,7 +83,6 @@ pub const deriveRecord = ordinary.deriveRecord;
 pub const approvedRootIdentity = ordinary.approvedRootIdentity;
 pub const Derivation = legacy.Derivation;
 pub const Evidence = legacy.Evidence;
-pub const SourceDefinition = legacy.SourceDefinition;
 pub const SourceModule = legacy.SourceModule;
 pub const SourceReferences = legacy.SourceReferences;
 pub const OwnedSourceReferences = legacy.OwnedSourceReferences;

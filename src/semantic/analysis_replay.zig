@@ -2,6 +2,7 @@ const std = @import("std");
 const data = @import("horos_data");
 const source = @import("horos").source;
 const projection = @import("projection.zig");
+const results = @import("results.zig");
 const machines = @import("machine.zig");
 const edges = @import("edges.zig");
 const equality = @import("record_equal.zig");
@@ -62,8 +63,8 @@ pub fn encodeReplayInput(a: std.mem.Allocator, input: ReplayInput) projection.Er
 pub fn decodeReplayOutput(
     a: std.mem.Allocator,
     bytes: []const u8,
-) projection.Error!projection.Owned(ReplayOutput) {
-    return projection.decode(ReplayOutput, a, bytes);
+) projection.Error!results.Owned(ReplayOutput) {
+    return results.decode(ReplayOutput, a, bytes);
 }
 
 const Definition = struct {

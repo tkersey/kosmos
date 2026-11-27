@@ -8,18 +8,22 @@ const artifact = @import("artifact.zig");
 const trusted = @import("trusted.zig");
 const service = @import("service.zig");
 const projection = @import("projection.zig");
+const results = @import("results.zig");
 const tenure = @import("../interpreter_v2/tenure.zig");
 const protocol = data.invocation;
 
 pub const Operation = enum { initialize, advance, observe, project, finish };
+pub const Event = results.Owned(service.Event);
 pub const Pump = union(enum) {
     suspended,
-    event: projection.Owned(service.Event),
+    event: Event,
     closed,
 
     pub fn deinit(self: *Pump) void {
-        if (self.* == .event) self.event.deinit();
-        self.* = undefined;
+        switch (self.*) {
+            .event => |*event| event.deinit(),
+            .suspended, .closed => {},
+        }
     }
 };
 
@@ -225,7 +229,7 @@ pub const Driver = struct {
                     self.outer.program.effects[0].identity,
                     service.identity,
                 )) return error.InvalidBridge;
-                var event = try projection.decode(
+                var event = try results.decode(
                     service.Event,
                     self.allocator,
                     try self.outer.bytes(&request.payload),
@@ -274,7 +278,7 @@ pub const Driver = struct {
         self.last_cut = event.cut;
     }
 
-    pub fn exchange(self: *Driver, command: service.Command) !projection.Owned(service.Event) {
+    pub fn exchange(self: *Driver, command: service.Command) !Event {
         try self.submit(command);
         return switch (try self.pump(null)) {
             .event => |event| event,
@@ -388,7 +392,7 @@ pub const Driver = struct {
             .payload = payload,
         });
         self.expected_reply = ExpectedReply.fromRequest(request);
-        return .{ .allocator = a, .state = state, .request = request };
+        return .{ .allocator = a, .state = state, .request = request, .tenure = .issue() };
     }
 
     fn currentExpected(self: *Driver) !ExpectedReply {

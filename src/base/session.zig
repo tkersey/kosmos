@@ -27,13 +27,15 @@ pub const Pending = struct {
     allocator: std.mem.Allocator,
     state: []u8,
     request: protocol.Request,
+    tenure: tenure.Result,
     pub fn deinit(self: *Pending) void {
-        self.allocator.free(self.state);
-        self.allocator.free(self.request.binding.semantic_identity);
-        self.allocator.free(self.request.binding.payload_schema);
-        self.allocator.free(self.request.binding.resume_schema);
-        self.allocator.free(self.request.binding.payload);
-        self.* = undefined;
+        const live = tenure.released(self) orelse return;
+        live.allocator.free(live.state);
+        live.allocator.free(live.request.binding.semantic_identity);
+        live.allocator.free(live.request.binding.payload_schema);
+        live.allocator.free(live.request.binding.resume_schema);
+        live.allocator.free(live.request.binding.payload);
+        tenure.retire(live);
     }
 };
 pub const Counter = struct { functions: []const p.Id, count: *u64 };
@@ -620,7 +622,7 @@ pub const Session = struct {
         errdefer allocator.free(name);
         const payload = try allocator.dupe(u8, try self.bytes(&operation.payload));
         errdefer allocator.free(payload);
-        return .{ .allocator = allocator, .state = state, .request = try protocol.request(.{
+        const request = try protocol.request(.{
             .program_identity = self.program_identity,
             .pending_state_digest = hasher.finalResult(),
             .effect = operation.effect,
@@ -628,7 +630,8 @@ pub const Session = struct {
             .payload_schema = payload_schema,
             .resume_schema = resume_schema,
             .payload = payload,
-        }) };
+        });
+        return .{ .allocator = allocator, .state = state, .request = request, .tenure = .issue() };
     }
 
     pub fn answer(self: *Session, input: []const u8) Error!void {

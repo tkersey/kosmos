@@ -199,7 +199,7 @@ pub fn wrongObservation(
     root: *const kosmos.RuntimeArtifact,
     guest: *const data.program_image.Admitted,
 ) !kosmos.RuntimeArtifact {
-    var definition = try kosmos.RuntimeCompiler.SourceDefinition.init(
+    var definition = try @import("semantic/compiler.zig").SourceDefinition.init(
         a,
         (try root.bundle()).guest != null,
         (try root.bundle()).hooks,

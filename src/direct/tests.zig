@@ -2585,3 +2585,50 @@ test "a ledger refuses a transaction of every kind once another issuer takes its
     ));
     try std.testing.expect(!ledger.exhausted);
 }
+
+fn expectReleasedOnce(ledger: *tenures.Ledger, result: anytype) !void {
+    var copy = result.*;
+    result.deinit();
+    try std.testing.expectEqual(null, ledger.misuse);
+    copy.deinit();
+    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
+    ledger.misuse = null;
+    result.deinit();
+    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
+    ledger.misuse = null;
+}
+
+test "a ledger refuses a caller-owned result released twice through a copy" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    var epochs: [1 << 12]u64 = undefined;
+    var ledger: tenures.Ledger = .init(&epochs);
+    ledger.install();
+    defer ledger.uninstall();
+    var prepared = try core.Prepared.initRealization(a, image, .direct);
+    defer prepared.deinit();
+    var encoding = try Resident.start(a, &prepared, input);
+    var encoded = try encoding.publish(.{ .encoded = a }, .none, .{ .checkpoint = .receipt });
+    try expectReleasedOnce(&ledger, &encoded);
+    a.free(try encoding.takeCheckpoint(a));
+    var recording = try Resident.start(a, &prepared, input);
+    var recorded = try recording.publish(.{ .record = a }, .none, .{ .checkpoint = .receipt });
+    var outcome = recorded.outcome.record;
+    var stale = recorded;
+    const receipt = recorded.takeCheckpoint();
+    stale.deinit();
+    try std.testing.expectEqual(tenures.Misuse.stale, ledger.misuse.?);
+    ledger.misuse = null;
+    try expectReleasedOnce(&ledger, &recorded);
+    outcome.deinit();
+    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
+    ledger.misuse = null;
+    receipt.?.deinit();
+    var observed = try recording.runtimeObservation(a);
+    try expectReleasedOnce(&ledger, &observed);
+    a.free(try recording.takeCheckpoint(a));
+    try std.testing.expectEqual(null, ledger.misuse);
+    try std.testing.expect(!ledger.exhausted);
+}

@@ -60,7 +60,8 @@ fn checkContext(bundle: artifact.Bundle) !void {
 fn checkVerifierWork(bundle: artifact.Bundle, proof: compiler.RecoveryDerivation) !void {
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
-    var definition = try compiler.SourceDefinition.init(a, true, bundle.hooks);
+    const Definition = @import("semantic/compiler.zig").SourceDefinition;
+    var definition = try Definition.init(a, true, bundle.hooks);
     defer definition.deinit();
     const original = try records.module(scratch.allocator(), definition.module());
     const limits = compiler.recovery_limits;

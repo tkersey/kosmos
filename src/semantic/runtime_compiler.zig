@@ -14,7 +14,6 @@ pub const ValidationPolicy = legacy.ValidationPolicy;
 pub const Options = legacy.Options;
 pub const Derivation = legacy.Derivation;
 pub const Evidence = legacy.Evidence;
-pub const SourceDefinition = legacy.SourceDefinition;
 pub const SourceModule = legacy.SourceModule;
 pub const SourceReferences = legacy.SourceReferences;
 pub const OwnedSourceReferences = legacy.OwnedSourceReferences;
@@ -35,7 +34,7 @@ pub const ExportedSource = struct {
     value: SourceBundle,
     retained: trusted.Retained,
     derived: trusted.Retained,
-    definition: SourceDefinition,
+    definition: legacy.SourceDefinition,
     tenure: tenure.Tenure,
 
     pub fn deinit(self: *ExportedSource) void {

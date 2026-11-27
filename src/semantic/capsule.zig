@@ -7,6 +7,8 @@ const trusted = @import("trusted.zig");
 const service = @import("service.zig");
 const driver = @import("driver.zig");
 const projection = @import("projection.zig");
+const results = @import("results.zig");
+const tenure = @import("../interpreter_v2/tenure.zig");
 const realization = @import("realization.zig");
 const base = @import("../base/session.zig");
 const preparation = @import("../interpreter_v2/prepared.zig");
@@ -49,8 +51,8 @@ pub const Envelope = struct {
 
 /// Decode the retained private command for an enclosing owner to check against
 /// its durable accepted control. This grants no execution or response authority.
-pub fn readCommand(a: std.mem.Allocator, bytes: []const u8) !projection.Owned(service.Command) {
-    return projection.decode(service.Command, a, bytes);
+pub fn readCommand(a: std.mem.Allocator, bytes: []const u8) !results.Owned(service.Command) {
+    return results.decode(service.Command, a, bytes);
 }
 
 pub fn reference(bytes: []const u8) Reference {
@@ -58,7 +60,7 @@ pub fn reference(bytes: []const u8) Reference {
 }
 
 /// Read-only content inspection. This supplies no custody or execution grant.
-pub fn read(a: std.mem.Allocator, bytes: []const u8) !projection.Owned(Envelope) {
+pub fn read(a: std.mem.Allocator, bytes: []const u8) !results.Owned(Envelope) {
     var decoded = try projection.decode(Envelope, a, bytes);
     errdefer decoded.deinit();
     const canonical = try projection.encode(Envelope, a, decoded.value);
@@ -68,7 +70,7 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8) !projection.Owned(Envelope)
         decoded.value.record.contract,
         identity,
     )) return error.InvalidCapsule;
-    return decoded;
+    return results.adopt(Envelope, decoded);
 }
 
 pub fn publish(
@@ -433,14 +435,16 @@ pub const OuterView = struct {
 };
 
 pub const OuterInspection = struct {
-    envelope: projection.Owned(Envelope),
+    envelope: results.Owned(Envelope),
     details: @import("views.zig").Detailed,
     value: OuterView,
+    tenure: tenure.Result,
 
     pub fn deinit(self: *OuterInspection) void {
-        self.details.deinit();
-        self.envelope.deinit();
-        self.* = undefined;
+        const live = tenure.released(self) orelse return;
+        live.details.deinit();
+        live.envelope.deinit();
+        tenure.retire(live);
     }
 };
 
@@ -484,6 +488,7 @@ pub fn inspectOuter(
         .envelope = envelope,
         .details = details,
         .value = .{ .capsule = record, .state = details.value },
+        .tenure = .issue(),
     };
 }
 

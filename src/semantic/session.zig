@@ -111,7 +111,7 @@ pub const Prepared = struct {
 };
 
 const View = struct {
-    event: projection.Owned(service.Event),
+    event: driver.Event,
     arena: std.heap.ArenaAllocator,
     blobs: std.ArrayList([]const u8) = .empty,
     observation: Observation = undefined,
@@ -124,7 +124,7 @@ const View = struct {
     }
     fn init(
         a: std.mem.Allocator,
-        event: projection.Owned(service.Event),
+        event: driver.Event,
         admitted: *const data.program_image.Admitted,
     ) Error!View {
         var self: View = .{ .event = event, .arena = .init(a) };

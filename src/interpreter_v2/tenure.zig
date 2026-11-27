@@ -7,6 +7,26 @@ pub const Misuse = enum { released, stale };
 pub const Tenure = if (builtin.is_test) Tracked else Untracked;
 pub const Identity = if (builtin.is_test) struct { ledger: u64, serial: usize } else struct {};
 
+pub const Result = struct {
+    tenure: Tenure,
+
+    pub fn issue() Result {
+        return .{ .tenure = .issue() };
+    }
+
+    pub inline fn current(self: Result) bool {
+        return self.tenure.current();
+    }
+
+    pub inline fn advance(self: *Result) bool {
+        return self.tenure.advance();
+    }
+
+    pub inline fn release(self: *Result) bool {
+        return self.tenure.release();
+    }
+};
+
 pub const Ledger = struct {
     epochs: []u64,
     identity: u64,
