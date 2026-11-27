@@ -424,9 +424,9 @@ copy is an alias, and releasing a copy as well is undefined, like any Zig owned
 value. The ledger sees no caller-owned result, and nothing guarantees that a
 second release of one is refused or reported. The simulation's quarantining
 allocator, which never reuses a freed block and fills it with `0xaa`, counts a
-release of a block it does not hold live as an invalid release, and the
-simulator reports any invalid release as a violation of the ownership law
-(memory released twice), so this invalid-release check may also report some
+release of a block it does not hold live, or of another length or alignment
+than the block's, as an invalid release, and the simulator reports any invalid
+release as a violation of the ownership law, so this check may also report some
 double frees of caller-owned results. That is a side effect, not a guarantee: a
 second release that first reads freed memory, as an arena's `deinit` reads its
 buffer list, reads the poison and the run fails with no report, and the
