@@ -14,7 +14,7 @@ comptime {
 pub const Ledger = struct {
     epochs: []u64,
     identity: u64,
-    quarantine: ?*const Quarantine = null,
+    quarantine: ?*Quarantine = null,
     issued: usize = 0,
     misuse: ?Misuse = null,
     exhausted: bool = false,
@@ -26,7 +26,7 @@ pub const Ledger = struct {
         return .{ .epochs = epochs, .identity = ledgers };
     }
 
-    pub fn install(self: *Ledger, quarantine: *const Quarantine) void {
+    pub fn install(self: *Ledger, quarantine: *Quarantine) void {
         std.debug.assert(installed == null);
         self.quarantine = quarantine;
         installed = self;
@@ -51,7 +51,7 @@ pub const Quarantine = struct {
     invalid_releases: usize = 0,
 
     const poison: u8 = 0xaa;
-    const Live = struct { len: usize, alignment: std.mem.Alignment };
+    const Live = struct { len: usize, alignment: std.mem.Alignment, sealed: bool = false };
     const Block = struct { address: usize, live: Live };
     const vtable: std.mem.Allocator.VTable = .{
         .alloc = alloc,
@@ -64,8 +64,14 @@ pub const Quarantine = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
-    pub fn holds(self: *const Quarantine, memory: *const anyopaque) bool {
-        return self.live.contains(@intFromPtr(memory));
+    fn sealable(self: *const Quarantine, storage: *const anyopaque) bool {
+        const entry = self.live.get(@intFromPtr(storage)) orelse return false;
+        return !entry.sealed;
+    }
+
+    fn markSealed(self: *Quarantine, storage: *const anyopaque) void {
+        std.debug.assert(self.sealable(storage));
+        self.live.getPtr(@intFromPtr(storage)).?.sealed = true;
     }
 
     fn of(context: *anyopaque) *Quarantine {
@@ -110,7 +116,7 @@ pub const Quarantine = struct {
     }
 
     pub fn deinit(self: *Quarantine) void {
-        if (installed) |ledger| std.debug.assert(ledger.quarantine != @as(?*const Quarantine, self));
+        if (installed) |ledger| std.debug.assert(ledger.quarantine != @as(?*Quarantine, self));
         for (self.quarantined.items) |block| {
             const memory: [*]u8 = @ptrFromInt(block.address);
             self.backing.rawFree(memory[0..block.live.len], block.live.alignment, 0);
@@ -205,7 +211,7 @@ pub fn settled(transaction: anytype) ?@TypeOf(transaction) {
 }
 
 pub fn seal(comptime Handle: type, storage: *Handle.Storage) *Handle {
-    if (builtin.is_test) if (installed) |ledger| std.debug.assert(ledger.quarantine.?.holds(storage));
+    if (builtin.is_test) if (installed) |ledger| ledger.quarantine.?.markSealed(storage);
     return @ptrCast(storage);
 }
 
@@ -360,4 +366,26 @@ test "a quarantined sealed storage is never reused, so a stale release is refuse
     try std.testing.expectEqual(Misuse.released, ledger.misuse.?);
     allocator.destroy(released(second).?);
     try std.testing.expectEqual(0, quarantine.invalid_releases);
+}
+
+test "a quarantine seals only its live storage, and each address once" {
+    var quarantine: Quarantine = .{ .backing = std.testing.allocator };
+    defer quarantine.deinit();
+    var epochs: [2]u64 = undefined;
+    var ledger: Ledger = .init(&epochs);
+    ledger.install(&quarantine);
+    defer ledger.uninstall();
+    const Handle = opaque {
+        pub const Storage = struct { tenure: Tracked };
+    };
+    var outside: Handle.Storage = .{ .tenure = .issue() };
+    try std.testing.expect(!quarantine.sealable(&outside));
+    const allocator = quarantine.allocator();
+    const storage = try allocator.create(Handle.Storage);
+    storage.* = .{ .tenure = .issue() };
+    try std.testing.expect(quarantine.sealable(storage));
+    const handle = seal(Handle, storage);
+    try std.testing.expect(!quarantine.sealable(storage));
+    allocator.destroy(released(unseal(Handle, handle)).?);
+    try std.testing.expect(!quarantine.sealable(storage));
 }
