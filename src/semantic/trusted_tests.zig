@@ -359,18 +359,32 @@ const host_surface = [_][]const u8{
 };
 
 test "the public roots export the host surface and reach no engine" {
+    var beyond: usize = 0;
     inline for (public_roots) |root| {
-        const names = @typeInfo(root).@"struct".decl_names;
+        const names: []const []const u8 = @typeInfo(root).@"struct".decl_names;
+        for (names) |name| {
+            for (host_surface) |allowed| {
+                if (std.mem.eql(u8, name, allowed)) break;
+            } else {
+                std.debug.print("{s} is exported beyond the host surface\n", .{name});
+                beyond += 1;
+            }
+        }
         try std.testing.expectEqual(host_surface.len, names.len);
-        for (host_surface, names) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
     }
+    try std.testing.expectEqual(0, beyond);
     const found = comptime reachable(&public_roots);
     const engines = [_]type{
         @import("../interpreter_v2/execution.zig").Execution,
         @import("../direct/session.zig").Session,
         @import("../direct/lockstep.zig").Lockstep,
     };
-    inline for (engines) |Engine| try std.testing.expect(comptime !contains(found, Engine));
+    var reached: usize = 0;
+    inline for (engines) |Engine| if (comptime contains(found, Engine)) {
+        std.debug.print("{s} is reachable from a public root\n", .{@typeName(Engine)});
+        reached += 1;
+    };
+    try std.testing.expectEqual(0, reached);
 }
 
 const CustodyFixture = struct {
