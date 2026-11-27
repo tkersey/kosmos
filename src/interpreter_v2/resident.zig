@@ -461,13 +461,11 @@ pub const Resident = struct {
         try state.identity.retain();
         errdefer state.identity.release();
         const receipt = try tenure.create(Checkpoint, session.allocator, .{
-            .allocator = session.allocator,
             .bytes = bytes,
             .pending_digest = finished.pending_digest,
             .issuer = state.identity,
             .generation = generation,
             .outer_revision = outerRevision(session),
-            .tenure = .issue(),
         });
         finished.checkpoint = null;
         return receipt;
@@ -699,13 +697,11 @@ pub const Resident = struct {
         try state.identity.retain();
         errdefer state.identity.release();
         return tenure.create(CapsuleReceipt, output, .{
-            .allocator = output,
             .bytes = bytes,
             .kind = kind,
             .issuer = state.identity,
             .generation = state.generation,
             .outer_revision = driver.revision,
-            .tenure = .issue(),
         });
     }
     pub fn transferCapsule(

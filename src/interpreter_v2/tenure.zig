@@ -246,15 +246,36 @@ pub fn settled(transaction: anytype) ?@TypeOf(transaction) {
     return if (live.issuer.tenure.advance()) live else null;
 }
 
+pub fn Fields(comptime Handle: type) type {
+    const storage = @typeInfo(Handle.Storage).@"struct";
+    const count = storage.field_names.len - 2;
+    var names: [count][]const u8 = undefined;
+    var types: [count]type = undefined;
+    var attributes: [count]std.builtin.Type.Struct.FieldAttributes = undefined;
+    var index: usize = 0;
+    for (storage.field_names, storage.field_types, storage.field_attrs) |name, Field, attribute| {
+        if (std.mem.eql(u8, name, "allocator") or std.mem.eql(u8, name, "tenure")) continue;
+        names[index] = name;
+        types[index] = Field;
+        attributes[index] = attribute;
+        index += 1;
+    }
+    std.debug.assert(index == count);
+    return @Struct(.auto, null, &names, &types, &attributes);
+}
+
 pub fn create(
     comptime Handle: type,
     allocator: std.mem.Allocator,
-    value: Handle.Storage,
+    fields: Fields(Handle),
 ) std.mem.Allocator.Error!*Handle {
     const quarantine = guard();
     const serial = if (quarantine) |guarded| guarded.allocated else 0;
     const storage = try allocator.create(Handle.Storage);
-    storage.* = value;
+    inline for (@typeInfo(Fields(Handle)).@"struct".field_names) |name|
+        @field(storage, name) = @field(fields, name);
+    storage.allocator = allocator;
+    storage.tenure = .issue();
     if (quarantine) |guarded| guarded.markSealed(Handle, storage, serial);
     return @ptrCast(storage);
 }
@@ -432,13 +453,13 @@ test "a quarantined sealed storage is never reused, so a stale release is refuse
     ledger.install(&quarantine);
     defer ledger.uninstall();
     const Handle = opaque {
-        pub const Storage = struct { tenure: Tracked };
+        pub const Storage = struct { allocator: std.mem.Allocator, tenure: Tracked };
     };
     const allocator = quarantine.allocator();
-    const handle = try create(Handle, allocator, .{ .tenure = .issue() });
+    const handle = try create(Handle, allocator, .{});
     const first = unseal(Handle, handle);
     allocator.destroy(released(first).?);
-    const second = unseal(Handle, try create(Handle, allocator, .{ .tenure = .issue() }));
+    const second = unseal(Handle, try create(Handle, allocator, .{}));
     try std.testing.expect(second != first);
     try std.testing.expectEqual(null, released(unseal(Handle, handle)));
     try std.testing.expectEqual(Misuse.released, ledger.misuse.?);
@@ -454,14 +475,14 @@ test "tenure.create seals only the exact block the quarantine allocates in the c
     ledger.install(&quarantine);
     defer ledger.uninstall();
     const Handle = opaque {
-        pub const Storage = struct { tenure: Tracked };
+        pub const Storage = struct { allocator: std.mem.Allocator, tenure: Tracked };
     };
     const Storage = Handle.Storage;
     const Outer = struct { storage: Storage, extra: [64]u8 };
     const size = @sizeOf(Storage);
-    var outside: Storage = .{ .tenure = .issue() };
-    try std.testing.expect(!quarantine.sealable(Storage, &outside, quarantine.allocated));
     const allocator = quarantine.allocator();
+    var outside: Storage = .{ .allocator = allocator, .tenure = .issue() };
+    try std.testing.expect(!quarantine.sealable(Storage, &outside, quarantine.allocated));
     var serial = quarantine.allocated;
     const storage = try allocator.create(Storage);
     defer allocator.destroy(storage);
@@ -498,10 +519,34 @@ test "tenure.create seals only the exact block the quarantine allocates in the c
     const later = try allocator.create(Storage);
     defer allocator.destroy(later);
     try std.testing.expect(!quarantine.sealable(Storage, later, serial));
-    const sealed = unseal(Handle, try create(Handle, allocator, .{ .tenure = .issue() }));
+    const sealed = unseal(Handle, try create(Handle, allocator, .{}));
     try std.testing.expect(!quarantine.sealable(Storage, sealed, quarantine.allocated - 1));
     allocator.destroy(released(sealed).?);
     try std.testing.expect(!quarantine.sealable(Storage, sealed, quarantine.allocated - 1));
+}
+
+test "tenure.create issues a fresh tenure and keeps the allocator it allocated through" {
+    var quarantine: Quarantine = .{ .backing = std.testing.allocator };
+    defer quarantine.deinit();
+    var epochs: [4]u64 = undefined;
+    var ledger: Ledger = .init(&epochs);
+    ledger.install(&quarantine);
+    defer ledger.uninstall();
+    const Handle = opaque {
+        pub const Storage = struct { value: u64, allocator: std.mem.Allocator, tenure: Tracked };
+    };
+    var failing = std.testing.FailingAllocator.init(quarantine.allocator(), .{});
+    const first = unseal(Handle, try create(Handle, failing.allocator(), .{ .value = 1 }));
+    const second = unseal(Handle, try create(Handle, failing.allocator(), .{ .value = 2 }));
+    try std.testing.expectEqual(@as(*anyopaque, &failing), first.allocator.ptr);
+    try std.testing.expectEqual(0, first.tenure.serial);
+    try std.testing.expectEqual(1, second.tenure.serial);
+    try std.testing.expectEqual(2, second.value);
+    failing.allocator().destroy(released(first).?);
+    try std.testing.expectEqual(&second.tenure, &held(second).?.tenure);
+    failing.allocator().destroy(released(second).?);
+    try std.testing.expectEqual(null, ledger.misuse);
+    try std.testing.expectEqual(0, quarantine.invalid_releases);
 }
 
 test "a quarantine counts a release unlike its allocation as invalid" {
@@ -531,26 +576,26 @@ test "an installed ledger lets unseal take only a handle that tenure.create made
     ledger.install(&quarantine);
     defer ledger.uninstall();
     const Handle = opaque {
-        pub const Storage = struct { tenure: Tracked };
+        pub const Storage = struct { allocator: std.mem.Allocator, tenure: Tracked };
     };
     const Other = opaque {
-        pub const Storage = struct { tenure: Tracked };
+        pub const Storage = struct { allocator: std.mem.Allocator, tenure: Tracked };
     };
     const Pun = extern union { storage: *Handle.Storage, handle: *Handle };
     const Cross = extern union { handle: *Handle, other: *Other };
     const allocator = quarantine.allocator();
     const minted = try allocator.create(Handle.Storage);
-    minted.* = .{ .tenure = .issue() };
+    minted.* = .{ .allocator = allocator, .tenure = .issue() };
     const punned: *Handle = (Pun{ .storage = minted }).handle;
     const cast: *Handle = @ptrCast(minted);
     try std.testing.expect(!quarantine.sealedAs(Handle, punned));
     try std.testing.expect(!quarantine.sealedAs(Handle, cast));
-    var outside: Handle.Storage = .{ .tenure = .issue() };
+    var outside: Handle.Storage = .{ .allocator = allocator, .tenure = .issue() };
     try std.testing.expect(!quarantine.sealedAs(Handle, @as(*Handle, @ptrCast(&outside))));
-    const handle = try create(Handle, allocator, .{ .tenure = .issue() });
+    const handle = try create(Handle, allocator, .{});
     try std.testing.expect(quarantine.sealedAs(Handle, handle));
     try std.testing.expect(!quarantine.sealedAs(Other, (Cross{ .handle = handle }).other));
-    const other = try create(Other, allocator, .{ .tenure = .issue() });
+    const other = try create(Other, allocator, .{});
     try std.testing.expect(quarantine.sealedAs(Other, other));
     try std.testing.expect(!quarantine.sealedAs(Handle, (Cross{ .other = other }).handle));
     allocator.destroy(released(unseal(Handle, handle)).?);
