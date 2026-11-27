@@ -1,6 +1,6 @@
 const std = @import("std");
 const horos = @import("horos");
-const kosmos = @import("kosmos");
+const kosmos = @import("kosmos").internal;
 const data = horos.data;
 
 fn program(a: std.mem.Allocator, external: bool) ![]u8 {

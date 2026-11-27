@@ -1,5 +1,5 @@
 const std = @import("std");
-const ordinary = @import("kosmos");
+const ordinary = @import("kosmos").internal;
 const checked = @import("kosmos_recovery");
 
 comptime {

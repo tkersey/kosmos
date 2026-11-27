@@ -1,5 +1,5 @@
 //! Public production runtime retains exact reply contracts under exclusive ownership.
-const runtime = @import("kosmos");
+const runtime = @import("kosmos").internal;
 // Independent response rejection and lifecycle checks for Resident-owned facts.
 const std = @import("std");
 const horos = @import("horos");

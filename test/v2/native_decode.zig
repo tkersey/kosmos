@@ -1,7 +1,7 @@
 //! The baseline generator is fixed to Horos 4.0.0 / Kosmos 7.0.0.
 const std = @import("std");
 const horos = @import("horos");
-const kosmos = @import("kosmos");
+const kosmos = @import("kosmos").internal;
 const a = std.testing.allocator;
 
 fn digest(bytes: []const u8) [32]u8 {

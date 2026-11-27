@@ -1,9 +1,10 @@
 const std = @import("std");
 const horos = @import("horos");
 const source = horos.source;
-const Session = @import("kosmos").Session;
+const kosmos = @import("kosmos").internal;
+const Session = kosmos.Session;
 const testing = std.testing;
-const Resident = @import("kosmos").Resident;
+const Resident = kosmos.Resident;
 
 test {
     _ = @import("source_regressions.zig");
@@ -67,7 +68,7 @@ test "ownership: encoded cursors export canonical immutable checkpoints and rest
     defer session.deinit();
     const initial = try session.checkpoint(testing.allocator);
     defer testing.allocator.free(initial);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     for ([_]bool{ false, true }) |checkpoint_mode|
         try residentFailureSweep(&prepared, .{ .checkpoint = initial }, .none, checkpoint_mode);
@@ -532,7 +533,7 @@ fn releaseResident(resident: *Resident) void {
 
 fn residentBeforeOwnedUnwind(
     allocator: std.mem.Allocator,
-    prepared: *const @import("kosmos").Prepared,
+    prepared: *const kosmos.Prepared,
 ) !Resident {
     var resident = try Resident.start(allocator, prepared, &.{});
     errdefer releaseResident(&resident);
@@ -553,7 +554,7 @@ test "ownership: live owned unwind preserves physical ownership and retry under 
     defer compiled.deinit();
     const image = try programBytes(compiled.program);
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     var counting = testing.FailingAllocator.init(testing.allocator, .{});
     var reference = try residentBeforeOwnedUnwind(counting.allocator(), &prepared);
@@ -602,7 +603,7 @@ const ResidentFixture = struct {
     fn restore(
         self: ResidentFixture,
         allocator: std.mem.Allocator,
-        prepared: *const @import("kosmos").Prepared,
+        prepared: *const kosmos.Prepared,
     ) !Resident {
         var resident = try Resident.restore(allocator, prepared, self.checkpoint);
         errdefer releaseResident(&resident);
@@ -616,7 +617,7 @@ const ResidentFixture = struct {
 };
 
 fn residentFailureSweep(
-    prepared: *const @import("kosmos").Prepared,
+    prepared: *const kosmos.Prepared,
     fixture: ResidentFixture,
     control: horos.data.invocation.Control,
     checkpoint_mode: bool,
@@ -687,7 +688,7 @@ fn residentFailureSweep(
 }
 
 fn residentPublicationFailure(
-    prepared: *const @import("kosmos").Prepared,
+    prepared: *const kosmos.Prepared,
     fixture: ResidentFixture,
     control: horos.data.invocation.Control,
     checkpoint_mode: bool,
@@ -747,7 +748,7 @@ test "ownership: rollback preserves replies cleanup and reentry on publication f
         defer compiled.deinit();
         const image = try programBytes(compiled.program);
         defer testing.allocator.free(image);
-        var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+        var prepared = try kosmos.Prepared.init(testing.allocator, image);
         defer prepared.deinit();
         const arguments: []const u8 = switch (index) {
             0 => &.{ 42, 0, 0, 0, 0, 0, 0, 0 },
@@ -810,7 +811,7 @@ test "behavior: resident output capacity and checkpoint transfer preserve custod
     defer compiled.deinit();
     const image = try programBytes(compiled.program);
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     var resident = try Resident.start(testing.allocator, &prepared, &.{ 42, 0, 0, 0, 0, 0, 0, 0 });
     defer releaseResident(&resident);
@@ -871,7 +872,7 @@ test "ownership: shallow resumption preserves every resident boundary after fail
     defer compiled.deinit();
     const image = try programBytes(compiled.program);
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     var resident = try Resident.start(testing.allocator, &prepared, &.{});
     defer releaseResident(&resident);
@@ -945,7 +946,7 @@ test "behavior: independent native residents release shared preparation exactly 
     defer if (memory.deinit() != .ok) @panic("shared preparation leaked");
     const allocator = memory.allocator();
     for (0..8) |_| {
-        var prepared = try @import("kosmos").Prepared.init(allocator, image);
+        var prepared = try kosmos.Prepared.init(allocator, image);
         defer prepared.deinit();
         var ready: std.atomic.Value(usize) = .init(0);
         var start: std.atomic.Value(bool) = .init(false);
@@ -987,7 +988,7 @@ test "behavior: resident progress defers checkpoint publication until explicitly
     defer compiled.deinit();
     const image = try programBytes(compiled.program);
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     var resident = try Resident.start(testing.allocator, &prepared, &.{ 42, 0, 0, 0, 0, 0, 0, 0 });
     defer releaseResident(&resident);
@@ -1036,7 +1037,7 @@ test "behavior: resident gate rejects reentrant observation during allocator cal
     defer compiled.deinit();
     const image = try programBytes(compiled.program);
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     var callback: Callback = .{ .child = testing.allocator };
     const allocator: std.mem.Allocator = .{ .ptr = &callback, .vtable = &.{
@@ -1085,8 +1086,8 @@ fn checkedCheckpoint(subject: *Session) !void {
     try testing.expectEqual(subject.program_identity, decoded.state.program_identity);
 }
 
-fn retainedPreparation(subject: *Session) !@import("kosmos").Prepared {
-    const borrowed: @import("kosmos").Prepared = .{
+fn retainedPreparation(subject: *Session) !kosmos.Prepared {
+    const borrowed: kosmos.Prepared = .{
         .guest = subject.driver.guest,
         .runtime = subject.driver.selected,
     };
@@ -1106,8 +1107,8 @@ fn drive(subject: *Session, quantum: ?usize) !@typeInfo(
     defer releaseResident(&resident);
     @memset(before, 0xff);
     const result = try subject.run(quantum);
-    _ = try @import("kosmos").invocation.advance(&invocation_session, .none, quantum);
-    var fresh = try @import("kosmos").invocation.finish(
+    _ = try kosmos.invocation.advance(&invocation_session, .none, quantum);
+    var fresh = try kosmos.invocation.finish(
         testing.allocator,
         &invocation_session,
         true,
@@ -1198,7 +1199,7 @@ fn programBytes(program: horos.data.activation.Program) ![]u8 {
 }
 
 test "behavior: prepared Programs reuse immutable code and facts across sequential Sessions" {
-    const Prepared = @import("kosmos").Prepared;
+    const Prepared = kosmos.Prepared;
     var builder = source.Builder.init(testing.allocator);
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try retainedInputExample(&builder));
@@ -1241,7 +1242,7 @@ test "behavior: prepared Programs reuse immutable code and facts across sequenti
 }
 
 test "behavior: Sessions retain preparation after all external prepared handles are released" {
-    const Prepared = @import("kosmos").Prepared;
+    const Prepared = kosmos.Prepared;
     var builder = source.Builder.init(testing.allocator);
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try retainedInputExample(&builder));
@@ -1273,14 +1274,14 @@ test "behavior: Sessions retain preparation after all external prepared handles 
 
 fn startPreparedFailure(
     allocator: std.mem.Allocator,
-    prepared: *const @import("kosmos").Prepared,
+    prepared: *const kosmos.Prepared,
 ) !void {
     var session = try Session.start(allocator, prepared, &.{ 1, 0, 0, 0, 0, 0, 0, 0 });
     defer session.deinit();
 }
 fn restorePreparedFailure(
     allocator: std.mem.Allocator,
-    prepared: *const @import("kosmos").Prepared,
+    prepared: *const kosmos.Prepared,
     checkpoint: []const u8,
 ) !void {
     var session = try Session.restore(allocator, prepared, checkpoint);
@@ -1293,7 +1294,7 @@ test "ownership: failed prepared starts and restores preserve the reusable owner
     defer compiled.deinit();
     const bytes = try programBytes(compiled.program);
     defer testing.allocator.free(bytes);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, bytes);
+    var prepared = try kosmos.Prepared.init(testing.allocator, bytes);
     defer prepared.deinit();
     const retained = try prepared.storageBytes();
     try @import("allocation_testing.zig").check(
@@ -1342,7 +1343,7 @@ fn retainedInputExample(builder: *source.Builder) !source.Module {
 
 fn invocationFailure(allocator: std.mem.Allocator, command: []const u8) !void {
     var output = @as([1024]u8, @splat(0xa5));
-    const bytes = @import("kosmos").invocation.invokeInto(allocator, command, &output) catch |err| {
+    const bytes = kosmos.invocation.invokeInto(allocator, command, &output) catch |err| {
         for (output) |byte| try testing.expectEqual(0xa5, byte);
         return err;
     };
@@ -1357,7 +1358,7 @@ fn invocationFailure(allocator: std.mem.Allocator, command: []const u8) !void {
 
 test "ownership: fresh invocation binds captures and rejects stale replies without mutation" {
     const protocol = horos.data.invocation;
-    const fresh = @import("kosmos").invocation;
+    const fresh = kosmos.invocation;
     var builder = source.Builder.init(testing.allocator);
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try retainedInputExample(&builder));
@@ -1418,7 +1419,7 @@ test "ownership: fresh invocation binds captures and rejects stale replies witho
 }
 
 test "behavior: current invocation preserves explicit yield polling and cancellation before work" {
-    const fresh = @import("kosmos").invocation;
+    const fresh = kosmos.invocation;
     var builder = source.Builder.init(testing.allocator);
     defer builder.deinit();
     const integer = try builder.scalar(u64);
@@ -1516,7 +1517,7 @@ test "behavior: cancellation rebinds a pending cleanup without repeating its sem
 
 fn restoreFailure(
     allocator: std.mem.Allocator,
-    prepared: *const @import("kosmos").Prepared,
+    prepared: *const kosmos.Prepared,
     checkpoint: []const u8,
 ) !void {
     var session = try Session.restore(allocator, prepared, checkpoint);
@@ -1541,7 +1542,7 @@ test "ownership: PST3 restore releases every partial owner on allocation failure
     defer testing.allocator.free(checkpoint);
     const image = try programBytes(compiled.program);
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     try @import("allocation_testing.zig").check(
         testing.allocator,
@@ -2022,7 +2023,7 @@ test "behavior: stable source resumes an owned package after its handler clause 
     ));
 }
 
-fn failingSession(allocator: std.mem.Allocator, prepared: *const @import("kosmos").Prepared) !void {
+fn failingSession(allocator: std.mem.Allocator, prepared: *const kosmos.Prepared) !void {
     var session = try Session.start(allocator, prepared, &.{});
     defer session.deinit();
     const before = try session.checkpoint(testing.allocator);
@@ -2042,7 +2043,7 @@ test "ownership: stable source releases partial native owners at every allocatio
     try testing.expect(try drive(&reference, null) == .completed);
     const image = try programBytes(compiled.program);
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     try @import("allocation_testing.zig").check(testing.allocator, failingSession, .{&prepared});
 }
@@ -2839,7 +2840,7 @@ fn argumentBytes(size: usize) ![]u8 {
 
 fn argumentSessionFailure(
     allocator: std.mem.Allocator,
-    prepared: *const @import("kosmos").Prepared,
+    prepared: *const kosmos.Prepared,
     input: []const u8,
 ) !void {
     var session = try Session.start(allocator, prepared, input);
@@ -2856,7 +2857,7 @@ fn argumentSessionFailure(
 test "ownership: argument backing releases every partial Session owner on allocation failure" {
     const image = try argumentImage();
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     const input = try argumentBytes(4096);
     defer testing.allocator.free(input);
@@ -2895,7 +2896,7 @@ test "behavior: argument Session survives caller release and sheds a large dead 
 
 fn argumentStoreFailure(
     allocator: std.mem.Allocator,
-    prepared: *const @import("kosmos").Prepared,
+    prepared: *const kosmos.Prepared,
     input: []const u8,
 ) !void {
     const admitted = try prepared.guest.admitted();
@@ -2952,7 +2953,7 @@ fn argumentStoreFailure(
 test "ownership: argument backing survives collection and reuse then compacts a tiny survivor" {
     const image = try argumentImage();
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     const input = try argumentBytes(4096);
     defer testing.allocator.free(input);
@@ -2966,7 +2967,7 @@ test "ownership: argument backing survives collection and reuse then compacts a 
 test "ownership: resident terminal compaction preserves rollback and releases backing at commit" {
     const image = try argumentImage();
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     const input = try argumentBytes(4096);
     defer testing.allocator.free(input);
@@ -3064,9 +3065,9 @@ test "behavior: handler continuation preserves staged operands across checkpoint
 fn prepareContractFailure(
     allocator: std.mem.Allocator,
     image: []const u8,
-    runtime: *const @import("kosmos").RuntimeArtifact,
+    runtime: *const kosmos.RuntimeArtifact,
 ) !void {
-    var prepared = try @import("kosmos").Prepared.initWithRuntime(allocator, image, runtime);
+    var prepared = try kosmos.Prepared.initWithRuntime(allocator, image, runtime);
     defer prepared.deinit();
 }
 
@@ -3091,7 +3092,7 @@ test "ownership: prepared contracts retain encoded bytes without canonicalizatio
     defer compiled.deinit();
     const image = try programBytes(compiled.program);
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     const admitted = try prepared.guest.admitted();
     const program = admitted.program();
@@ -3186,7 +3187,7 @@ test "behavior: bounded cuts reclaim dead blobs and preserve direct and captured
         );
         const image = try programBytes(original);
         defer testing.allocator.free(image);
-        var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+        var prepared = try kosmos.Prepared.init(testing.allocator, image);
         defer prepared.deinit();
         const payload = try testing.allocator.alloc(u8, 1 << 20);
         defer testing.allocator.free(payload);
@@ -3197,7 +3198,7 @@ test "behavior: bounded cuts reclaim dead blobs and preserve direct and captured
         try writer.bytes(payload);
         if (kind == 1) try writer.bytes(payload);
         for ([_]bool{ false, true }) |checkpoint_mode| {
-            var budget: @import("kosmos").AllocationBudget = .{
+            var budget: kosmos.AllocationBudget = .{
                 .parent = testing.allocator,
                 .limit = 32 << 20,
             };
@@ -3243,7 +3244,7 @@ test "behavior: bounded cuts reclaim dead blobs and preserve direct and captured
 test "ownership: active-cut blob reclamation rolls back allocation and publication failures" {
     const image = try programBytes(blobRetentionProgram(false));
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     const payload = try testing.allocator.alloc(u8, 64 << 10);
     defer testing.allocator.free(payload);
@@ -3332,9 +3333,9 @@ test "behavior: public suspension releases large dead input backing while preser
         defer compiled.deinit();
         const image = try programBytes(compiled.program);
         defer testing.allocator.free(image);
-        var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+        var prepared = try kosmos.Prepared.init(testing.allocator, image);
         defer prepared.deinit();
-        var workspace = @import("kosmos").Workspace.init(backing);
+        var workspace = kosmos.Workspace.init(backing);
         var session = try Session.start(
             workspace.allocator(),
             &prepared,
@@ -3383,7 +3384,7 @@ test "ownership: suspension reclamation preserves exhaustive rollback and large 
     defer compiled.deinit();
     const image = try programBytes(compiled.program);
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     for ([_]usize{ 8, 8192 }) |count| {
         var input: [65540]u8 = undefined;
@@ -3413,7 +3414,7 @@ test "ownership: suspension reclamation preserves exhaustive rollback and large 
         }
         try testing.expect(found);
         const fixture: ResidentFixture = .{ .checkpoint = initial, .prefix_steps = steps };
-        var budget: @import("kosmos").AllocationBudget = .{
+        var budget: kosmos.AllocationBudget = .{
             .parent = testing.allocator,
             .limit = 32 << 20,
         };
@@ -3445,7 +3446,7 @@ test "behavior: retained recursive tail fixture preserves transactional rollback
     defer compiled.deinit();
     const image = try programBytes(compiled.program);
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     var session = try Session.start(testing.allocator, &prepared, &.{});
     defer session.deinit();
@@ -3492,7 +3493,7 @@ test "behavior: handler return functions distinguish body value from state" {
         defer compiled.deinit();
         const image = try programBytes(compiled.program);
         defer testing.allocator.free(image);
-        var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+        var prepared = try kosmos.Prepared.init(testing.allocator, image);
         defer prepared.deinit();
         var session = try Session.start(testing.allocator, &prepared, &.{});
         defer session.deinit();
@@ -3522,7 +3523,7 @@ test "behavior: closed handler bodies preserve escaping values and bounded-step 
         try configureClosedHandler(a, &program, mode);
         const image = try programBytes(program);
         defer testing.allocator.free(image);
-        var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+        var prepared = try kosmos.Prepared.init(testing.allocator, image);
         defer prepared.deinit();
         try expectClosedHandlerExecution(&prepared, image);
         var bounded = try Session.start(testing.allocator, &prepared, &.{});
@@ -3602,7 +3603,7 @@ test "behavior: sequence consumption keeps canonical state bounded and preserves
     defer compiled.deinit();
     const image = try programBytes(compiled.program);
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     var input: [1024]u8 = undefined;
     var writer: horos.data.wire.Writer = .{ .output = &input };
@@ -3646,7 +3647,7 @@ test "behavior: mutual tail entry restores each changed guest function" {
     defer compiled.deinit();
     const image = try programBytes(compiled.program);
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
     var session = try Session.start(testing.allocator, &prepared, &.{ 8, 0, 0, 0, 0, 0, 0, 0 });
     defer session.deinit();
@@ -3932,7 +3933,7 @@ const retainedTemplateProgram: horos.data.activation.Program = .{
 };
 
 const ResidentJob = struct {
-    prepared: @import("kosmos").Prepared,
+    prepared: kosmos.Prepared,
     allocator: std.mem.Allocator,
     ready: *std.atomic.Value(usize),
     start: *std.atomic.Value(bool),
@@ -4002,7 +4003,7 @@ fn expectLexicalCapture(builder: *source.Builder, original: source.Module) !void
 }
 
 fn expectResidentTransactionCopies(
-    prepared: *const @import("kosmos").Prepared,
+    prepared: *const kosmos.Prepared,
     state: []const u8,
 ) !void {
     var engine_storage = try Session.restore(
@@ -4131,7 +4132,7 @@ fn expectSuspensionContinuation(
 
 fn expectClonePublicationFailure(
     session: *Session,
-    prepared: *const @import("kosmos").Prepared,
+    prepared: *const kosmos.Prepared,
 ) !void {
     var found = false;
     for (0..256) |_| {
@@ -4186,7 +4187,7 @@ fn expectResidentOutputFailures(resident: *Resident, before: []const u8) !void {
 
 fn expectFreshReplyConsumption(image: []const u8, state: []const u8, identity: [32]u8) !void {
     const protocol = horos.data.invocation;
-    const fresh = @import("kosmos").invocation;
+    const fresh = kosmos.invocation;
     const response = try protocol.encodeOwned(protocol.Result, testing.allocator, .{
         .request_identity = identity,
         .value = &.{},
@@ -4398,7 +4399,7 @@ fn configureClosedHandler(
 }
 
 fn expectClosedHandlerExecution(
-    prepared: *const @import("kosmos").Prepared,
+    prepared: *const kosmos.Prepared,
     image: []const u8,
 ) !void {
     var session = try Session.start(testing.allocator, prepared, &.{});
@@ -4634,7 +4635,7 @@ fn expectDistinctRequestCaptures(
 }
 
 fn residentTransitionAllocations(
-    prepared: *const @import("kosmos").Prepared,
+    prepared: *const kosmos.Prepared,
     fixture: ResidentFixture,
     control: horos.data.invocation.Control,
     checkpoint_mode: bool,
@@ -4776,9 +4777,9 @@ fn logicalRetentionWitness(retain: bool, count: u64) !LogicalRetentionMetrics {
     defer compiled.deinit();
     const image = try programBytes(compiled.program);
     defer testing.allocator.free(image);
-    var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
+    var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
-    var budget: @import("kosmos").AllocationBudget = .{
+    var budget: kosmos.AllocationBudget = .{
         .parent = testing.allocator,
         .limit = std.math.maxInt(usize),
     };

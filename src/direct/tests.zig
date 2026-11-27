@@ -857,7 +857,7 @@ test "qualification follows the executed core and no label beside it" {
     try expectCertificationRefused(&prepared, input);
 }
 
-const RuntimeCompiler = @import("../root.zig").RuntimeCompiler;
+const RuntimeCompiler = @import("../root.zig").internal.RuntimeCompiler;
 
 fn derivedFrom(root: *const trusted.Artifact) !trusted.Artifact {
     var exported = try RuntimeCompiler.exportSource(a, root);

@@ -1,6 +1,6 @@
 const std = @import("std");
 const horos = @import("horos");
-const runtime = @import("kosmos");
+const runtime = @import("kosmos").internal;
 const fixture_options = @import("fixture_options");
 const realization: runtime.Realization = if (@hasDecl(fixture_options, "realization"))
     std.meta.stringToEnum(runtime.Realization, fixture_options.realization) orelse

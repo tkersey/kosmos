@@ -2,7 +2,7 @@
 const std = @import("std");
 const h = @import("horos");
 const d = h.data;
-const k = @import("kosmos");
+const k = @import("kosmos").internal;
 const a = std.testing.allocator;
 const p: d.activation.Program = .{
     .roots = .{ .entry = 0, .result = 0, .failure = 1 },

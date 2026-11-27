@@ -1,7 +1,7 @@
 const std = @import("std");
 const horos = @import("horos");
 const data = horos.data;
-const compiler = @import("recovery_root.zig").RuntimeCompiler;
+const compiler = @import("recovery_root.zig").internal.RuntimeCompiler;
 const legacy = @import("semantic/compiler.zig");
 const artifact = @import("semantic/artifact.zig");
 const trusted = @import("semantic/trusted.zig");
@@ -131,7 +131,7 @@ fn checkLegacyExport(exported: *const compiler.ExportedSource) !void {
 test "public checked source export preserves ordinary compiler types and lowering evidence" {
     try std.testing.expect(legacy.SourceBundle == compiler.SourceBundle);
     try std.testing.expect(legacy.Evidence == compiler.Evidence);
-    const public = @import("root.zig").RuntimeCompiler;
+    const public = @import("root.zig").internal.RuntimeCompiler;
     try std.testing.expect(@TypeOf(public.exportSource) == @TypeOf(compiler.exportSource));
     const BuiltinExporter = @TypeOf(public.exportBuiltinSource);
     try std.testing.expect(BuiltinExporter == @TypeOf(compiler.exportBuiltinSource));

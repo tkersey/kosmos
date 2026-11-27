@@ -1,6 +1,6 @@
 //! A source-package consumer of the actual public native module.
 const std = @import("std");
-const kosmos = @import("kosmos");
+const kosmos = @import("kosmos").internal;
 pub fn main(init: std.process.Init) !void {
     var session = try kosmos.Session.initImage(init.gpa, @embedFile("image"), &.{});
     defer session.deinit();

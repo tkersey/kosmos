@@ -174,8 +174,9 @@ test "no public declaration reaches an artifact core, admitted artifact or view"
     const found = comptime exposures(&public_roots, &listed_generic);
     report(found);
     try std.testing.expectEqual(0, found.len);
-    try std.testing.expect(@import("../root.zig").RuntimeArtifact == trusted.Artifact);
-    try std.testing.expect(@import("../recovery_root.zig").RuntimeArtifact == trusted.Artifact);
+    try std.testing.expect(@import("../root.zig").internal.RuntimeArtifact == trusted.Artifact);
+    const recovery = @import("../recovery_root.zig");
+    try std.testing.expect(recovery.internal.RuntimeArtifact == trusted.Artifact);
     try std.testing.expect(comptime sealedPointer(trusted.Artifact));
     try std.testing.expect(comptime sealedPointer(trusted.Retained));
     try std.testing.expectEqualDeep(
@@ -463,11 +464,12 @@ fn plain(comptime T: type) bool {
     return @typeInfo(T) != .@"opaque" and !custodial(T);
 }
 
-const Kind = enum { result, borrowed, host_allocator };
-const Category = enum { kosmos_owned, result, borrowed, host_allocator, outside };
+const Kind = enum { result, borrowed, host_allocator, host };
+const Category = enum { kosmos_owned, result, borrowed, host_allocator, host, outside };
 const Listed = struct { owner: []const u8, kind: Kind };
 
 const classified = [_]Listed{
+    .{ .owner = "src.boundary.host.Host", .kind = .host },
     .{ .owner = "src.semantic.session.Prepared", .kind = .result },
     .{ .owner = "src.interpreter_v2.resident.Publication", .kind = .result },
     .{ .owner = "src.interpreter_v2.resident.Published", .kind = .result },
@@ -591,7 +593,19 @@ fn satisfies(
         .result => keepsKosmosWhole(list, T) and takesOnlyResults(list, T),
         .borrowed => holdsOnlyHost(T) and !mutated(T),
         .host_allocator => allocatorShape(list, reached, T),
+        .host => createdAndDestroyed(T),
     };
+}
+
+fn createdAndDestroyed(comptime T: type) bool {
+    if (@typeInfo(T) != .@"opaque" or !@hasDecl(T, "create") or !@hasDecl(T, "destroy"))
+        return false;
+    const created = @typeInfo(@TypeOf(T.create)).@"fn".return_type.?;
+    const Created = switch (@typeInfo(created)) {
+        .error_union => |info| info.payload,
+        else => created,
+    };
+    return Created == *T and @TypeOf(T.destroy) == fn (*T) void;
 }
 
 const Names = []const []const u8;
@@ -664,17 +678,14 @@ test "every public custody holder falls in exactly one category by its predicate
 }
 
 const host_surface = [_][]const u8{
-    "package_version",        "Session",           "Prepared",
-    "Resident",               "Realization",       "default_realization",
-    "Checkpoint",             "Publication",       "RuntimeObservation",
-    "CapsuleReceipt",         "RuntimeArtifact",   "RuntimeCapsule",
-    "RuntimeCompiler",        "RuntimeViews",      "RuntimeAnalysis",
-    "RuntimeInstrumentation", "RuntimeExperiment", "RuntimeTransformation",
-    "invocation",             "Workspace",         "AllocationBudget",
-    "Statistics",             "Host",              "Capsule",
-    "Control",                "Destination",       "Drive",
-    "Publish",                "CheckpointMode",    "Ticket",
-    "Pump",                   "Digest",
+    "package_version", "internal",            "Host",
+    "Prepared",        "Resident",            "RuntimeArtifact",
+    "Realization",     "default_realization", "Statistics",
+    "Control",         "Drive",               "Publish",
+    "Destination",     "CheckpointMode",      "Publication",
+    "Published",       "Checkpoint",          "CapsuleReceipt",
+    "Ticket",          "RuntimeObservation",  "Pump",
+    "Capsule",         "Digest",
 };
 
 test "the public roots export the host surface and reach no engine" {

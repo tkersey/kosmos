@@ -1,6 +1,6 @@
 const std = @import("std");
 const data = @import("horos_data");
-const kosmos = @import("root.zig");
+const kosmos = @import("root.zig").internal;
 const projection = @import("semantic/projection.zig");
 const artifact = @import("semantic/artifact.zig");
 const example = @import("diagnostic_replay_example.zig");
