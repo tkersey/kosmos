@@ -1154,6 +1154,11 @@ const sealed_controls = [_]SealedControl{
         .root = "test/compile_fail/raw_core_share.zig",
         .expected = "has no member named 'share'",
     },
+    .{
+        .name = "receipt-identity",
+        .root = "test/compile_fail/receipt_identity.zig",
+        .expected = "Checkpoint.issuer -> receipt_identity.Identity (state_pointer)",
+    },
 };
 
 fn configureSealedControls(
@@ -1162,6 +1167,11 @@ fn configureSealedControls(
     publication: Publication,
     check: *std.Build.Step,
 ) void {
+    const values = b.createModule(.{
+        .root_source_file = b.path("src/boundary/values.zig"),
+        .target = host_modules.target,
+        .optimize = host_modules.host_mode,
+    });
     for (sealed_controls) |control| {
         const object = b.addObject(.{
             .name = control.name,
@@ -1169,7 +1179,10 @@ fn configureSealedControls(
                 .root_source_file = b.path(control.root),
                 .target = host_modules.target,
                 .optimize = host_modules.host_mode,
-                .imports = &.{.{ .name = "kosmos", .module = publication.host_kosmos }},
+                .imports = &.{
+                    .{ .name = "kosmos", .module = publication.host_kosmos },
+                    .{ .name = "values", .module = values },
+                },
             }),
         });
         object.expect_errors = .{ .contains = control.expected };

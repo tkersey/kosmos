@@ -947,3 +947,81 @@ test "every listed generic entry point remains public, generic and reachable" {
     }
     try std.testing.expectEqual(0, unreached);
 }
+
+const values = @import("../boundary/values.zig");
+
+fn contractPolicy(comptime Root: type) values.Policy {
+    return .{ .host = Root.Host, .lent = &.{ Root.Capsule.Verifier, Root.Capsule.SwitchOwner } };
+}
+
+test "the host contract passes no pointer to Kosmos state but the Host" {
+    const objects = [_]type{
+        @import("session.zig").Session,
+        @import("session.zig").Prepared,
+        receipts.Resident,
+        trusted.Artifact,
+        @import("../interpreter_v2/execution.zig").Execution,
+    };
+    inline for (public_roots) |root| {
+        const policy = comptime contractPolicy(root);
+        comptime values.require(root, policy);
+        const found = comptime values.walk(root, policy);
+        try std.testing.expect(comptime contains(found.visited, root.Host));
+        try std.testing.expect(comptime contains(found.visited, root.Checkpoint));
+        try std.testing.expect(comptime contains(found.visited, root.Publication));
+        try std.testing.expect(comptime !contains(found.visited, root.internal.Session));
+        inline for (objects) |Object| {
+            try std.testing.expect(comptime !contains(found.visited, Object));
+        }
+    }
+}
+
+const BoundaryFixture = struct {
+    pub const Host = opaque {
+        pub fn create() *Host {
+            unreachable;
+        }
+        pub fn read(_: *Host, _: Lent, _: []const u8) Receipt {
+            unreachable;
+        }
+    };
+    const Identity = struct {
+        allocator: std.mem.Allocator,
+        references: std.atomic.Value(usize),
+    };
+    pub const Receipt = struct { state: []u8, issuer: *const Identity };
+    pub const Lent = struct {
+        context: *anyopaque,
+        claim: *const fn (*anyopaque, Receipt) void,
+    };
+    pub const Hidden = struct { sealed: ?*anyopaque };
+    pub const Called = struct { callback: *const fn () void };
+    pub fn generic(_: anytype) void {}
+    pub const internal = struct {
+        pub const Leaked = struct { issuer: *Identity };
+    };
+};
+
+test "the boundary walk names every pointer to state outside the Host and lent callbacks" {
+    const found = comptime values.walk(BoundaryFixture, .{
+        .host = BoundaryFixture.Host,
+        .lent = &.{BoundaryFixture.Lent},
+    });
+    const expected = [_]struct { []const u8, values.Reason }{
+        .{ "Receipt.issuer", .state_pointer },
+        .{ "Hidden.sealed.?", .hidden_pointer },
+        .{ "Called.callback", .function_pointer },
+        .{ "generic", .generic_function },
+    };
+    errdefer for (found.crossings) |crossing| std.debug.print("{s} {s}\n", .{
+        crossing.path,
+        @tagName(crossing.reason),
+    });
+    try std.testing.expectEqual(expected.len, found.crossings.len);
+    for (expected) |entry| {
+        for (found.crossings) |crossing| {
+            const at = std.mem.endsWith(u8, crossing.path, entry[0]);
+            if (at and crossing.reason == entry[1]) break;
+        } else return error.TestExpectedCrossing;
+    }
+}
