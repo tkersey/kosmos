@@ -484,6 +484,65 @@ test "a quarantined sealed storage is never reused, so a stale release is refuse
     try std.testing.expectEqual(0, quarantine.invalid_releases);
 }
 
+const Recycler = struct {
+    backing: std.mem.Allocator,
+    kept: ?[]u8 = null,
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = std.mem.Allocator.noResize,
+        .remap = std.mem.Allocator.noRemap,
+        .free = free,
+    };
+
+    fn allocator(self: *Recycler) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const self: *Recycler = @ptrCast(@alignCast(context));
+        const kept = self.kept orelse return self.backing.rawAlloc(len, alignment, ret);
+        std.debug.assert(kept.len == len);
+        self.kept = null;
+        return kept.ptr;
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const self: *Recycler = @ptrCast(@alignCast(context));
+        self.backing.rawFree(memory, alignment, ret);
+        self.kept = memory;
+    }
+};
+
+test "unseal refuses a released handle before reading the holder its memory was given to" {
+    var quarantine: Quarantine = .{ .backing = std.testing.allocator };
+    defer quarantine.deinit();
+    var epochs: [2]u64 = undefined;
+    var ledger: Ledger = .init(&epochs);
+    ledger.install(&quarantine);
+    defer ledger.uninstall();
+    const Handle = opaque {
+        pub const Storage = struct { value: u64, allocator: std.mem.Allocator, tenure: Tracked };
+    };
+    const Words = [@sizeOf(Handle.Storage) / @sizeOf(u64)]u64;
+    var recycler: Recycler = .{ .backing = quarantine.allocator() };
+    const handle = try create(Handle, recycler.allocator(), .{ .value = 7 });
+    destroy(Handle, released(unseal(Handle, handle).?).?);
+    try std.testing.expectEqual(null, ledger.misuse);
+    const holder = try recycler.allocator().create(Words);
+    try std.testing.expectEqual(@intFromPtr(handle), @intFromPtr(holder));
+    holder.* = @splat(0);
+    const zeroed: *Handle.Storage = @ptrCast(holder);
+    try std.testing.expectEqual(zeroed, held(zeroed).?);
+    try std.testing.expect(quarantine.sealedAs(Handle, handle));
+    try std.testing.expect(unseal(Handle, handle) == null);
+    try std.testing.expectEqual(Misuse.released, ledger.misuse.?);
+    ledger.misuse = null;
+    try std.testing.expect(unseal(Handle, handle) == null);
+    try std.testing.expectEqual(Misuse.released, ledger.misuse.?);
+    try std.testing.expectEqual(0, quarantine.invalid_releases);
+}
+
 test "tenure.create seals only the exact block the quarantine allocates in the call, once" {
     var quarantine: Quarantine = .{ .backing = std.testing.allocator };
     defer quarantine.deinit();
