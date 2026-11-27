@@ -30,19 +30,22 @@ pub const Lockstep = struct {
         reference: core.Session.Transaction,
         candidate: direct.Session.Transaction,
         poisoned: bool,
+        tenure: tenure.Tenure,
 
         pub fn commit(self: *Transaction, owner: *Lockstep) void {
+            const live = tenure.released(self) orelse return;
             if (!owner.tenure.advance()) return;
-            self.reference.commit(&owner.reference);
-            self.candidate.commit(&owner.candidate);
-            self.* = undefined;
+            live.reference.commit(&owner.reference);
+            live.candidate.commit(&owner.candidate);
+            tenure.retire(live);
         }
         pub fn rollback(self: *Transaction, owner: *Lockstep) void {
+            const live = tenure.released(self) orelse return;
             if (!owner.tenure.advance()) return;
-            self.reference.rollback(&owner.reference);
-            self.candidate.rollback(&owner.candidate);
-            owner.poisoned = self.poisoned;
-            self.* = undefined;
+            live.reference.rollback(&owner.reference);
+            live.candidate.rollback(&owner.candidate);
+            owner.poisoned = live.poisoned;
+            tenure.retire(live);
         }
     };
 
@@ -142,6 +145,7 @@ pub const Lockstep = struct {
             .reference = reference,
             .candidate = try self.candidate.begin(),
             .poisoned = self.poisoned,
+            .tenure = .issue(),
         };
     }
 

@@ -14,7 +14,8 @@ const control = @import("control.zig");
 const unwind = @import("unwind.zig");
 const advance = @import("advance.zig");
 const qualification = @import("qualification.zig");
-const Tenure = @import("../interpreter_v2/tenure.zig").Tenure;
+const tenures = @import("../interpreter_v2/tenure.zig");
+const Tenure = tenures.Tenure;
 const protocol = data.invocation;
 pub const Prepared = @import("../semantic/session.zig").Prepared;
 pub const Statistics = runtime_types.Statistics;
@@ -72,27 +73,30 @@ pub const Session = struct {
         cut: Cut,
         collection_cursors: usize,
         pending_blob_collection: bool,
+        tenure: Tenure,
 
         pub fn commit(self: *Transaction, session: *Session) void {
+            const live = tenures.released(self) orelse return;
             if (!session.tenure.advance()) return;
             session.store.commit();
             session.frames.commit();
-            self.* = undefined;
+            tenures.retire(live);
         }
         pub fn rollback(self: *Transaction, session: *Session) void {
+            const live = tenures.released(self) orelse return;
             if (!session.tenure.advance()) return;
             session.offsets.clear();
             session.frames.rollback(session.store.nodes.items.len);
             session.store.rollback();
-            session.roots = self.roots;
-            session.status = self.status;
-            session.terminal = self.terminal;
-            session.poisoned = self.poisoned;
-            session.transitions = self.transitions;
-            session.cut = self.cut;
-            session.collection_cursors = self.collection_cursors;
-            session.pending_blob_collection = self.pending_blob_collection;
-            self.* = undefined;
+            session.roots = live.roots;
+            session.status = live.status;
+            session.terminal = live.terminal;
+            session.poisoned = live.poisoned;
+            session.transitions = live.transitions;
+            session.cut = live.cut;
+            session.collection_cursors = live.collection_cursors;
+            session.pending_blob_collection = live.pending_blob_collection;
+            tenures.retire(live);
         }
     };
 
@@ -111,6 +115,7 @@ pub const Session = struct {
             .cut = self.cut,
             .collection_cursors = self.collection_cursors,
             .pending_blob_collection = self.pending_blob_collection,
+            .tenure = .issue(),
         };
     }
 

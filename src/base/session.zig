@@ -10,6 +10,7 @@ const heap = @import("../interpreter_v2/store.zig");
 const bindings = @import("../interpreter_v2/activation_frames.zig");
 const read = @import("../interpreter_v2/operands.zig").read;
 const profile = @import("profile.zig");
+const tenure = @import("../interpreter_v2/tenure.zig");
 const protocol = data.invocation;
 pub const Prepared = @import("../interpreter_v2/prepared.zig").Prepared;
 pub const Error = @import(
@@ -69,22 +70,25 @@ pub const Session = struct {
         poisoned: bool,
         transitions: usize,
         collection_remaining: usize,
+        tenure: tenure.Tenure,
 
         pub fn commit(self: *Transaction, session: *Session) void {
+            const live = tenure.released(self) orelse return;
             session.store.commit();
             session.frames.commit();
-            self.* = undefined;
+            tenure.retire(live);
         }
         pub fn rollback(self: *Transaction, session: *Session) void {
+            const live = tenure.released(self) orelse return;
             session.frames.rollback(session.store.nodes.items.len);
             session.store.rollback();
-            session.roots = self.roots;
-            session.status = self.status;
-            session.terminal = self.terminal;
-            session.poisoned = self.poisoned;
-            session.transitions = self.transitions;
-            session.collection_remaining = self.collection_remaining;
-            self.* = undefined;
+            session.roots = live.roots;
+            session.status = live.status;
+            session.terminal = live.terminal;
+            session.poisoned = live.poisoned;
+            session.transitions = live.transitions;
+            session.collection_remaining = live.collection_remaining;
+            tenure.retire(live);
         }
     };
 
@@ -100,6 +104,7 @@ pub const Session = struct {
             .poisoned = self.poisoned,
             .transitions = self.transitions,
             .collection_remaining = self.collection_remaining,
+            .tenure = .issue(),
         };
     }
 

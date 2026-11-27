@@ -2385,3 +2385,55 @@ test "an outer execution capsule written by Protean 9.2.0 restores and continues
         try resumeReleaseCapsule(&prepared);
     }
 }
+
+const tenures = @import("../interpreter_v2/tenure.zig");
+const drivers = @import("../semantic/driver.zig");
+
+fn expectTransactionsRefused(ledger: *tenures.Ledger, owner: anytype) !void {
+    var transaction = try owner.begin();
+    var copy = transaction;
+    transaction.commit(owner);
+    copy.commit(owner);
+    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
+    ledger.misuse = null;
+    var reapplied = try owner.begin();
+    reapplied.rollback(owner);
+    reapplied.rollback(owner);
+    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
+    ledger.misuse = null;
+    var live = try owner.begin();
+    live.rollback(owner);
+    try std.testing.expectEqual(null, ledger.misuse);
+}
+
+test "a ledger refuses a copied or reapplied transaction of every kind" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    var epochs: [1 << 12]u64 = undefined;
+    var ledger: tenures.Ledger = .init(&epochs);
+    ledger.install();
+    defer ledger.uninstall();
+    var prepared = try core.Prepared.initRealization(a, image, .direct);
+    defer prepared.deinit();
+    var session = try core.Session.start(a, &prepared, input);
+    defer session.deinit();
+    try expectTransactionsRefused(&ledger, &session);
+    var driver = try drivers.Driver.start(a, &prepared.guest, &prepared.runtime, .{
+        .arguments = input,
+    });
+    defer driver.deinit();
+    try expectTransactionsRefused(&ledger, &driver);
+    try expectTransactionsRefused(&ledger, &driver.outer);
+    var execution = try Execution.start(a, &prepared, input);
+    defer execution.deinit();
+    try expectTransactionsRefused(&ledger, &execution);
+    var pair = try Lockstep.start(a, &prepared, input);
+    defer pair.deinit();
+    try expectTransactionsRefused(&ledger, &pair);
+    var candidate = try DirectSession.start(a, &prepared, input);
+    defer candidate.deinit();
+    try expectTransactionsRefused(&ledger, &candidate);
+    try std.testing.expect(!ledger.exhausted);
+}

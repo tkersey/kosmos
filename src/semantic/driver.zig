@@ -54,28 +54,31 @@ pub const Driver = struct {
         revision: u64,
         guest_revision: u64,
         closed: bool,
+        tenure: tenure.Tenure,
 
         pub fn commit(self: *Transaction, owner: *Driver) void {
+            const live = tenure.released(self) orelse return;
             if (!owner.tenure.advance()) return;
-            self.outer.commit(&owner.outer);
-            owner.allocator.free(self.command);
+            live.outer.commit(&owner.outer);
+            owner.allocator.free(live.command);
             owner.transaction_active = false;
             owner.releaseInitial();
-            self.* = undefined;
+            tenure.retire(live);
         }
         pub fn rollback(self: *Transaction, owner: *Driver) void {
+            const live = tenure.released(self) orelse return;
             if (!owner.tenure.advance()) return;
-            self.outer.rollback(&owner.outer);
+            live.outer.rollback(&owner.outer);
             owner.allocator.free(owner.command);
-            owner.command = self.command;
-            owner.operation = self.operation;
-            owner.last_cut = self.last_cut;
-            owner.expected_reply = self.expected_reply;
-            owner.revision = self.revision;
-            owner.guest_revision = self.guest_revision;
-            owner.closed = self.closed;
+            owner.command = live.command;
+            owner.operation = live.operation;
+            owner.last_cut = live.last_cut;
+            owner.expected_reply = live.expected_reply;
+            owner.revision = live.revision;
+            owner.guest_revision = live.guest_revision;
+            owner.closed = live.closed;
             owner.transaction_active = false;
-            self.* = undefined;
+            tenure.retire(live);
         }
     };
 
@@ -97,6 +100,7 @@ pub const Driver = struct {
             .revision = self.revision,
             .guest_revision = self.guest_revision,
             .closed = self.closed,
+            .tenure = .issue(),
         };
     }
 

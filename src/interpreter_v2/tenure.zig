@@ -97,6 +97,12 @@ pub fn released(owner: anytype) ?@TypeOf(owner) {
     return if (owner.tenure.release()) owner else null;
 }
 
+pub fn retire(owner: anytype) void {
+    const retired = owner.tenure;
+    owner.* = undefined;
+    owner.tenure = retired;
+}
+
 const Untracked = struct {
     pub fn issue() Untracked {
         return .{};

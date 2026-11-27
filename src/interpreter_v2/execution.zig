@@ -41,28 +41,33 @@ pub const Execution = struct {
         lockstep: *lockstep.Lockstep,
     };
 
-    pub const Transaction = union(Realization) {
-        core: core.Session.Transaction,
-        direct: direct.Session.Transaction,
-        lockstep: lockstep.Lockstep.Transaction,
+    pub const Transaction = struct {
+        engine: union(Realization) {
+            core: core.Session.Transaction,
+            direct: direct.Session.Transaction,
+            lockstep: lockstep.Lockstep.Transaction,
+        },
+        tenure: tenure.Tenure,
 
         pub fn commit(self: *Transaction, owner: *Execution) void {
+            const live = tenure.released(self) orelse return;
             const selected = owner.engine() orelse return;
-            switch (self.*) {
+            switch (live.engine) {
                 inline else => |*transaction, tag| transaction.commit(
                     @field(selected, @tagName(tag)),
                 ),
             }
-            self.* = undefined;
+            tenure.retire(live);
         }
         pub fn rollback(self: *Transaction, owner: *Execution) void {
+            const live = tenure.released(self) orelse return;
             const selected = owner.engine() orelse return;
-            switch (self.*) {
+            switch (live.engine) {
                 inline else => |*transaction, tag| transaction.rollback(
                     @field(selected, @tagName(tag)),
                 ),
             }
-            self.* = undefined;
+            tenure.retire(live);
         }
     };
 
@@ -283,12 +288,15 @@ pub const Execution = struct {
     }
 
     pub fn begin(self: *Execution) Error!Transaction {
-        return switch (self.engine() orelse return error.InvalidState) {
-            inline else => |session, tag| @unionInit(
-                Transaction,
-                @tagName(tag),
-                try session.begin(),
-            ),
+        return .{
+            .engine = switch (self.engine() orelse return error.InvalidState) {
+                inline else => |session, tag| @unionInit(
+                    @FieldType(Transaction, "engine"),
+                    @tagName(tag),
+                    try session.begin(),
+                ),
+            },
+            .tenure = .issue(),
         };
     }
 

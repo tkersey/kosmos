@@ -18,7 +18,8 @@ pub const invocation = @import("../interpreter_v2/invocation.zig");
 pub const resident_types = @import("../interpreter_v2/resident.zig");
 pub const Resident = resident_types.Resident;
 const runtime_types = @import("../interpreter_v2/runtime_types.zig");
-const Tenure = @import("../interpreter_v2/tenure.zig").Tenure;
+const tenures = @import("../interpreter_v2/tenure.zig");
+const Tenure = tenures.Tenure;
 pub const Observation = runtime_types.Observation;
 pub const Realization = runtime_types.Realization;
 
@@ -229,19 +230,22 @@ pub const Session = struct {
         driver: driver.Driver.Transaction,
         view: ?View,
         transitions: usize,
+        tenure: Tenure,
         pub fn commit(self: *Transaction, session: *Session) void {
+            const live = tenures.released(self) orelse return;
             if (!session.tenure.advance()) return;
-            self.driver.commit(&session.driver);
-            if (self.view) |*view| view.deinit();
-            self.* = undefined;
+            live.driver.commit(&session.driver);
+            if (live.view) |*view| view.deinit();
+            tenures.retire(live);
         }
         pub fn rollback(self: *Transaction, session: *Session) void {
+            const live = tenures.released(self) orelse return;
             if (!session.tenure.advance()) return;
-            self.driver.rollback(&session.driver);
+            live.driver.rollback(&session.driver);
             session.clearView();
-            session.view = self.view;
-            session.transitions = self.transitions;
-            self.* = undefined;
+            session.view = live.view;
+            session.transitions = live.transitions;
+            tenures.retire(live);
         }
     };
     pub fn begin(self: *Session) Error!Transaction {
@@ -249,7 +253,12 @@ pub const Session = struct {
         const transaction = try self.driver.begin();
         const view = self.view;
         self.view = null;
-        return .{ .driver = transaction, .view = view, .transitions = self.transitions };
+        return .{
+            .driver = transaction,
+            .view = view,
+            .transitions = self.transitions,
+            .tenure = .issue(),
+        };
     }
 
     pub fn initImage(a: std.mem.Allocator, image: []const u8, arguments: []const u8) Error!Session {
