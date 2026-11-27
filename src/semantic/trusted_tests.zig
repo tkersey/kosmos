@@ -332,8 +332,9 @@ fn body(comptime Handle: type) []const u8 {
     @setEvalBranchQuota(declarations_max);
     const text = source(Handle);
     const opening = "pub const " ++ handleName(Handle) ++ " = opaque {";
-    const start = (std.mem.indexOf(u8, text, opening) orelse
-        @compileError(@typeName(Handle) ++ " is not declared at the top of its file")) + opening.len;
+    const found = std.mem.indexOf(u8, text, opening) orelse
+        @compileError(@typeName(Handle) ++ " is not declared at the top of its file");
+    const start = found + opening.len;
     var depth: usize = 1;
     var index: usize = start;
     while (depth != 0) : (index += 1) switch (text[index]) {
