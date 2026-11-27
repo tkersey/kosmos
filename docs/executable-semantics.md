@@ -166,8 +166,9 @@ contracts.
 `Prepared.init` and `Prepared.initWithGuest` use `default_realization`, which is
 `direct`. `Prepared.initWithRuntime` and `Prepared.initWithGuestAndRuntime` select
 the `core` realization for every artifact, including the packaged one. The
-retained artifact is the core used for lockstep and fallback. `Resident`,
-`Execution` and the fresh `invocation.invokeSelected` path follow that selection.
+retained artifact is the core used for lockstep and fallback. `Resident`, the
+fresh `invocation.invokeSelected` path and `invocation.invokePrepared`, which runs
+one fresh invocation on a preparation the host keeps, follow that selection.
 `kosmos.Session` is always the semantic core. The `kernel-realization` build
 option selects the realization of the ABI 3 kernel and the native fixture peer;
 ABI 3 exports and formats do not change.
@@ -233,10 +234,16 @@ Qualification guarantees one thing at construction: `Execution.admit`, the
 direct session and lockstep constructors, and every `Resident` constructor read
 the `Prepared`'s runtime handle when the execution is built, so the execution
 starts on the direct engine only if that handle's executing core is the pinned
-core. No admission decision reads a handle again. `Session`, `Execution`,
-`Lockstep` and `RuntimeExperiment.Experiment` expose their parts as public,
-writable fields: `Session.driver.selected` and `driver.outer`,
-`Execution.realized` and `fallback`, `Lockstep.reference` and `candidate`, and
+core. No admission decision reads a handle again. The engines are internal: the
+public roots export only the host surface (`package_version`, `Session`,
+`Prepared`, `Resident`, `Realization`, `default_realization`, `Checkpoint`,
+`Publication`, `RuntimeObservation`, `CapsuleReceipt`, `RuntimeArtifact`, the
+`Runtime*` namespaces, `invocation`, `Workspace`, `AllocationBudget` and
+`Statistics`), and no public declaration reaches `Execution`, the direct
+session or `Lockstep`, so their transactions and the direct engine's callbacks
+are not host operations. `Session` and `RuntimeExperiment.Experiment`, and the
+`Driver` that `RuntimeCapsule.restore` returns, expose their parts as public,
+writable fields: `Session.driver.selected` and `driver.outer`, and
 `Experiment.execution`. A host that rewrites one of them after construction
 leaves the guarantee: the object then runs or reports whatever the field holds,
 and `capsule.publish` and `Experiment.checkpointOuter` record the rewritten
@@ -244,21 +251,34 @@ handle's identity beside state from the original outer session. Such a rewrite
 does not change an admission decision, and capsule and experiment records can
 be written by hand anyway. `Resident` keeps its execution in private storage and
 exposes none of these fields.
+
+An open transaction pins its execution's realization. `coreSession` is the one
+operation that replaces an execution's engine (the direct fallback, or a
+lockstep moving to its reference session); it derives from the engine's own
+journals whether a transaction is open and, if one is, refuses with
+`InvalidState` and leaves the engine and the transaction as they were. A
+transaction applied to an execution whose realization is no longer the one it
+was begun on is refused and changes nothing. The simulator's `transact` event
+opens a transaction on the subject and the oracle, attempts the switch, and
+commits or rolls back both under the transaction law.
 `check-direct` walks every public declaration reachable from `root.zig` and
 `recovery_root.zig`: the type of each declaration, field, function parameter
 and return, through pointers, optionals, arrays, error unions and function
 types, into every Kosmos struct, union, enum and opaque type it reaches. It
 fails when any of them is `artifact.Core`, `artifact.Admitted` or
 `trusted.View`, and when a reachable function has an unresolved generic
-signature that is not one of eleven reviewed entries: `DirectSession.continuation`,
-which ignores that parameter; `invocation.advance`, `finish`, `finishObserved`
-and `finishPublication`, which drive it as a session; `Author.literal`, which
-encodes a value; and the engine's `Values.evaluate`, `Store.collectWith`,
-`Frames.apply`, `Frames.rebaseFrame` and `ElementOffsets.seek`, whose generic
-parameter is a slot reader, visitor or map. A fixture places a sealed type in
-every one of those forms and the rule must report each. The rule also requires
-the handle and `trusted.Retained` to hold only a pointer to an opaque type and
-a tenure.
+signature that is not one of eight reviewed entries: `invocation.advance`,
+`finish`, `finishObserved` and `finishPublication`, which drive it as a
+session; `Author.literal`, which encodes a value; and the outer session's
+`Store.collectWith`, `Frames.apply` and `Frames.rebaseFrame`, whose generic
+parameter is a visitor or map. Every reviewed entry must stay public, generic
+and reachable. A fixture places a sealed type in every one of those forms and
+the rule must report each. The rule also requires the handle and
+`trusted.Retained` to hold only a pointer to an opaque type and a tenure, and
+the guest core, which a guest handle's public field points to, to declare only
+`admitted`: its count is retained and released only inside
+`interpreter_v2/prepared.zig`, so a host releases a guest core only by
+releasing a handle, under that handle's tenure.
 Three compile-fail controls in `check-direct` require the forgeries a host could
 write before to be rejected by the compiler: writing a label through a handle's
 core, writing a running session's driver hooks through its core, and sharing a
@@ -275,8 +295,8 @@ start or restore allocates or takes any guest step.
 `Execution.resumeCapsule` apply it first, and every `Resident` constructor
 applies it before it allocates or consumes capsule custody. The direct session
 constructor also takes the `Prepared`, not the bare guest, and performs the same
-check, so `Lockstep`, the kernel, the benchmarks and `DirectSession` callers
-cannot skip it. A capsule carries the core's execution, so
+check, so `Lockstep`, the kernel, the benchmarks and the direct session's
+internal callers cannot skip it. A capsule carries the core's execution, so
 `Resident.restoreCapsule` and `restoreCapsuleSelected` always resume on the core:
 an unqualified `direct` or `lockstep` selection is refused with
 `RealizationUnqualified` and the capsule's custody stays unconsumed, and a
