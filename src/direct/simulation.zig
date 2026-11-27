@@ -6,6 +6,7 @@ const core = @import("../semantic/session.zig");
 const artifact = @import("../semantic/artifact.zig");
 const trusted = @import("../semantic/trusted.zig");
 const Handle = trusted.Artifact;
+const Host = @import("../boundary/host.zig").Host;
 const capsules = @import("../semantic/capsule.zig");
 const residents = @import("../interpreter_v2/resident.zig");
 const runtime_types = @import("../interpreter_v2/runtime_types.zig");
@@ -23,6 +24,7 @@ const Realization = core.Realization;
 const semantics = "docs/executable-semantics.md#direct-realization: ";
 const kernel = "docs/kernel-abi.md#exports-and-buffers: ";
 const tiger = "docs/tiger-style.md#work-allocation-and-control-flow: ";
+const boundary = "docs/executable-semantics.md#ownership-boundary: ";
 
 pub const Law = enum {
     agreement,
@@ -39,6 +41,7 @@ pub const Law = enum {
     ancestry,
     label,
     transaction,
+    handle,
 
     pub fn source(law: Law) []const u8 {
         return switch (law) {
@@ -56,6 +59,7 @@ pub const Law = enum {
             .ancestry => semantics ++ "ancestry is judged by the artifacts' executed identities",
             .label => semantics ++ "a public entry point reads an artifact through its core",
             .transaction => semantics ++ "an open transaction pins its execution's realization",
+            .handle => boundary ++ "a handle naming no live object is refused and changes nothing",
         };
     }
 };
@@ -86,6 +90,7 @@ pub const Exhaust = struct { publish: Publish, offset: u32 };
 pub const Restore = struct { realization: Realization, fraction: ?u16 };
 pub const Forgery = enum(u8) { none, foreign_start, guest_work };
 pub const Settle = enum(u8) { commit, rollback };
+pub const Misuse = enum(u8) { stale, released, slot, serial, cross_type, foreign };
 pub const Event = union(enum(u8)) {
     publish: Publish,
     exhaust: Exhaust,
@@ -96,6 +101,7 @@ pub const Event = union(enum(u8)) {
     capsule: Realization,
     fault,
     transact: Settle,
+    misuse: Misuse,
 };
 pub const EventKind = std.meta.Tag(Event);
 
@@ -346,6 +352,7 @@ const Simulator = struct {
     kinds: [kind_count]usize = @splat(0),
     unprojected: usize = 0,
     violation: ?Violation = null,
+    handles: ?Handles = null,
 
     fn init(self: *Simulator, allocator: std.mem.Allocator, input: Input) !void {
         var guest: ?core.Prepared.Guest = if (input.trace.header.preparation == .image)
@@ -392,6 +399,7 @@ const Simulator = struct {
         self.events.deinit(self.allocator);
         self.oracle_prepared.deinit();
         self.subject_prepared.deinit();
+        if (self.handles) |*held| held.deinit();
         _ = self.debug.deinit();
         self.* = undefined;
     }
@@ -466,6 +474,7 @@ const Simulator = struct {
             .capsule => |selected| try self.capsule(selected),
             .fault => try self.fault(),
             .transact => |closing| try self.transact(closing),
+            .misuse => |kind| try self.misuse(kind),
         }
     }
 
@@ -1001,6 +1010,24 @@ const Simulator = struct {
         self.faulted = false;
     }
 
+    fn misuse(self: *Simulator, kind: Misuse) !void {
+        if (self.handles == null) self.handles = try Handles.init(self.allocator, self.image);
+        const handles = &self.handles.?;
+        try handles.arrange(self.allocator, self.image, self.arguments, kind);
+        const before = try handles.states(self.allocator);
+        defer for (before) |state| if (state) |bytes| self.allocator.free(bytes);
+        if (handles.apply(self.allocator, self.arguments, kind)) |_| {
+            return self.violated(.handle, "a handle that names no live object was accepted");
+        } else |err| if (err != error.InvalidHandle) return self.violatedWith(
+            .handle,
+            "a handle that names no live object was refused otherwise",
+            null,
+            err,
+        );
+        if (!try handles.agrees(self.allocator, before))
+            return self.violated(.handle, "a refused handle changed the live objects");
+    }
+
     fn transact(self: *Simulator, closing: Settle) !void {
         if (self.fence != null) return;
         const subject = residents.simulation.execution(&self.subject.?);
@@ -1176,6 +1203,7 @@ const Simulator = struct {
             19 => .{ .capsule = realizationEvent(random) },
             20, 21 => .fault,
             22 => .{ .transact = if (random.boolean()) .commit else .rollback },
+            23 => .{ .misuse = misuseEvent(random) },
             else => .{ .publish = self.nextPublish() },
         };
     }
@@ -1508,6 +1536,147 @@ pub fn run(allocator: std.mem.Allocator, interpreters: *Interpreters, plan: Plan
     };
 }
 
+const residents_max = 2;
+
+const Handles = struct {
+    host: *Host,
+    foreign: *Host,
+    prepared: Host.Prepared,
+    alien: Host.Prepared,
+    live: [residents_max]Host.Resident = undefined,
+    count: usize = 0,
+    retired: ?Host.Resident = null,
+    released: ?Host.Prepared = null,
+
+    const capacities: Host.Capacities = .{
+        .prepared = 2,
+        .resident = residents_max + 1,
+        .runtime = 1,
+    };
+
+    fn init(allocator: std.mem.Allocator, image: []const u8) !Handles {
+        const host = try Host.create(allocator, capacities);
+        errdefer host.destroy();
+        const foreign = try Host.create(allocator, capacities);
+        errdefer foreign.destroy();
+        return .{
+            .host = host,
+            .foreign = foreign,
+            .prepared = try host.prepare(allocator, image, .core),
+            .alien = try foreign.prepare(allocator, image, .core),
+        };
+    }
+
+    fn deinit(self: *Handles) void {
+        self.foreign.destroy();
+        self.host.destroy();
+        self.* = undefined;
+    }
+
+    fn start(self: *Handles, allocator: std.mem.Allocator, arguments: []const u8) !void {
+        std.debug.assert(self.count < residents_max);
+        self.live[self.count] = try self.host.start(self.prepared, allocator, arguments);
+        self.count += 1;
+    }
+
+    fn retire(self: *Handles, allocator: std.mem.Allocator) !void {
+        std.debug.assert(self.count > 0);
+        self.count -= 1;
+        const resident = self.live[self.count];
+        allocator.free(try self.host.takeCheckpoint(resident, allocator));
+        self.retired = resident;
+    }
+
+    fn release(self: *Handles, allocator: std.mem.Allocator, image: []const u8) !void {
+        const prepared = try self.host.prepare(allocator, image, .core);
+        try self.host.releasePrepared(prepared);
+        self.released = prepared;
+    }
+
+    fn arrange(
+        self: *Handles,
+        allocator: std.mem.Allocator,
+        image: []const u8,
+        arguments: []const u8,
+        kind: Misuse,
+    ) !void {
+        switch (kind) {
+            .stale => {
+                if (self.count == residents_max) try self.retire(allocator);
+                try self.start(allocator, arguments);
+                try self.retire(allocator);
+                try self.start(allocator, arguments);
+            },
+            .released => try self.release(allocator, image),
+            .slot, .serial, .cross_type => if (self.count == 0)
+                try self.start(allocator, arguments),
+            .foreign => {},
+        }
+    }
+
+    fn apply(
+        self: *Handles,
+        allocator: std.mem.Allocator,
+        arguments: []const u8,
+        kind: Misuse,
+    ) !void {
+        const prepared = switch (kind) {
+            .released => self.released.?,
+            .foreign => self.alien,
+            else => null,
+        };
+        if (prepared) |target| {
+            _ = try self.host.start(target, allocator, arguments);
+            return;
+        }
+        const live = @backingInt(self.live[0]);
+        const target: Host.Resident = switch (kind) {
+            .stale => self.retired.?,
+            .slot => @fromBackingInt(live ^ 1),
+            .serial => @fromBackingInt(live +% (1 << 16)),
+            .cross_type => @fromBackingInt(@backingInt(self.prepared)),
+            .released, .foreign => unreachable,
+        };
+        allocator.free(try self.host.takeCheckpoint(target, allocator));
+    }
+
+    fn states(self: *Handles, allocator: std.mem.Allocator) ![residents_max]?[]u8 {
+        var result: [residents_max]?[]u8 = @splat(null);
+        errdefer for (result) |state| if (state) |bytes| allocator.free(bytes);
+        for (self.live[0..self.count], result[0..self.count]) |resident, *state|
+            state.* = try self.host.checkpoint(resident, allocator);
+        return result;
+    }
+
+    fn agrees(self: *Handles, allocator: std.mem.Allocator, before: [residents_max]?[]u8) !bool {
+        const census = self.host.census();
+        if (census.prepared != 1 or census.resident != self.count or census.runtime != 0)
+            return false;
+        if (!std.meta.eql(self.foreign.census(), .{ .prepared = 1, .resident = 0, .runtime = 0 }))
+            return false;
+        var after = try self.states(allocator);
+        defer for (after) |state| if (state) |bytes| allocator.free(bytes);
+        for (before[0..self.count], after[0..self.count]) |expected, observed| {
+            if (!std.mem.eql(u8, expected.?, observed.?)) return false;
+        }
+        if (self.retired) |stale| {
+            const result = self.host.checkpoint(stale, allocator);
+            if (result) |bytes| allocator.free(bytes) else |_| {}
+            if (!refusesHandle(result)) return false;
+        }
+        if (self.released) |stale| return refusesHandle(self.host.preparedRealization(stale));
+        return true;
+    }
+};
+
+fn refusesHandle(result: anytype) bool {
+    return if (result) |_| false else |err| err == error.InvalidHandle;
+}
+
+fn misuseEvent(random: std.Random) Misuse {
+    return random.enumValue(Misuse);
+}
+
 const disposal_owned = @embedFile("../../test/direct/cleanup-disposal-owned.bpi3");
 const frontier_odds = 8;
 const frontier_transitions_max = 64;
@@ -1564,47 +1733,21 @@ pub const pinned_traces = [_][]const u8{
     @embedFile("../../test/direct/simulation/carried-label-wrapper.ksim"),
     @embedFile("../../test/direct/simulation/catalog-cost-and-ancestry.ksim"),
     @embedFile("../../test/direct/simulation/certification-start-refusal.ksim"),
-    @embedFile("../../test/direct/simulation/copied-artifact-handle.ksim"),
-    @embedFile("../../test/direct/simulation/copied-direct-execution.ksim"),
-    @embedFile("../../test/direct/simulation/copied-direct-resident.ksim"),
-    @embedFile("../../test/direct/simulation/copied-direct-transaction.ksim"),
-    @embedFile("../../test/direct/simulation/copied-driver.ksim"),
-    @embedFile("../../test/direct/simulation/copied-driver-transaction.ksim"),
-    @embedFile("../../test/direct/simulation/copied-execution-transaction.ksim"),
-    @embedFile("../../test/direct/simulation/copied-experiment.ksim"),
-    @embedFile("../../test/direct/simulation/copied-export.ksim"),
-    @embedFile("../../test/direct/simulation/copied-guest-lease.ksim"),
-    @embedFile("../../test/direct/simulation/copied-lockstep-transaction.ksim"),
-    @embedFile("../../test/direct/simulation/copied-outer-session.ksim"),
-    @embedFile("../../test/direct/simulation/copied-outer-transaction.ksim"),
-    @embedFile("../../test/direct/simulation/copied-resident-release.ksim"),
-    @embedFile("../../test/direct/simulation/copied-session-transaction.ksim"),
     @embedFile("../../test/direct/simulation/core-label-forgery.ksim"),
     @embedFile("../../test/direct/simulation/direct-switch-under-transaction.ksim"),
     @embedFile("../../test/direct/simulation/diverged-core-session.ksim"),
     @embedFile("../../test/direct/simulation/divergence-latch.ksim"),
     @embedFile("../../test/direct/simulation/element-offsets.ksim"),
     @embedFile("../../test/direct/simulation/fallback-counters.ksim"),
-    @embedFile("../../test/direct/simulation/foreign-issuer-transaction.ksim"),
     @embedFile("../../test/direct/simulation/forged-identity-label.ksim"),
     @embedFile("../../test/direct/simulation/guest-bound-experiment.ksim"),
+    @embedFile("../../test/direct/simulation/handle-misuse.ksim"),
     @embedFile("../../test/direct/simulation/kernel-slot-close.ksim"),
     @embedFile("../../test/direct/simulation/lockstep-statistics.ksim"),
     @embedFile("../../test/direct/simulation/lockstep-switch-under-transaction.ksim"),
-    @embedFile("../../test/direct/simulation/moved-pair-release.ksim"),
     @embedFile("../../test/direct/simulation/one-sided-resource.ksim"),
     @embedFile("../../test/direct/simulation/projection-schema-facts.ksim"),
-    @embedFile("../../test/direct/simulation/recycled-sealed-receipt.ksim"),
-    @embedFile("../../test/direct/simulation/released-capsule-receipt.ksim"),
-    @embedFile("../../test/direct/simulation/released-guest-lease-twice.ksim"),
-    @embedFile("../../test/direct/simulation/released-reference-move.ksim"),
-    @embedFile("../../test/direct/simulation/replaced-issuer-transaction.ksim"),
-    @embedFile("../../test/direct/simulation/reused-receipt-address.ksim"),
     @embedFile("../../test/direct/simulation/shared-projection-refusal.ksim"),
-    @embedFile("../../test/direct/simulation/stale-pair-corrupt-tag.ksim"),
-    @embedFile("../../test/direct/simulation/stale-pair-poisoned-read.ksim"),
-    @embedFile("../../test/direct/simulation/stale-pair-release.ksim"),
-    @embedFile("../../test/direct/simulation/substituted-retained-core.ksim"),
     @embedFile("../../test/direct/simulation/unprojectable-cut-propagation.ksim"),
     @embedFile("../../test/direct/simulation/unqualified-interpreter.ksim"),
 };
@@ -1682,6 +1825,7 @@ fn encodeEvent(out: *std.ArrayList(u8), allocator: std.mem.Allocator, event: Eve
         .certify => |forgery| try out.append(allocator, @backingInt(forgery)),
         .capsule => |selected| try out.append(allocator, @backingInt(selected)),
         .transact => |closing| try out.append(allocator, @backingInt(closing)),
+        .misuse => |kind| try out.append(allocator, @backingInt(kind)),
     }
 }
 
@@ -1740,6 +1884,7 @@ const Reader = struct {
             .capsule => .{ .capsule = try self.tag(Realization) },
             .fault => .fault,
             .transact => .{ .transact = try self.tag(Settle) },
+            .misuse => .{ .misuse = try self.tag(Misuse) },
         };
     }
 };
