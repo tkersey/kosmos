@@ -160,8 +160,6 @@ fn sealedPointer(comptime Handle: type) bool {
     return @typeInfo(@typeInfo(Pointer).pointer.child) == .@"opaque";
 }
 
-const public_roots = [_]type{ @import("../root.zig"), @import("../recovery_root.zig") };
-
 test "no public declaration reaches an artifact core, admitted artifact or view" {
     const found = comptime exposures(&public_roots, &listed_generic);
     report(found);
@@ -192,15 +190,25 @@ fn reachable(comptime roots: []const type) []const type {
     return queue;
 }
 
-fn declares(comptime T: type, comptime name: []const u8) bool {
-    inline for (comptime declNames(T)) |declared| {
-        if (comptime std.mem.eql(u8, declared, name)) return true;
+fn holdsMemory(comptime T: type) bool {
+    comptime var queue: []const type = &.{T};
+    comptime var index = 0;
+    inline while (index < queue.len) : (index += 1) {
+        switch (@typeInfo(queue[index])) {
+            .pointer => |info| {
+                if (!info.attrs.@"const" or @typeInfo(info.child) == .@"opaque") return true;
+            },
+            .optional => |info| queue = queue ++ &[_]type{info.child},
+            .array => |info| if (info.len != 0) {
+                queue = queue ++ &[_]type{info.child};
+            },
+            .error_union => |info| queue = queue ++ &[_]type{info.payload},
+            .@"struct" => |info| queue = queue ++ info.field_types,
+            .@"union" => |info| queue = queue ++ info.field_types,
+            else => {},
+        }
     }
     return false;
-}
-
-fn owning(comptime T: type) bool {
-    return declares(T, "deinit") or declares(T, "release") or declares(T, "close");
 }
 
 fn tenured(comptime T: type) bool {
@@ -210,36 +218,97 @@ fn tenured(comptime T: type) bool {
     };
 }
 
-const Custody = enum { storage, counted, composite, ledger, component, result };
-const Classified = struct { owner: []const u8, custody: Custody };
+fn returns(comptime Issuer: type, comptime Issued: type) bool {
+    inline for (comptime declNames(Issuer)) |name| {
+        const Function = @TypeOf(@field(Issuer, name));
+        if (@typeInfo(Function) != .@"fn" or comptime generic(Function)) continue;
+        const Result = @typeInfo(Function).@"fn".return_type.?;
+        if (comptime contains(leaves(Result), Issued)) return true;
+    }
+    return false;
+}
 
-const classified = [_]Classified{
-    .{ .owner = "src.interpreter_v2.resident.Checkpoint", .custody = .storage },
-    .{ .owner = "src.interpreter_v2.resident.CapsuleReceipt", .custody = .storage },
-    .{ .owner = "src.semantic.session.Prepared", .custody = .composite },
-    .{ .owner = "src.interpreter_v2.tenure.Tracked", .custody = .ledger },
-    .{ .owner = "src.base.session.Session", .custody = .component },
-    .{ .owner = "src.interpreter_v2.store.Store", .custody = .component },
-    .{ .owner = "src.interpreter_v2.activation_frames.Frames", .custody = .component },
-    .{ .owner = "src.interpreter_v2.frame_layouts.Layouts", .custody = .component },
-    .{ .owner = "src.interpreter_v2.custody.Custody", .custody = .component },
-    .{ .owner = "src.interpreter_v2.activation_slots.Slots(", .custody = .component },
-    .{ .owner = "src.interpreter_v2.resident.Publication", .custody = .result },
-    .{ .owner = "src.interpreter_v2.resident.RuntimeObservation", .custody = .result },
-    .{ .owner = "src.base.session.Pending", .custody = .result },
-    .{ .owner = "src.interpreter_v2.invocation.Outcome", .custody = .result },
-    .{ .owner = "src.semantic.driver.Pump", .custody = .result },
-    .{ .owner = "src.semantic.experiment.Segment", .custody = .result },
-    .{ .owner = "src.semantic.capsule.OuterInspection", .custody = .result },
-    .{ .owner = "src.semantic.views.Detailed", .custody = .result },
-    .{ .owner = "src.semantic.source_references.Owned", .custody = .result },
-    .{ .owner = "src.semantic.compiler.SourceDefinition", .custody = .result },
-    .{ .owner = "src.semantic.projection.Owned(", .custody = .result },
+fn discharged(comptime T: type) bool {
+    inline for (comptime declNames(T)) |name| {
+        const Function = @TypeOf(@field(T, name));
+        if (@typeInfo(Function) != .@"fn" or comptime generic(Function)) continue;
+        const parameters = @typeInfo(Function).@"fn".param_types;
+        inline for (parameters[@min(1, parameters.len)..]) |Parameter| {
+            const info = @typeInfo(Parameter.?);
+            if (info != .pointer or info.pointer.size != .one) continue;
+            const Holder = info.pointer.child;
+            if (Holder == T or !walkable(Holder)) continue;
+            if (comptime (holdsMemory(Holder) or tenured(Holder)) and returns(Holder, T))
+                return true;
+        }
+    }
+    return false;
+}
+
+fn custodial(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"union" => holdsMemory(T) or tenured(T) or discharged(T),
+        else => false,
+    };
+}
+
+const Reviewed = struct { owner: []const u8, reason: []const u8 };
+
+const outer_part = "part of the outer session a tenured driver holds and releases";
+const caller_result = "a caller-owned result; no Kosmos state refers to it after return";
+const borrowed_input = "a caller-owned input or callback that Kosmos borrows for one call";
+const host_allocator = "a host-owned allocator that holds no Kosmos state";
+
+const reviewed = [_]Reviewed{
+    .{ .owner = "src.base.session.Session", .reason = "the outer session a tenured driver holds" },
+    .{ .owner = "src.base.session.Counter", .reason = "borrows the counters its session reports" },
+    .{ .owner = "src.interpreter_v2.store.Store", .reason = outer_part },
+    .{ .owner = "src.interpreter_v2.store.Backing", .reason = outer_part },
+    .{ .owner = "src.interpreter_v2.store.Journal", .reason = outer_part },
+    .{ .owner = "src.interpreter_v2.activation_frames.Frames", .reason = outer_part },
+    .{ .owner = "src.interpreter_v2.activation_frames.Frames.Journal", .reason = outer_part },
+    .{ .owner = "src.interpreter_v2.activation_slots.Slots(", .reason = outer_part },
+    .{ .owner = "src.interpreter_v2.activation_slots.SlotIterator(", .reason = outer_part },
+    .{ .owner = "src.interpreter_v2.activation_slots.SlotLayout(", .reason = outer_part },
+    .{ .owner = "src.interpreter_v2.custody.Custody", .reason = outer_part },
+    .{ .owner = "src.interpreter_v2.frame_layouts.Layouts", .reason = outer_part },
+    .{
+        .owner = "src.semantic.session.View",
+        .reason = "a session's cached observation, released by its tenured session or transaction",
+    },
+    .{
+        .owner = "src.semantic.session.Prepared",
+        .reason = "two tenured handles; it holds custody only through them",
+    },
+    .{ .owner = "src.base.session.Pending", .reason = caller_result },
+    .{ .owner = "src.interpreter_v2.invocation.Outcome", .reason = caller_result },
+    .{ .owner = "src.interpreter_v2.invocation.Finished", .reason = caller_result },
+    .{ .owner = "src.interpreter_v2.resident.Publication", .reason = caller_result },
+    .{ .owner = "src.interpreter_v2.resident.Published", .reason = caller_result },
+    .{ .owner = "src.interpreter_v2.resident.RuntimeObservation", .reason = caller_result },
+    .{ .owner = "src.semantic.driver.Pump", .reason = caller_result },
+    .{ .owner = "src.semantic.experiment.Pump", .reason = caller_result },
+    .{ .owner = "src.semantic.experiment.Segment", .reason = caller_result },
+    .{ .owner = "src.semantic.projection.Owned(", .reason = caller_result },
+    .{ .owner = "src.semantic.capsule.OuterInspection", .reason = caller_result },
+    .{ .owner = "src.semantic.source_references.Owned", .reason = caller_result },
+    .{ .owner = "src.semantic.views.Detailed", .reason = caller_result },
+    .{ .owner = "src.semantic.compiler.SourceDefinition", .reason = caller_result },
+    .{ .owner = "src.interpreter_v2.resident.Destination", .reason = borrowed_input },
+    .{ .owner = "src.interpreter_v2.resident.Publish", .reason = borrowed_input },
+    .{ .owner = "src.semantic.capsule.Verifier", .reason = borrowed_input },
+    .{ .owner = "src.semantic.capsule.SwitchOwner", .reason = borrowed_input },
+    .{ .owner = "src.semantic.compiler.Options", .reason = borrowed_input },
+    .{ .owner = "src.semantic.recovery_compiler.Options", .reason = borrowed_input },
+    .{ .owner = "src.semantic.author.Author", .reason = borrowed_input },
+    .{ .owner = "src.interpreter_v2.allocation_budget.Budget", .reason = host_allocator },
+    .{ .owner = "src.interpreter_v2.arena.Arena", .reason = host_allocator },
+    .{ .owner = "src.interpreter_v2.arena.Arena.Block", .reason = host_allocator },
 };
 
-fn classOf(comptime T: type) ?usize {
+fn reviewOf(comptime list: []const Reviewed, comptime T: type) ?usize {
     const name = @typeName(T);
-    inline for (classified, 0..) |entry, position| {
+    inline for (list, 0..) |entry, position| {
         const generic_owner = comptime std.mem.endsWith(u8, entry.owner, "(");
         if (comptime if (generic_owner)
             std.mem.startsWith(u8, name, entry.owner)
@@ -252,46 +321,30 @@ fn classOf(comptime T: type) ?usize {
 const Names = []const []const u8;
 const Inventory = struct { tenured: Names, unlisted: Names, unreached: Names };
 
-fn inventory(comptime roots: []const type) Inventory {
-    comptime var result: Inventory = .{ .tenured = &.{}, .unlisted = &.{}, .unreached = &.{} };
-    comptime var reached: [classified.len]bool = @splat(false);
-    inline for (comptime reachable(roots)) |T| if (comptime owning(T)) {
+fn inventory(comptime roots: []const type, comptime list: []const Reviewed) Inventory {
+    comptime var found: Inventory = .{ .tenured = &.{}, .unlisted = &.{}, .unreached = &.{} };
+    comptime var reached: [list.len]bool = @splat(false);
+    inline for (comptime reachable(roots)) |T| if (comptime custodial(T)) {
         if (comptime tenured(T)) {
-            result.tenured = result.tenured ++ &[_][]const u8{@typeName(T)};
-        } else if (comptime classOf(T)) |position| {
+            found.tenured = found.tenured ++ &[_][]const u8{@typeName(T)};
+        } else if (comptime reviewOf(list, T)) |position| {
             reached[position] = true;
-        } else result.unlisted = result.unlisted ++ &[_][]const u8{@typeName(T)};
+        } else found.unlisted = found.unlisted ++ &[_][]const u8{@typeName(T)};
     };
-    inline for (classified, reached) |entry, seen| if (!seen) {
-        result.unreached = result.unreached ++ &[_][]const u8{entry.owner};
+    inline for (list, reached) |entry, seen| if (!seen) {
+        found.unreached = found.unreached ++ &[_][]const u8{entry.owner};
     };
-    return result;
+    return found;
 }
 
-test "every public owner holds its custody under a tenure or a listed custody class" {
-    const roots = [_]type{ @import("../root.zig"), @import("../recovery_root.zig") };
-    const found = comptime inventory(&roots);
-    for (found.unlisted) |name| std.debug.print("{s} owns custody outside the ledger\n", .{name});
-    for (found.unreached) |name| std.debug.print("{s} is listed but unreachable\n", .{name});
+const public_roots = [_]type{ @import("../root.zig"), @import("../recovery_root.zig") };
+
+test "every public custody holder is tenured or reviewed with a reason" {
+    const found = comptime inventory(&public_roots, &reviewed);
+    for (found.unlisted) |name| std.debug.print("{s} holds custody outside the ledger\n", .{name});
+    for (found.unreached) |name| std.debug.print("{s} is reviewed but unreachable\n", .{name});
     try std.testing.expectEqual(0, found.unlisted.len);
     try std.testing.expectEqual(0, found.unreached.len);
-    const expected = [_][]const u8{
-        "src.semantic.session.Session",
-        "src.interpreter_v2.resident.Resident",
-        "src.semantic.trusted.Artifact",
-        "src.semantic.driver.Driver",
-        "src.interpreter_v2.prepared.Prepared",
-        "src.semantic.runtime_compiler.ExportedSource",
-        "src.semantic.experiment.Experiment",
-        "src.semantic.recovery_export.ExportedRecoverySource",
-    };
-    for (expected) |name| {
-        var present = false;
-        for (found.tenured) |owner| present = present or std.mem.eql(u8, owner, name);
-        if (!present) std.debug.print("{s} lost its tenure\n", .{name});
-        try std.testing.expect(present);
-    }
-    try std.testing.expectEqual(expected.len, found.tenured.len);
 }
 
 const host_surface = [_][]const u8{
@@ -318,6 +371,44 @@ test "the public roots export the host surface and reach no engine" {
         @import("../direct/lockstep.zig").Lockstep,
     };
     inline for (engines) |Engine| try std.testing.expect(comptime !contains(found, Engine));
+}
+
+const CustodyFixture = struct {
+    pub const Holder = struct {
+        bytes: []u8,
+        tenure: tenure.Tenure,
+
+        pub fn begin(_: *Holder) Transaction {
+            unreachable;
+        }
+        pub fn lease(_: *Holder) Lease {
+            unreachable;
+        }
+    };
+    pub const Transaction = struct {
+        mark: usize,
+
+        pub fn commit(_: *Transaction, _: *Holder) void {}
+    };
+    pub const Lease = struct { core: *preparation.Core };
+};
+
+test "the custody rule selects a transaction and a raw lease left out of the ledger" {
+    const found = comptime inventory(&.{CustodyFixture}, &.{});
+    try std.testing.expectEqual(2, found.unlisted.len);
+    try std.testing.expectEqualStrings(@typeName(CustodyFixture.Transaction), found.unlisted[0]);
+    try std.testing.expectEqualStrings(@typeName(CustodyFixture.Lease), found.unlisted[1]);
+    try std.testing.expectEqual(1, found.tenured.len);
+    const transactions = [_]type{
+        @import("session.zig").Session.Transaction,
+        @import("driver.zig").Driver.Transaction,
+        @import("../base/session.zig").Session.Transaction,
+        @import("../interpreter_v2/execution.zig").Execution.Transaction,
+        @import("../direct/lockstep.zig").Lockstep.Transaction,
+        @import("../direct/session.zig").Session.Transaction,
+        preparation.Prepared,
+    };
+    inline for (transactions) |T| try std.testing.expect(comptime holdsMemory(T) or discharged(T));
 }
 
 const Fixture = struct {

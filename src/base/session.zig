@@ -36,6 +36,7 @@ pub const Pending = struct {
         self.* = undefined;
     }
 };
+pub const Counter = struct { functions: []const p.Id, count: *u64 };
 pub const Session = struct {
     pub const ExecutionError = Error;
     allocator: std.mem.Allocator,
@@ -60,8 +61,8 @@ pub const Session = struct {
     statistics: ?*@import("../interpreter_v2/runtime_types.zig").Statistics = null,
     /// Optional observation of ordinary function entries and completed returns. This has no
     /// effect on control, values or grants and is never serialized.
-    entry_counter: ?struct { functions: []const p.Id, count: *u64 } = null,
-    return_counter: ?struct { functions: []const p.Id, count: *u64 } = null,
+    entry_counter: ?Counter = null,
+    return_counter: ?Counter = null,
 
     pub const Transaction = struct {
         roots: g.Roots,
