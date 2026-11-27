@@ -17,8 +17,8 @@ const Storage = struct {
 };
 
 pub const Core = opaque {
-    pub fn admitted(self: *Core) *const data.program_image.Admitted {
-        return storage(self).admitted;
+    pub fn admitted(self: *const Core) *const data.program_image.Admitted {
+        return storage(@constCast(self)).admitted;
     }
 };
 

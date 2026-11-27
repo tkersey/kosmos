@@ -58,22 +58,25 @@ const Identity = struct {
     }
 };
 
-pub const CheckpointStorage = struct {
-    allocator: std.mem.Allocator,
-    bytes: []u8,
-    pending_digest: ?[32]u8,
-    issuer: *Identity,
-    generation: u64,
-    outer_revision: ?u64 = null,
-    transferable: bool = true,
-    tenure: tenure.Tenure,
-};
-
 /// Owning and non-copyable by contract. Only Resident can mint transfer
 /// authorization. Bytes survive transfer and may outlive the issuing Resident.
 pub const Checkpoint = opaque {
-    fn owner(self: *const Checkpoint) ?*CheckpointStorage {
-        return tenure.held(@as(*CheckpointStorage, @ptrCast(@alignCast(@constCast(self)))));
+    pub const Storage = struct {
+        allocator: std.mem.Allocator,
+        bytes: []u8,
+        pending_digest: ?[32]u8,
+        issuer: *Identity,
+        generation: u64,
+        outer_revision: ?u64 = null,
+        transferable: bool = true,
+        tenure: tenure.Tenure,
+    };
+
+    fn storage(self: *const Checkpoint) *Storage {
+        return @ptrCast(@alignCast(@constCast(self)));
+    }
+    fn owner(self: *const Checkpoint) ?*Storage {
+        return tenure.held(self.storage());
     }
     pub fn bytes(self: *const Checkpoint) []const u8 {
         return (self.owner() orelse return &.{}).bytes;
@@ -82,28 +85,31 @@ pub const Checkpoint = opaque {
         return (self.owner() orelse return null).pending_digest;
     }
     pub fn deinit(self: *Checkpoint) void {
-        const storage = tenure.released(@as(*CheckpointStorage, @ptrCast(@alignCast(self)))) orelse
-            return;
-        const allocator = storage.allocator;
-        storage.issuer.release();
-        allocator.free(storage.bytes);
-        allocator.destroy(storage);
+        const live = tenure.released(self.storage()) orelse return;
+        const allocator = live.allocator;
+        live.issuer.release();
+        allocator.free(live.bytes);
+        allocator.destroy(live);
     }
 };
 
-pub const CapsuleStorage = struct {
-    allocator: std.mem.Allocator,
-    bytes: []u8,
-    kind: capsules.Kind,
-    issuer: *Identity,
-    generation: u64,
-    outer_revision: u64,
-    transferable: bool = true,
-    tenure: tenure.Tenure,
-};
 pub const CapsuleReceipt = opaque {
-    fn owner(self: *const CapsuleReceipt) ?*CapsuleStorage {
-        return tenure.held(@as(*CapsuleStorage, @ptrCast(@alignCast(@constCast(self)))));
+    pub const Storage = struct {
+        allocator: std.mem.Allocator,
+        bytes: []u8,
+        kind: capsules.Kind,
+        issuer: *Identity,
+        generation: u64,
+        outer_revision: u64,
+        transferable: bool = true,
+        tenure: tenure.Tenure,
+    };
+
+    fn storage(self: *const CapsuleReceipt) *Storage {
+        return @ptrCast(@alignCast(@constCast(self)));
+    }
+    fn owner(self: *const CapsuleReceipt) ?*Storage {
+        return tenure.held(self.storage());
     }
     pub fn bytes(self: *const CapsuleReceipt) []const u8 {
         return (self.owner() orelse return &.{}).bytes;
@@ -112,12 +118,11 @@ pub const CapsuleReceipt = opaque {
         return (self.owner() orelse return null).kind;
     }
     pub fn deinit(self: *CapsuleReceipt) void {
-        const storage = tenure.released(@as(*CapsuleStorage, @ptrCast(@alignCast(self)))) orelse
-            return;
-        const allocator = storage.allocator;
-        storage.issuer.release();
-        allocator.free(storage.bytes);
-        allocator.destroy(storage);
+        const live = tenure.released(self.storage()) orelse return;
+        const allocator = live.allocator;
+        live.issuer.release();
+        allocator.free(live.bytes);
+        allocator.destroy(live);
     }
 };
 
@@ -459,7 +464,7 @@ pub const Resident = struct {
         const session = &state.session;
         var receipt: ?*Checkpoint = null;
         if (finished.checkpoint) |bytes| {
-            const storage = try session.allocator.create(CheckpointStorage);
+            const storage = try session.allocator.create(Checkpoint.Storage);
             errdefer session.allocator.destroy(storage);
             try state.identity.retain();
             storage.* = .{
@@ -700,7 +705,7 @@ pub const Resident = struct {
         const driver = &(try state.session.coreSession()).driver;
         const bytes = try capsules.publish(output, driver, kind, provenance);
         errdefer output.free(bytes);
-        const storage = try output.create(CapsuleStorage);
+        const storage = try output.create(CapsuleReceipt.Storage);
         errdefer output.destroy(storage);
         try state.identity.retain();
         storage.* = .{

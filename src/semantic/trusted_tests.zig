@@ -272,31 +272,40 @@ fn discharged(comptime T: type) bool {
     return false;
 }
 
-fn releasable(comptime T: type) bool {
-    if (!@hasDecl(T, "deinit")) return false;
-    const info = @typeInfo(@TypeOf(@field(T, "deinit")));
-    return info == .@"fn" and info.@"fn".param_types.len == 1 and
-        info.@"fn".param_types[0] == *T;
+fn yieldsNothing(comptime Result: ?type) bool {
+    const Returned = Result orelse return true;
+    return switch (@typeInfo(Returned)) {
+        .void => true,
+        .error_union => |info| info.payload == void,
+        else => false,
+    };
+}
+
+fn releases(comptime Handle: type) bool {
+    inline for (comptime declNames(Handle)) |name| {
+        const Function = @TypeOf(@field(Handle, name));
+        if (@typeInfo(Function) != .@"fn") continue;
+        const info = @typeInfo(Function).@"fn";
+        if (info.param_types.len == 0) continue;
+        const Receiver = info.param_types[0] orelse return true;
+        if (Receiver == *Handle) return true;
+        if (Receiver == *const Handle and yieldsNothing(info.return_type)) return true;
+    }
+    return false;
+}
+
+fn sealedStorage(comptime Handle: type) bool {
+    if (!@hasDecl(Handle, "Storage")) return false;
+    const Storage = @field(Handle, "Storage");
+    return @TypeOf(Storage) == type and tenured(Storage);
 }
 
 fn custodial(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"struct", .@"union" => holdsMemory(T) or tenured(T) or discharged(T),
-        .@"opaque" => releasable(T),
+        .@"opaque" => releases(T),
         else => false,
     };
-}
-
-const SealedHandle = struct { handle: type, storage: type };
-
-const sealed_handles = [_]SealedHandle{
-    .{ .handle = receipts.Checkpoint, .storage = receipts.CheckpointStorage },
-    .{ .handle = receipts.CapsuleReceipt, .storage = receipts.CapsuleStorage },
-};
-
-fn handleOf(comptime handles: []const SealedHandle, comptime T: type) ?usize {
-    inline for (handles, 0..) |entry, position| if (entry.handle == T) return position;
-    return null;
 }
 
 const Reviewed = struct { owner: []const u8, reason: []const u8 };
@@ -318,6 +327,7 @@ const reviewed = [_]Reviewed{
     .{ .owner = "src.interpreter_v2.activation_slots.SlotLayout(", .reason = outside_contract },
     .{ .owner = "src.interpreter_v2.custody.Custody", .reason = outside_contract },
     .{ .owner = "src.interpreter_v2.frame_layouts.Layouts", .reason = outside_contract },
+    .{ .owner = "src.interpreter_v2.resident.Identity", .reason = outside_contract },
     .{ .owner = "src.semantic.session.View", .reason = outside_contract },
     .{
         .owner = "src.semantic.session.Prepared",
@@ -364,11 +374,7 @@ fn reviewOf(comptime list: []const Reviewed, comptime T: type) ?usize {
 const Names = []const []const u8;
 const Inventory = struct { tenured: Names, unlisted: Names, unreached: Names, misplaced: Names };
 
-fn inventory(
-    comptime roots: []const type,
-    comptime list: []const Reviewed,
-    comptime handles: []const SealedHandle,
-) Inventory {
+fn inventory(comptime roots: []const type, comptime list: []const Reviewed) Inventory {
     comptime var found: Inventory = .{
         .tenured = &.{},
         .unlisted = &.{},
@@ -376,16 +382,12 @@ fn inventory(
         .misplaced = &.{},
     };
     comptime var reached: [list.len]bool = @splat(false);
-    comptime var released: [handles.len]bool = @splat(false);
     const surface = comptime contract(roots);
     inline for (comptime reachable(roots)) |T| if (comptime custodial(T)) {
         const name = &[_][]const u8{@typeName(T)};
         if (comptime @typeInfo(T) == .@"opaque") {
-            if (comptime handleOf(handles, T)) |position| {
-                released[position] = true;
-                if (comptime tenured(handles[position].storage)) {
-                    found.tenured = found.tenured ++ name;
-                } else found.unlisted = found.unlisted ++ name;
+            if (comptime sealedStorage(T)) {
+                found.tenured = found.tenured ++ name;
             } else found.unlisted = found.unlisted ++ name;
         } else if (comptime tenured(T)) {
             found.tenured = found.tenured ++ name;
@@ -398,16 +400,13 @@ fn inventory(
     inline for (list, reached) |entry, seen| if (!seen) {
         found.unreached = found.unreached ++ &[_][]const u8{entry.owner};
     };
-    inline for (handles, released) |entry, seen| if (!seen) {
-        found.unreached = found.unreached ++ &[_][]const u8{@typeName(entry.handle)};
-    };
     return found;
 }
 
 const public_roots = [_]type{ @import("../root.zig"), @import("../recovery_root.zig") };
 
 test "every public custody holder is tenured or reviewed with a reason" {
-    const found = comptime inventory(&public_roots, &reviewed, &sealed_handles);
+    const found = comptime inventory(&public_roots, &reviewed);
     for (found.unlisted) |name| std.debug.print("{s} holds custody outside the ledger\n", .{name});
     for (found.unreached) |name| std.debug.print("{s} is reviewed but unreachable\n", .{name});
     for (found.misplaced) |name| std.debug.print("{s} is reviewed against its reach\n", .{name});
@@ -481,6 +480,12 @@ const CustodyFixture = struct {
         pub fn sealed(_: *Holder) *Sealed {
             unreachable;
         }
+        pub fn closable(_: *Holder) *Closable {
+            unreachable;
+        }
+        pub fn viewed(_: *Holder) *Viewed {
+            unreachable;
+        }
     };
     pub const Transaction = struct {
         mark: usize,
@@ -489,36 +494,56 @@ const CustodyFixture = struct {
     };
     pub const Lease = struct { core: *preparation.Core };
     pub const Receipt = opaque {
+        pub const Storage = struct { length: usize };
+
         pub fn deinit(_: *Receipt) void {}
     };
     pub const Sealed = opaque {
+        pub const Storage = struct { bytes: []u8, tenure: tenure.Tenure };
+
         pub fn deinit(_: *Sealed) void {}
     };
-    const ReceiptStorage = struct { bytes: []u8 };
-    const SealedStorage = struct { bytes: []u8, tenure: tenure.Tenure };
-    const handles = [_]SealedHandle{
-        .{ .handle = Receipt, .storage = ReceiptStorage },
-        .{ .handle = Sealed, .storage = SealedStorage },
+    pub const Closable = opaque {
+        pub fn close(_: *const Closable) void {}
+    };
+    pub const Viewed = opaque {
+        pub fn view(_: *const Viewed) u8 {
+            unreachable;
+        }
     };
 };
 
-test "the custody rule selects a transaction, a raw lease and an untenured sealed handle" {
-    const found = comptime inventory(&.{CustodyFixture}, &.{}, &CustodyFixture.handles);
-    const expected = [_]type{
+fn expectNames(comptime expected: []const type, found: Names) !void {
+    errdefer for (found) |name| std.debug.print("found {s}\n", .{name});
+    try std.testing.expectEqual(expected.len, found.len);
+    inline for (expected) |T| {
+        for (found) |name| {
+            if (std.mem.eql(u8, name, @typeName(T))) break;
+        } else {
+            std.debug.print("{s} is not classified as expected\n", .{@typeName(T)});
+            return error.TestExpectedEqual;
+        }
+    }
+}
+
+test "the custody rule selects every holder by what it holds and releases" {
+    const found = comptime inventory(&.{CustodyFixture}, &.{});
+    try expectNames(&.{
         CustodyFixture.Transaction,
         CustodyFixture.Lease,
         CustodyFixture.Receipt,
-    };
-    try std.testing.expectEqual(expected.len, found.unlisted.len);
-    inline for (expected, found.unlisted) |T, name|
-        try std.testing.expectEqualStrings(@typeName(T), name);
-    try std.testing.expectEqual(2, found.tenured.len);
-    try std.testing.expectEqualStrings(@typeName(CustodyFixture.Sealed), found.tenured[1]);
-    const unpaired = comptime inventory(&.{CustodyFixture}, &.{}, &.{});
-    try std.testing.expectEqual(expected.len + 1, unpaired.unlisted.len);
-    try std.testing.expectEqualStrings(@typeName(CustodyFixture.Sealed), unpaired.unlisted[3]);
+        CustodyFixture.Closable,
+    }, found.unlisted);
+    try expectNames(&.{
+        CustodyFixture.Holder,
+        CustodyFixture.Sealed,
+        CustodyFixture.Sealed.Storage,
+    }, found.tenured);
+    try std.testing.expect(comptime !custodial(CustodyFixture.Viewed));
     try std.testing.expect(comptime custodial(receipts.Checkpoint));
     try std.testing.expect(comptime custodial(receipts.CapsuleReceipt));
+    try std.testing.expect(comptime sealedStorage(receipts.Checkpoint));
+    try std.testing.expect(comptime sealedStorage(receipts.CapsuleReceipt));
     try std.testing.expect(comptime !custodial(preparation.Core));
     const transactions = [_]type{
         @import("session.zig").Session.Transaction,
