@@ -63,6 +63,13 @@ fn Table(comptime Object: type) type {
                 .vacant_count = capacity,
             };
         }
+        const closed: Self = .{
+            .serials = &.{},
+            .objects = &.{},
+            .vacant = &.{},
+            .vacant_count = 0,
+        };
+
         fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             for (self.serials, self.objects) |serial, *object| {
                 if (serial != 0) object.discard();
@@ -70,7 +77,7 @@ fn Table(comptime Object: type) type {
             allocator.free(self.vacant);
             allocator.free(self.objects);
             allocator.free(self.serials);
-            self.* = undefined;
+            self.* = closed;
         }
         fn live(self: *const Self) usize {
             assert(self.vacant_count <= self.serials.len);
@@ -153,16 +160,16 @@ pub fn Registry(comptime owned: []const type) type {
             assert(initialized == owned.len);
             return self;
         }
-        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
-            assert(!self.busy);
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) error{Busy}!void {
+            try self.enter();
             inline for (0..owned.len) |index| self.tables[index].deinit(allocator);
-            self.* = undefined;
+            assert(self.busy);
         }
         pub fn live(self: *Self, comptime Object: type) usize {
             return self.table(Object).live();
         }
 
-        pub fn enter(self: *Self) Error!void {
+        pub fn enter(self: *Self) error{Busy}!void {
             if (self.busy) return error.Busy;
             self.busy = true;
         }
@@ -380,7 +387,7 @@ fn expectRefused(registry: *Toy, counter: Handle(Counter)) !void {
 
 test "a registry refuses stale, forged, cross-type and double-released handles" {
     var registry: Toy = try .init(testing.allocator, .{ 2, 2 });
-    defer registry.deinit(testing.allocator);
+    defer release(&registry);
     const image = try prepareImage(&registry, testing.allocator, "abc");
     const counter = try startCounter(&registry, testing.allocator, image);
     const copy = counter;
@@ -412,9 +419,9 @@ test "a registry refuses stale, forged, cross-type and double-released handles" 
 
 test "a registry refuses a handle that another registry issued" {
     var registry: Toy = try .init(testing.allocator, .{ 1, 1 });
-    defer registry.deinit(testing.allocator);
+    defer release(&registry);
     var other: Toy = try .init(testing.allocator, .{ 1, 1 });
-    defer other.deinit(testing.allocator);
+    defer release(&other);
     const image = try prepareImage(&registry, testing.allocator, "ab");
     const foreign = try prepareImage(&other, testing.allocator, "xyz");
     try testing.expectEqual(image.slot(), foreign.slot());
@@ -430,7 +437,7 @@ test "a registry refuses a handle that another registry issued" {
 
 test "a registry reuses a vacated slot under a new serial" {
     var registry: Toy = try .init(testing.allocator, .{ 1, 1 });
-    defer registry.deinit(testing.allocator);
+    defer release(&registry);
     const image = try prepareImage(&registry, testing.allocator, "a");
     var previous = try startCounter(&registry, testing.allocator, image);
     for (0..8) |_| {
@@ -459,7 +466,7 @@ const Reentry = struct {
 
 test "a registry refuses re-entry while an operation is in flight" {
     var registry: Toy = try .init(testing.allocator, .{ 1, 1 });
-    defer registry.deinit(testing.allocator);
+    defer release(&registry);
     const image = try prepareImage(&registry, testing.allocator, "ab");
     const counter = try startCounter(&registry, testing.allocator, image);
     Reentry.registry = &registry;
@@ -477,7 +484,7 @@ test "a registry refuses re-entry while an operation is in flight" {
 
 test "a registry refuses a full table and cancels a failed creation" {
     var registry: Toy = try .init(testing.allocator, .{ 1, 1 });
-    defer registry.deinit(testing.allocator);
+    defer release(&registry);
     const image = try prepareImage(&registry, testing.allocator, "ab");
     try testing.expectError(error.RegistryFull, prepareImage(&registry, testing.allocator, "cd"));
     try testing.expectEqual(1, registry.live(Image));
@@ -501,7 +508,7 @@ test "a registry refuses a full table and cancels a failed creation" {
 
 test "a registry refuses creation once serials are exhausted" {
     var registry: Toy = try .init(testing.allocator, .{ 2, 1 });
-    defer registry.deinit(testing.allocator);
+    defer release(&registry);
     const image = try prepareImage(&registry, testing.allocator, "ab");
     const saved = serials.simulation.exhaustAfter(1);
     defer serials.simulation.restore(saved);
@@ -527,12 +534,65 @@ test "a registry discards every live object when it is released" {
     _ = try startCounter(&registry, testing.allocator, image);
     try testing.expectEqual(2, registry.live(Image));
     try testing.expectEqual(2, registry.live(Counter));
-    registry.deinit(testing.allocator);
+    try registry.deinit(testing.allocator);
+    try testing.expectEqual(0, registry.live(Image));
+    try testing.expectError(error.Busy, registry.call(Image, image, Image.length, .{}));
+    try testing.expectError(error.Busy, prepareImage(&registry, testing.allocator, "f"));
+    try testing.expectError(error.Busy, registry.deinit(testing.allocator));
+}
+
+const Teardown = struct {
+    const Echo = struct {
+        tag: u8,
+        pub fn discard(self: *Echo) void {
+            const nested = registry.?.call(Echo, other, Echo.read, .{});
+            observed[self.tag] = if (nested) |_| null else |err| err;
+        }
+        fn read(self: *Echo) u8 {
+            return self.tag;
+        }
+        fn release(self: *Echo) error{Busy}!void {
+            _ = self;
+            return registry.?.deinit(testing.allocator);
+        }
+    };
+    const Echoes = Registry(&.{Echo});
+    var registry: ?*Echoes = null;
+    var other: Handle(Echo) = undefined;
+    var observed: [2]?anyerror = .{ null, null };
+
+    fn make(tag: u8) error{}!Echo {
+        return .{ .tag = tag };
+    }
+    fn add(echoes: *Echoes, tag: u8) !Handle(Echo) {
+        try echoes.enter();
+        defer echoes.leave();
+        return echoes.create(Echo, make, .{tag});
+    }
+};
+
+test "a registry refuses release inside an operation and every call while it releases" {
+    var echoes: Teardown.Echoes = try .init(testing.allocator, .{2});
+    Teardown.registry = &echoes;
+    defer Teardown.registry = null;
+    const first = try Teardown.add(&echoes, 0);
+    Teardown.other = try Teardown.add(&echoes, 1);
+    const inside = echoes.call(Teardown.Echo, first, Teardown.Echo.release, .{});
+    try testing.expectError(error.Busy, inside);
+    try testing.expectEqual(2, echoes.live(Teardown.Echo));
+    try testing.expectEqual(0, try echoes.call(Teardown.Echo, first, Teardown.Echo.read, .{}));
+    try echoes.deinit(testing.allocator);
+    try testing.expectEqual(error.Busy, Teardown.observed[0].?);
+    try testing.expectEqual(error.Busy, Teardown.observed[1].?);
+}
+
+fn release(registry: anytype) void {
+    registry.deinit(testing.allocator) catch |err| std.debug.panic("{s}", .{@errorName(err)});
 }
 
 fn initToy(allocator: std.mem.Allocator) !void {
     var registry: Toy = try .init(allocator, .{ 3, 3 });
-    registry.deinit(allocator);
+    try registry.deinit(allocator);
 }
 
 test "registry init releases every table it built when a later table fails" {

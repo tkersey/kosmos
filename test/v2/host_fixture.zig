@@ -35,6 +35,10 @@ pub fn image(external: bool) ![]u8 {
     return bytes;
 }
 
+pub fn release(host: *Host) void {
+    host.destroy() catch |err| std.debug.panic("{s}", .{@errorName(err)});
+}
+
 pub const Fixture = struct {
     host: *Host,
     program: []u8,
@@ -42,7 +46,7 @@ pub const Fixture = struct {
 
     pub fn init(external: bool, realization: kosmos.Realization) !Fixture {
         const host = try Host.create(a, capacities);
-        errdefer host.destroy();
+        errdefer release(host);
         const program = try image(external);
         errdefer a.free(program);
         return .{
@@ -52,7 +56,7 @@ pub const Fixture = struct {
         };
     }
     pub fn deinit(self: *Fixture) void {
-        self.host.destroy();
+        release(self.host);
         a.free(self.program);
     }
     pub fn start(self: *Fixture) !Host.Resident {

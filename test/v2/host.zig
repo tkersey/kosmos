@@ -42,8 +42,8 @@ test "host handles refuse stale, forged, cross-type and foreign use" {
     const resumed = try host.checkpoint(successor, a);
     defer a.free(resumed);
     try std.testing.expectEqualSlices(u8, state, resumed);
-    try std.testing.expectEqual(1, host.census().resident);
-    try std.testing.expectEqual(1, other.host.census().resident);
+    try std.testing.expectEqual(1, (try host.census()).resident);
+    try std.testing.expectEqual(1, (try other.host.census()).resident);
 }
 
 test "a host releases a preparation while its residents keep running" {
@@ -54,13 +54,13 @@ test "a host releases a preparation while its residents keep running" {
     try host.releasePrepared(fixture.prepared);
     try std.testing.expectError(error.InvalidHandle, host.releasePrepared(fixture.prepared));
     try std.testing.expectError(error.InvalidHandle, fixture.start());
-    try std.testing.expectEqual(0, host.census().prepared);
+    try std.testing.expectEqual(0, (try host.census()).prepared);
     var yielded = try fixture.publish(resident, .none, null);
     defer yielded.deinit();
     try std.testing.expect(yielded.outcome.record.record == .yielded);
     try std.testing.expectError(error.UnfinishedSession, host.close(resident));
     try std.testing.expectError(error.InvalidState, host.abandon(resident));
-    try std.testing.expectEqual(1, host.census().resident);
+    try std.testing.expectEqual(1, (try host.census()).resident);
     var completed = try fixture.publish(resident, .resume_yield, null);
     defer completed.deinit();
     try std.testing.expectEqualSlices(
@@ -69,7 +69,7 @@ test "a host releases a preparation while its residents keep running" {
         completed.outcome.record.record.completed,
     );
     try host.close(resident);
-    try std.testing.expectEqual(0, host.census().resident);
+    try std.testing.expectEqual(0, (try host.census()).resident);
 }
 
 test "a host refuses a full table and a failed creation leaves no object" {
@@ -80,13 +80,13 @@ test "a host refuses a full table and a failed creation leaves no object" {
     for (&residents) |*resident| resident.* = try fixture.start();
     try std.testing.expectError(error.RegistryFull, fixture.start());
     a.free(try host.takeCheckpoint(residents[0], a));
-    const live = host.census().resident;
+    const live = (try host.census()).resident;
     for (0..std.math.maxInt(usize)) |fail_index| {
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
         const started = host.start(fixture.prepared, failing.allocator(), &fixtures.argument);
         const resident = started catch |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
-            try std.testing.expectEqual(live, host.census().resident);
+            try std.testing.expectEqual(live, (try host.census()).resident);
             continue;
         };
         failing.fail_index = std.math.maxInt(usize);
@@ -94,7 +94,7 @@ test "a host refuses a full table and a failed creation leaves no object" {
         a.free(try host.takeCheckpoint(resident, a));
         break;
     } else return error.AllocationSweepExhausted;
-    try std.testing.expectEqual(live, host.census().resident);
+    try std.testing.expectEqual(live, (try host.census()).resident);
 }
 
 const Probe = struct {
@@ -103,10 +103,15 @@ const Probe = struct {
     decision: Capsule.SwitchDecision = .rejected,
     observed: ?anyerror = null,
     calls: usize = 0,
+    destroys: bool = false,
 
+    fn attempt(self: *Probe) anyerror!void {
+        if (self.destroys) return self.host.destroy();
+        _ = try self.host.statistics(self.resident);
+    }
     fn reenter(self: *Probe) void {
         self.calls += 1;
-        self.observed = if (self.host.statistics(self.resident)) |_| null else |err| err;
+        self.observed = if (self.attempt()) |_| null else |err| err;
     }
     fn publish(
         context: *anyopaque,
@@ -192,7 +197,7 @@ test "a host derives preparations and runtimes as handles and reads them as valu
     try std.testing.expectError(error.InvalidHandle, host.releaseRuntime(runtime));
     try std.testing.expectEqual(identity, try host.artifactIdentity(admitted));
     const census: Host.Census = .{ .prepared = 4, .resident = 1, .runtime = 1 };
-    try std.testing.expectEqual(census, host.census());
+    try std.testing.expectEqual(census, try host.census());
 }
 
 test "a host counts statistics only after it observes them" {
@@ -215,7 +220,7 @@ test "a host counts statistics only after it observes them" {
 
 test "destroying a host discards every live object, including an uncertain switch" {
     const host = try Host.create(a, fixtures.capacities);
-    defer host.destroy();
+    defer fixtures.release(host);
     const program = try fixtures.image(false);
     defer a.free(program);
     const prepared = try host.prepare(a, program, .core);
@@ -235,5 +240,85 @@ test "destroying a host discards every live object, including an uncertain switc
     try std.testing.expectError(error.PublicationUncertain, host.checkpoint(resident, a));
     _ = try host.start(prepared, a, &fixtures.argument);
     const census: Host.Census = .{ .prepared = 1, .resident = 2, .runtime = 2 };
-    try std.testing.expectEqual(census, host.census());
+    try std.testing.expectEqual(census, try host.census());
+}
+
+const Teardown = struct {
+    child: std.mem.Allocator,
+    host: ?*Host = null,
+    other: Host.Resident = undefined,
+    refusals: usize = 0,
+    admitted: usize = 0,
+
+    fn allocator(self: *Teardown) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+    fn alloc(pointer: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Teardown = @ptrCast(@alignCast(pointer));
+        return self.child.rawAlloc(len, alignment, ra);
+    }
+    fn resize(
+        pointer: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        len: usize,
+        ra: usize,
+    ) bool {
+        const self: *Teardown = @ptrCast(@alignCast(pointer));
+        return self.child.rawResize(memory, alignment, len, ra);
+    }
+    fn remap(
+        pointer: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        len: usize,
+        ra: usize,
+    ) ?[*]u8 {
+        const self: *Teardown = @ptrCast(@alignCast(pointer));
+        return self.child.rawRemap(memory, alignment, len, ra);
+    }
+    fn free(pointer: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *Teardown = @ptrCast(@alignCast(pointer));
+        if (self.host) |host| {
+            if (host.statistics(self.other)) |_| {
+                self.admitted += 1;
+            } else |err| switch (err) {
+                error.Busy => self.refusals += 1,
+                else => self.admitted += 1,
+            }
+            if (host.census()) |_| self.admitted += 1 else |_| self.refusals += 1;
+        }
+        self.child.rawFree(memory, alignment, ra);
+    }
+};
+
+test "a host refuses destroy inside a call and every call while it destroys" {
+    var fixture: Fixture = try .init(false, .core);
+    defer fixture.deinit();
+    const host = fixture.host;
+    const resident = try fixture.start();
+    var yielded = try fixture.publish(resident, .none, null);
+    defer yielded.deinit();
+    const binding = try host.runtimeBinding(resident);
+    const runtime = try host.retainRuntime(fixture.prepared);
+    var probe: Probe = .{ .host = host, .resident = resident, .destroys = true };
+    const decision = try host.realize(resident, binding, runtime, provenance, probe.owner());
+    try std.testing.expectEqual(.rejected, decision);
+    try std.testing.expectEqual(error.Busy, probe.observed.?);
+    const census: Host.Census = .{ .prepared = 1, .resident = 1, .runtime = 1 };
+    try std.testing.expectEqual(census, try host.census());
+    const owned = try Host.create(a, fixtures.capacities);
+    var teardown: Teardown = .{ .child = a };
+    const prepared = try owned.prepare(a, fixture.program, .core);
+    _ = try owned.start(prepared, teardown.allocator(), &fixtures.argument);
+    teardown.other = try owned.start(prepared, a, &fixtures.argument);
+    teardown.host = owned;
+    try owned.destroy();
+    try std.testing.expect(teardown.refusals > 0);
+    try std.testing.expectEqual(0, teardown.admitted);
 }

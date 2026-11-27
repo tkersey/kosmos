@@ -1044,7 +1044,7 @@ test "behavior: a host refuses re-entry from the resident's allocator callbacks"
         .resident = 1,
         .runtime = 1,
     });
-    defer host.destroy();
+    defer host.destroy() catch |err| std.debug.panic("{s}", .{@errorName(err)});
     const prepared = try host.prepare(testing.allocator, image, contract.default_realization);
     var callback: Callback = .{ .child = testing.allocator };
     const allocator: std.mem.Allocator = .{ .ptr = &callback, .vtable = &.{

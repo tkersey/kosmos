@@ -107,14 +107,16 @@ pub const Host = opaque {
         }) };
         return @ptrCast(owner);
     }
-    pub fn destroy(self: *Host) void {
+    pub fn destroy(self: *Host) error{Busy}!void {
         const owner: *State = @ptrCast(@alignCast(self));
         const allocator = owner.allocator;
-        owner.objects.deinit(allocator);
+        try owner.objects.deinit(allocator);
         allocator.destroy(owner);
     }
-    pub fn census(self: *Host) Census {
+    pub fn census(self: *Host) error{Busy}!Census {
         const table = self.objects();
+        try table.enter();
+        defer table.leave();
         return .{
             .prepared = table.live(session.Prepared),
             .resident = table.live(Running),

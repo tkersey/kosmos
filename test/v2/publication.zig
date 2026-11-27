@@ -93,7 +93,7 @@ test "one receipt publication binds exact pending bytes and transfer performs no
     defer a.free(terminal_bytes);
     try std.testing.expectEqualSlices(u8, terminal_bytes, terminal.checkpoint.?.bytes());
     try host.close(restored);
-    try std.testing.expectEqual(0, host.census().resident);
+    try std.testing.expectEqual(0, (try host.census()).resident);
 }
 
 test "equal content cannot transfer a foreign stale consumed or prior-incarnation receipt" {
@@ -134,7 +134,7 @@ test "equal content cannot transfer a foreign stale consumed or prior-incarnatio
         host.transferCheckpoint(again, fresh.checkpoint.?),
     );
     try host.transferCheckpoint(other, foreign.checkpoint.?);
-    try std.testing.expectEqual(1, host.census().resident);
+    try std.testing.expectEqual(1, (try host.census()).resident);
 }
 
 test "buffer failure after receipt construction preserves state and prior receipt" {

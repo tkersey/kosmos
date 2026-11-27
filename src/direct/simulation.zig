@@ -1556,9 +1556,9 @@ const Handles = struct {
 
     fn init(allocator: std.mem.Allocator, image: []const u8) !Handles {
         const host = try Host.create(allocator, capacities);
-        errdefer host.destroy();
+        errdefer destroy(host);
         const foreign = try Host.create(allocator, capacities);
-        errdefer foreign.destroy();
+        errdefer destroy(foreign);
         return .{
             .host = host,
             .foreign = foreign,
@@ -1568,9 +1568,13 @@ const Handles = struct {
     }
 
     fn deinit(self: *Handles) void {
-        self.foreign.destroy();
-        self.host.destroy();
+        destroy(self.foreign);
+        destroy(self.host);
         self.* = undefined;
+    }
+
+    fn destroy(host: *Host) void {
+        host.destroy() catch |err| std.debug.panic("{s}", .{@errorName(err)});
     }
 
     fn start(self: *Handles, allocator: std.mem.Allocator, arguments: []const u8) !void {
@@ -1649,10 +1653,11 @@ const Handles = struct {
     }
 
     fn agrees(self: *Handles, allocator: std.mem.Allocator, before: [residents_max]?[]u8) !bool {
-        const census = self.host.census();
+        const census = try self.host.census();
         if (census.prepared != 1 or census.resident != self.count or census.runtime != 0)
             return false;
-        if (!std.meta.eql(self.foreign.census(), .{ .prepared = 1, .resident = 0, .runtime = 0 }))
+        const foreign = try self.foreign.census();
+        if (!std.meta.eql(foreign, .{ .prepared = 1, .resident = 0, .runtime = 0 }))
             return false;
         var after = try self.states(allocator);
         defer for (after) |state| if (state) |bytes| allocator.free(bytes);
