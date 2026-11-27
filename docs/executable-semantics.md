@@ -183,14 +183,24 @@ the reference-counted core beside the executable prepared from those bytes, and
 nothing writes them afterwards. The core, the closure's `artifact.Admitted` and
 the internal `trusted.View` that reads a core are unreachable from the public
 API. `RuntimeArtifact` is `semantic/trusted.zig`'s `Artifact`, a handle whose
-only field is an optional pointer to an opaque type: a host can copy a handle
-or build a null one, but cannot name the core, read or write a label, or point
-a handle at anything but a core that admission produced. `init` admits encoded
-bytes against their digest, `clone` retains the core, `deinit` releases it and
-leaves the handle null, and every accessor (`clone`, `identity`,
+fields are an optional pointer to an opaque type and its tenure, which is empty
+outside test builds: a host can copy a handle or build a null one, but cannot
+name the core, read or write a label, or point a handle at anything but a core
+that admission produced. `init` admits encoded bytes against their digest,
+`clone` retains the core under a new handle, `deinit` releases the handle's
+reference and leaves that handle null, and every accessor (`clone`, `identity`,
 `encodedLength`, `bundle`, `guest`, `lineage`, `approvedRoot`, `program`,
 `bridge`, `helpers`, `encode` and `storageBytes`) returns a value read from the
-core, or `InvalidState` for a released or null handle. Every public function
+core, or `InvalidState` for the handle `deinit` released or a null handle. A
+copy of a handle made before `deinit` still holds the core pointer: outside
+the simulator, using or releasing that copy after the original is released is
+undefined, exactly as for any other copied owner. Under the simulator's ledger
+the copy shares the released handle's tenure, so every accessor and `deinit`
+refuse it as released before they read or release the core, and the ownership
+law reports it (see [verification](verification.md)). `trusted.Retained` has
+the same two fields, so substituting a host's handle into an
+`ExportedSource` copies that handle's tenure, and the host's later release of
+its own handle is refused the same way. Every public function
 that acts on an artifact takes the handle: `Prepared.initWithRuntime` and
 `initWithGuestAndRuntime`, `Session.startSelected`, `RuntimeCompiler` and
 `kosmos_recovery.RuntimeCompiler` (derivation, validation, ancestry, the
@@ -205,9 +215,35 @@ Source export returns `RuntimeCompiler.ExportedSource`, whose retained and
 derived artifacts are `trusted.Retained`, an opaque reference with no public
 declarations. A closure function that needs an `artifact.Admitted` receives one
 rebuilt from the handle's core, never a caller's value, so qualification checks
-the artifact that actually runs and ancestry is judged by executed identities.
+the core a handle executes when an execution is constructed (see below) and
+ancestry is judged by executed identities.
 `approvedRootIdentity` fails only with `InvalidState` for a released or null
 handle. A null runtime handle is unqualified.
+
+Every driver path that reads the runtime artifact goes through
+`driver.runtime`, which returns `InvalidState` for a released or null handle
+(and, under the ledger, for a released driver or handle copy) instead of
+asserting: starting, submitting, pumping (including the cut check), checkpoint
+and state projection, pending bindings, capsule publication, rehydration and
+inspection, the resident's runtime binding, bytes and observation, and the
+experiment's outer record. `Session.trace` returns null, and a session whose
+handle is gone runs without its template and branch counters.
+
+Qualification guarantees one thing at construction: `Execution.admit`, the
+direct session and lockstep constructors, and every `Resident` constructor read
+the `Prepared`'s runtime handle when the execution is built, so the execution
+starts on the direct engine only if that handle's executing core is the pinned
+core. No admission decision reads a handle again. `Session`, `Execution`,
+`Lockstep` and `RuntimeExperiment.Experiment` expose their parts as public,
+writable fields: `Session.driver.selected` and `driver.outer`,
+`Execution.realized` and `fallback`, `Lockstep.reference` and `candidate`, and
+`Experiment.execution`. A host that rewrites one of them after construction
+leaves the guarantee: the object then runs or reports whatever the field holds,
+and `capsule.publish` and `Experiment.checkpointOuter` record the rewritten
+handle's identity beside state from the original outer session. Such a rewrite
+does not change an admission decision, and capsule and experiment records can
+be written by hand anyway. `Resident` keeps its execution in private storage and
+exposes none of these fields.
 `check-direct` walks every public declaration reachable from `root.zig` and
 `recovery_root.zig`: the type of each declaration, field, function parameter
 and return, through pointers, optionals, arrays, error unions and function
@@ -221,7 +257,8 @@ encodes a value; and the engine's `Values.evaluate`, `Store.collectWith`,
 `Frames.apply`, `Frames.rebaseFrame` and `ElementOffsets.seek`, whose generic
 parameter is a slot reader, visitor or map. A fixture places a sealed type in
 every one of those forms and the rule must report each. The rule also requires
-the handle and `trusted.Retained` to hold only a pointer to an opaque type.
+the handle and `trusted.Retained` to hold only a pointer to an opaque type and
+a tenure.
 Three compile-fail controls in `check-direct` require the forgeries a host could
 write before to be rejected by the compiler: writing a label through a handle's
 core, writing a running session's driver hooks through its core, and sharing a

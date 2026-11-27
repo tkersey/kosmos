@@ -42,10 +42,12 @@ both:
   and freeing the resident slot; linear decoding of encoded collection elements
   and checkpoints that do not re-derive schema facts; a lockstep restore whose
   cut comparison exhausts memory at every allocation; 256 pinned fuzz seeds; 48
-  pinned resident simulation seeds and the 24 recorded traces of re-injected
+  pinned resident simulation seeds and the 33 recorded traces of re-injected
   defects (below); public declarations that reach an artifact core,
   `artifact.Admitted` or `trusted.View`, and three compile-fail controls for the
-  label forgeries a host could write before the handle was sealed; for
+  label forgeries a host could write before the handle was sealed; the custody
+  inventory rule (below); a running session whose runtime handle is released or
+  null returning `InvalidState` from its cut check, run and checkpoint; for
   an interpreter artifact other than the pinned core, refusal of the direct and
   lockstep realizations by the direct session, lockstep, execution, resident and
   capsule entrances before any allocation or custody consumption, and refusal of
@@ -185,35 +187,80 @@ length its length, and the manifest image and program identity must be those of
 the program the core's executable runs, as each helper's must be its helper
 executable's. The ancestry law relabels the drawn root by a handle literal and
 requires both compilers' approved roots to be its executed identity and to
-refuse a released handle with `InvalidState`, and the derived artifact to
-validate against it exactly when it is the packaged parent.
+refuse a released handle with `InvalidState` after the ledger refuses that
+handle as released, and the derived artifact to validate against it exactly
+when it is the packaged parent.
 Every run records a trace of its program images and events, and a
 recorded trace replays independently of the generator.
 
-In test builds every core session, direct session and lockstep pair carries a
-tenure from `interpreter_v2/tenure.zig`. A simulation installs its ledger when it
-is constructed and removes it only after it has retired both residents and
-released everything it holds, so the ledger covers construction, every event,
-the final drain and retirement. The ledger gives each new session or pair a
-serial and an epoch. Under an installed ledger a tenure is admitted only when the
-ledger issued its serial and records it live at the tenure's epoch: a retired
-serial, a serial the ledger never issued and the bytes of a freed or overwritten
-owner are refused as released, and a copy whose epoch a newer copy has passed is
-refused as stale. Every driving method, transaction commit or rollback and
-release checks its own tenure and then advances the epoch; release retires the
-serial. Every other reader of session storage obtains the session through one
-checked accessor, `tenure.held`, which returns it only when its tenure is
-current: the resident's divergence check, borrow end, compaction, outer revision
-and diagnostics, the execution's transition count, statistics, prepared sharing,
-core fallback and teardown, the lockstep pair's work comparison, statistics and
-cut comparison, and the simulator's index and stale-candidate events. A refused
-call returns `InvalidState` or a neutral value before it reads or frees anything,
-and the ownership law reports the misuse at the event where it occurs; misuse
-found while retiring the residents after the last event becomes the run's
-ownership violation, so the report still returns. The simulation's subject
-allocator keeps every freed block mapped and filled with `0xaa` until the run
-ends, so reading a stale copy's tenure reads poison instead of faulting. Other
-builds carry an empty tenure whose checks are constant.
+Custody is a heap object or reference-counted core that a public value releases
+by following a pointer it stores. In test builds every holder of custody carries
+a tenure from `interpreter_v2/tenure.zig`, and the simulator's ledger decides
+every use. A simulation installs its ledger before it prepares its guest, its
+subject and oracle preparations and its residents, and removes it only after it
+has retired both residents and released everything it holds, so the ledger
+covers construction, every event, the final drain and retirement. The ledger
+gives each new holder a serial and an epoch. Under an installed ledger a tenure
+is admitted only when the ledger issued its serial and records it live at the
+tenure's epoch: a retired serial, a serial the ledger never issued, a serial of
+another ledger and the bytes of a freed or overwritten holder are refused as
+released, and a copy whose epoch a newer copy has passed is refused as stale.
+The one tenure no ledger issued, that of a holder built before any ledger was
+installed (the simulator's long-lived interpreter handles), is admitted, as it
+is outside the simulator. A holder's own methods check its tenure first and
+advance it when they change what it holds; every other reader obtains the
+holder through one checked accessor, `tenure.held`; and every release retires
+the serial first, through the holder's tenure or its release form,
+`tenure.released`. A refused call returns `InvalidState` or a neutral value
+before it reads, writes or frees through the holder, and the ownership law
+reports the misuse at the event where it occurs. Misuse found while retiring the residents after
+the last event becomes the run's ownership violation, so the report still
+returns. The simulation's subject allocator keeps every freed block mapped and
+filled with `0xaa` until the run ends, so reading a freed holder's tenure reads
+poison instead of faulting. Other builds carry an empty tenure whose checks are
+constant.
+
+The custody inventory was found by search, not by review. `check-direct`'s
+inventory rule walks every public declaration reachable from `root.zig` and
+`recovery_root.zig` with the exposure rule's walk (fields, parameters, returns,
+pointers, optionals, arrays, error unions and function types, into every Kosmos
+struct, union, enum and opaque type) and selects every type that declares
+`deinit`, `release` or `close`. Each must carry a tenure field or belong to a
+listed custody class, and every listed entry must be reached; a new owner fails
+the rule until it is classified. The bound is the walk: a type reached only
+through one of the eleven reviewed generic signatures, all generic over a
+session or a reader rather than an owner, is not walked, and module functions
+are reached through the owners whose release calls them. At this head the walk
+reaches 255 types, of which 39 own custody:
+
+| Custody | Holders | Reads, writes and releases | Check |
+| --- | --- | --- | --- |
+| Artifact core (counted) | `RuntimeArtifact` handles (`Prepared.runtime`, `Driver.selected`, the execution's fallback preparation, host copies), `trusted.Retained` (`ExportedSource.retained` and `derived`, `ExportedRecoverySource.retained`) | every handle accessor, `clone`, the compiler, capsule, experiment, qualification and `realize` entry points, `deinit`, `trusted.release` | the handle's own tenure: `trusted.view` and `trusted.kept` are `tenure.held`, `deinit` and `trusted.release` are `tenure.released`, and `clone` and `keep` issue a new one |
+| Guest core (counted) | `Prepared.Guest` handles (`Prepared.guest`, capsule rehydration's lease); the leases inside core, direct and base sessions and the driver | `live`, `acquire`, `clone`, `storageBytes`, `deinit`; session reads | the handle's tenure (`live` is `tenure.held`, `deinit` is `tenure.released`); a session's or driver's lease is checked by that owner's tenure |
+| Execution fallback preparation (heap, one artifact and one guest reference) and lockstep pair (heap `Lockstep`) | `Execution` | every dispatch, `retainPrepared`, the core fallback, `coreSession` (which destroys the pair or the direct session), `deinit` | the execution's tenure: every method obtains its engine through `tenure.held`, `coreSession` advances the epoch when it replaces the engine, and `deinit` is `tenure.released` and keeps the retired tenure; the fallback's handles and the pair keep their own |
+| Resident state (execution, issuer identity, switch storage) | `Resident` | every operation through `enter`, `resolveRealization` and `abandonFenced`; retirement by `takeCheckpoint`, `close`, both transfers, `abandonFenced` | the resident's tenure, checked by every entrance, which also requires the execution's tenure, and released by retirement |
+| Checkpoint and capsule receipt storage (heap, holding an issuer reference) | receipt pointers, `Publication.checkpoint` | `bytes`, `pendingStateDigest`, `kind`, both transfers, `deinit` | a tenure in the storage, since the pointer is the whole handle; a released receipt's tenure reads the quarantined poison |
+| Driver parts (guest lease, artifact handle, outer session, command and initial bytes) | `Driver` (`Session.driver`, `Experiment.execution`, capsule restore and rehydration results) | `begin`, `submit`, `pump`, `exchange`, `checkpoint`, `pendingBinding`, `prepareProjectedReply`, `reply`, `replyExpected`, transaction commit and rollback, `driver.runtime`, `deinit` | the driver's tenure, advanced by every method and released by `deinit`; `driver.runtime` is `tenure.held` then `trusted.view` |
+| Experiment driver and observation bytes | `RuntimeExperiment.Experiment` | `begin`, `pump`, `completedSegment`, `checkpointOuter`, `deinit` | the experiment's tenure |
+| Export arena, definition and transport | `ExportedSource`, `ExportedRecoverySource` | `deinit` | the export's tenure, besides each retained core's |
+| Session and pair storage | core session, direct session, `Lockstep` | every method, transaction and release | their tenures, as before |
+
+The rule lists the owners outside the ledger by class. Components (the base
+session, `Store`, `Frames`, `ElementOffsets`, `Layouts`, `Custody` and both
+`Slots` instances) are reached only through a tenured owner's fields, and every
+library path to them passes that owner's check; a host that operates on one
+through a public field bypasses its owner (see
+[executable semantics](executable-semantics.md)). Results (`Publication`'s
+outcome, `RuntimeObservation`, `Pending`, `invocation.Outcome`, `Session.Pump`,
+`Experiment.Segment`, `OuterInspection`, `views.Detailed`,
+`source_references.Owned`, `SourceDefinition` and `projection.Owned`) hold
+memory that belongs to that one value and that no library operation reads or
+frees after returning it, except the value's own `deinit`; a host that copies a
+result and releases both copies frees it twice, outside the ledger.
+`SourceDefinition` and `projection.Owned` belong to the 9.3.0 source closure
+and cannot carry a tenure without changing it. `Prepared` releases only its two
+tenured handles, the guest core is reached only through tenured leases, and the
+tenure is the ledger's own record.
 
 Seventeen confirmed defects of the direct realization were each restored alone
 through a re-injection toggle in a scratch worktree, and the simulation's 48
@@ -280,10 +327,10 @@ the first entrance and nothing else: 7 of the 76 pinned runs (the 48 seeds,
 eight defect seeds and 20 traces then pinned), all 7 forged, and 1,201 of 10,000
 sweep runs (seeds 9000000 to 9009999), all 1,201 forged. At this head the
 forgery cannot be written. `core-label-forgery.ksim`, a forged guest-runtime
-run recorded at this head, fails the label law at its first event at `b704eac`
+run recorded at `3d2e9e3`, fails the label law at its first event at `b704eac`
 and replays clean.
 
-Three session misuses were then restored, each alone, at this head in a scratch
+Three session misuses were then restored, each alone, at `3d2e9e3` in a scratch
 worktree: a host copy of a lockstep resident retired while the original stays
 live (at a stale-candidate event), a pair deinitialized before its reference
 session is moved out to the core (`Lockstep.intoReference`), and
@@ -296,13 +343,50 @@ by the ownership law with its defect restored, replays clean without it, and
 ends in a segmentation fault at `b704eac` with the same defect restored, the
 first two at address `0xaaaaaaaaaaaaaaaa`.
 
-The 24 traces in `test/direct/simulation` are pairwise distinct. The four above
-are this round's; the round before added three, `stale-pair-poisoned-read.ksim`,
-`stale-pair-corrupt-tag.ksim` and `carried-label-wrapper.ksim`, and removed two
+Ten custody misuses were then restored, each alone, through a toggle at the
+simulator's first eligible fault event in a scratch worktree of this head and of
+`3d2e9e3`: a host copy of a direct resident retired while the original stays
+live (the review's toggle), a copy of a direct resident's execution
+deinitialized while the resident keeps it (the review's double release, as a
+copy), an artifact handle copied and read after the original's release, a
+host's handle substituted into an `ExportedSource` whose release the host then
+repeats, a lockstep execution copied, moved to the core and released, a guest
+preparation copied and read after release, a driver copied and released before
+the original checkpoints, an experiment copied and released before the original
+records its outer state, an export copied and released twice, and a capsule
+receipt released twice. At this head the ownership law made every catch, with
+no fault and every report returned: in that order, 12, 12, 40, 40, 16, 40, 40,
+40, 40 and 40 of the 80 pinned runs (the 48 seeds, eight defect seeds and 24
+traces then pinned), and 1,385, 1,385, 5,071, 5,071, 1,399, 5,071, 5,071,
+5,060, 5,071 and 5,060 of the same 10,000 sweep seeds (11000000 to 11009999).
+The misuses that do not depend on the subject's realization fire at the first
+fault event of a live, unfenced subject, so they share most runs; the
+experiment and receipt misuses do nothing at an event whose oracle checkpoint
+or capsule publication is refused. Without a toggle the same 10,000 seeds ran
+clean. At `3d2e9e3` every toggle but the lockstep copy ended the process at its first
+firing: an alignment panic for the resident, execution, handle and substitution
+misuses, a segmentation fault for the guest, driver, experiment and export
+misuses, and a bus error at `0xaaaaaaaaaaaaaaba` for the receipt. The lockstep
+copy was already caught there, by the pair's own tenure read from the
+quarantined block, in the same 16 pinned runs. One trace per new family member
+is pinned, each caught by the ownership law with its toggle at this head,
+replayed clean without it, and ending the process with its toggle at
+`3d2e9e3`: `copied-direct-resident.ksim` and `copied-direct-execution.ksim` (the
+fallback, image and guest runtime), `copied-artifact-handle.ksim` (guest
+runtime), `substituted-retained-core.ksim` (image), `copied-guest-lease.ksim`
+(guest), `copied-driver.ksim` (guest runtime), `copied-experiment.ksim`,
+`copied-export.ksim` (both image) and `released-capsule-receipt.ksim` (guest).
+
+The 33 traces in `test/direct/simulation` are pairwise distinct. The nine above
+are this round's; the round before added four, `core-label-forgery.ksim`,
+`copied-resident-release.ksim`, `released-reference-move.ksim` and
+`moved-pair-release.ksim`, and the round before that three,
+`stale-pair-poisoned-read.ksim`, `stale-pair-corrupt-tag.ksim` and
+`carried-label-wrapper.ksim`, and removed two
 byte-identical copies, `forged-artifact-labels.ksim` of
 `catalog-cost-and-ancestry.ksim` and `projectable-cut-refusal.ksim` of
-`fallback-counters.ksim`. The 20 earlier traces are version 1 and replay as image
-preparations; the four new ones are version 2 and cover all three preparations.
+`fallback-counters.ksim`. The 20 earliest traces are version 1 and replay as image
+preparations; the 13 later ones are version 2 and cover all three preparations.
 `check-direct` decodes and re-encodes every recorded trace, requires a replayed
 version 2 trace to record exactly its input, and requires decoding to refuse a
 guest preparation under another interpreter, an unknown preparation or version,
