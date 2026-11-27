@@ -58,9 +58,13 @@ const Tracked = struct {
         return .{ .ledger = ledger.identity, .serial = serial, .epoch = 0 };
     }
 
+    fn recorded(self: Tracked) ?*Ledger {
+        const ledger = installed orelse return null;
+        return if (std.meta.eql(self, untracked)) null else ledger;
+    }
+
     pub fn current(self: Tracked) bool {
-        const ledger = installed orelse return true;
-        if (std.meta.eql(self, untracked)) return true;
+        const ledger = self.recorded() orelse return true;
         if (self.ledger != ledger.identity or self.serial >= ledger.issued)
             return ledger.refuse(.released);
         const epoch = ledger.epochs[self.serial];
@@ -71,7 +75,7 @@ const Tracked = struct {
 
     pub fn advance(self: *Tracked) bool {
         if (!self.current()) return false;
-        const ledger = installed orelse return true;
+        const ledger = self.recorded() orelse return true;
         self.epoch += 1;
         ledger.epochs[self.serial] = self.epoch;
         return true;
@@ -79,7 +83,7 @@ const Tracked = struct {
 
     pub fn release(self: *Tracked) bool {
         if (!self.current()) return false;
-        const ledger = installed orelse return true;
+        const ledger = self.recorded() orelse return true;
         ledger.epochs[self.serial] = Ledger.released;
         return true;
     }
@@ -166,7 +170,11 @@ test "an installed ledger refuses every tenure it does not record as live" {
     var predating: Owner = .{ .tenure = before };
     try std.testing.expectEqual(&predating, held(&predating).?);
     var live: Owner = .{ .tenure = Tracked.issue() };
+    try std.testing.expectEqual(0, live.tenure.serial);
+    try std.testing.expect(predating.tenure.advance());
+    try std.testing.expect(predating.tenure.release());
     try std.testing.expectEqual(&live, held(&live).?);
+    try std.testing.expectEqual(null, ledger.misuse);
     var copy = live;
     try std.testing.expectEqual(&copy, released(&copy).?);
     try std.testing.expectEqual(null, held(&live));
