@@ -227,12 +227,11 @@ test "packaged specialized realization carries independently checked recovery an
     defer a.free(image);
     var prepared = try @import("base/session.zig").Prepared.init(a, image);
     defer prepared.deinit();
-    const guest = try prepared.acquire();
-    defer guest.release();
+    const guest = try prepared.admitted();
     const compiler = @import("semantic/runtime_compiler.zig");
     const bytes = try compiler.compile(a, .{
         .horos_package = "test-exact-horos",
-        .guest = guest.admitted(),
+        .guest = guest,
     });
     defer a.free(bytes);
     var selected = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
@@ -263,7 +262,7 @@ test "packaged specialized realization carries independently checked recovery an
             a,
             &pump.outer,
             try driver.runtime(&pump),
-            guest.admitted(),
+            guest,
         );
         try std.testing.expect(inspected.committed > 0);
     }
@@ -299,7 +298,7 @@ fn switchRealizations(image: []const u8, specialized: *const trusted.Artifact) !
         provenance,
         publisher.owner(),
     ));
-    try replayWhileFenced((try prepared.guest.live()).admitted(), cut.checkpoint.?.bytes());
+    try replayWhileFenced(try prepared.guest.admitted(), cut.checkpoint.?.bytes());
     try std.testing.expectError(error.PublicationUncertain, resident.drive(a, .none, .{}));
     try std.testing.expectError(
         error.PublicationUncertain,
@@ -557,7 +556,7 @@ fn expectInstrumentationCuts(image: []const u8, selected: *const trusted.Artifac
         try std.testing.expectEqualSlices(u8, expected, actual);
         const trace = instrumented.trace().?;
         try std.testing.expectEqualDeep(selected.identity(), trace.realization);
-        const guest = (try prepared.guest.live()).admitted();
+        const guest = try prepared.guest.admitted();
         try std.testing.expectEqualDeep(guest.identity(), trace.guest);
         try std.testing.expect(trace.trace.storage.?.node_slots != 0);
         try std.testing.expectEqual(

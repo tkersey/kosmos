@@ -586,7 +586,7 @@ pub const Resident = struct {
         const generation = try std.math.add(u64, state.generation, 1);
         const a = state.session.allocator;
         const current = try state.session.coreSession();
-        var candidate = runtime.Session.fromDriver(
+        var candidate = try runtime.Session.fromDriver(
             try capsules.rehydrate(a, &current.driver, target),
         );
         errdefer candidate.deinit();

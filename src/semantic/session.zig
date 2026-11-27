@@ -87,12 +87,9 @@ pub const Prepared = struct {
         if (try runtime.guest()) |identity| if (!std.mem.eql(
             u8,
             &identity,
-            &(try guest.live()).admitted().identity(),
+            &(try guest.admitted()).identity(),
         )) return error.GuestIdentityMismatch;
         return .{ .guest = guest, .runtime = runtime, .realization = selected };
-    }
-    pub fn acquire(self: *const Prepared) Error!*@import("../interpreter_v2/prepared.zig").Core {
-        return self.guest.acquire();
     }
     pub fn clone(self: *const Prepared) Error!Prepared {
         var guest = try self.guest.clone();
@@ -219,7 +216,6 @@ pub const Session = struct {
     allocator: std.mem.Allocator,
     program: data.activation.Program,
     program_identity: [32]u8,
-    prepared: *@import("../interpreter_v2/prepared.zig").Core,
     driver: driver.Driver,
     view: ?View = null,
     transitions: usize = 0,
@@ -280,18 +276,24 @@ pub const Session = struct {
         initial: service.Initial,
     ) Error!Session {
         var execution = try driver.Driver.start(a, &prepared.guest, selected, initial);
-        errdefer execution.deinit();
-        var first = try execution.pump(null);
-        if (first != .event) return error.InvalidServiceEvent;
-        defer first.event.deinit();
+        {
+            errdefer execution.deinit();
+            var first = try execution.pump(null);
+            if (first != .event) return error.InvalidServiceEvent;
+            first.event.deinit();
+        }
         return fromDriver(execution);
     }
-    pub fn fromDriver(execution: driver.Driver) Session {
+    pub fn fromDriver(execution: driver.Driver) Error!Session {
+        var owned = execution;
+        const admitted = owned.guest.admitted() catch |refused| {
+            owned.deinit();
+            return refused;
+        };
         return .{
             .allocator = execution.allocator,
-            .program = execution.guest.admitted().program(),
-            .program_identity = execution.guest.admitted().identity(),
-            .prepared = execution.guest,
+            .program = admitted.program(),
+            .program_identity = admitted.identity(),
             .driver = execution,
             .tenure = .issue(),
         };
@@ -366,7 +368,7 @@ pub const Session = struct {
         if (self.view == null) {
             var event = try self.driver.exchange(.observe);
             errdefer event.deinit();
-            self.view = try View.init(self.allocator, event, self.prepared.admitted());
+            self.view = try View.init(self.allocator, event, try self.driver.guest.admitted());
         }
         return self.view.?.observation;
     }
@@ -450,7 +452,7 @@ pub const Session = struct {
         return .{
             .source = selected.bundle().manifest.source,
             .realization = selected.identity(),
-            .guest = self.driver.guest.admitted().identity(),
+            .guest = (self.driver.guest.admitted() catch return null).identity(),
             .guest_revision = self.driver.guest_revision,
             .trace = cut.trace orelse return null,
         };
@@ -542,19 +544,15 @@ pub const Session = struct {
             self.allocator,
             &self.driver.outer,
             try driver.runtime(&self.driver),
-            self.driver.guest.admitted(),
+            try self.driver.guest.admitted(),
         );
         defer state.deinit();
         return data.state_image.serialize(self.allocator, state.state, destination, hasher);
     }
 };
 
-pub fn share(
-    guest: *@import("../interpreter_v2/prepared.zig").Core,
-    runtime: *const trusted.Artifact,
-) Error!Prepared {
-    try guest.retain();
-    var shared: GuestPrepared = .{ .core = guest, .tenure = .issue() };
+pub fn share(guest: *const GuestPrepared, runtime: *const trusted.Artifact) Error!Prepared {
+    var shared = try guest.clone();
     errdefer shared.deinit();
     return .{ .guest = shared, .realization = .core, .runtime = try runtime.clone() };
 }

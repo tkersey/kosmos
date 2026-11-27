@@ -1087,7 +1087,7 @@ fn checkedCheckpoint(subject: *Session) !void {
 
 fn retainedPreparation(subject: *Session) !@import("kosmos").Prepared {
     const borrowed: @import("kosmos").Prepared = .{
-        .guest = .{ .core = subject.prepared, .tenure = .issue() },
+        .guest = subject.driver.guest,
         .runtime = subject.driver.selected,
     };
     return borrowed.clone();
@@ -2898,8 +2898,7 @@ fn argumentStoreFailure(
     prepared: *const @import("kosmos").Prepared,
     input: []const u8,
 ) !void {
-    const core = try prepared.acquire();
-    defer core.release();
+    const admitted = try prepared.guest.admitted();
     var store: @FieldType(@FieldType(
         @FieldType(Session, "driver"),
         "outer",
@@ -2907,7 +2906,7 @@ fn argumentStoreFailure(
     defer store.deinit();
     var temporary = std.heap.ArenaAllocator.init(allocator);
     defer temporary.deinit();
-    const values = try store.importArguments(core.admitted(), input, temporary.allocator());
+    const values = try store.importArguments(admitted, input, temporary.allocator());
     try testing.expectEqual(2, store.blobs.items.len);
     try testing.expectEqualDeep(values[1], values[2]);
     const root = try store.add(.{ .environment = .{ .values = values, .tail = null } });
@@ -2915,7 +2914,7 @@ fn argumentStoreFailure(
     try store.replace(root, .{ .environment = .{ .values = &.{}, .tail = null } });
     try store.collect(.{ .current = root });
     try testing.expect(store.imported != null);
-    _ = try store.literal(core.admitted().program().schemas, .{
+    _ = try store.literal(admitted.program().schemas, .{
         .schema = values[1].schema,
         .bytes = &.{ 3, 'n', 'e', 'w' },
     });
@@ -2943,7 +2942,7 @@ fn argumentStoreFailure(
         &.{ 5, 's', 'm', 'a', 'l', 'l' },
         store.blobs.items[@intCast(values[1].body.blob.id)].bytes,
     );
-    const same = try store.literal(core.admitted().program().schemas, .{
+    const same = try store.literal(admitted.program().schemas, .{
         .schema = values[1].schema,
         .bytes = &.{ 5, 's', 'm', 'a', 'l', 'l' },
     });
@@ -3094,9 +3093,9 @@ test "ownership: prepared contracts retain encoded bytes without canonicalizatio
     defer testing.allocator.free(image);
     var prepared = try @import("kosmos").Prepared.init(testing.allocator, image);
     defer prepared.deinit();
-    const admitted = (try prepared.guest.live()).admitted();
+    const admitted = try prepared.guest.admitted();
     const program = admitted.program();
-    const contract = try (try prepared.guest.live()).contract(0);
+    const contract = try prepared.guest.contract(0);
     const expected = try horos.data.schema.encodeOwned(
         testing.allocator,
         program.schemas,

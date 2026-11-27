@@ -169,7 +169,7 @@ pub const Execution = struct {
         );
         return .{
             .allocator = allocator,
-            .realized = .{ .core = core.Session.fromDriver(restored) },
+            .realized = .{ .core = try core.Session.fromDriver(restored) },
             .tenure = .issue(),
         };
     }
@@ -207,7 +207,7 @@ pub const Execution = struct {
             .lockstep => |pair| shared(&(tenure.held(pair) orelse
                 return error.InvalidState).reference),
             .direct => |*session| core.share(
-                (tenure.held(session) orelse return error.InvalidState).prepared,
+                &(tenure.held(session) orelse return error.InvalidState).prepared,
                 &(live.fallback orelse return error.RealizationUnsupported).runtime,
             ),
         };
@@ -215,7 +215,7 @@ pub const Execution = struct {
 
     fn shared(session: *core.Session) Error!core.Prepared {
         const live = tenure.held(session) orelse return error.InvalidState;
-        return core.share(live.prepared, &live.driver.selected);
+        return core.share(&live.driver.guest, &live.driver.selected);
     }
 
     pub fn realization(self: *Execution) Error!Realization {

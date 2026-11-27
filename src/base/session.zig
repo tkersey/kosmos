@@ -41,7 +41,7 @@ pub const Session = struct {
     allocator: std.mem.Allocator,
     program: ir.Program,
     program_identity: [32]u8,
-    prepared: *@import("../interpreter_v2/prepared.zig").Core,
+    prepared: Prepared,
     flow: data.program_image.Analysis,
     uses: data.traits.Facts,
     value_facts: data.admission.SchemaFacts,
@@ -379,16 +379,21 @@ pub const Session = struct {
         prepared: *const Prepared,
         bridge: profile.Bridge,
     ) Error!Session {
-        const core = try prepared.acquire();
-        errdefer core.release();
+        var lease = try prepared.clone();
+        errdefer lease.deinit();
+        const core = try @import("../interpreter_v2/prepared.zig").live(&lease);
         _ = try profile.check(core.admitted(), bridge);
         var flow = try core.admitted().analysis(allocator);
         errdefer flow.deinit();
         const program = core.admitted().program();
-        const frames = try bindings.Frames.init(allocator, flow.facts.pool, core.frameLayouts());
+        const frames = try bindings.Frames.init(
+            allocator,
+            flow.facts.pool,
+            try @import("../interpreter_v2/prepared.zig").frameLayouts(&lease),
+        );
         return .{
             .allocator = allocator,
-            .prepared = core,
+            .prepared = lease,
             .program = program,
             .program_identity = core.admitted().identity(),
             .flow = flow,
@@ -422,7 +427,7 @@ pub const Session = struct {
         var transferred = false;
         defer if (!transferred) incoming.deinit();
         const state = incoming.state;
-        try data.state_admission.validateAdmitted(allocator, result.prepared.admitted(), state);
+        try data.state_admission.validateAdmitted(allocator, try result.prepared.admitted(), state);
         if (state.status == .unwinding or
             state.status == .cancelled or state.roots.evidence != null) return error.InvalidState;
         for (state.nodes) |node| switch (node.record) {
@@ -463,7 +468,7 @@ pub const Session = struct {
         self.frames.deinit();
         self.store.deinit();
         self.flow.deinit();
-        self.prepared.release();
+        self.prepared.deinit();
         self.* = undefined;
     }
 
@@ -539,7 +544,7 @@ pub const Session = struct {
         var temporary = std.heap.ArenaAllocator.init(self.allocator);
         defer temporary.deinit();
         const scratch = temporary.allocator();
-        const values = try self.store.importArguments(self.prepared.admitted(), input, scratch);
+        const values = try self.store.importArguments(try self.prepared.admitted(), input, scratch);
         try self.enter(self.program.roots.entry, values, null, null, null);
         try self.store.compactImported();
     }

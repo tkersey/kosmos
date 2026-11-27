@@ -80,7 +80,7 @@ pub fn publish(
     if (pump.closed) return error.InvalidState;
     if (kind == .guest_cut and pump.operation != null) return error.GuestCutUnavailable;
     const selected = try driver.runtime(pump);
-    const checked = try realization.inspect(a, &pump.outer, selected, pump.guest.admitted());
+    const checked = try realization.inspect(a, &pump.outer, selected, try pump.guest.admitted());
     if (pump.operation != .initialize and
         checked.committed == 0) return error.MissingRecoveryAnchor;
     const checkpoint = if (kind == .guest_cut)
@@ -88,7 +88,7 @@ pub fn publish(
     else
         try pump.outer.checkpoint(a);
     defer a.free(checkpoint);
-    const guest_bytes = try image(a, pump.guest.admitted());
+    const guest_bytes = try image(a, try pump.guest.admitted());
     defer a.free(guest_bytes);
     const artifact_ref: Reference = .{
         .digest = selected.identity(),
@@ -107,7 +107,7 @@ pub fn publish(
                 .image = reference(selected.bundle().image),
                 .identity = selected.program().identity(),
             },
-            .guest = .{ .image = guest_ref, .identity = pump.guest.admitted().identity() },
+            .guest = .{ .image = guest_ref, .identity = (try pump.guest.admitted()).identity() },
             .checkpoint = reference(checkpoint),
             .initial = reference(initial),
             .command = reference(pump.command),
@@ -172,8 +172,7 @@ pub fn rehydrate(
     defer a.free(before);
     var decoded = try data.state_image.decodeGraph(a, before);
     defer decoded.deinit();
-    try original.guest.retain();
-    var guest: preparation.Prepared = .{ .core = original.guest, .tenure = .issue() };
+    var guest = try original.guest.clone();
     defer guest.deinit();
     var candidate = try driver.Driver.start(a, &guest, target, .{ .state = decoded.state });
     errdefer candidate.deinit();
@@ -236,18 +235,17 @@ pub fn restoreSelected(
     defer a.free(canonical);
     if (!std.mem.eql(u8, bytes, canonical) or
         !std.mem.eql(u8, record.contract, identity)) return error.InvalidCapsule;
-    const lease = try guest.acquire();
-    defer lease.release();
-    const guest_bytes = try image(a, lease.admitted());
+    const admitted = try guest.admitted();
+    const guest_bytes = try image(a, admitted);
     defer a.free(guest_bytes);
-    try validateBindings(selected, lease.admitted(), guest_bytes, value);
+    try validateBindings(selected, admitted, guest_bytes, value);
     try disposition(a, value);
     // Older capsules carried initialization input at later cuts too. Admit it
     // when present, but retain it only for an unfinished initialization.
     if (record.operation == .initialize or value.initial.len != 0) {
         var initial = try projection.decode(service.Initial, a, value.initial);
         defer initial.deinit();
-        try driver.admitInitial(a, lease.admitted(), initial.value);
+        try driver.admitInitial(a, admitted, initial.value);
     }
     var result = if (record.kind == .guest_cut)
         try restoreGuestCut(a, guest, target, value)
@@ -371,8 +369,8 @@ fn restoreOuterExecution(
     const record = value.record;
     var retained = try selected.retain();
     errdefer retained.deinit();
-    const guest_lease = try guest.acquire();
-    errdefer guest_lease.release();
+    var guest_lease = try guest.clone();
+    errdefer guest_lease.deinit();
     const initial_copy = try a.dupe(
         u8,
         if (record.operation == .initialize) value.initial else &.{},
@@ -406,7 +404,7 @@ fn validateRestored(a: std.mem.Allocator, result: *driver.Driver, record: Record
             a,
             &result.outer,
             try driver.runtime(result),
-            result.guest.admitted(),
+            try result.guest.admitted(),
         );
         if (result.operation != .initialize and
             checked.committed == 0) return error.MissingRecoveryAnchor;
@@ -415,7 +413,7 @@ fn validateRestored(a: std.mem.Allocator, result: *driver.Driver, record: Record
                 a,
                 &result.outer,
                 try driver.runtime(result),
-                result.guest.admitted(),
+                try result.guest.admitted(),
             );
             defer cut.deinit();
             if (record.last_cut == null or

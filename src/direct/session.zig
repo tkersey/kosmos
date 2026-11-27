@@ -31,7 +31,7 @@ pub const Session = struct {
     allocator: std.mem.Allocator,
     program: ir.Program,
     program_identity: [32]u8,
-    prepared: *preparation.Core,
+    prepared: preparation.Prepared,
     flow: data.program_image.Analysis,
     uses: data.traits.Facts,
     value_facts: data.admission.SchemaFacts,
@@ -132,14 +132,19 @@ pub const Session = struct {
 
     fn empty(allocator: std.mem.Allocator, prepared: *const Prepared) Error!Session {
         try qualification.check(prepared);
-        const core = try prepared.guest.acquire();
-        errdefer core.release();
+        var lease = try prepared.guest.clone();
+        errdefer lease.deinit();
+        const core = try preparation.live(&lease);
         var flow = try core.admitted().analysis(allocator);
         errdefer flow.deinit();
-        const frames = try bindings.Frames.init(allocator, flow.facts.pool, core.frameLayouts());
+        const frames = try bindings.Frames.init(
+            allocator,
+            flow.facts.pool,
+            try preparation.frameLayouts(&lease),
+        );
         return .{
             .allocator = allocator,
-            .prepared = core,
+            .prepared = lease,
             .program = core.admitted().program(),
             .program_identity = core.admitted().identity(),
             .flow = flow,
@@ -163,7 +168,7 @@ pub const Session = struct {
         var transferred = false;
         defer if (!transferred) incoming.deinit();
         const state = incoming.state;
-        try data.state_admission.validateAdmitted(allocator, result.prepared.admitted(), state);
+        try data.state_admission.validateAdmitted(allocator, try result.prepared.admitted(), state);
         try result.store.importOwned(&incoming);
         transferred = true;
         try result.restoreFrames(state);
@@ -195,7 +200,7 @@ pub const Session = struct {
         self.frames.deinit();
         self.store.deinit();
         self.flow.deinit();
-        self.prepared.release();
+        self.prepared.deinit();
         self.* = undefined;
         self.tenure = tenure;
     }
@@ -255,7 +260,7 @@ pub const Session = struct {
         );
         var canonical = try data.state_image.canonicalize(a, public_state);
         defer canonical.deinit();
-        try data.state_admission.validateAdmitted(a, self.prepared.admitted(), canonical.state);
+        try data.state_admission.validateAdmitted(a, try self.prepared.admitted(), canonical.state);
         return data.state_image.serialize(self.allocator, canonical.state, destination, hasher);
     }
 
@@ -343,7 +348,7 @@ pub const Session = struct {
         var temporary = std.heap.ArenaAllocator.init(self.allocator);
         defer temporary.deinit();
         const values = try self.store.importArguments(
-            self.prepared.admitted(),
+            try self.prepared.admitted(),
             input,
             temporary.allocator(),
         );

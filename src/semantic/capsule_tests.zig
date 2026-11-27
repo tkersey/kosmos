@@ -632,7 +632,7 @@ fn advanceRecovery(selected: *trusted.Artifact, prepared: *base.Prepared) !void 
             a,
             &owner.outer,
             try driver.runtime(&owner),
-            owner.guest.admitted(),
+            try owner.guest.admitted(),
         );
         try std.testing.expect(inspected.committed != 0);
         cuts += 1;
@@ -665,11 +665,9 @@ test "advance and finish retain recovery at every bounded cut" {
     defer a.free(image);
     var prepared = try base.Prepared.init(a, image);
     defer prepared.deinit();
-    const guest = try prepared.acquire();
-    defer guest.release();
     const bytes = try @import("compiler.zig").compile(a, .{
         .horos_package = (try generic.bundle()).manifest.compiler.horos_package,
-        .guest = guest.admitted(),
+        .guest = try prepared.admitted(),
     });
     defer a.free(bytes);
     var specialized = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
@@ -717,7 +715,7 @@ fn restoreTerminatorCut(
         a,
         &owner.outer,
         try driver.runtime(owner),
-        owner.guest.admitted(),
+        try owner.guest.admitted(),
     );
     try std.testing.expect(inspected.committed > 0);
     const provenance: capsule.Provenance = .{
@@ -836,11 +834,9 @@ test "terminator execution restores every base cut through complete generic and 
     defer a.free(image);
     var prepared = try base.Prepared.init(a, image);
     defer prepared.deinit();
-    const guest = try prepared.acquire();
-    defer guest.release();
     const bytes = try @import("compiler.zig").compile(a, .{
         .horos_package = (try generic.bundle()).manifest.compiler.horos_package,
-        .guest = guest.admitted(),
+        .guest = try prepared.admitted(),
     });
     defer a.free(bytes);
     var specialized = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
@@ -860,11 +856,9 @@ test "outer capsule retains clone microprogress and requires exact consumed cust
     defer a.free(image);
     var prepared = try base.Prepared.init(a, image);
     defer prepared.deinit();
-    const guest = try prepared.acquire();
-    defer guest.release();
     const bytes = try @import("compiler.zig").compile(a, .{
         .horos_package = (try generic.bundle()).manifest.compiler.horos_package,
-        .guest = guest.admitted(),
+        .guest = try prepared.admitted(),
     });
     defer a.free(bytes);
     var specialized = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
@@ -886,7 +880,7 @@ fn inspectOuterView(
     defer a.free(before);
     var view = try capsule.inspectOuter(
         a,
-        owner.guest.admitted(),
+        try owner.guest.admitted(),
         selected,
         bytes,
         .{},
@@ -898,14 +892,14 @@ fn inspectOuterView(
     try std.testing.expectEqual(null, view.value.state.snapshot);
     try std.testing.expectError(error.InvalidDisclosure, capsule.inspectOuter(
         a,
-        owner.guest.admitted(),
+        try owner.guest.admitted(),
         selected,
         bytes,
         .{ .snapshot = true },
         @splat(23),
     ));
     try std.testing.expectEqualDeep(
-        owner.guest.admitted().identity(),
+        (try owner.guest.admitted()).identity(),
         view.value.capsule.guest.identity,
     );
     try std.testing.expectEqualDeep(
@@ -1155,7 +1149,7 @@ fn checkInitialSession(
         .expected = capsule.reference(bytes),
         .execution = provenance.execution,
     };
-    var session = facade.Session.fromDriver(try capsule.restore(
+    var session = try facade.Session.fromDriver(try capsule.restore(
         a,
         &prepared.guest,
         &prepared.runtime,
@@ -1623,7 +1617,7 @@ fn inspectCloneCursor(
             a,
             &owner.outer,
             try driver.runtime(owner),
-            owner.guest.admitted(),
+            try owner.guest.admitted(),
         );
         try std.testing.expect(inspection.committed > 0);
     }
@@ -1673,7 +1667,7 @@ fn transferCloneRegion(
         a,
         &owner.outer,
         try driver.runtime(owner),
-        owner.guest.admitted(),
+        try owner.guest.admitted(),
     );
     try std.testing.expect(inspection.committed > 0);
     const provenance: capsule.Provenance = .{
@@ -1780,7 +1774,7 @@ fn checkCloneCapsules(transfer: CloneTransfer, image: []const u8) !void {
         if (expected == .completed) {
             var state = try data.state_image.decodeGraph(a, actual);
             defer state.deinit();
-            try data.state_admission.validateAdmitted(a, owner.guest.admitted(), state.state);
+            try data.state_admission.validateAdmitted(a, try owner.guest.admitted(), state.state);
             var observed = try owner.exchange(.observe);
             defer observed.deinit();
             try std.testing.expect(observed.value == .observation);

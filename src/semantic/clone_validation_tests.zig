@@ -76,9 +76,8 @@ fn prepare(comptime mixed: bool) !base.Prepared {
 test "clone phase validation checks submitted mapping records cursors and work lists" {
     var core = try prepare(false);
     defer core.deinit();
-    const owner = try core.acquire();
-    defer owner.release();
-    const program = try projection.programBytes(a, owner.admitted());
+    const owner = try core.admitted();
+    const program = try projection.programBytes(a, owner);
     defer a.free(program);
     for (0..11) |case| {
         const cursor: u64 = switch (case) {
@@ -112,7 +111,7 @@ test "clone phase validation checks submitted mapping records cursors and work l
         if (case == 4) mapping[1].replacement.id = 2;
         const arguments = try projection.encode(Input, a, .{
             .state = .{
-                .program_identity = owner.admitted().identity(),
+                .program_identity = owner.identity(),
                 .status = .active,
                 .roots = .{},
                 .nodes = &nodes,
@@ -264,12 +263,11 @@ fn mixedCloneInput(identity: [32]u8, cursor: u64, malformed: bool) ![]u8 {
 test "clone validation preserves mixed raw frames across the rebase cursor" {
     var core = try prepare(true);
     defer core.deinit();
-    const owner = try core.acquire();
-    defer owner.release();
-    const program = try projection.programBytes(a, owner.admitted());
+    const owner = try core.admitted();
+    const program = try projection.programBytes(a, owner);
     defer a.free(program);
     for (0..3) |cursor| for ([_]bool{ false, true }) |malformed| {
-        const arguments = try mixedCloneInput(owner.admitted().identity(), cursor, malformed);
+        const arguments = try mixedCloneInput(owner.identity(), cursor, malformed);
         defer a.free(arguments);
         const input = try std.mem.concat(a, u8, &.{ program, arguments });
         defer a.free(input);

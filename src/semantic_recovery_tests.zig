@@ -256,7 +256,7 @@ const Run = struct {
                 a,
                 &owner.outer,
                 try driver.runtime(owner),
-                owner.guest.admitted(),
+                try owner.guest.admitted(),
             );
             if (anchor.role == .clone_context and inspected.clone_contexts != 0) {
                 coverage.walk = true;

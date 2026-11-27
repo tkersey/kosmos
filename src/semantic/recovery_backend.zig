@@ -392,8 +392,7 @@ fn bindImage(
     bytes: []const u8,
     work: *u64,
 ) !void {
-    const core = try handle.live();
-    const admitted = core.admitted();
+    const admitted = try handle.admitted();
     if (admitted != mirror) return error.ArtifactIdentityMismatch;
     try data.admission.spend(work, bytes.len);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});

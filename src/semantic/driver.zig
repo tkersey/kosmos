@@ -27,7 +27,7 @@ pub const ExpectedReply = @import("../interpreter_v2/runtime_types.zig").Expecte
 
 pub const Driver = struct {
     allocator: std.mem.Allocator,
-    guest: *preparation.Core,
+    guest: preparation.Prepared,
     selected: trusted.Artifact,
     outer: base.Session,
     operation: ?Operation = .initialize,
@@ -110,21 +110,22 @@ pub const Driver = struct {
         selected: *const trusted.Artifact,
         initial: service.Initial,
     ) !Driver {
-        const lease = try guest.acquire();
-        errdefer lease.release();
+        var lease = try guest.clone();
+        errdefer lease.deinit();
+        const admitted = try lease.admitted();
         var retained = try selected.clone();
         errdefer retained.deinit();
         const executed = try trusted.view(&retained);
         if (executed.guest()) |identity| if (!std.mem.eql(
             u8,
             &identity,
-            &lease.admitted().identity(),
+            &admitted.identity(),
         )) return error.GuestIdentityMismatch;
-        try admitInitial(a, lease.admitted(), initial);
+        try admitInitial(a, admitted, initial);
         const program = if (artifact.hasProgramArgument(executed.bundle()))
             try projection.programBytes(
                 a,
-                lease.admitted(),
+                admitted,
             )
         else
             null;
@@ -150,7 +151,7 @@ pub const Driver = struct {
         self.allocator.free(self.command);
         self.allocator.free(self.initial);
         self.outer.deinit();
-        self.guest.release();
+        self.guest.deinit();
         self.selected.deinit();
         self.* = undefined;
     }
@@ -291,7 +292,7 @@ pub const Driver = struct {
             self.allocator,
             &self.outer,
             try runtime(self),
-            self.guest.admitted(),
+            try self.guest.admitted(),
         );
     }
 
@@ -328,7 +329,7 @@ pub const Driver = struct {
         defer canonical.deinit();
         try data.state_admission.validateAdmitted(
             self.allocator,
-            self.guest.admitted(),
+            try self.guest.admitted(),
             canonical.state,
         );
         var pending = try self.pendingFromState(self.allocator, canonical.state, false);
@@ -344,7 +345,7 @@ pub const Driver = struct {
         if (actual.status != .parked) return error.InvalidState;
         const reference = actual.roots.pending orelse return error.InvalidState;
         const pending = actual.nodes[@intCast(reference.id)].record.pending;
-        const program = self.guest.admitted().program();
+        const program = (try self.guest.admitted()).program();
         const effect = program.effects[@intCast(pending.effect)];
         // Program-relative admission has checked this external value. Native
         // code only publishes its existing canonical scalar/blob encoding.
@@ -374,7 +375,7 @@ pub const Driver = struct {
         const payload = try a.dupe(u8, payload_bytes);
         errdefer a.free(payload);
         const request = try protocol.request(.{
-            .program_identity = self.guest.admitted().identity(),
+            .program_identity = (try self.guest.admitted()).identity(),
             .pending_state_digest = hasher.finalResult(),
             .effect = pending.effect,
             .semantic_identity = name,
@@ -397,7 +398,7 @@ pub const Driver = struct {
 
     fn admitAnswer(self: *Driver, bytes: []const u8) !void {
         const expected = try self.currentExpected();
-        const admitted = self.guest.admitted();
+        const admitted = try self.guest.admitted();
         const program = admitted.program();
         if (expected.effect >= program.effects.len) return error.InvalidResult;
         const effect = program.effects[@intCast(expected.effect)];

@@ -2,6 +2,7 @@ const std = @import("std");
 const artifact = @import("artifact.zig");
 const trusted = @import("trusted.zig");
 const tenure = @import("../interpreter_v2/tenure.zig");
+const preparation = @import("../interpreter_v2/prepared.zig");
 const a = std.testing.allocator;
 
 const kosmos_prefix = "src.";
@@ -174,6 +175,10 @@ test "no public declaration reaches an artifact core, admitted artifact or view"
     try std.testing.expect(@import("../recovery_root.zig").RuntimeArtifact == trusted.Artifact);
     try std.testing.expect(comptime sealedPointer(trusted.Artifact));
     try std.testing.expect(comptime sealedPointer(trusted.Retained));
+    try std.testing.expectEqualDeep(
+        @as([]const []const u8, &.{"admitted"}),
+        @typeInfo(preparation.Core).@"opaque".decl_names,
+    );
     try std.testing.expectEqual(0, @typeInfo(trusted.Retained).@"struct".decl_names.len);
 }
 
@@ -216,7 +221,6 @@ const Classified = struct { owner: []const u8, custody: Custody };
 const classified = [_]Classified{
     .{ .owner = "src.interpreter_v2.resident.Checkpoint", .custody = .storage },
     .{ .owner = "src.interpreter_v2.resident.CapsuleReceipt", .custody = .storage },
-    .{ .owner = "src.interpreter_v2.prepared.Core", .custody = .counted },
     .{ .owner = "src.semantic.session.Prepared", .custody = .composite },
     .{ .owner = "src.interpreter_v2.tenure.Tracked", .custody = .ledger },
     .{ .owner = "src.base.session.Session", .custody = .component },

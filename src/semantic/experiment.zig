@@ -175,7 +175,7 @@ pub const Experiment = struct {
         defer canonical.deinit();
         try data.state_admission.validateAdmitted(
             a,
-            self.execution.guest.admitted(),
+            try self.execution.guest.admitted(),
             canonical.state,
         );
         if (canonical.state.status != cut.status)
@@ -198,7 +198,7 @@ pub const Experiment = struct {
         defer a.free(checkpoint);
         return projection.encode(Record, a, .{
             .runtime = selected.identity(),
-            .guest = self.execution.guest.admitted().identity(),
+            .guest = (try self.execution.guest.admitted()).identity(),
             .phase = self.phase,
             .stage = self.stage,
             .guest_work = self.guest_work,
@@ -227,7 +227,7 @@ pub const Experiment = struct {
         const view = try trusted.view(runtime);
         var prepared = try Prepared.init(a, image);
         defer prepared.deinit();
-        try validateRecord(a, record.value, view, (try prepared.live()).admitted());
+        try validateRecord(a, record.value, view, try prepared.admitted());
         var execution = try restoreExecution(a, &prepared, view, record.value);
         errdefer execution.deinit();
         const observation = try a.dupe(u8, record.value.observation);
@@ -308,8 +308,8 @@ fn restoreExecution(
     runtime: trusted.View,
     record: Record,
 ) !driver.Driver {
-    const guest = try prepared.acquire();
-    errdefer guest.release();
+    var guest = try prepared.clone();
+    errdefer guest.deinit();
     var selected = try runtime.retain();
     errdefer selected.deinit();
     const initial = try a.dupe(u8, record.initial);

@@ -219,13 +219,13 @@ fn executesItsLabels(allocator: std.mem.Allocator, handle: *const Handle) !bool 
     const view = try trusted.view(handle);
     const encoded = try view.encode(allocator);
     defer allocator.free(encoded);
-    const executed = (try view.executable().live()).admitted().identity();
+    const executed = (try view.executable().admitted()).identity();
     if (encoded.len != view.encodedLength() or
         !std.mem.eql(u8, &view.identity(), &artifact.digest(encoded)) or
         !std.mem.eql(u8, &view.bundle().manifest.image, &executed) or
         !std.mem.eql(u8, &view.program().identity(), &executed)) return false;
     for (view.helpers(), 0..) |helper, index| {
-        const helper_executed = (try view.helperExecutable(index).live()).admitted().identity();
+        const helper_executed = (try view.helperExecutable(index).admitted()).identity();
         if (!std.mem.eql(u8, &helper.identity(), &helper_executed)) return false;
     }
     return true;

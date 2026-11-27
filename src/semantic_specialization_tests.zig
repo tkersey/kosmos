@@ -218,8 +218,7 @@ fn checkClonePredecessor(
     defer compiled.deinit();
     var prepared = try prepareCompiled(&compiled);
     defer prepared.deinit();
-    const owner = try prepared.acquire();
-    defer owner.release();
+    const owner = try prepared.admitted();
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const anchors = try commandAnchors(
@@ -236,7 +235,7 @@ fn checkClonePredecessor(
     });
     defer a.free(arguments);
     var session = try base.Session.start(a, &prepared, arguments, .{
-        .effects = owner.admitted().program().effects,
+        .effects = owner.program().effects,
     });
     defer session.deinit();
     try checkPredecessorCuts(&session, anchors);
@@ -452,8 +451,7 @@ fn expectAuthoredScalarResults(
     staged: bool,
     changed: bool,
 ) !void {
-    const owner = try prepared.acquire();
-    defer owner.release();
+    const owner = try prepared.admitted();
     for ([_]u64{ 17, 37, 100 }) |input| {
         const initial = try projection.encode(service.Initial, a, .{
             .arguments = &std.mem.toBytes(input),
@@ -465,7 +463,7 @@ fn expectAuthoredScalarResults(
         });
         defer a.free(arguments);
         var session = try base.Session.start(a, prepared, arguments, .{
-            .effects = owner.admitted().program().effects,
+            .effects = owner.program().effects,
         });
         defer session.deinit();
         var first = try support.event(&session);
@@ -521,8 +519,7 @@ fn expectScalarSequence(
     packing: *usize,
     base_steps: *usize,
 ) !void {
-    const owner = try prepared.acquire();
-    defer owner.release();
+    const owner = try prepared.admitted();
     for ([_]u64{ 0, 17, std.math.maxInt(u64) - 7 }) |input| {
         const initial = try projection.encode(service.Initial, a, .{
             .arguments = &std.mem.toBytes(input),
@@ -534,7 +531,7 @@ fn expectScalarSequence(
         });
         defer a.free(arguments);
         var session = try base.Session.start(a, prepared, arguments, .{
-            .effects = owner.admitted().program().effects,
+            .effects = owner.program().effects,
         });
         defer session.deinit();
         var first = try support.event(&session);
@@ -548,7 +545,7 @@ fn expectScalarSequence(
         const outer = try session.checkpoint(a);
         defer a.free(outer);
         const restored = try base.Session.restore(a, prepared, outer, .{
-            .effects = owner.admitted().program().effects,
+            .effects = owner.program().effects,
         });
         session.deinit();
         session = restored;
@@ -826,12 +823,11 @@ fn restoreReaderYield(
     defer a.free(bytes);
     const expected = try a.dupe(u8, bytes);
     defer a.free(expected);
-    const owner = try prepared.acquire();
-    defer owner.release();
+    const owner = try prepared.admitted();
     session.deinit();
     live.* = false;
     session.* = try base.Session.restore(a, prepared, bytes, .{
-        .effects = owner.admitted().program().effects,
+        .effects = owner.program().effects,
     });
     live.* = true;
     @memset(bytes, 0xa5);
@@ -884,8 +880,7 @@ fn runReaderWork(
     route: ControlRoute,
     input: [2]u64,
 ) !ControlWork {
-    const owner = try prepared.acquire();
-    defer owner.release();
+    const owner = try prepared.admitted();
     const initial = try projection.encode(service.Initial, a, .{
         .arguments = &std.mem.toBytes(input),
     });
@@ -895,7 +890,7 @@ fn runReaderWork(
     });
     defer a.free(arguments);
     var session = try base.Session.start(a, prepared, arguments, .{
-        .effects = owner.admitted().program().effects,
+        .effects = owner.program().effects,
     });
     var live = true;
     defer if (live) session.deinit();
@@ -1002,8 +997,7 @@ fn runControlWork(
     route: ControlRoute,
     input: [2]u64,
 ) !ControlWork {
-    const owner = try prepared.acquire();
-    defer owner.release();
+    const owner = try prepared.admitted();
     const initial = try projection.encode(service.Initial, a, .{
         .arguments = &std.mem.toBytes(input),
     });
@@ -1013,7 +1007,7 @@ fn runControlWork(
     });
     defer a.free(arguments);
     var session = try base.Session.start(a, prepared, arguments, .{
-        .effects = owner.admitted().program().effects,
+        .effects = owner.program().effects,
     });
     defer session.deinit();
     var first = try support.event(&session);
@@ -1208,14 +1202,13 @@ fn expectDynamicDispatch(
     admitted: *const data.program_image.Admitted,
     image: []const u8,
 ) !void {
-    const owner = try prepared.acquire();
-    defer owner.release();
+    const owner = try prepared.admitted();
     const initial = try projection.encode(service.Initial, a, .{
         .arguments = &std.mem.toBytes([2]u64{ 4, 91 }),
     });
     defer a.free(initial);
     var session = try base.Session.start(a, prepared, initial, .{
-        .effects = owner.admitted().program().effects,
+        .effects = owner.program().effects,
     });
     defer session.deinit();
     var guest = try native.Session.initImage(a, image, &std.mem.toBytes([2]u64{ 4, 91 }));
@@ -1232,7 +1225,7 @@ fn expectDynamicDispatch(
             const outer = try session.checkpoint(a);
             defer a.free(outer);
             const replacement = try base.Session.restore(a, prepared, outer, .{
-                .effects = owner.admitted().program().effects,
+                .effects = owner.program().effects,
             });
             session.deinit();
             session = replacement;
