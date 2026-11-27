@@ -381,10 +381,10 @@ test "a host serves runtime, view, capsule and experiment values" {
     try std.testing.expectEqual(.guest_cut, envelope.record.kind);
     try std.testing.expectEqualSlices(u8, state, envelope.checkpoint);
     const experiment = try host.startExperiment(runtime, a, fixture.program, state);
-    const segment = while (true) switch (try host.pumpExperiment(experiment, 31)) {
+    const segment = for (0..1024) |_| switch (try host.pumpExperiment(experiment, 31)) {
         .suspended => {},
         .complete => |done| break done,
-    };
+    } else return error.TestExperimentIncomplete;
     defer for ([_][]u8{ segment.checkpoint, segment.observation }) |bytes| a.free(bytes);
     try std.testing.expectEqualSlices(u8, state, segment.checkpoint);
     try std.testing.expectEqual(.ready, (try host.experimentStatus(experiment)).phase);
