@@ -48,10 +48,11 @@ pub const Quarantine = struct {
     backing: std.mem.Allocator,
     live: std.AutoArrayHashMapUnmanaged(usize, Live) = .empty,
     quarantined: std.ArrayList(Block) = .empty,
+    seals: std.AutoArrayHashMapUnmanaged(usize, void) = .empty,
     invalid_releases: usize = 0,
 
     const poison: u8 = 0xaa;
-    const Live = struct { len: usize, alignment: std.mem.Alignment, sealed: bool = false };
+    const Live = struct { len: usize, alignment: std.mem.Alignment };
     const Block = struct { address: usize, live: Live };
     const vtable: std.mem.Allocator.VTable = .{
         .alloc = alloc,
@@ -65,13 +66,17 @@ pub const Quarantine = struct {
     }
 
     fn sealable(self: *const Quarantine, storage: *const anyopaque) bool {
-        const entry = self.live.get(@intFromPtr(storage)) orelse return false;
-        return !entry.sealed;
+        const address = @intFromPtr(storage);
+        return self.live.contains(address) and !self.seals.contains(address);
+    }
+
+    fn sealedAt(self: *const Quarantine, handle: *const anyopaque) bool {
+        return self.seals.contains(@intFromPtr(handle));
     }
 
     fn markSealed(self: *Quarantine, storage: *const anyopaque) void {
         std.debug.assert(self.sealable(storage));
-        self.live.getPtr(@intFromPtr(storage)).?.sealed = true;
+        self.seals.putAssumeCapacity(@intFromPtr(storage), {});
     }
 
     fn of(context: *anyopaque) *Quarantine {
@@ -83,6 +88,7 @@ pub const Quarantine = struct {
         self.live.ensureUnusedCapacity(self.backing, 1) catch return null;
         self.quarantined.ensureUnusedCapacity(self.backing, self.live.count() + 1) catch
             return null;
+        self.seals.ensureUnusedCapacity(self.backing, self.live.count() + 1) catch return null;
         const result = self.backing.rawAlloc(len, alignment, ret) orelse return null;
         self.live.putAssumeCapacity(@intFromPtr(result), .{ .len = len, .alignment = alignment });
         return result;
@@ -126,6 +132,7 @@ pub const Quarantine = struct {
             const memory: [*]u8 = @ptrFromInt(entry.key_ptr.*);
             self.backing.rawFree(memory[0..entry.value_ptr.len], entry.value_ptr.alignment, 0);
         }
+        self.seals.deinit(self.backing);
         self.quarantined.deinit(self.backing);
         self.live.deinit(self.backing);
         self.* = undefined;
@@ -216,6 +223,8 @@ pub fn seal(comptime Handle: type, storage: *Handle.Storage) *Handle {
 }
 
 pub fn unseal(comptime Handle: type, handle: *const Handle) *Handle.Storage {
+    if (builtin.is_test) if (installed) |ledger|
+        std.debug.assert(ledger.quarantine.?.sealedAt(handle));
     return @ptrCast(@alignCast(@constCast(handle)));
 }
 
@@ -388,4 +397,34 @@ test "a quarantine seals only its live storage, and each address once" {
     try std.testing.expect(!quarantine.sealable(storage));
     allocator.destroy(released(unseal(Handle, handle)).?);
     try std.testing.expect(!quarantine.sealable(storage));
+}
+
+test "an installed ledger lets unseal take only a handle that tenure.seal made" {
+    var quarantine: Quarantine = .{ .backing = std.testing.allocator };
+    defer quarantine.deinit();
+    var epochs: [2]u64 = undefined;
+    var ledger: Ledger = .init(&epochs);
+    ledger.install(&quarantine);
+    defer ledger.uninstall();
+    const Handle = opaque {
+        pub const Storage = struct { tenure: Tracked };
+    };
+    const Pun = extern union { storage: *Handle.Storage, handle: *Handle };
+    const allocator = quarantine.allocator();
+    const minted = try allocator.create(Handle.Storage);
+    minted.* = .{ .tenure = .issue() };
+    const punned: *Handle = (Pun{ .storage = minted }).handle;
+    const cast: *Handle = @ptrCast(minted);
+    try std.testing.expect(!quarantine.sealedAt(punned));
+    try std.testing.expect(!quarantine.sealedAt(cast));
+    var outside: Handle.Storage = .{ .tenure = .issue() };
+    try std.testing.expect(!quarantine.sealedAt(@as(*Handle, @ptrCast(&outside))));
+    const storage = try allocator.create(Handle.Storage);
+    storage.* = .{ .tenure = .issue() };
+    const handle = seal(Handle, storage);
+    try std.testing.expect(quarantine.sealedAt(handle));
+    allocator.destroy(released(unseal(Handle, handle)).?);
+    try std.testing.expect(quarantine.sealedAt(handle));
+    try std.testing.expect(!quarantine.sealedAt(punned));
+    allocator.destroy(released(minted).?);
 }
