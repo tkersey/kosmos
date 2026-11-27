@@ -203,7 +203,9 @@ recorded trace replays independently of the generator.
 
 The host contract is the `Host` and the values it takes and returns, stated once
 in [executable semantics](executable-semantics.md#ownership-boundary). Each of
-its laws has one deciding site, and each site has its own checks:
+its laws has one deciding site, and each site has its own checks; `check-registry` runs
+the registry tests and the Host tests (`test/v2/host.zig` and
+`test/v2/publication.zig`) in Debug, ReleaseSafe and ReleaseFast:
 
 | Law | Deciding site | Checks |
 | --- | --- | --- |

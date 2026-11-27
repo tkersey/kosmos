@@ -46,7 +46,7 @@ pub fn build(b: *std.Build) void {
     configureSemantics(b, storage_checks, host_modules, baseline, sessions, driver);
     const direct_checks = configureDirect(b, options, host_modules, runtime_modules, publication);
     configurePublicTests(b, host_modules, publication, driver);
-    configureRegistry(b, options.host, driver);
+    configureRegistry(b, options.host, dependencies, publication, driver);
     const wasm_modules = configureWasmModules(
         b,
         options,
@@ -1236,8 +1236,17 @@ fn configurePublicTests(
     driver.native_checks.dependOn(check);
 }
 
-fn configureRegistry(b: *std.Build, host: std.Build.ResolvedTarget, driver: Driver) void {
-    const registry = b.step("check-registry", "Check the host registry in every native mode");
+fn configureRegistry(
+    b: *std.Build,
+    host: std.Build.ResolvedTarget,
+    dependencies: Dependencies,
+    publication: Publication,
+    driver: Driver,
+) void {
+    const registry = b.step(
+        "check-registry",
+        "Check the host registry and the Host in every native mode",
+    );
     for ([_]std.lang.Optimize{ .Debug, .ReleaseSafe, .ReleaseFast }) |mode| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("src/boundary/registry.zig"),
@@ -1247,6 +1256,34 @@ fn configureRegistry(b: *std.Build, host: std.Build.ResolvedTarget, driver: Driv
         const run = b.addRunArtifact(tests);
         run.has_side_effects = true;
         registry.dependOn(&run.step);
+        const data = b.createModule(.{
+            .root_source_file = dependencies.source.path(b, "src/data/root.zig"),
+            .target = host,
+            .optimize = mode,
+        });
+        const horos = horosModule(b, dependencies.source, host, mode, data);
+        const kosmos = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = host,
+            .optimize = mode,
+            .imports = &.{
+                .{ .name = "horos_data", .module = data },
+                .{ .name = "horos", .module = horos },
+                .{ .name = "packaged_runtime", .module = publication.packaged_runtime },
+            },
+        });
+        const host_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("test/v2/native_publication.zig"),
+            .target = host,
+            .optimize = mode,
+            .imports = &.{
+                .{ .name = "kosmos", .module = kosmos },
+                .{ .name = "horos", .module = horos },
+            },
+        }) });
+        const host_run = b.addRunArtifact(host_tests);
+        host_run.has_side_effects = true;
+        registry.dependOn(&host_run.step);
     }
     driver.native_checks.dependOn(registry);
 }
