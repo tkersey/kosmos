@@ -59,6 +59,7 @@ pub fn build(b: *std.Build) void {
     const packages = configurePackages(b, kernel, runtime_profile);
     const fixtures = configureFixtures(b, options, host_modules, publication);
     const signatures = configureKernelSignatures(b, host_modules, publication);
+    configureHostApi(b, host_modules, publication, driver);
     const foreign_checks = configureForeignChecks(b, kernel, packages, fixtures, signatures);
     const source_checks = configureSourceChecks(b, options, dependencies, kernel, fixtures);
     configureLockstep(b, .{
@@ -1534,6 +1535,38 @@ fn configureKernelSignatures(
         .expected_exact = @embedFile("src/embedding/abi.mjs"),
     });
     return &current.step;
+}
+
+fn configureHostApi(
+    b: *std.Build,
+    host_modules: HostModules,
+    publication: Publication,
+    driver: Driver,
+) void {
+    const generator = b.addExecutable(.{
+        .name = "host-api",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/host_api.zig"),
+            .target = host_modules.target,
+            .optimize = host_modules.host_mode,
+            .imports = &.{
+                .{ .name = "horos_data", .module = publication.horos_data },
+                .{ .name = "horos", .module = publication.horos },
+                .{ .name = "packaged_runtime", .module = publication.packaged_runtime },
+            },
+        }),
+    });
+    const generated = b.addRunArtifact(generator).captureStdOut(.{});
+    const update = b.addUpdateSourceFiles();
+    update.addCopyFileToSource(generated, "docs/host-api.md");
+    b.step("generate-host-api", "Regenerate the host API reference from the public declarations")
+        .dependOn(&update.step);
+    const current = b.addCheckFile(generated, .{
+        .expected_exact = @embedFile("docs/host-api.md"),
+    });
+    const check = b.step("check-host-api", "Check that the host API reference is current");
+    check.dependOn(&current.step);
+    driver.native_checks.dependOn(check);
 }
 
 fn configureForeignChecks(
