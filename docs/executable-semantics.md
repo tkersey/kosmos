@@ -243,44 +243,6 @@ public roots export only the host surface (`package_version`, `Session`,
 session or `Lockstep`, so their transactions and the direct engine's callbacks
 are not host operations.
 
-The host contract is exactly the public declarations reachable by name from
-`root.zig` and `recovery_root.zig` and their methods: each declaration's type,
-the parameter and return types of its functions, and the fields of every value
-that is not a Kosmos-owned object (caller-owned results and borrowed inputs
-such as `Resident.publish`'s options).
-
-The ownership law covers Kosmos-owned objects only, whose custody Kosmos
-manages: sessions, drivers, residents, experiments, transactions, sealed
-receipts, artifact and guest handles, and exported sources. Caller-owned
-results returned to the host (`Prepared`, `Publication`, `Pending`, outcomes,
-observations, segments, inspections, decoded definitions and views) are plain
-owned values under Zig convention: the caller releases each exactly once, and a
-copy is an alias; double release of a copy is undefined, like any Zig owned
-value. The ledger, which enforces the ownership law, sees Kosmos-owned objects
-only; Kosmos's own handling of caller-owned results is plain Zig ownership. A
-simulation produces only some kinds of result, and there a second release of a
-result's memory is noticed only by the simulation's quarantining allocator,
-which never reuses a freed block and fills it with `0xaa`: a block the result
-frees itself is counted as an invalid release, which the ownership law reports as
-memory released twice, and a release that first reads freed memory, as an
-arena's `deinit` reads its buffer list, reads the `0xaa` poison and the run
-fails with no report.
-
-Every Kosmos-owned object carries a tenure; reading or writing its fields, and
-reflecting on their types with `@FieldType` or `@typeInfo`, are outside the
-contract, as in any Zig library. `Session.driver`, `driver.selected`,
-`driver.outer` and `Experiment.execution` are such fields: a host that rewrites
-one, or names the outer session's type through them, has left the contract, and
-no guarantee in this document describes what the object then does. A
-Kosmos-owned object that a caller-owned result holds, such as a `Publication`'s
-checkpoint receipt or a `Prepared`'s handles, is released through its own tenure
-when the result is released. `check-direct` derives the contract's types,
-requires the outer session and the guest core to be outside them, and places
-every custody holder it reaches in exactly one category: Kosmos-owned,
-caller-owned result, borrowed input, host allocator, or outside the contract
-(see [verification](verification.md)). `Resident` keeps its execution in
-private storage and has none of these fields.
-
 An open transaction pins its execution's realization. `coreSession` is the one
 operation that replaces an execution's engine (the direct fallback, or a
 lockstep moving to its reference session); it derives from the engine's own
@@ -440,6 +402,50 @@ other replay failure (a start cut the core refuses, a rejected control, an early
 terminal, a different end cut or different guest work) is a
 `CertificationMismatch` and fences the resident. Kosmos chooses no certification
 policy.
+
+## Ownership boundary
+
+The host contract is exactly the public declarations reachable by name from
+`root.zig` and `recovery_root.zig` and their methods: each declaration's type,
+the parameter and return types of its functions, and the fields of every value
+that is not a Kosmos-owned object (caller-owned results and borrowed inputs
+such as `Resident.publish`'s options).
+
+The ownership law, which the simulator's ledger enforces in test builds,
+guarantees refusal for Kosmos-owned objects only, those whose custody Kosmos
+manages: sessions, drivers, residents, experiments, transactions, sealed
+receipts, artifact and guest handles, and exported sources. Under an installed
+ledger a released or stale use of one through its operations is refused before
+anything is read, written or freed, and the simulator reports it. Caller-owned
+results returned to the host (`Prepared`, `Publication`, `Pending`, outcomes,
+observations, segments, inspections, decoded definitions and views) are plain
+owned values under Zig convention: the caller releases each exactly once, a
+copy is an alias, and releasing a copy as well is undefined, like any Zig owned
+value. The ledger sees no caller-owned result, and nothing guarantees that a
+second release of one is refused or reported. The simulation's quarantining
+allocator, which never reuses a freed block and fills it with `0xaa`, counts a
+release of a block it does not hold live as an invalid release, and the
+simulator reports any invalid release as a violation of the ownership law
+(memory released twice), so this invalid-release check may also report some
+double frees of caller-owned results. That is a side effect, not a guarantee: a
+second release that first reads freed memory, as an arena's `deinit` reads its
+buffer list, reads the poison and the run fails with no report, and the
+simulator never produces most kinds of result.
+
+Every Kosmos-owned object carries a tenure; reading or writing its fields, and
+reflecting on their types with `@FieldType` or `@typeInfo`, are outside the
+contract, as in any Zig library. `Session.driver`, `driver.selected`,
+`driver.outer` and `Experiment.execution` are such fields: a host that rewrites
+one, or names the outer session's type through them, has left the contract, and
+no guarantee in this document describes what the object then does. A
+Kosmos-owned object that a caller-owned result holds, such as a `Publication`'s
+checkpoint receipt or a `Prepared`'s handles, is released through its own tenure
+when the result is released. `check-direct` derives the contract's types,
+requires the outer session and the guest core to be outside them, and places
+every custody holder it reaches in exactly one category: Kosmos-owned,
+caller-owned result, borrowed input, host allocator, or outside the contract
+(see [verification](verification.md)). `Resident` keeps its execution in
+private storage and has none of these fields.
 
 ## Driving forms and cut counters
 

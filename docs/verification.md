@@ -350,21 +350,9 @@ The host contract is the public declarations reachable by name from `root.zig`
 and `recovery_root.zig` and their methods, with the fields of every value that
 is not a Kosmos-owned object.
 
-The ownership law covers Kosmos-owned objects only, whose custody Kosmos
-manages: sessions, drivers, residents, experiments, transactions, sealed
-receipts, artifact and guest handles, and exported sources. Caller-owned
-results returned to the host (`Prepared`, `Publication`, `Pending`, outcomes,
-observations, segments, inspections, decoded definitions and views) are plain
-owned values under Zig convention: the caller releases each exactly once, and a
-copy is an alias; double release of a copy is undefined, like any Zig owned
-value. The ledger, which enforces the ownership law, sees Kosmos-owned objects
-only; Kosmos's own handling of caller-owned results is plain Zig ownership. A
-simulation produces only some kinds of result, and there a second release of a
-result's memory is noticed only by the quarantine: a block the result frees
-itself is counted as an invalid release, which the ownership law reports as
-memory released twice, and a release that first reads freed memory, as an
-arena's `deinit` reads its buffer list, reads the `0xaa` poison and the run
-fails with no report.
+The ownership boundary, which objects the ownership law guarantees refusal for
+and what holds of caller-owned results, is stated once, in
+[executable semantics](executable-semantics.md#ownership-boundary).
 
 Reading or writing a field of a Kosmos-owned object, and reflecting on such a
 field's type (`@FieldType`, or `@typeInfo` of its fields), are outside the
@@ -410,8 +398,9 @@ core is now selected by its receiver):
 | Session and pair storage | core session, and internally the direct session and `Lockstep` | every method and release | their tenures, as before |
 
 A host that operates on a field of a Kosmos-owned object acts outside the host
-contract (see [executable semantics](executable-semantics.md)). The `c57cec0`
-round gave every public decoder (`RuntimeCapsule.read` and `readCommand`,
+contract (see
+[executable semantics](executable-semantics.md#ownership-boundary)). The
+`c57cec0` round gave every public decoder (`RuntimeCapsule.read` and `readCommand`,
 `RuntimeViews.capture`, `decodeReplayOutput`, the driver's events) the return
 type `results.Owned` so that it could carry a result tenure, because
 `projection.Owned` belongs to the frozen 9.3.0 source closure, and stopped
@@ -681,19 +670,22 @@ tenure, and that the README and `transferCheckpoint`'s comment called a
 transferred receipt caller-owned: the predicate's description now says what it
 checks, and both say the caller holds the receipt. A 1,000-seed sweep (16000000
 to 16000999, 487 `transact` events) ran clean at `0654689`, which differs from
-this head only in comments, documentation, the layout of one statement in
+`9035871` only in comments, documentation, the layout of one statement in
 `trusted_tests.zig` and the five traces pinned below. A 10,000-seed sweep
 (17000000 to 17009999, 4,943 `transact` events) ran clean at `f39b7d0`.
 
-Each misuse from the last four rounds was restored alone in a scratch worktree
-of `f39b7d0` and of `8588c4e` and run over the 98 pinned runs. A transaction
-settled on a non-issuer, one settled after its issuer was replaced in the same
-variable, and a driver's outer session released through a copy and the original
-are each reported by the ownership law in 58 of the 98 runs at `f39b7d0`; at
-`8588c4e` each ends the process at its first firing, on a null value or on
-poisoned memory. A receipt released twice whose storage an allocator outside the
-quarantine reuses, and a sealed address recycled by an allocator layered over
-the quarantine, each stop at `tenure.seal`'s assertion at `f39b7d0`. At
+Each misuse of a Kosmos-owned object from the last four rounds was restored
+alone in a scratch worktree of `f39b7d0` and of `8588c4e` and run over the 98
+pinned runs. The copied `Publication` and copied result arena of the `6ad1ff6`
+and `c57cec0` reviews misuse caller-owned results, outside the law, and were
+not restored. A transaction settled on a non-issuer, one settled after its
+issuer was replaced in the same variable, and a driver's outer session released
+through a copy and the original are each reported by the ownership law in 58
+of the 98 runs at `f39b7d0`; at `8588c4e` each ends the process at its first
+firing, on a null value or on poisoned memory. A receipt released twice whose
+storage an allocator outside the quarantine reuses, and a sealed address
+recycled by an allocator layered over the quarantine, each stop at
+`tenure.seal`'s assertion at `f39b7d0`. At
 `8588c4e` the stale release records no misuse and releases the receipt that took
 its address; the ownership law reports only when that receipt's rightful holder
 releases it, and so names the holder rather than the stale release.
