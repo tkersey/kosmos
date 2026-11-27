@@ -45,6 +45,7 @@ pub fn build(b: *std.Build) void {
     configureSemantics(b, storage_checks, host_modules, baseline, sessions, driver);
     const direct_checks = configureDirect(b, options, host_modules, runtime_modules, publication);
     configurePublicTests(b, host_modules, publication, driver);
+    configureRegistry(b, options.host, driver);
     const wasm_modules = configureWasmModules(
         b,
         options,
@@ -1243,6 +1244,21 @@ fn configurePublicTests(
         "check-publication",
         "Check native public checkpoint recovery and receipt custody",
     ).dependOn(&public_checks.step);
+}
+
+fn configureRegistry(b: *std.Build, host: std.Build.ResolvedTarget, driver: Driver) void {
+    const registry = b.step("check-registry", "Check the host registry in every native mode");
+    for ([_]std.lang.Optimize{ .Debug, .ReleaseSafe, .ReleaseFast }) |mode| {
+        const tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/boundary/registry.zig"),
+            .target = host,
+            .optimize = mode,
+        }) });
+        const run = b.addRunArtifact(tests);
+        run.has_side_effects = true;
+        registry.dependOn(&run.step);
+    }
+    driver.native_checks.dependOn(registry);
 }
 
 const WasmModules = struct {
