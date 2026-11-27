@@ -291,14 +291,47 @@ fn handled(comptime Handle: type) bool {
     return false;
 }
 
-fn body(comptime Handle: type) []const u8 {
+fn code(comptime text: []const u8) []const u8 {
     @setEvalBranchQuota(declarations_max);
+    var blank: [text.len]u8 = text[0..text.len].*;
+    var index: usize = 0;
+    while (index < text.len) : (index += 1) switch (text[index]) {
+        '"', '\'' => |quote| {
+            index += 1;
+            while (text[index] != quote) : (index += 1) {
+                if (text[index] == '\\') {
+                    blank[index] = ' ';
+                    index += 1;
+                }
+                blank[index] = ' ';
+            }
+        },
+        '/', '\\' => |mark| if (text[index + 1] == mark) {
+            while (text[index] != '\n') : (index += 1) blank[index] = ' ';
+        },
+        else => {},
+    };
+    const blanked = blank;
+    return &blanked;
+}
+
+fn source(comptime Handle: type) []const u8 {
     const name = @typeName(Handle)[kosmos_prefix.len..];
     const split = std.mem.lastIndexOfScalar(u8, name, '.').?;
     comptime var path: []const u8 = "../";
     inline for (name[0..split]) |byte| path = path ++ &[_]u8{if (byte == '.') '/' else byte};
-    const text = @embedFile(path ++ ".zig");
-    const opening = "pub const " ++ name[split + 1 ..] ++ " = opaque {";
+    return code(@embedFile(path ++ ".zig"));
+}
+
+fn handleName(comptime Handle: type) []const u8 {
+    const name = @typeName(Handle);
+    return name[std.mem.lastIndexOfScalar(u8, name, '.').? + 1 ..];
+}
+
+fn body(comptime Handle: type) []const u8 {
+    @setEvalBranchQuota(declarations_max);
+    const text = source(Handle);
+    const opening = "pub const " ++ handleName(Handle) ++ " = opaque {";
     const start = (std.mem.indexOf(u8, text, opening) orelse
         @compileError(@typeName(Handle) ++ " is not declared at the top of its file")) + opening.len;
     var depth: usize = 1;
@@ -306,25 +339,84 @@ fn body(comptime Handle: type) []const u8 {
     while (depth != 0) : (index += 1) switch (text[index]) {
         '{' => depth += 1,
         '}' => depth -= 1,
-        '"', '\'' => |quote| {
-            index += 1;
-            while (text[index] != quote) : (index += 1) {
-                if (text[index] == '\\') index += 1;
-            }
-        },
-        '/', '\\' => |mark| if (text[index + 1] == mark) {
-            while (text[index] != '\n') index += 1;
-        },
         else => {},
     };
     return text[start .. index - 1];
+}
+
+const casts = [_][]const u8{ "@ptrCast", "@ptrFromInt" };
+const wrappers = [_][]const u8{ "@alignCast", "@constCast", "@volatileCast", "@ptrCast" };
+const spaces = " \t\r\n";
+
+fn identifierByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
+}
+
+fn mentions(comptime destination: []const u8, comptime name: []const u8) bool {
+    var start: usize = 0;
+    while (std.mem.indexOfPos(u8, destination, start, name)) |at| : (start = at + 1) {
+        const end = at + name.len;
+        if ((at == 0 or !identifierByte(destination[at - 1])) and
+            (end == destination.len or !identifierByte(destination[end]))) return true;
+    }
+    return false;
+}
+
+fn writtenType(comptime text: []const u8) ?[]const u8 {
+    const destination = std.mem.trim(u8, text, spaces);
+    if (destination.len == 0 or std.mem.indexOfAny(u8, destination, ",@=;") != null) return null;
+    return destination;
+}
+
+fn declaredType(comptime statement: []const u8) ?[]const u8 {
+    const declaration = for ([_][]const u8{ "const ", "var " }) |keyword| {
+        if (std.mem.startsWith(u8, statement, keyword)) break statement[keyword.len..];
+    } else return null;
+    const colon = std.mem.indexOfScalar(u8, declaration, ':') orelse return null;
+    const name = std.mem.trim(u8, declaration[0..colon], spaces);
+    if (name.len == 0) return null;
+    for (name) |byte| if (!identifierByte(byte)) return null;
+    return writtenType(declaration[colon + 1 ..]);
+}
+
+fn castDestination(comptime before: []const u8) ?[]const u8 {
+    var rest = std.mem.trimEnd(u8, before, spaces);
+    unwrap: while (std.mem.endsWith(u8, rest, "(")) {
+        const callee = std.mem.trimEnd(u8, rest[0 .. rest.len - 1], spaces);
+        for (wrappers) |wrapper| if (std.mem.endsWith(u8, callee, wrapper)) {
+            rest = std.mem.trimEnd(u8, callee[0 .. callee.len - wrapper.len], spaces);
+            continue :unwrap;
+        };
+        return null;
+    }
+    if (std.mem.endsWith(u8, rest, ",")) {
+        const open = std.mem.lastIndexOf(u8, rest, "@as(") orelse return null;
+        return writtenType(rest[open + "@as(".len .. rest.len - 1]);
+    }
+    if (!std.mem.endsWith(u8, rest, "=")) return null;
+    const head = rest[0 .. rest.len - 1];
+    const start = if (std.mem.lastIndexOfAny(u8, head, ";{}")) |end| end + 1 else 0;
+    return declaredType(std.mem.trim(u8, head[start..], spaces));
+}
+
+fn castsAvoid(comptime text: []const u8, comptime name: []const u8) bool {
+    @setEvalBranchQuota(declarations_max);
+    for (casts) |cast| {
+        var start: usize = 0;
+        while (std.mem.indexOfPos(u8, text, start, cast)) |at| : (start = at + cast.len) {
+            const written = castDestination(text[0..at]) orelse return false;
+            if (mentions(written, name)) return false;
+        }
+    }
+    return true;
 }
 
 fn sealedStorage(comptime Handle: type) bool {
     if (!@hasDecl(Handle, "Storage")) return false;
     const Storage = @field(Handle, "Storage");
     if (@TypeOf(Storage) != type or !tenured(Storage)) return false;
-    return std.mem.indexOf(u8, body(Handle), "@ptrCast") == null;
+    for (casts) |cast| if (std.mem.indexOf(u8, body(Handle), cast) != null) return false;
+    return castsAvoid(source(Handle), handleName(Handle));
 }
 
 fn custodial(comptime T: type) bool {
@@ -654,6 +746,8 @@ test "the custody rule classifies every holder by predicate and refuses each mis
         fixture.Sealed,
         fixture.Sealed.Storage,
         fixture.Forged.Storage,
+        fixture.Minted.Storage,
+        fixture.Addressed.Storage,
     }, found.of(.kosmos_owned));
     try expectNames(&.{ fixture.Result, fixture.Composed, fixture.Plain }, found.of(.result));
     try expectNames(&.{fixture.Options}, found.of(.borrowed));
@@ -664,6 +758,8 @@ test "the custody rule classifies every holder by predicate and refuses each mis
         fixture.Lease,
         fixture.Receipt,
         fixture.Forged,
+        fixture.Minted,
+        fixture.Addressed,
         fixture.Closable,
         fixture.Viewed,
         fixture.Released,
@@ -691,6 +787,21 @@ test "the custody rule classifies every holder by predicate and refuses each mis
         preparation.Prepared,
     };
     inline for (transactions) |T| try std.testing.expect(comptime kosmosOwned(T));
+}
+
+test "a sealed handle's file casts only to written destinations not naming it" {
+    try std.testing.expect(comptime castsAvoid("const s: *State = @ptrCast(&self.b);", "H"));
+    try std.testing.expect(comptime castsAvoid("f(@as(*S, @alignCast(@ptrCast(p))));", "H"));
+    const refused = [_][]const u8{
+        "return @ptrCast(storage);",
+        "h = @ptrCast(storage);",
+        "const h: *H = @ptrCast(storage);",
+        "const s: *H.Storage = @ptrCast(@alignCast(handle));",
+        "const h: *H = @ptrFromInt(location);",
+        "f(@as(*S, s), @ptrCast(storage));",
+        "const h: *@TypeOf(handle.*) = @ptrCast(storage);",
+    };
+    inline for (refused) |text| try std.testing.expect(comptime !castsAvoid(text, "H"));
 }
 
 test "every engine transaction settles only on the issuer that began it" {

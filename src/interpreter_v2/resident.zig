@@ -283,7 +283,8 @@ pub const Resident = struct {
         return result;
     }
     fn owner(self: *Resident) *State {
-        return @ptrCast(&self.storage);
+        const state: *State = @ptrCast(&self.storage);
+        return state;
     }
     fn enter(self: *Resident) Error!*State {
         if (self.gate.cmpxchgStrong(

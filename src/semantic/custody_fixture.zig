@@ -83,6 +83,32 @@ pub const Forged = opaque {
     }
 };
 
+pub const Minted = opaque {
+    pub const Storage = struct { bytes: []u8, tenure: tenure.Tenure };
+
+    pub fn deinit(self: *Minted) void {
+        _ = tenure.released(tenure.unseal(Minted, self));
+    }
+};
+
+pub fn mint(storage: *Minted.Storage) *Minted {
+    const minted: *Minted = @ptrCast(storage);
+    return minted;
+}
+
+pub const Addressed = opaque {
+    pub const Storage = struct { bytes: []u8, tenure: tenure.Tenure };
+
+    pub fn deinit(self: *Addressed) void {
+        _ = tenure.released(tenure.unseal(Addressed, self));
+    }
+};
+
+pub fn address(location: usize) *Addressed {
+    const addressed: *Addressed = @ptrFromInt(location);
+    return addressed;
+}
+
 pub const Closable = opaque {
     pub fn close(_: *const Closable) void {}
 };
