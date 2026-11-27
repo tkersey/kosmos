@@ -680,8 +680,6 @@ test "certification fences a start cut the core refuses to restore" {
     try std.testing.expectError(error.CertificationFenced, resident.checkpoint(a));
 }
 
-const kernel_slot = @import("../kernel/slot.zig");
-
 fn fencedSlot(prepared: *const core.Prepared, input: []const u8) !?Resident {
     var occupied: ?Resident = try Resident.start(a, prepared, input);
     errdefer releaseResident(&occupied.?);
@@ -697,7 +695,7 @@ fn fencedSlot(prepared: *const core.Prepared, input: []const u8) !?Resident {
     return occupied;
 }
 
-test "the kernel's close abandons a fenced resident and frees its slot" {
+test "close releases only a terminal resident and abandon only a fenced one" {
     const image = try workloads.image(a, .multi_shot);
     defer a.free(image);
     const input = try workloads.arguments(a, .multi_shot, 0);
@@ -707,8 +705,8 @@ test "the kernel's close abandons a fenced resident and frees its slot" {
     var occupied = try fencedSlot(&prepared, input);
     defer if (occupied) |*resident| releaseResident(resident);
     try std.testing.expectError(error.CertificationFenced, occupied.?.close());
-    try kernel_slot.close(&occupied);
-    try std.testing.expectEqual(null, occupied);
+    try occupied.?.abandonFenced();
+    occupied = null;
     const scalar = try workloads.image(a, .scalar);
     defer a.free(scalar);
     const arguments = try workloads.arguments(a, .scalar, 0);
@@ -716,12 +714,14 @@ test "the kernel's close abandons a fenced resident and frees its slot" {
     var terminating = try core.Prepared.initRealization(a, scalar, .lockstep);
     defer terminating.deinit();
     occupied = try Resident.start(a, &terminating, arguments);
-    try std.testing.expectError(error.UnfinishedSession, kernel_slot.close(&occupied));
+    try std.testing.expectError(error.InvalidState, occupied.?.abandonFenced());
+    try std.testing.expectError(error.UnfinishedSession, occupied.?.close());
     try std.testing.expect(occupied.?.live);
     var completed = try occupied.?.drive(a, .none, .{});
     completed.deinit();
-    try kernel_slot.close(&occupied);
-    try std.testing.expectEqual(null, occupied);
+    try std.testing.expectError(error.InvalidState, occupied.?.abandonFenced());
+    try occupied.?.close();
+    occupied = null;
 }
 
 fn observedStatistics(

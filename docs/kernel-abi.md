@@ -1,4 +1,4 @@
-# Kosmos kernel ABI 3 and byte embedding
+# Kosmos kernel ABI 4 and byte embedding
 
 `src/kernel/main.zig` compiles one import-free wasm32 module from the stable
 evaluator. It defines unshared memory with a declared maximum (256 MiB by default)
@@ -16,7 +16,7 @@ publishes only a bounded diagnostic name and zero output length.
 
 | Export | Parameters | Result |
 | --- | --- | --- |
-| world_abi_version | none | i32 = 3 |
+| world_abi_version | none | i32 = 4 |
 | world_initialize | instance:i64 | status |
 | world_set_limits | instance, input_limit, working_limit, output_limit:i64 | status |
 | world_prepare_input | instance, length:i64 | status |
@@ -26,39 +26,60 @@ publishes only a bounded diagnostic name and zero output length.
 | world_output_len | none | i64 |
 | world_error_ptr | none | i32 |
 | world_error_len | none | i64 |
-| world_prepared_handle | none | i64 |
-| world_session_handle | none | i64 |
+| world_handle | none | i64 |
 | world_working_live | none | i64 |
 | world_working_peak | none | i64 |
 | world_invoke | instance, length:i64 | status |
 | world_prepare | instance, length:i64 | status |
-| world_release_prepared | instance, handle:i64 | status |
-| world_start | instance, prepared_handle, length:i64 | status |
-| world_restore | instance, prepared_handle, length:i64 | status |
-| world_drive | instance:i64, session_handle:i64, control:i32, quantum_present:i32, quantum:i64, checkpoint:i32, length:i64 | status |
-| world_checkpoint | instance:i64, session_handle:i64, transfer:i32 | status |
-| world_close | instance, session_handle:i64 | status |
+| world_release_prepared | instance, prepared:i64 | status |
+| world_start | instance, prepared, length:i64 | status |
+| world_restore | instance, prepared, length:i64 | status |
+| world_drive | instance:i64, resident:i64, control:i32, quantum_present:i32, quantum:i64, checkpoint:i32, length:i64 | status |
+| world_checkpoint | instance, resident:i64 | status |
+| world_take_checkpoint | instance, resident:i64 | status |
+| world_close | instance, resident:i64 | status |
+| world_abandon | instance, resident:i64 | status |
+
+The rows from `world_prepare` on are the `Host` operations listed in
+`src/kernel/abi.zig`, exported under their snake-case names. `src/kernel/wire.zig`
+derives each one's parameters from the native signature: a handle is i64, a
+Boolean is i32 0 or 1, `?u64` is an i32 presence flag and an i64 that must be 0
+when absent, a struct is its fields in order, a tagged union is an i32 leaf
+number (for `Control`: 0 none, 1 reply, 2 resume_yield, 3 cancellation text,
+4 cancellation bytes), and one `[]const u8` parameter is the staged input with
+its length as the last i64. The kernel supplies the allocator (working for an
+operation that creates an object, output otherwise) and the realization.
+`zig build generate-kernel-abi` writes the same table to
+`src/embedding/abi.mjs`, and `build.zig` takes its export list from `abi.zig`;
+`check-kernel` fails when `abi.mjs` differs from the generated table.
 
 Initialize once with a nonzero host-selected instance namespace. Every subsequent
-command checks it. Handles increase monotonically within that instance, never
-reuse a released generation, and do not enter Program, State or application values.
-There is one externally owned preparation slot and one resident slot. A Session
-retains its preparation after `world_release_prepared`. Creating a second object
-in an occupied slot rejects. These names are local handles, not global uniqueness
-or distributed ownership claims.
+command checks it. One instance holds up to 16 preparations and 64 residents in
+the Host's registry. A handle is a 16-bit slot and a 48-bit serial; serials are
+never reused, and initialization seeds them from the instance identity, so a
+handle another instance issued names no live object here. Every call resolves
+its handle in every build: a stale, released, forged, cross-type or foreign
+handle rejects with `InvalidHandle` and changes nothing. `world_handle` returns
+the handle the last successful creating call issued and is 0 after any other
+call. A full table rejects with `RegistryFull`. A resident retains its
+preparation after `world_release_prepared`. Handles do not enter Program, State
+or application values and are not global uniqueness or distributed ownership
+claims.
 
 Call prepare_input, then reacquire memory.buffer and input_ptr before copying bytes.
 The consuming call must use exactly the prepared length. There are no arbitrary
 caller-supplied memory pointers. Memory growth can invalidate old host views;
 reacquire output pointer/length afterward and detach output before the next command.
 Set_limits invalidates staged input. Each command may invalidate prior output.
+An operation decodes its staged input and controls before it resolves its
+handle, so a rejected call has consumed its staged input.
 
-Invoke consumes PKI3 and publishes PKO3. Prepare consumes BPI3 and publishes a
-prepared handle. Start consumes typed initial-argument bytes; restore consumes
-PST3. Both publish a session handle. Drive payloads are: control 0 none (empty),
-1 ERS3 reply, 2 resume_yield (empty), 3 UTF-8 cancellation text, 4 cancellation
-bytes. Quantum-present/checkpoint are exactly 0 or 1; absent quantum requires a
-zero quantum argument. Resident drive publishes PKO3 with optional checkpoints.
+Invoke consumes PKI3 and publishes PKO3. Prepare consumes BPI3 and issues a
+preparation handle. Start consumes typed initial-argument bytes; restore consumes
+PST3. Both issue a resident handle. Drive payloads follow the leaf numbers
+above; the empty leaves take an empty payload. Quantum-present/checkpoint are
+exactly 0 or 1; absent quantum requires a zero quantum argument. Resident drive
+publishes PKO3 with optional checkpoints.
 
 Quanta count evaluator work units. On 64-bit native storage, a final reusable,
 capture-free callable construction and its immediate handler installation may
@@ -69,13 +90,22 @@ units count toward collection cadence; argument/state evaluation, external
 operations and cleanup keep their source order. Published boundaries remain
 checkpointable and portable. WASM retains ordinary execution with the same work
 accounting and logical boundaries.
-Checkpoint publishes PST3, with transfer 1 relinquishing the resident only after
-successful output allocation. Close requires terminal state, except for a fenced
-resident: once the lockstep realization has reported `RealizationDiverged`, every
-other command on that session rejects, and close abandons it without publishing
-State and frees the resident slot. The host resumes from a checkpoint it already
-holds. Stale/wrong handles, wrong instance, malformed controls and reentry reject
-without advancing State.
+Checkpoint publishes PST3. Take_checkpoint publishes it and retires the resident,
+only after successful output allocation. Close releases only a terminal resident
+and rejects an unfinished one with `UnfinishedSession`. Once the lockstep
+realization has reported `RealizationDiverged`, every command on that resident
+but abandon rejects; abandon releases only such a fenced resident, without
+publishing State, and rejects any other with `InvalidState`. The host resumes
+from a checkpoint it already holds. Wrong instance, malformed controls and
+reentry reject without advancing State.
+
+ABI 4 differs from ABI 3 in these observable ways: `world_prepared_handle` and
+`world_session_handle` became `world_handle`; `world_checkpoint` lost its
+transfer flag to `world_take_checkpoint`; close no longer abandons a fenced
+resident, which `world_abandon` does; the `PreparedAlreadyPresent` and
+`SessionAlreadyPresent` rejections no longer occur because an instance holds many
+objects; handles are slot-and-serial values seeded per instance instead of 1, 2,
+3 and so on; and a rejected handle consumes the staged input.
 
 ## Capacity and publication
 
@@ -111,15 +141,16 @@ The expected digest must come from the embedding's trusted artifact metadata;
 computing it from an untrusted incoming kernel would not establish authenticity.
 
 The wrapper's prepared/session tokens belong to the actual Kernel object through
-a private WeakMap; copied, released and cross-instance tokens reject. Returned
-bytes are detached copies. Shared mutable input buffers and forged Uint8Array
+a private WeakMap; copied, released and cross-instance tokens reject.
+`checkpoint(token, { transfer: true })` calls take_checkpoint and `abandon(token)`
+calls abandon. Returned bytes are detached copies. Shared mutable input buffers and forged Uint8Array
 brands reject. Invocation codecs retain the schema-directed value rules, including
 zero-size cardinality, bounds and UTF-8. Environmental tool semantics and checkpoint
 persistence remain the caller's responsibility.
 
 ## Build and verification
 
-`zig build build-kernel` builds the generic ABI 3 kernel without constructing
+`zig build build-kernel` builds the generic ABI 4 kernel without constructing
 Horos's authoring compiler. The kernel executes with the default direct
 realization; `-Dkernel-realization=core` selects the semantic core and
 `-Dkernel-realization=lockstep` the qualification oracle. The direct and

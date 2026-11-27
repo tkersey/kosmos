@@ -23,3 +23,4 @@ pub const invocation = current.invocation;
 pub const Workspace = current.Workspace;
 pub const AllocationBudget = current.AllocationBudget;
 pub const Statistics = runtime.runtime_types.Statistics;
+pub const serials = @import("boundary/serials.zig");

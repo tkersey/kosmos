@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { Kernel } from "../../src/embedding/index.mjs";
-import { inspectKernelWasm, KERNEL_EXPORT_NAMES } from "../../src/embedding/wasm.mjs";
+import { inspectKernelWasm, KERNEL_EXPORT_NAMES, wasmRange } from "../../src/embedding/wasm.mjs";
 import { encodeInput, decodeOutcome, decodeRequest, encodeResult } from "../../src/embedding/index.mjs";
 
 const [kernelPath, fixtureTool] = process.argv.slice(2);
@@ -225,6 +225,72 @@ for (let i = 0; i < 12; i++) {
 reusable.releasePrepared(reusablePrepared);
 assert.equal(reusable.usage().workingLive, 0n);
 
+// One instance holds many objects; misuse is refused with InvalidHandle and changes nothing.
+{
+  const [e, other] = [new WebAssembly.Instance(module, {}).exports, new WebAssembly.Instance(module, {}).exports];
+  const words = [BigInt(limits.input), BigInt(limits.working), BigInt(limits.output)];
+  for (const [x, id] of [[e, 11n], [other, 12n]]) {
+    assert.equal(x.world_initialize(id), 0);
+    assert.equal(x.world_set_limits(id, ...words), 0);
+  }
+  const stage = (x, id, bytes) => {
+    assert.equal(x.world_prepare_input(id, BigInt(bytes.length)), 0);
+    wasmRange(x.memory, x.world_input_ptr(), BigInt(bytes.length), "input").set(bytes);
+    return BigInt(bytes.length);
+  };
+  const out = x => new Uint8Array(wasmRange(x.memory, x.world_output_ptr(), x.world_output_len(), "output"));
+  const created = (x, status) => {
+    assert.equal(status, 0);
+    const handle = x.world_handle();
+    assert.ok(handle >= 1n << 16n);
+    return handle;
+  };
+  const diagnostic = x => new TextDecoder().decode(wasmRange(x.memory, x.world_error_ptr(), x.world_error_len(), "diagnostic"));
+  const refused = (x, status, name = "InvalidHandle") => {
+    assert.equal(status, 2);
+    assert.equal(diagnostic(x), name);
+    assert.equal(x.world_handle(), 0n);
+  };
+  const none = x => stage(x, x === e ? 11n : 12n, new Uint8Array());
+  const program = image("install");
+  const prepared = [0, 1].map(() => created(e, e.world_prepare(11n, stage(e, 11n, program))));
+  const sessions = prepared.flatMap(p => [0, 1].map(() => created(e, e.world_start(11n, p, none(e)))));
+  assert.equal(new Set([...prepared, ...sessions]).size, 6);
+  const foreign = created(other, other.world_prepare(12n, stage(other, 12n, program)));
+  assert.notEqual(foreign >> 16n, prepared[0] >> 16n);
+  const states = sessions.map(s => { assert.equal(e.world_checkpoint(11n, s), 0); return out(e); });
+  const live = e.world_working_live();
+  refused(e, e.world_start(11n, foreign, none(e)));
+  refused(other, other.world_start(12n, prepared[0], none(other)));
+  refused(e, e.world_start(11n, sessions[0], none(e)));
+  refused(e, e.world_checkpoint(11n, prepared[0]));
+  refused(e, e.world_release_prepared(11n, sessions[1]));
+  for (const forged of [sessions[0] ^ 1n, sessions[0] + (1n << 16n), sessions[0] & 0xffffn, 0n, (1n << 64n) - 1n])
+    refused(e, e.world_checkpoint(11n, forged));
+  assert.equal(e.world_working_live(), live);
+  sessions.forEach((s, index) => { assert.equal(e.world_checkpoint(11n, s), 0); assert.deepEqual(out(e), states[index]); });
+  assert.equal(e.world_release_prepared(11n, prepared[0]), 0);
+  refused(e, e.world_release_prepared(11n, prepared[0]));
+  refused(e, e.world_start(11n, prepared[0], none(e)));
+  assert.equal(e.world_take_checkpoint(11n, sessions[0]), 0);
+  const taken = out(e);
+  refused(e, e.world_checkpoint(11n, sessions[0]));
+  refused(e, e.world_take_checkpoint(11n, sessions[0]));
+  refused(e, e.world_abandon(11n, sessions[1]), "InvalidState");
+  refused(e, e.world_close(11n, sessions[1]), "UnfinishedSession");
+  const moved = created(other, other.world_restore(12n, foreign, stage(other, 12n, taken)));
+  for (const [x, id, s] of [[other, 12n, moved], ...sessions.slice(1).map(s => [e, 11n, s])]) {
+    assert.equal(x.world_drive(id, s, 0, 0, 0n, 0, none(x)), 0);
+    assert.equal(decodeOutcome(out(x)).kind, "completed");
+    assert.equal(x.world_close(id, s), 0);
+    refused(x, x.world_close(id, s));
+  }
+  for (const [x, id, p] of [[e, 11n, prepared[1]], [other, 12n, foreign]]) {
+    assert.equal(x.world_release_prepared(id, p), 0);
+    assert.equal(x.world_working_live(), 0n);
+  }
+}
+
 // Raw ABI bounds and namespace checks are independent of JS handle wrappers.
 const raw = new WebAssembly.Instance(module, {}).exports;
 assert.equal(raw.world_initialize(999n), 0);
@@ -236,4 +302,4 @@ assert.equal(raw.world_invoke(999n, 1n), 2);
 assert.equal(raw.world_close(999n, 1n), 2);
 assert.equal(raw.world_prepare_input(999n, 1n << 32n), 2);
 assert.equal(raw.world_set_limits(999n, 1n, 1n << 32n, 1n), 2);
-console.log(JSON.stringify({ check: "ABI 3 native/Node canonical agreement", kernelSha256: expectedSha256, boundaries, transfers, terminal, node: process.version }));
+console.log(JSON.stringify({ check: "ABI 4 native/Node canonical agreement", kernelSha256: expectedSha256, boundaries, transfers, terminal, node: process.version }));

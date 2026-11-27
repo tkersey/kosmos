@@ -1,18 +1,22 @@
 // Copyright (c) 2026 World contributors. MIT license.
-//! ABI 3: one generic import-free guest, fresh and resident execution.
+//! ABI 4: one generic import-free guest whose object exports are the Host operations.
 const std = @import("std");
 const data = @import("horos_data");
 const protocol = data.invocation;
-const runtime = @import("runtime").internal;
+const kosmos = @import("runtime");
+const runtime = kosmos.internal;
 const Arena = runtime.Workspace;
 const Budget = runtime.AllocationBudget;
 const options = @import("kernel_options");
-const slot = @import("slot.zig");
+const abi = @import("abi.zig");
+const wire = @import("wire.zig");
+const Host = kosmos.Host;
 const realization: runtime.Realization = if (@hasDecl(options, "realization"))
     std.meta.stringToEnum(runtime.Realization, options.realization) orelse
         @compileError("invalid kernel realization")
 else
     runtime.default_realization;
+const capacities: Host.Capacities = .{ .prepared = 16, .resident = 64, .runtime = 1 };
 
 // The allowance is a logical limit, not an eager reservation. Larger workloads
 // obtain physical pages through Workspace.grow under the same allocation budget.
@@ -30,16 +34,13 @@ var input_ready: ?usize = null;
 var owned_output: ?[]u8 = null;
 var output: []const u8 = &.{};
 var instance: u64 = 0;
-var next_handle: u64 = 1;
-var prepared: ?runtime.Prepared = null;
-var prepared_handle: u64 = 0;
-var resident: ?runtime.Resident = null;
-var resident_handle: u64 = 0;
+var host: *Host = undefined;
+var issued: u64 = 0;
 var busy = false;
 extern var __heap_base: u8;
 
 pub fn kosmos_abi_version() callconv(.c) u32 {
-    return 3;
+    return abi.version;
 }
 pub fn kosmos_input_ptr() callconv(.c) u32 {
     return if (input.len == 0) 0 else @intCast(@intFromPtr(input.ptr));
@@ -59,11 +60,8 @@ pub fn kosmos_error_ptr() callconv(.c) u32 {
 pub fn kosmos_error_len() callconv(.c) u64 {
     return diagnostic_length;
 }
-pub fn kosmos_prepared_handle() callconv(.c) u64 {
-    return prepared_handle;
-}
-pub fn kosmos_session_handle() callconv(.c) u64 {
-    return resident_handle;
+pub fn kosmos_handle() callconv(.c) u64 {
+    return issued;
 }
 pub fn kosmos_working_live() callconv(.c) u64 {
     return if (instance == 0) 0 else working_budget.live;
@@ -81,6 +79,8 @@ pub fn kosmos_initialize(identity: u64) callconv(.c) u32 {
     input_budget = .{ .parent = workspace.allocator(), .limit = options.input_capacity };
     working_budget = .{ .parent = workspace.allocator(), .limit = options.working_capacity };
     output_budget = .{ .parent = workspace.allocator(), .limit = options.output_capacity };
+    host = Host.create(workspace.allocator(), capacities) catch return reject("InvalidCapacity");
+    runtime.serials.seed(identity);
     instance = identity;
     return 0;
 }
@@ -90,6 +90,7 @@ fn clearOutput() void {
     owned_output = null;
     output = &.{};
     diagnostic_length = 0;
+    issued = 0;
 }
 fn enter(identity: u64) bool {
     if (busy) {
@@ -114,12 +115,6 @@ fn takeInput(length: u64) ![]const u8 {
     input_ready = null;
     if (length != ready or length > input.len) return error.InvalidInputLength;
     return input[0..@intCast(length)];
-}
-fn issueHandle() !u64 {
-    if (next_handle == std.math.maxInt(u64)) return error.HandleExhausted;
-    const result = next_handle;
-    next_handle += 1;
-    return result;
 }
 fn publish(bytes: []u8) u32 {
     owned_output = bytes;
@@ -170,114 +165,58 @@ pub fn kosmos_invoke(identity: u64, length: u64) callconv(.c) u32 {
         realization,
     ) catch |err| return failed(err));
 }
-pub fn kosmos_prepare(identity: u64, length: u64) callconv(.c) u32 {
-    if (!enter(identity)) return 2;
+
+fn dispatch(comptime operation: []const u8, values: anytype) u32 {
+    if (!enter(values[0])) return 2;
     defer busy = false;
-    if (prepared != null) return reject("PreparedAlreadyPresent");
-    const bytes = takeInput(length) catch |err| return failed(err);
-    const handle = issueHandle() catch |err| return failed(err);
-    prepared = runtime.Prepared.initRealization(
-        working_budget.allocator(),
-        bytes,
-        realization,
-    ) catch |err| return failed(err);
-    prepared_handle = handle;
-    return 0;
-}
-pub fn kosmos_release_prepared(identity: u64, handle: u64) callconv(.c) u32 {
-    if (!enter(identity)) return 2;
-    defer busy = false;
-    if (prepared == null or handle == 0 or
-        handle != prepared_handle) return reject("InvalidHandle");
-    prepared.?.deinit();
-    prepared = null;
-    prepared_handle = 0;
-    return 0;
-}
-fn createSession(handle: u64, length: u64, restore: bool) u32 {
-    if (resident != null) return reject("SessionAlreadyPresent");
-    if (prepared == null or handle == 0 or
-        handle != prepared_handle) return reject("InvalidHandle");
-    const bytes = takeInput(length) catch |err| return failed(err);
-    const token = issueHandle() catch |err| return failed(err);
-    resident = if (restore)
-        runtime.Resident.restore(
-            working_budget.allocator(),
-            &prepared.?,
-            bytes,
-        ) catch |err| return failed(err)
+    const bytes: []const u8 = if (comptime wire.stages(operation))
+        takeInput(values[values.len - 1]) catch |err| return failed(err)
     else
-        runtime.Resident.start(
-            working_budget.allocator(),
-            &prepared.?,
-            bytes,
-        ) catch |err| return failed(err);
-    resident_handle = token;
+        &.{};
+    const arguments = wire.arguments(operation, host, values, bytes, .{
+        .objects = working_budget.allocator(),
+        .results = output_budget.allocator(),
+        .realization = realization,
+    }) catch |err| return failed(err);
+    return deliver(@call(.auto, @field(Host, operation), arguments) catch |err| return failed(err));
+}
+fn deliver(result: anytype) u32 {
+    const Result = @TypeOf(result);
+    if (comptime Result == void) return 0;
+    if (comptime Result == []u8) return publish(result);
+    comptime std.debug.assert(wire.handle(Result));
+    issued = @backingInt(result);
+    std.debug.assert(issued != 0);
     return 0;
 }
-pub fn kosmos_start(identity: u64, handle: u64, length: u64) callconv(.c) u32 {
-    if (!enter(identity)) return 2;
-    defer busy = false;
-    return createSession(handle, length, false);
-}
-pub fn kosmos_restore(identity: u64, handle: u64, length: u64) callconv(.c) u32 {
-    if (!enter(identity)) return 2;
-    defer busy = false;
-    return createSession(handle, length, true);
-}
-pub fn kosmos_drive(
-    identity: u64,
-    handle: u64,
-    control: u32,
-    quantum_present: u32,
-    quantum: u64,
-    checkpoint: u32,
-    length: u64,
-) callconv(.c) u32 {
-    if (!enter(identity)) return 2;
-    defer busy = false;
-    if (resident == null or handle == 0 or
-        handle != resident_handle) return reject("InvalidHandle");
-    if (quantum_present > 1 or checkpoint > 1 or
-        (quantum_present == 0 and quantum != 0)) return reject("InvalidControl");
-    const bytes = takeInput(length) catch |err| return failed(err);
-    const command: protocol.Control = switch (control) {
-        0 => if (bytes.len == 0) .none else return reject("InvalidControl"),
-        1 => .{ .reply = bytes },
-        2 => if (bytes.len == 0) .resume_yield else return reject("InvalidControl"),
-        3 => .{ .cancel = .{ .text = bytes } },
-        4 => .{ .cancel = .{ .bytes = bytes } },
-        else => return reject("InvalidControl"),
+fn Export(comptime operation: []const u8) type {
+    const W = wire.Parameters(operation);
+    return switch (W.len) {
+        2 => struct {
+            fn call(a: W[0], b: W[1]) callconv(.c) u32 {
+                return dispatch(operation, .{ a, b });
+            }
+        },
+        3 => struct {
+            fn call(a: W[0], b: W[1], c: W[2]) callconv(.c) u32 {
+                return dispatch(operation, .{ a, b, c });
+            }
+        },
+        7 => struct {
+            fn call(
+                a: W[0],
+                b: W[1],
+                c: W[2],
+                d: W[3],
+                e: W[4],
+                f: W[5],
+                g: W[6],
+            ) callconv(.c) u32 {
+                return dispatch(operation, .{ a, b, c, d, e, f, g });
+            }
+        },
+        else => @compileError("no export arity for " ++ operation),
     };
-    return publish(resident.?.driveEncoded(output_budget.allocator(), command, .{
-        .quantum = if (quantum_present == 0) null else quantum,
-        .checkpoint = checkpoint == 1,
-    }) catch |err| return failed(err));
-}
-pub fn kosmos_checkpoint(identity: u64, handle: u64, transfer: u32) callconv(.c) u32 {
-    if (!enter(identity)) return 2;
-    defer busy = false;
-    if (resident == null or handle == 0 or
-        handle != resident_handle) return reject("InvalidHandle");
-    if (transfer > 1) return reject("InvalidControl");
-    const bytes = if (transfer == 1)
-        resident.?.takeCheckpoint(output_budget.allocator()) catch |err| return failed(err)
-    else
-        resident.?.checkpoint(output_budget.allocator()) catch |err| return failed(err);
-    if (transfer == 1) {
-        resident = null;
-        resident_handle = 0;
-    }
-    return publish(bytes);
-}
-pub fn kosmos_close(identity: u64, handle: u64) callconv(.c) u32 {
-    if (!enter(identity)) return 2;
-    defer busy = false;
-    if (resident == null or handle == 0 or
-        handle != resident_handle) return reject("InvalidHandle");
-    slot.close(&resident) catch |err| return failed(err);
-    resident_handle = 0;
-    return 0;
 }
 
 fn reject(message: []const u8) u32 {
@@ -339,28 +278,14 @@ const Pages = struct {
     }
 };
 
-// Export the established ABI strings independently of the local product names.
 comptime {
-    @export(&kosmos_abi_version, .{ .name = "world_abi_version" });
-    @export(&kosmos_input_ptr, .{ .name = "world_input_ptr" });
-    @export(&kosmos_input_capacity, .{ .name = "world_input_capacity" });
-    @export(&kosmos_output_ptr, .{ .name = "world_output_ptr" });
-    @export(&kosmos_output_len, .{ .name = "world_output_len" });
-    @export(&kosmos_error_ptr, .{ .name = "world_error_ptr" });
-    @export(&kosmos_error_len, .{ .name = "world_error_len" });
-    @export(&kosmos_prepared_handle, .{ .name = "world_prepared_handle" });
-    @export(&kosmos_session_handle, .{ .name = "world_session_handle" });
-    @export(&kosmos_working_live, .{ .name = "world_working_live" });
-    @export(&kosmos_working_peak, .{ .name = "world_working_peak" });
-    @export(&kosmos_initialize, .{ .name = "world_initialize" });
-    @export(&kosmos_set_limits, .{ .name = "world_set_limits" });
-    @export(&kosmos_prepare_input, .{ .name = "world_prepare_input" });
-    @export(&kosmos_invoke, .{ .name = "world_invoke" });
-    @export(&kosmos_prepare, .{ .name = "world_prepare" });
-    @export(&kosmos_release_prepared, .{ .name = "world_release_prepared" });
-    @export(&kosmos_start, .{ .name = "world_start" });
-    @export(&kosmos_restore, .{ .name = "world_restore" });
-    @export(&kosmos_drive, .{ .name = "world_drive" });
-    @export(&kosmos_checkpoint, .{ .name = "world_checkpoint" });
-    @export(&kosmos_close, .{ .name = "world_close" });
+    for (abi.fixed) |entry| {
+        const function = &@field(@This(), "kosmos_" ++ entry.name["world_".len..]);
+        if (@TypeOf(function.*) != entry.Signature)
+            @compileError(entry.name ++ " differs from its declared signature");
+        @export(function, .{ .name = entry.name });
+    }
+    for (abi.operations) |operation| {
+        @export(&Export(operation).call, .{ .name = abi.exportName(operation) });
+    }
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const kernel_abi = @import("src/kernel/abi.zig");
 const Profile = struct {
     zig: []const u8,
     target: []const u8,
@@ -57,7 +58,8 @@ pub fn build(b: *std.Build) void {
     const runtime_profile = configureRuntimeProfile(b, options, wasm_modules, kernel);
     const packages = configurePackages(b, kernel, runtime_profile);
     const fixtures = configureFixtures(b, options, host_modules, publication);
-    const foreign_checks = configureForeignChecks(b, kernel, packages, fixtures);
+    const signatures = configureKernelSignatures(b, host_modules, publication);
+    const foreign_checks = configureForeignChecks(b, kernel, packages, fixtures, signatures);
     const source_checks = configureSourceChecks(b, options, dependencies, kernel, fixtures);
     configureLockstep(b, .{
         .options = options,
@@ -1345,16 +1347,7 @@ fn configureKernel(b: *std.Build, options: Options, wasm_modules: WasmModules) K
     current_kernel.use_lld = options.profile.wasmLinker == .lld;
     // Retain exactly the ABI functions; -rdynamic additionally exports
     // linker internals such as __stack_pointer in Zig 0.17.
-    wasm_modules.current_module.export_symbol_names = &.{
-        "world_abi_version",      "world_initialize",      "world_set_limits",
-        "world_input_ptr",        "world_input_capacity",  "world_prepare_input",
-        "world_output_ptr",       "world_output_len",      "world_error_ptr",
-        "world_error_len",        "world_prepared_handle", "world_session_handle",
-        "world_working_live",     "world_working_peak",    "world_prepare",
-        "world_release_prepared", "world_invoke",          "world_start",
-        "world_restore",          "world_drive",           "world_checkpoint",
-        "world_close",
-    };
+    wasm_modules.current_module.export_symbol_names = &kernel_abi.export_names;
     current_kernel.export_memory = true;
     current_kernel.stack_size = options.profile.stackBytes;
     current_kernel.max_memory = options.maximum_memory;
@@ -1416,7 +1409,7 @@ fn configurePackages(b: *std.Build, kernel: Kernel, runtime_profile: RuntimeProf
         .prefix,
         "kernel-profile.json",
     );
-    b.step("build-kernel", "Build the generic ABI 3 kernel")
+    b.step("build-kernel", "Build the generic ABI 4 kernel")
         .dependOn(&b.addInstallFileWithDir(
         kernel.current_kernel.getEmittedBin(),
         .prefix,
@@ -1511,11 +1504,39 @@ const ForeignChecks = struct {
     current_check: *std.Build.Step.Run,
 };
 
+fn configureKernelSignatures(
+    b: *std.Build,
+    host_modules: HostModules,
+    publication: Publication,
+) *std.Build.Step {
+    const generator = b.addExecutable(.{
+        .name = "kernel-signatures",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/kernel/signatures.zig"),
+            .target = host_modules.target,
+            .optimize = host_modules.host_mode,
+            .imports = &.{.{ .name = "runtime", .module = publication.host_kosmos }},
+        }),
+    });
+    const generated = b.addRunArtifact(generator).captureStdOut(.{});
+    const update = b.addUpdateSourceFiles();
+    update.addCopyFileToSource(generated, "src/embedding/abi.mjs");
+    b.step(
+        "generate-kernel-abi",
+        "Regenerate the JavaScript kernel export table from the Host signatures",
+    ).dependOn(&update.step);
+    const current = b.addCheckFile(generated, .{
+        .expected_exact = @embedFile("src/embedding/abi.mjs"),
+    });
+    return &current.step;
+}
+
 fn configureForeignChecks(
     b: *std.Build,
     kernel: Kernel,
     packages: Packages,
     fixtures: Fixtures,
+    signatures: *std.Build.Step,
 ) ForeignChecks {
     const current_package_check = b.addSystemCommand(&.{"node"});
     current_package_check.addFileArg2(b.path("test/current/package.mjs"), .{});
@@ -1535,10 +1556,11 @@ fn configureForeignChecks(
     current_check.addFileArg2(fixtures.fixture.getEmittedBin(), .{ .make_absolute = true });
     current_check.step.dependOn(&fixtures.current_fixtures.step);
     current_check.has_side_effects = true;
-    current_check.expectStdOutMatch("ABI 3 native/Node canonical agreement");
+    current_check.expectStdOutMatch("ABI 4 native/Node canonical agreement");
+    current_check.step.dependOn(signatures);
     b.step(
         "check-kernel",
-        "Check ABI 3 and current native/Node transfer",
+        "Check ABI 4 and current native/Node transfer",
     ).dependOn(&current_check.step);
 
     return .{ .current_package_check = current_package_check, .current_check = current_check };
@@ -1647,7 +1669,7 @@ fn configureLockstep(b: *std.Build, inputs: LockstepInputs) void {
     agreement.addFileArg2(kernel.current_kernel.getEmittedBin(), .{});
     agreement.addFileArg2(fixture.getEmittedBin(), .{ .make_absolute = true });
     agreement.has_side_effects = true;
-    agreement.expectStdOutMatch("ABI 3 native/Node canonical agreement");
+    agreement.expectStdOutMatch("ABI 4 native/Node canonical agreement");
     const portable = b.step(
         "check-lockstep-portable",
         "Run source and native/WASM agreement with every realization in lockstep",

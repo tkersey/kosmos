@@ -1,6 +1,7 @@
 // Adapted from World 4.1.2 static WASM admission; MIT license.
 import { isUint8Array, kosmosError } from "./errors.mjs";
 import { copyBytes, digest, hex } from "./wire.mjs";
+import { KERNEL_ABI_VERSION, KERNEL_EXPORTS } from "./abi.mjs";
 
 export const MAXIMUM_KERNEL_BYTES = 64 * 1024 * 1024;
 export const MAXIMUM_MEMORY_PAGES = 65536;
@@ -16,30 +17,10 @@ const VALUE_TYPES = new Map([
   [0x6f, "externref"],
 ]);
 
-export const KERNEL_EXPORT_SIGNATURES = Object.freeze({
-  world_abi_version: signature([], ["i32"]),
-  world_initialize: signature(["i64"], ["i32"]),
-  world_set_limits: signature(["i64", "i64", "i64", "i64"], ["i32"]),
-  world_prepare_input: signature(["i64", "i64"], ["i32"]),
-  world_input_ptr: signature([], ["i32"]),
-  world_input_capacity: signature([], ["i64"]),
-  world_output_ptr: signature([], ["i32"]),
-  world_output_len: signature([], ["i64"]),
-  world_error_ptr: signature([], ["i32"]),
-  world_error_len: signature([], ["i64"]),
-  world_prepared_handle: signature([], ["i64"]),
-  world_session_handle: signature([], ["i64"]),
-  world_working_live: signature([], ["i64"]),
-  world_working_peak: signature([], ["i64"]),
-  world_invoke: signature(["i64", "i64"], ["i32"]),
-  world_prepare: signature(["i64", "i64"], ["i32"]),
-  world_release_prepared: signature(["i64", "i64"], ["i32"]),
-  world_start: signature(["i64", "i64", "i64"], ["i32"]),
-  world_restore: signature(["i64", "i64", "i64"], ["i32"]),
-  world_drive: signature(["i64", "i64", "i32", "i32", "i64", "i32", "i64"], ["i32"]),
-  world_checkpoint: signature(["i64", "i64", "i32"], ["i32"]),
-  world_close: signature(["i64", "i64"], ["i32"]),
-});
+export { KERNEL_ABI_VERSION };
+export const KERNEL_EXPORT_SIGNATURES = Object.freeze(Object.fromEntries(
+  KERNEL_EXPORTS.map(([name, parameters, results]) => [name, signature(parameters, results)]),
+));
 
 export const KERNEL_EXPORT_NAMES = Object.freeze([
   "memory",
@@ -325,14 +306,14 @@ function parseExports(reader) {
 
 function requireExports(exports, functions, types) {
   if (exports.size !== KERNEL_EXPORT_NAMES.length) {
-    throw profileError("Kernel export set does not match ABI 3", {
+    throw profileError(`Kernel export set does not match ABI ${KERNEL_ABI_VERSION}`, {
       exportCount: exports.size,
       expectedExportCount: KERNEL_EXPORT_NAMES.length,
     });
   }
   for (const name of KERNEL_EXPORT_NAMES) {
     if (!exports.has(name)) {
-      throw profileError("Kernel is missing a required ABI 3 export", {
+      throw profileError(`Kernel is missing a required ABI ${KERNEL_ABI_VERSION} export`, {
         exportName: name,
       });
     }

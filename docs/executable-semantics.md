@@ -170,8 +170,8 @@ retained artifact is the core used for lockstep and fallback. `Resident`, the
 fresh `invocation.invokeSelected` path and `invocation.invokePrepared`, which runs
 one fresh invocation on a preparation the host keeps, follow that selection.
 `kosmos.Session` is always the semantic core. The `kernel-realization` build
-option selects the realization of the ABI 3 kernel and the native fixture peer;
-ABI 3 exports and formats do not change.
+option selects the realization of the ABI 4 kernel and the native fixture peer;
+ABI 4 exports and formats do not change.
 
 The direct engine is a native port of exactly one semantic-core artifact and is
 qualified by lockstep against that artifact alone. `direct/qualification.zig`
@@ -358,7 +358,7 @@ it as before. A core resident at the same cut still reports its binding,
 observation and artifact bytes and drives in two phases; neither realization can
 publish a capsule of that cut. The difference is unreachable for a host that
 publishes every cut with a checkpoint, because that publication is refused and
-rolled back before the resident reaches the cut, and for the ABI 3 kernel, which
+rolled back before the resident reaches the cut, and for the ABI 4 kernel, which
 has no core-only operation. Closing it needs either a projection per publication
 without a checkpoint or a retained earlier cut, and each conflicts with a
 qualified law (no projection without a checkpoint; bounded cuts reclaim dead

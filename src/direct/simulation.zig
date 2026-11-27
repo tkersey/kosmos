@@ -13,7 +13,6 @@ const tenure = @import("../interpreter_v2/tenure.zig");
 const workloads = @import("../semantic_workloads.zig");
 const RuntimeCompiler = @import("../root.zig").internal.RuntimeCompiler;
 const RecoveryCompiler = @import("../recovery_root.zig").internal.RuntimeCompiler;
-const kernel_slot = @import("../kernel/slot.zig");
 const direct = @import("session.zig");
 const qualification = @import("qualification.zig");
 const certification = @import("certification.zig");
@@ -54,7 +53,7 @@ pub const Law = enum {
             .statistics => semantics ++ "lockstep counts every counter but storage as the core",
             .element_index => semantics ++ "ElementOffsets holds one list per live container",
             .cost => semantics ++ "checkpoints and control never re-derive schema facts",
-            .slot => kernel ++ "close abandons a fenced resident and frees the slot",
+            .slot => kernel ++ "close releases only a terminal resident, abandon only a fenced one",
             .ancestry => semantics ++ "ancestry is judged by the artifacts' executed identities",
             .label => semantics ++ "a public entry point reads an artifact through its core",
             .transaction => semantics ++ "an open transaction pins its execution's realization",
@@ -840,14 +839,15 @@ const Simulator = struct {
 
     fn releaseSubject(self: *Simulator) !void {
         if (self.fence == null) return retire(&self.subject, self.allocator);
-        kernel_slot.close(&self.subject) catch {
+        if (self.subject.?.close()) |_| {
+            self.subject = null;
+            return self.violated(.slot, "close released a fenced resident");
+        } else |_| {}
+        self.subject.?.abandonFenced() catch {
             retire(&self.subject, self.allocator);
-            return self.violated(.slot, "close refused a fenced resident");
+            return self.violated(.slot, "abandon refused a fenced resident");
         };
-        if (self.subject != null) {
-            retire(&self.subject, self.allocator);
-            return self.violated(.slot, "close kept a fenced resident in its slot");
-        }
+        self.subject = null;
     }
 
     fn observe(self: *Simulator) !void {
@@ -1096,18 +1096,24 @@ const Simulator = struct {
 
     fn finish(self: *Simulator) !void {
         if (self.fence == null and self.last.kind != .terminal) {
-            if (kernel_slot.close(&self.subject)) |_|
-                return self.violated(.slot, "close released an unfinished resident")
-            else |err| if (err != error.UnfinishedSession)
+            if (self.subject.?.abandonFenced()) |_| {
+                self.subject = null;
+                return self.violated(.slot, "abandon released an unfenced resident");
+            } else |err| if (err != error.InvalidState)
+                return self.violated(.slot, "abandon refused an unfenced resident otherwise");
+            if (self.subject.?.close()) |_| {
+                self.subject = null;
+                return self.violated(.slot, "close released an unfinished resident");
+            } else |err| if (err != error.UnfinishedSession)
                 return self.violated(.slot, "close refused an unfinished resident otherwise");
             try self.drain();
         }
         if (self.fence != null) {
             try self.releaseSubject();
         } else {
-            kernel_slot.close(&self.subject) catch
+            self.subject.?.close() catch
                 return self.violated(.slot, "close refused a terminal resident");
-            if (self.subject != null) return self.violated(.slot, "close kept a terminal resident");
+            self.subject = null;
         }
         retire(&self.oracle, self.allocator);
         if (self.ownership.invalid_releases != 0 or self.ownership.live.count() != 0)

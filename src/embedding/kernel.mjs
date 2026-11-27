@@ -1,5 +1,5 @@
 // Environment-neutral byte embedding: no filesystem, Node imports, or policy callbacks.
-import { compileKernelWasm, wasmRange } from "./wasm.mjs";
+import { compileKernelWasm, KERNEL_ABI_VERSION, wasmRange } from "./wasm.mjs";
 import { copyBytes, u64, UTF8 } from "./wire.mjs";
 import { decodeOutcome } from "./codec.mjs";
 import { kosmosError } from "./errors.mjs";
@@ -22,7 +22,7 @@ export class Kernel {
     if (token !== authority) throw new TypeError("use Kernel.create");
     this.#module = module; // Keep the admitted code alive only with its Kernel.
     this.#guest = guest; this.#identity = identity;
-    if (guest.world_abi_version() !== 3) throw kosmosError("WORLD_KERNEL_ABI_INVALID", "Kernel ABI is not version 3");
+    if (guest.world_abi_version() !== KERNEL_ABI_VERSION) throw kosmosError("WORLD_KERNEL_ABI_INVALID", `Kernel ABI is not version ${KERNEL_ABI_VERSION}`);
     this.#status(guest.world_initialize(identity));
   }
   #bytes() { return new Uint8Array(wasmRange(this.#guest.memory, this.#guest.world_output_ptr(), this.#guest.world_output_len(), "output")); }
@@ -67,7 +67,7 @@ export class Kernel {
   prepare(image) {
     const length = this.#stage(image);
     this.#status(this.#guest.world_prepare(this.#identity, length));
-    return this.#token("prepared", this.#guest.world_prepared_handle());
+    return this.#token("prepared", this.#guest.world_handle());
   }
   releasePrepared(token) {
     const entry = this.#handle(token, "prepared");
@@ -77,12 +77,12 @@ export class Kernel {
   start(token, args = empty) {
     const entry = this.#handle(token, "prepared"), length = this.#stage(args);
     this.#status(this.#guest.world_start(this.#identity, entry.handle, length));
-    return this.#token("session", this.#guest.world_session_handle());
+    return this.#token("session", this.#guest.world_handle());
   }
   restore(token, state) {
     const entry = this.#handle(token, "prepared"), length = this.#stage(state);
     this.#status(this.#guest.world_restore(this.#identity, entry.handle, length));
-    return this.#token("session", this.#guest.world_session_handle());
+    return this.#token("session", this.#guest.world_handle());
   }
   drive(token, { control = "none", value = empty, quantum = null, checkpoint = false } = {}) {
     const entry = this.#handle(token, "session");
@@ -98,7 +98,8 @@ export class Kernel {
   checkpoint(token, { transfer = false } = {}) {
     if (typeof transfer !== "boolean") throw new TypeError("transfer must be Boolean");
     const entry = this.#handle(token, "session");
-    this.#status(this.#guest.world_checkpoint(this.#identity, entry.handle, transfer ? 1 : 0));
+    const take = transfer ? this.#guest.world_take_checkpoint : this.#guest.world_checkpoint;
+    this.#status(take(this.#identity, entry.handle));
     const bytes = this.#bytes();
     if (transfer) entry.live = false;
     return bytes;
@@ -106,6 +107,11 @@ export class Kernel {
   close(token) {
     const entry = this.#handle(token, "session");
     this.#status(this.#guest.world_close(this.#identity, entry.handle));
+    entry.live = false;
+  }
+  abandon(token) {
+    const entry = this.#handle(token, "session");
+    this.#status(this.#guest.world_abandon(this.#identity, entry.handle));
     entry.live = false;
   }
   usage() {
