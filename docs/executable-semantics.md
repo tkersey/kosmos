@@ -241,24 +241,36 @@ public roots export only the host surface (`package_version`, `Session`,
 `Runtime*` namespaces, `invocation`, `Workspace`, `AllocationBudget` and
 `Statistics`), and no public declaration reaches `Execution`, the direct
 session or `Lockstep`, so their transactions and the direct engine's callbacks
-are not host operations. `Session` and `RuntimeExperiment.Experiment`, and the
-`Driver` that `RuntimeCapsule.restore` returns, expose their parts as public,
-writable fields: `Session.driver.selected` and `driver.outer`, and
-`Experiment.execution`. A host that rewrites one of them after construction
-leaves the guarantee: the object then runs or reports whatever the field holds,
-and `capsule.publish` and `Experiment.checkpointOuter` record the rewritten
-handle's identity beside state from the original outer session. Such a rewrite
-does not change an admission decision, and capsule and experiment records can
-be written by hand anyway. `Resident` keeps its execution in private storage and
-exposes none of these fields.
+are not host operations.
+
+The host contract is exactly the public declarations reachable by name from
+`root.zig` and `recovery_root.zig` and their methods: each declaration's type,
+the parameter and return types of its functions, and the fields of the untenured
+values Kosmos hands over or takes as plain data (`Prepared`, results such as
+`Publication`, and borrowed inputs such as `Resident.publish`'s options). Every
+Kosmos-owned object carries a tenure (sessions, drivers and their transactions,
+the outer session, `Resident`, experiments, artifact and guest handles,
+retained cores and exports); reading or writing its fields, and reflecting on
+their types with `@FieldType` or `@typeInfo`, are outside the contract, as in
+any Zig library. `Session.driver`, `driver.selected`, `driver.outer` and
+`Experiment.execution` are such fields: a host that rewrites one, or names the
+outer session's type through them, has left the contract, and no guarantee in
+this document describes what the object then does. The ownership law covers
+misuse through the contract. `check-direct` derives the contract's types and
+requires the outer session and the guest core to be outside them (see
+[verification](verification.md)). `Resident` keeps its execution in private
+storage and has none of these fields.
 
 An open transaction pins its execution's realization. `coreSession` is the one
 operation that replaces an execution's engine (the direct fallback, or a
 lockstep moving to its reference session); it derives from the engine's own
 journals whether a transaction is open and, if one is, refuses with
-`InvalidState` and leaves the engine and the transaction as they were. A
-transaction applied to an execution whose realization is no longer the one it
-was begun on is refused and changes nothing. The simulator's `transact` event
+`InvalidState` and leaves the engine and the transaction as they were. An
+execution's transaction settled after its execution changed realization is
+refused and changes nothing. Every engine transaction records
+the owner its `begin` was called on, and `commit` and `rollback` take no owner:
+a transaction settles only on its issuer, and under the ledger a transaction
+whose issuer is released is refused. The simulator's `transact` event
 opens a transaction on the subject and the oracle, attempts the switch, and
 commits or rolls back both under the transaction law.
 `check-direct` walks every public declaration reachable from `root.zig` and
