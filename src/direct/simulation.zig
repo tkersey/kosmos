@@ -1125,7 +1125,7 @@ const Simulator = struct {
         const before = try subject.realization();
         var opened = subject.begin() catch return;
         var reference = oracle.begin() catch |err| {
-            opened.rollback(subject);
+            opened.rollback();
             return self.violatedWith(.transaction, "the oracle refused a transaction", err, null);
         };
         if (subject.coreSession()) |_| {
@@ -1141,12 +1141,12 @@ const Simulator = struct {
             return self.violated(.transaction, "an open transaction lost its realization");
         switch (closing) {
             .commit => {
-                opened.commit(subject);
-                reference.commit(oracle);
+                opened.commit();
+                reference.commit();
             },
             .rollback => {
-                opened.rollback(subject);
-                reference.rollback(oracle);
+                opened.rollback();
+                reference.rollback();
             },
         }
     }

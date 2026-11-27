@@ -63,8 +63,10 @@ pub const Session = struct {
     /// effect on control, values or grants and is never serialized.
     entry_counter: ?Counter = null,
     return_counter: ?Counter = null,
+    tenure: tenure.Tenure,
 
     pub const Transaction = struct {
+        issuer: *Session,
         roots: g.Roots,
         status: g.Status,
         terminal: ?g.NodeRef,
@@ -73,14 +75,16 @@ pub const Session = struct {
         collection_remaining: usize,
         tenure: tenure.Tenure,
 
-        pub fn commit(self: *Transaction, session: *Session) void {
-            const live = tenure.released(self) orelse return;
+        pub fn commit(self: *Transaction) void {
+            const live = tenure.settled(self) orelse return;
+            const session = live.issuer;
             session.store.commit();
             session.frames.commit();
             tenure.retire(live);
         }
-        pub fn rollback(self: *Transaction, session: *Session) void {
-            const live = tenure.released(self) orelse return;
+        pub fn rollback(self: *Transaction) void {
+            const live = tenure.settled(self) orelse return;
+            const session = live.issuer;
             session.frames.rollback(session.store.nodes.items.len);
             session.store.rollback();
             session.roots = live.roots;
@@ -94,11 +98,13 @@ pub const Session = struct {
     };
 
     pub fn begin(self: *Session) Error!Transaction {
+        if (!self.tenure.advance()) return error.InvalidState;
         if (self.poisoned) return error.InvalidState;
         try self.store.begin();
         errdefer self.store.rollback();
         try self.frames.begin(self.store.nodes.items.len);
         return .{
+            .issuer = self,
             .roots = self.roots,
             .status = self.status,
             .terminal = self.terminal,
@@ -402,6 +408,7 @@ pub const Session = struct {
             .value_facts = core.admitted().schemaFacts(),
             .frames = frames,
             .store = .{ .allocator = allocator },
+            .tenure = .issue(),
         };
     }
 
@@ -463,14 +470,15 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
-        var temporary = self.step_scratch.promote(self.allocator);
+        const live = tenure.released(self) orelse return;
+        var temporary = live.step_scratch.promote(live.allocator);
         temporary.deinit();
-        self.edge_values.deinit(self.allocator);
-        self.frames.deinit();
-        self.store.deinit();
-        self.flow.deinit();
-        self.prepared.deinit();
-        self.* = undefined;
+        live.edge_values.deinit(live.allocator);
+        live.frames.deinit();
+        live.store.deinit();
+        live.flow.deinit();
+        live.prepared.deinit();
+        tenure.retire(live);
     }
 
     pub fn checkpoint(self: *Session, allocator: std.mem.Allocator) Error![]u8 {

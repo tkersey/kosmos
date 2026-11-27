@@ -325,7 +325,7 @@ const Run = struct {
             provenance,
         );
         self.failing.fail_index = std.math.maxInt(usize);
-        transaction.rollback(owner);
+        transaction.rollback();
         try std.testing.expectError(error.OutOfMemory, publication);
         try std.testing.expectEqual(revision, owner.revision);
         try std.testing.expect(owner.operation == null);

@@ -65,6 +65,7 @@ pub const Session = struct {
     };
 
     pub const Transaction = struct {
+        issuer: *Session,
         roots: g.Roots,
         status: g.Status,
         terminal: ?g.NodeRef,
@@ -75,16 +76,16 @@ pub const Session = struct {
         pending_blob_collection: bool,
         tenure: Tenure,
 
-        pub fn commit(self: *Transaction, session: *Session) void {
-            const live = tenures.released(self) orelse return;
-            if (!session.tenure.advance()) return;
+        pub fn commit(self: *Transaction) void {
+            const live = tenures.settled(self) orelse return;
+            const session = live.issuer;
             session.store.commit();
             session.frames.commit();
             tenures.retire(live);
         }
-        pub fn rollback(self: *Transaction, session: *Session) void {
-            const live = tenures.released(self) orelse return;
-            if (!session.tenure.advance()) return;
+        pub fn rollback(self: *Transaction) void {
+            const live = tenures.settled(self) orelse return;
+            const session = live.issuer;
             session.offsets.clear();
             session.frames.rollback(session.store.nodes.items.len);
             session.store.rollback();
@@ -107,6 +108,7 @@ pub const Session = struct {
         errdefer self.store.rollback();
         try self.frames.begin(self.store.nodes.items.len);
         return .{
+            .issuer = self,
             .roots = self.roots,
             .status = self.status,
             .terminal = self.terminal,

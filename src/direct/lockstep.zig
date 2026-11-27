@@ -27,24 +27,23 @@ pub const Lockstep = struct {
     tenure: tenure.Tenure,
 
     pub const Transaction = struct {
+        issuer: *Lockstep,
         reference: core.Session.Transaction,
         candidate: direct.Session.Transaction,
         poisoned: bool,
         tenure: tenure.Tenure,
 
-        pub fn commit(self: *Transaction, owner: *Lockstep) void {
-            const live = tenure.released(self) orelse return;
-            if (!owner.tenure.advance()) return;
-            live.reference.commit(&owner.reference);
-            live.candidate.commit(&owner.candidate);
+        pub fn commit(self: *Transaction) void {
+            const live = tenure.settled(self) orelse return;
+            live.reference.commit();
+            live.candidate.commit();
             tenure.retire(live);
         }
-        pub fn rollback(self: *Transaction, owner: *Lockstep) void {
-            const live = tenure.released(self) orelse return;
-            if (!owner.tenure.advance()) return;
-            live.reference.rollback(&owner.reference);
-            live.candidate.rollback(&owner.candidate);
-            owner.poisoned = live.poisoned;
+        pub fn rollback(self: *Transaction) void {
+            const live = tenure.settled(self) orelse return;
+            live.reference.rollback();
+            live.candidate.rollback();
+            live.issuer.poisoned = live.poisoned;
             tenure.retire(live);
         }
     };
@@ -140,8 +139,9 @@ pub const Lockstep = struct {
     pub fn begin(self: *Lockstep) Error!Transaction {
         if (!self.tenure.advance()) return error.InvalidState;
         var reference = try self.reference.begin();
-        errdefer reference.rollback(&self.reference);
+        errdefer reference.rollback();
         return .{
+            .issuer = self,
             .reference = reference,
             .candidate = try self.candidate.begin(),
             .poisoned = self.poisoned,

@@ -173,7 +173,7 @@ test "public expected replies remain bound to the request through advance restor
     defer a.free(reply_a);
     var transaction = try session.begin();
     var transaction_live = true;
-    defer if (transaction_live) transaction.rollback(&session);
+    defer if (transaction_live) transaction.rollback();
     try session.answerExpected(reply_a, binding_a);
     try expect(try session.run(null) == .requested);
     var second = try session.pendingBinding(a, false);
@@ -188,7 +188,7 @@ test "public expected replies remain bound to the request through advance restor
     });
     defer a.free(reply_b);
     try expect(!std.mem.eql(u8, &binding_a.identity, &binding_b.identity));
-    transaction.rollback(&session);
+    transaction.rollback();
     transaction_live = false;
     try std.testing.expectError(error.InvalidResult, session.answerExpected(reply_b, binding_b));
     try session.answerExpected(reply_a, binding_a);

@@ -392,7 +392,7 @@ test "portable public session preserves observations checkpoint bytes and rollba
         defer a.free(before);
         var transaction = try portable.begin();
         _ = try portable.run(3);
-        transaction.rollback(&portable);
+        transaction.rollback();
         const after = try portable.checkpoint(a);
         defer a.free(after);
         try std.testing.expectEqualSlices(u8, before, after);
@@ -772,7 +772,7 @@ fn expectPumpRollback(
         statistics.state_projections,
     );
     try std.testing.expect(try pump.pump(7) == .suspended);
-    transaction.rollback(pump);
+    transaction.rollback();
     const after = try pump.outer.checkpoint(a);
     defer a.free(after);
     try std.testing.expectEqualSlices(u8, before, after);

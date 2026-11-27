@@ -70,7 +70,7 @@ test "base bridge response binding survives checkpoint and transaction rollback"
     const first = try restored.run(null);
     try std.testing.expect(first == .completed);
     try std.testing.expectEqualSlices(u8, &result, try restored.bytes(&first.completed));
-    transaction.rollback(&restored);
+    transaction.rollback();
     const rolled_back = try restored.checkpoint(a);
     defer a.free(rolled_back);
     try std.testing.expectEqualSlices(u8, pending.state, rolled_back);
@@ -130,9 +130,9 @@ test "base transaction rolls back and retries recursive execution at every alloc
 
 fn runTransaction(subject: *Session) !void {
     var transaction = try subject.begin();
-    errdefer transaction.rollback(subject);
+    errdefer transaction.rollback();
     try std.testing.expect(try subject.run(null) == .completed);
-    transaction.commit(subject);
+    transaction.commit();
 }
 
 fn recursiveAllocationCount(prepared: *const SessionPrepared, input: []const u8) !usize {

@@ -48,7 +48,7 @@ test "persistent service separates guest slices base pauses projections and term
         var transaction = try session.begin();
         try support.send(&session, .finish);
         try std.testing.expect(try session.run(null) == .failed);
-        transaction.rollback(&session);
+        transaction.rollback();
     }
     try compareServiceSlices(&session, &guest, &prepared, bridge, guest_program);
 }

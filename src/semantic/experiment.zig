@@ -95,16 +95,16 @@ pub const Experiment = struct {
         if (self.phase == .ready) return error.NoOperation;
         if (base_quantum == 0) return .suspended;
         var transaction = try self.execution.begin();
-        errdefer transaction.rollback(&self.execution);
+        errdefer transaction.rollback();
         var outcome = try self.execution.pump(base_quantum);
         defer outcome.deinit();
         if (outcome == .suspended) {
-            transaction.commit(&self.execution);
+            transaction.commit();
             return .suspended;
         }
         if (outcome != .event) return error.InvalidServiceEvent;
         const result = try self.acceptEvent(outcome.event.value);
-        transaction.commit(&self.execution);
+        transaction.commit();
         return result;
     }
 

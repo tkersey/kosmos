@@ -42,6 +42,7 @@ pub const Execution = struct {
     };
 
     pub const Transaction = struct {
+        issuer: *Execution,
         engine: union(Realization) {
             core: core.Session.Transaction,
             direct: direct.Session.Transaction,
@@ -49,27 +50,29 @@ pub const Execution = struct {
         },
         tenure: tenure.Tenure,
 
-        pub fn commit(self: *Transaction, owner: *Execution) void {
+        pub fn commit(self: *Transaction) void {
             const live = tenure.released(self) orelse return;
-            const selected = owner.engine() orelse return;
-            if (std.meta.activeTag(selected) != std.meta.activeTag(live.engine)) return;
+            if (!live.pinned()) return;
             switch (live.engine) {
-                inline else => |*transaction, tag| transaction.commit(
-                    @field(selected, @tagName(tag)),
-                ),
+                inline else => |*transaction| transaction.commit(),
             }
             tenure.retire(live);
         }
-        pub fn rollback(self: *Transaction, owner: *Execution) void {
+        pub fn rollback(self: *Transaction) void {
             const live = tenure.released(self) orelse return;
-            const selected = owner.engine() orelse return;
-            if (std.meta.activeTag(selected) != std.meta.activeTag(live.engine)) return;
+            if (!live.pinned()) return;
             switch (live.engine) {
-                inline else => |*transaction, tag| transaction.rollback(
-                    @field(selected, @tagName(tag)),
-                ),
+                inline else => |*transaction| transaction.rollback(),
             }
             tenure.retire(live);
+        }
+
+        fn pinned(self: *const Transaction) bool {
+            const selected = self.issuer.engine() orelse return false;
+            return switch (self.engine) {
+                inline else => |*transaction, tag| selected == tag and
+                    @field(selected, @tagName(tag)) == transaction.issuer,
+            };
         }
     };
 
@@ -311,6 +314,7 @@ pub const Execution = struct {
 
     pub fn begin(self: *Execution) Error!Transaction {
         return .{
+            .issuer = self,
             .engine = switch (self.engine() orelse return error.InvalidState) {
                 inline else => |session, tag| @unionInit(
                     @FieldType(Transaction, "engine"),

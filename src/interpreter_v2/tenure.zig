@@ -97,6 +97,11 @@ pub fn released(owner: anytype) ?@TypeOf(owner) {
     return if (owner.tenure.release()) owner else null;
 }
 
+pub fn settled(transaction: anytype) ?@TypeOf(transaction) {
+    const live = released(transaction) orelse return null;
+    return if (live.issuer.tenure.advance()) live else null;
+}
+
 pub fn retire(owner: anytype) void {
     const retired = owner.tenure;
     owner.* = undefined;

@@ -260,7 +260,6 @@ const borrowed_input = "a caller-owned input or callback that Kosmos borrows for
 const host_allocator = "a host-owned allocator that holds no Kosmos state";
 
 const reviewed = [_]Reviewed{
-    .{ .owner = "src.base.session.Session", .reason = "the outer session a tenured driver holds" },
     .{ .owner = "src.base.session.Counter", .reason = "borrows the counters its session reports" },
     .{ .owner = "src.interpreter_v2.store.Store", .reason = outer_part },
     .{ .owner = "src.interpreter_v2.store.Backing", .reason = outer_part },
@@ -423,6 +422,27 @@ test "the custody rule selects a transaction and a raw lease left out of the led
         preparation.Prepared,
     };
     inline for (transactions) |T| try std.testing.expect(comptime holdsMemory(T) or discharged(T));
+}
+
+test "every engine transaction settles only on the issuer that began it" {
+    const issuers = [_]type{
+        @import("session.zig").Session,
+        @import("driver.zig").Driver,
+        @import("../base/session.zig").Session,
+        @import("../interpreter_v2/execution.zig").Execution,
+        @import("../direct/lockstep.zig").Lockstep,
+        @import("../direct/session.zig").Session,
+    };
+    inline for (issuers) |Issuer| {
+        const Transaction = Issuer.Transaction;
+        try std.testing.expect(@FieldType(Transaction, "issuer") == *Issuer);
+        try std.testing.expect(@typeInfo(@TypeOf(Issuer.begin)).@"fn".param_types[0] == *Issuer);
+        inline for (.{ Transaction.commit, Transaction.rollback }) |settle| {
+            const parameters = @typeInfo(@TypeOf(settle)).@"fn".param_types;
+            try std.testing.expectEqual(1, parameters.len);
+            try std.testing.expect(parameters[0] == *Transaction);
+        }
+    }
 }
 
 const Fixture = struct {

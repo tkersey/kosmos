@@ -3459,7 +3459,7 @@ test "behavior: retained recursive tail fixture preserves transactional rollback
         (try session.bytes(&outcome.completed))[0..8],
         .little,
     ));
-    transaction.rollback(&session);
+    transaction.rollback();
     const unchanged = try session.checkpoint(testing.allocator);
     defer testing.allocator.free(unchanged);
     try testing.expectEqualSlices(u8, before, unchanged);
@@ -3633,7 +3633,7 @@ test "behavior: sequence consumption keeps canonical state bounded and preserves
     defer rollback.deinit();
     var transaction = try rollback.begin();
     _ = try rollback.run(null);
-    transaction.rollback(&rollback);
+    transaction.rollback();
     const unchanged = try rollback.checkpoint(testing.allocator);
     defer testing.allocator.free(unchanged);
     try testing.expectEqualSlices(u8, initial, unchanged);
@@ -4016,7 +4016,7 @@ fn expectResidentTransactionCopies(
     const custody_copies = engine.driver.outer.frames.custody.nodes.statistics.value_copies;
     {
         var transaction = try engine.begin();
-        defer transaction.rollback(engine);
+        defer transaction.rollback();
         try testing.expectEqual(copies, engine.driver.outer.frames.slots.statistics.value_copies);
         try testing.expectEqual(
             custody_copies,

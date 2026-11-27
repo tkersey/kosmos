@@ -223,21 +223,21 @@ pub const Session = struct {
     tenure: Tenure,
 
     pub const Transaction = struct {
+        issuer: *Session,
         driver: driver.Driver.Transaction,
         view: ?View,
         transitions: usize,
         tenure: Tenure,
-        pub fn commit(self: *Transaction, session: *Session) void {
-            const live = tenures.released(self) orelse return;
-            if (!session.tenure.advance()) return;
-            live.driver.commit(&session.driver);
+        pub fn commit(self: *Transaction) void {
+            const live = tenures.settled(self) orelse return;
+            live.driver.commit();
             if (live.view) |*view| view.deinit();
             tenures.retire(live);
         }
-        pub fn rollback(self: *Transaction, session: *Session) void {
-            const live = tenures.released(self) orelse return;
-            if (!session.tenure.advance()) return;
-            live.driver.rollback(&session.driver);
+        pub fn rollback(self: *Transaction) void {
+            const live = tenures.settled(self) orelse return;
+            const session = live.issuer;
+            live.driver.rollback();
             session.clearView();
             session.view = live.view;
             session.transitions = live.transitions;
@@ -250,6 +250,7 @@ pub const Session = struct {
         const view = self.view;
         self.view = null;
         return .{
+            .issuer = self,
             .driver = transaction,
             .view = view,
             .transitions = self.transitions,

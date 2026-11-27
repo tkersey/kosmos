@@ -595,12 +595,12 @@ fn exhaustOneSide(execution: *Lockstep, failing: *std.testing.FailingAllocator) 
     defer a.free(answer);
     var transaction = try execution.begin();
     {
-        errdefer transaction.rollback(execution);
+        errdefer transaction.rollback();
         failing.fail_index = failing.alloc_index;
         try std.testing.expectError(error.OutOfMemory, execution.answer(answer));
         try std.testing.expectError(error.InvalidState, execution.run(16));
     }
-    transaction.rollback(execution);
+    transaction.rollback();
     failing.fail_index = std.math.maxInt(usize);
     try execution.answer(answer);
     for (0..cuts_max) |_| if (!try advance(execution, drives[1], 0)) return;
@@ -636,7 +636,7 @@ test "a divergence found inside a transaction survives its rollback" {
     defer execution.deinit();
     var transaction = try execution.begin();
     try std.testing.expectError(error.RealizationDiverged, execution.run(16));
-    transaction.rollback(&execution);
+    transaction.rollback();
     try std.testing.expectError(error.RealizationDiverged, execution.observe());
     try std.testing.expectError(error.RealizationDiverged, execution.checkpoint(a));
 }
@@ -2401,13 +2401,13 @@ test "a realization never switches under an open transaction on any arm" {
         try std.testing.expectError(error.InvalidState, execution.coreSession());
         try std.testing.expectEqual(selected, try execution.realization());
         var outlived = transaction;
-        if (committed) transaction.commit(&execution) else transaction.rollback(&execution);
+        if (committed) transaction.commit() else transaction.rollback();
         _ = try execution.coreSession();
         try std.testing.expectEqual(.core, try execution.realization());
-        if (committed) outlived.commit(&execution) else outlived.rollback(&execution);
+        if (committed) outlived.commit() else outlived.rollback();
         var finishing = try execution.begin();
         _ = try execution.run(null);
-        finishing.commit(&execution);
+        finishing.commit();
         const saved = try execution.checkpoint(a);
         a.free(saved);
     };
@@ -2419,17 +2419,17 @@ const drivers = @import("../semantic/driver.zig");
 fn expectTransactionsRefused(ledger: *tenures.Ledger, owner: anytype) !void {
     var transaction = try owner.begin();
     var copy = transaction;
-    transaction.commit(owner);
-    copy.commit(owner);
+    transaction.commit();
+    copy.commit();
     try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
     ledger.misuse = null;
     var reapplied = try owner.begin();
-    reapplied.rollback(owner);
-    reapplied.rollback(owner);
+    reapplied.rollback();
+    reapplied.rollback();
     try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
     ledger.misuse = null;
     var live = try owner.begin();
-    live.rollback(owner);
+    live.rollback();
     try std.testing.expectEqual(null, ledger.misuse);
 }
 
@@ -2462,5 +2462,50 @@ test "a ledger refuses a copied or reapplied transaction of every kind" {
     var candidate = try DirectSession.start(a, &prepared, input);
     defer candidate.deinit();
     try expectTransactionsRefused(&ledger, &candidate);
+    try std.testing.expect(!ledger.exhausted);
+}
+
+fn expectReleasedIssuerRefused(ledger: *tenures.Ledger, owner: anytype) !void {
+    var transaction = try owner.begin();
+    var copy = transaction;
+    owner.deinit();
+    transaction.commit();
+    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
+    ledger.misuse = null;
+    copy.rollback();
+    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
+    ledger.misuse = null;
+}
+
+test "a ledger refuses a transaction of every kind once its issuer is released" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    var epochs: [1 << 12]u64 = undefined;
+    var ledger: tenures.Ledger = .init(&epochs);
+    ledger.install();
+    defer ledger.uninstall();
+    var prepared = try core.Prepared.initRealization(a, image, .direct);
+    defer prepared.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    var session = try core.Session.start(owned, &prepared, input);
+    try expectReleasedIssuerRefused(&ledger, &session);
+    const initial: @import("../semantic/service.zig").Initial = .{ .arguments = input };
+    var driver = try drivers.Driver.start(owned, &prepared.guest, &prepared.runtime, initial);
+    try expectReleasedIssuerRefused(&ledger, &driver);
+    var holder = try drivers.Driver.start(owned, &prepared.guest, &prepared.runtime, initial);
+    try expectReleasedIssuerRefused(&ledger, &holder.outer);
+    holder.deinit();
+    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
+    ledger.misuse = null;
+    var execution = try Execution.start(owned, &prepared, input);
+    try expectReleasedIssuerRefused(&ledger, &execution);
+    var pair = try Lockstep.start(owned, &prepared, input);
+    try expectReleasedIssuerRefused(&ledger, &pair);
+    var candidate = try DirectSession.start(owned, &prepared, input);
+    try expectReleasedIssuerRefused(&ledger, &candidate);
     try std.testing.expect(!ledger.exhausted);
 }

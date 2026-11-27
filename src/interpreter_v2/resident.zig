@@ -341,7 +341,7 @@ pub const Resident = struct {
         const expected = state.expected;
         errdefer state.expected = expected;
         var transaction = try session.begin();
-        errdefer transaction.rollback(session);
+        errdefer transaction.rollback();
         const transitions_before = session.transitions();
         if (owned == .reply) {
             if (session.statistics()) |statistics| statistics.reused_expected_bindings +|= 1;
@@ -377,7 +377,7 @@ pub const Resident = struct {
         const published = try encodePublication(destination, session.allocator, finished.outcome);
         if (destination != .record) finished.outcome.deinit();
         state.generation = generation;
-        transaction.commit(session);
+        transaction.commit();
         compactCommitted(session);
         return .{
             .outcome = published,
@@ -557,7 +557,7 @@ pub const Resident = struct {
             try session.begin()
         else
             null;
-        errdefer if (transaction) |*active| active.rollback(session);
+        errdefer if (transaction) |*active| active.rollback();
         _ = try session.observe();
         const observation: @import("../semantic/observe.zig").Observation =
             if (session.view) |view| view.event.value.observation else .progressed;
@@ -566,7 +566,7 @@ pub const Resident = struct {
             a,
             observation,
         );
-        if (transaction) |*active| active.commit(session);
+        if (transaction) |*active| active.commit();
         return .{
             .allocator = a,
             .observation = bytes,
@@ -668,12 +668,12 @@ pub const Resident = struct {
         const session = try state.session.coreSession();
         if (control == .reply) try establishExpected(state);
         var transaction = try session.begin();
-        errdefer transaction.rollback(session);
+        errdefer transaction.rollback();
         if (control == .reply) if (session.statistics) |statistics| {
             statistics.reused_expected_bindings +|= 1;
         };
         try session.submitAdvance(control, guest_quantum, state.expected);
-        transaction.commit(session);
+        transaction.commit();
         state.expected = null;
         state.generation = generation;
     }
@@ -683,9 +683,9 @@ pub const Resident = struct {
         const generation = std.math.add(u64, state.generation, 1) catch return error.InvalidState;
         const session = try state.session.coreSession();
         var transaction = try session.begin();
-        errdefer transaction.rollback(session);
+        errdefer transaction.rollback();
         const result = try session.pump(base_quantum);
-        transaction.commit(session);
+        transaction.commit();
         state.generation = generation;
         return result;
     }

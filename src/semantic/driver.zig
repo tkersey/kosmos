@@ -46,6 +46,7 @@ pub const Driver = struct {
     tenure: tenure.Tenure,
 
     pub const Transaction = struct {
+        issuer: *Driver,
         outer: base.Session.Transaction,
         operation: ?Operation,
         command: []u8,
@@ -56,19 +57,19 @@ pub const Driver = struct {
         closed: bool,
         tenure: tenure.Tenure,
 
-        pub fn commit(self: *Transaction, owner: *Driver) void {
-            const live = tenure.released(self) orelse return;
-            if (!owner.tenure.advance()) return;
-            live.outer.commit(&owner.outer);
+        pub fn commit(self: *Transaction) void {
+            const live = tenure.settled(self) orelse return;
+            const owner = live.issuer;
+            live.outer.commit();
             owner.allocator.free(live.command);
             owner.transaction_active = false;
             owner.releaseInitial();
             tenure.retire(live);
         }
-        pub fn rollback(self: *Transaction, owner: *Driver) void {
-            const live = tenure.released(self) orelse return;
-            if (!owner.tenure.advance()) return;
-            live.outer.rollback(&owner.outer);
+        pub fn rollback(self: *Transaction) void {
+            const live = tenure.settled(self) orelse return;
+            const owner = live.issuer;
+            live.outer.rollback();
             owner.allocator.free(owner.command);
             owner.command = live.command;
             owner.operation = live.operation;
@@ -92,6 +93,7 @@ pub const Driver = struct {
         const outer = try self.outer.begin();
         self.transaction_active = true;
         return .{
+            .issuer = self,
             .outer = outer,
             .operation = self.operation,
             .command = command,
@@ -176,9 +178,9 @@ pub const Driver = struct {
             null
         else
             try self.outer.begin();
-        errdefer if (transaction) |*active| active.rollback(&self.outer);
+        errdefer if (transaction) |*active| active.rollback();
         try self.outer.replyBridge((try runtime(self)).program().identity(), 0, bytes);
-        if (transaction) |*active| active.commit(&self.outer);
+        if (transaction) |*active| active.commit();
         self.allocator.free(self.command);
         self.command = bytes;
         self.operation = switch (command) {
