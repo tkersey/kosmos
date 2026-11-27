@@ -1,7 +1,7 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
 
-pub const Reason = enum { pointer, slice, capability, state, function, generic };
+pub const Reason = enum { pointer, slice, capability, lent, state, function, generic };
 pub const Crossing = struct { path: []const u8, pointee: []const u8, reason: Reason };
 
 pub const Policy = struct {
@@ -10,7 +10,7 @@ pub const Policy = struct {
     decoded: []const type = &.{},
 };
 
-pub const Position = enum { lent, owned, decoded, tree };
+pub const Position = enum { declared, borrowed, lent, callback, owned, decoded, tree };
 
 const walk_max = 1 << 14;
 const quota = 200_000_000;
@@ -50,7 +50,8 @@ fn literal(comptime T: type) bool {
 fn permitted(comptime info: std.builtin.Type.Pointer, comptime position: Position) bool {
     if (info.size != .slice) return false;
     return switch (position) {
-        .lent => info.attrs.@"const" or info.child == u8,
+        .declared, .borrowed, .lent => info.attrs.@"const" or info.child == u8,
+        .callback => info.attrs.@"const",
         .owned, .decoded => info.child == u8 and !info.attrs.@"const",
         .tree => true,
     };
@@ -76,30 +77,32 @@ fn generic(comptime Function: type) bool {
 }
 
 fn hosted(comptime Function: type, comptime Host: type) bool {
-    inline for (@typeInfo(Function).@"fn".param_types) |Parameter| {
-        if (Parameter.? == *Host) return true;
-    }
-    return false;
+    const parameters = @typeInfo(Function).@"fn".param_types;
+    if (parameters.len == 0) return false;
+    const First = parameters[0].?;
+    return First == *Host or First == *const Host or First == ?*Host;
 }
 
 fn receiver(comptime Owner: type, comptime Parameter: type) bool {
     return Parameter == Owner or Parameter == *Owner or Parameter == *const Owner;
 }
 
+const Flow = struct { parameters: Position, result: Position, skipped: usize };
+
 fn signature(
     comptime Function: type,
     comptime path: []const u8,
     comptime Owner: ?type,
-    comptime result: Position,
-    comptime skipped: usize,
+    comptime flow: Flow,
 ) []const Pending {
     const info = @typeInfo(Function).@"fn";
+    const result = flow.result;
     comptime var found: []const Pending = &.{};
     inline for (info.param_types, 0..) |Parameter, position| {
         const P = Parameter.?;
-        if (position < skipped) continue;
+        if (position < flow.skipped) continue;
         if (Owner) |O| if (position == 0 and receiver(O, P)) continue;
-        found = found ++ &[_]Pending{.{ .type = P, .path = path ++ "(", .position = .lent }};
+        found = found ++ &[_]Pending{.{ .type = P, .path = path ++ "(", .position = flow.parameters }};
     }
     const Returned = info.return_type.?;
     return found ++ &[_]Pending{.{ .type = Returned, .path = path ++ ")", .position = result }};
@@ -112,7 +115,8 @@ fn lentFields(comptime T: type, comptime path: []const u8) []const Pending {
         const field = @typeInfo(Field);
         const at = path ++ "." ++ name;
         if (field == .pointer and @typeInfo(field.pointer.child) == .@"fn") {
-            found = found ++ signature(field.pointer.child, at, null, .lent, 1);
+            const flow: Flow = .{ .parameters = .callback, .result = .lent, .skipped = 1 };
+            found = found ++ signature(field.pointer.child, at, null, flow);
         } else if (!(field == .pointer and @typeInfo(field.pointer.child) == .@"opaque")) {
             found = found ++ &[_]Pending{.{ .type = Field, .path = at, .position = .lent }};
         }
@@ -131,7 +135,7 @@ fn declarations(comptime T: type, comptime path: []const u8, comptime policy: Po
             found.pending = found.pending ++ &[_]Pending{.{
                 .type = value,
                 .path = at,
-                .position = if (decoded) .tree else .lent,
+                .position = if (decoded) .tree else .declared,
             }};
         } else if (@typeInfo(Value) == .@"fn") {
             if (comptime generic(Value)) {
@@ -141,9 +145,11 @@ fn declarations(comptime T: type, comptime path: []const u8, comptime policy: Po
                     .reason = .generic,
                 }};
             } else {
-                const host = comptime hosted(Value, policy.host);
-                const result: Position = if (host) .owned else .decoded;
-                found.pending = found.pending ++ signature(Value, at, T, result, 0);
+                const flow: Flow = if (comptime hosted(Value, policy.host))
+                    .{ .parameters = .borrowed, .result = .owned, .skipped = 1 }
+                else
+                    .{ .parameters = .lent, .result = .decoded, .skipped = 0 };
+                found.pending = found.pending ++ signature(Value, at, T, flow);
             }
         } else if (!comptime literal(Value)) {
             found.pending = found.pending ++ &[_]Pending{.{
@@ -162,13 +168,13 @@ fn members(
     comptime position: Position,
     comptime policy: Policy,
 ) Found {
-    var found = declarations(T, path, policy);
+    var found: Found = if (position == .tree) .{} else declarations(T, path, policy);
     switch (@typeInfo(T)) {
         inline .@"struct", .@"union" => |info| inline for (info.field_names, info.field_types) |
             name,
             Field,
         | {
-            found.pending = found.pending ++ next(Field, path ++ "." ++ name, position).pending;
+            found.pending = found.pending ++ next(Field, path ++ "." ++ name, inner(position)).pending;
         },
         else => unreachable,
     }
@@ -178,16 +184,21 @@ fn members(
 fn step(comptime current: Pending, comptime policy: Policy) Found {
     const T = current.type;
     const position = current.position;
-    if (comptime contains(policy.lent, T)) return .{ .pending = lentFields(T, current.path) };
-    if (T == std.mem.Allocator)
-        return if (position == .lent) .{} else crossing(current, T, .capability);
+    if (comptime contains(policy.lent, T)) return switch (position) {
+        .declared, .borrowed => .{ .pending = lentFields(T, current.path) },
+        else => crossing(current, T, .lent),
+    };
+    if (T == std.mem.Allocator) return switch (position) {
+        .declared, .borrowed, .lent => .{},
+        else => crossing(current, T, .capability),
+    };
     if (comptime atomic(T)) return crossing(current, T, .state);
     if (position == .decoded and comptime contains(policy.decoded, T))
         return next(T, current.path, .tree);
     return switch (@typeInfo(T)) {
         .pointer => |info| if (comptime permitted(info, position))
-            next(info.child, current.path ++ "[]", if (position == .decoded) .owned else position)
-        else if (info.size != .slice and info.child == policy.host)
+            next(info.child, current.path ++ "[]", inner(position))
+        else if (position == .decoded and info.size == .one and info.child == policy.host)
             .{}
         else
             crossing(current, info.child, if (info.size == .slice) .slice else .pointer),
@@ -203,6 +214,14 @@ fn step(comptime current: Pending, comptime policy: Policy) Found {
         .@"struct", .@"union" => members(T, current.path, position, policy),
         .@"enum" => declarations(T, current.path, policy),
         else => .{},
+    };
+}
+
+fn inner(comptime position: Position) Position {
+    return switch (position) {
+        .declared, .borrowed => .lent,
+        .decoded => .owned,
+        else => position,
     };
 }
 

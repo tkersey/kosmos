@@ -192,9 +192,15 @@ const BoundaryFixture = struct {
     pub const Receipt = struct { state: []u8, issuer: *const Identity };
     pub const Lent = struct {
         context: *anyopaque,
-        claim: *const fn (*anyopaque, Receipt, []const Counters) void,
+        claim: *const fn (*anyopaque, []const u8, Kept) void,
+        keep: *const fn (*anyopaque, std.mem.Allocator, []u8, []const Counters) void,
     };
+    const Kept = struct { bytes: []const u8, digest: [32]u8 };
+    pub const Holder = struct { lent: Lent };
     pub const Decoded = struct { names: []const []const u8 };
+    pub const Viewed = struct { names: []const u16 };
+    pub const Probed = struct { names: []const u32 };
+    pub const Spare = struct { context: *anyopaque };
     pub const Hidden = struct { sealed: ?*anyopaque };
     pub const Called = struct { callback: *const fn () void };
     pub fn generic(_: anytype) void {}
@@ -204,13 +210,24 @@ const BoundaryFixture = struct {
     pub fn untrusted(_: std.mem.Allocator) []const Counters {
         unreachable;
     }
+    pub fn view(_: *const Host) Viewed {
+        unreachable;
+    }
+    pub fn maybe(_: ?*Host) Probed {
+        unreachable;
+    }
+    pub fn lend(_: *Host) Lent {
+        unreachable;
+    }
+    pub fn pass(_: Spare) void {}
+    pub fn second(_: u8, _: *Host) void {}
 };
 
-test "the boundary walk refuses every pointer, slice and allocator outside its allowance" {
+test "the boundary walk refuses every pointer, slice, allocator and lent type outside its allowance" {
     const found = comptime values.walk(BoundaryFixture, .{
         .host = BoundaryFixture.Host,
-        .lent = &.{BoundaryFixture.Lent},
-        .decoded = &.{BoundaryFixture.Decoded},
+        .lent = &.{ BoundaryFixture.Lent, BoundaryFixture.Spare },
+        .decoded = &.{ BoundaryFixture.Decoded, BoundaryFixture.Viewed, BoundaryFixture.Probed },
     });
     const expected = [_]struct { []const u8, values.Reason }{
         .{ "Host.read).issuer", .pointer },
@@ -224,6 +241,14 @@ test "the boundary walk refuses every pointer, slice and allocator outside its a
         .{ "Called.callback", .pointer },
         .{ "generic", .generic },
         .{ "untrusted)", .slice },
+        .{ "keep(", .capability },
+        .{ "keep(", .slice },
+        .{ "view).names", .slice },
+        .{ "maybe).names", .slice },
+        .{ "lend)", .lent },
+        .{ "pass(", .lent },
+        .{ "Holder.lent", .lent },
+        .{ "second(", .pointer },
     };
     errdefer for (found.crossings) |crossing| std.debug.print("{s} {s}\n", .{
         crossing.path,
