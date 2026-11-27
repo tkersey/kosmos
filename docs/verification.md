@@ -836,7 +836,7 @@ tenure at the other storage's offset and is refused as released, and its
 transfer returns `InvalidState`. The four mints of the previous round also stop
 at `d3e85f7`, and the control is lawful at both heads. No trace is pinned, for
 the previous round's reason. A 1,000-seed sweep (19000000 to 19000999) ran
-clean at `d3e85f7`, which differs from this head only in documentation.
+clean at `d3e85f7`, which differs from `142e8c7` only in documentation.
 
 The review of `142e8c7` found that `tenure.seal` recorded a handle for any live,
 never-sealed quarantine allocation that starts at the storage it was given:
@@ -890,8 +890,8 @@ handles made in the harness from live receipts of the other type, through an
 heads, and the control is lawful at both. No trace is pinned: the simulator
 stops only the capsule defects, in runs that the existing seeds and traces
 already make, and the tenure unit tests cover the new checks. A 1,000-seed sweep
-(20000000 to 20000999) ran clean at `dce2e3f`, which differs from this head only
-in documentation.
+(20000000 to 20000999) ran clean at `dce2e3f`, which differs from `c6cf7b9`
+only in documentation.
 
 The review of `c6cf7b9` found that `tenure.create` sealed whatever its caller's
 allocator returned. An allocator that served the `Storage` from a quarantine
@@ -911,24 +911,25 @@ asserts that the release reached the quarantine (above). The tenure unit tests
 fail with the allocation-count comparison removed from `tenure.create`'s
 precondition, which a fixed buffer over a block allocated as bytes then passes;
 with the newest-block comparison removed, which a pool that allocates a fresh
-block but returns a recycled one then passes; and with the check that a release
-left the quarantine's live blocks made constant, which a pool that keeps a
-released storage then passes. The screen's cases were run at `tenure` level
-under a ledger, at `707a8fa` and at `c6cf7b9`: a fixed buffer over a block
-allocated as bytes, a fixed buffer over a block allocated as another type, a
-free list that recycles a block another holder released to it, and a free list
-that keeps a released receipt's storage and gives it to a holder that is never
-sealed. At `c6cf7b9` each runs silently. The first three seal the other holder's
-memory and the handle reads that holder's writes, a zeroed tenure being accepted
-as untracked; in the fourth the released receipt's stale handle is accepted and
-reads the new holder's write. No misuse or invalid release is recorded, and the
-block stays live in the quarantine. At `707a8fa` the first three stop at
-`tenure.create`'s assertion and the fourth at `tenure.destroy`'s. Three creates
-that choose their own tenure or allocator were also run: a copied tenure passed
-as the whole storage value, a copied tenure passed as the `tenure` field, and a
-release allocator other than the one allocated through. At `c6cf7b9` the copied
-tenure gives two receipts one serial; once the first is released the second is
-refused as released, and its storage stays live in the quarantine, never freed.
+block but returns a recycled one then passes; and with `Quarantine.freed`, the
+check that a release left the quarantine's live blocks, made constant, which a
+pool that keeps a released storage then passes. The screen's cases were run at
+`tenure` level under a ledger, at `707a8fa` and at `c6cf7b9`: a fixed buffer
+over a block allocated as bytes, a fixed buffer over a block allocated as
+another type, a free list that recycles a block another holder released to it,
+and a free list that keeps a released receipt's storage and gives it to a holder
+that is never sealed. At `c6cf7b9` each runs silently. The first three seal the
+other holder's memory and the handle reads that holder's writes, a zeroed tenure
+being accepted as untracked; in the fourth the released receipt's stale handle
+is accepted and reads the new holder's write. No misuse or invalid release is
+recorded, and the block stays live in the quarantine. At `707a8fa` the first
+three stop at `tenure.create`'s assertion and the fourth at `tenure.destroy`'s.
+Three creates that choose their own tenure or allocator were also run: a copied
+tenure passed as the whole storage value, a copied tenure passed as the `tenure`
+field, and a release allocator other than the one allocated through. At
+`c6cf7b9` the copied tenure gives two receipts one serial; once the first is
+released the second is refused as released, and its storage stays live in the
+quarantine, never freed.
 The other allocator's release never reaches the quarantine, which keeps the
 block live and records no misuse and no invalid release. At `707a8fa` none of
 the three compiles, since `tenure.Fields` has no `tenure` or `allocator` field.
@@ -944,8 +945,62 @@ sealed, at `c6cf7b9` the stale receipt was accepted and read the holder's
 zeroing; at `707a8fa` the release stopped at `tenure.destroy`'s assertion. That
 harness build is optimized, so these stop sites were read from a line printed
 just before each assertion in the scratch copy of `tenure.zig`. A 1,000-seed
-sweep (21000000 to 21000999) ran clean at `707a8fa`, which differs from this
-head only in documentation.
+sweep (21000000 to 21000999) ran clean at `707a8fa`, which differs from
+`234d813` only in documentation.
+
+The review of `234d813` found that a released receipt could still be used
+silently under the ledger. A free list layered over the quarantine that passed a
+sealed storage's release on to the quarantine, so that `tenure.destroy`'s
+assertion held, but kept the block and gave it to another holder let the stale
+handle pass `tenure.unseal`, since its address stayed sealed; the handle then
+read the new holder's bytes, a zeroed tenure being admitted as untracked, and a
+second release was accepted, with no misuse and no invalid release. That
+round's not-covered list did not name the case. The review also found that no
+test shows that `tenure.create` and `tenure.destroy` call their assertions:
+deleting either leaves the tenure unit tests passing. This round decides from
+the quarantine whether a handle's storage is still allocated: `tenure.unseal`
+refuses as released, before any byte of the storage is read, a handle whose
+block the quarantine no longer holds live (above). The tenure unit test this
+round adds releases a handle through such a free list, which then gives the
+block to a holder that zeroes it; it requires that the zeroed storage's tenure
+alone would admit it, and that every later `tenure.unseal` of the handle is
+refused as released, with no invalid release. With the liveness check removed
+from `tenure.unseal`, that test and the stale-release test fail. Deleting
+either assertion still leaves the tenure unit tests passing, so that
+`tenure.create` and `tenure.destroy` call them is shown only by the re-injection
+runs below, which stop at each. The screen's free list was run at `tenure` level
+under a ledger, at `098b052` and at `234d813`: a handle is created through it
+and released, the free list gives its block to another holder that zeroes it,
+and the handle is then read, released, and released again through
+`tenure.destroy`. At `234d813` the stale handle is held and reads the zeroed
+value, its release is accepted, and the second `tenure.destroy` faults on the
+zeroed allocator, with no misuse recorded. At `098b052` every use after the
+first release is refused as released before the storage is read, and no invalid
+release is recorded. A harness published a capsule receipt under the ledger
+through `Resident.publishCapsule` with the screen's free list as its allocator,
+released it, let the free list give its block to another holder that zeroes it,
+read the receipt's kind and bytes and released it again. At `234d813` the stale
+receipt reads kind `guest_cut` and empty bytes with no misuse recorded, and its
+second release faults on the zeroed issuer reference. At `098b052` both
+accessors are refused as released and return no kind and empty bytes, the
+second release returns without touching the holder's memory, and no invalid
+release is recorded. Round 16's cases, run again at both heads, at `tenure`
+level and through `Resident.publishCapsule`, behave as at `707a8fa`: the fixed
+buffers over a block allocated as bytes or as another type and the free lists
+recycling a released block stop at `tenure.create`'s assertion, the free lists
+keeping a released storage stop at `tenure.destroy`'s, and the three creates
+that choose their own tenure or allocator do not compile. The receipt harness
+build is optimized, so its stop sites were read, as last round, from a line
+printed just before each assertion in the scratch copy of `tenure.zig`. The
+screen's other probes behave alike at both heads: an arena stops at
+`tenure.create`'s assertion, a failed allocation issues no serial and seals
+nothing, and a handle of an earlier ledger is refused as released under a later
+one. A live sealed block that an allocator hands to another holder, which
+zeroes it, is still held and read silently at both heads, as the not-covered
+list says. No trace is pinned: the simulator publishes capsule receipts only
+through its quarantine allocator directly, and the tenure unit tests cover the
+new check. A 1,000-seed sweep (22000000 to 22000999) ran clean at `098b052`,
+which differs from this round's head only in documentation.
 
 The 47 traces in `test/direct/simulation` are pairwise distinct. The five pinned
 in the `f39b7d0` round are `foreign-issuer-transaction.ksim`,
