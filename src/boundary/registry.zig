@@ -47,7 +47,6 @@ fn Table(comptime Object: type) type {
         const Self = @This();
 
         fn init(allocator: std.mem.Allocator, capacity: usize) std.mem.Allocator.Error!Self {
-            assert(capacity > 0);
             assert(capacity <= capacity_max);
             const issued = try allocator.alloc(u64, capacity);
             errdefer allocator.free(issued);
@@ -584,6 +583,22 @@ test "a registry refuses release inside an operation and every call while it rel
     try echoes.deinit(testing.allocator);
     try testing.expectEqual(error.Busy, Teardown.observed[0].?);
     try testing.expectEqual(error.Busy, Teardown.observed[1].?);
+}
+
+test "a registry with a zero capacity refuses creation and every handle" {
+    var registry: Toy = try .init(testing.allocator, .{ 0, 1 });
+    defer release(&registry);
+    try testing.expectError(error.RegistryFull, prepareImage(&registry, testing.allocator, "a"));
+    try testing.expectEqual(0, registry.live(Image));
+    const forged = [_]Handle(Image){
+        @fromBackingInt(@intCast(0)),
+        @fromBackingInt(@intCast(1 << slot_bits)),
+        @fromBackingInt(@intCast(std.math.maxInt(u64))),
+    };
+    for (forged) |handle| try testing.expectError(
+        error.InvalidHandle,
+        registry.call(Image, handle, Image.length, .{}),
+    );
 }
 
 fn release(registry: anytype) void {

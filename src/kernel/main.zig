@@ -16,7 +16,7 @@ const realization: runtime.Realization = if (@hasDecl(options, "realization"))
         @compileError("invalid kernel realization")
 else
     runtime.default_realization;
-const capacities: Host.Capacities = .{ .prepared = 16, .resident = 64, .runtime = 1 };
+const capacities: Host.Capacities = .{ .prepared = 16, .resident = 64, .runtime = 0 };
 
 // The allowance is a logical limit, not an eager reservation. Larger workloads
 // obtain physical pages through Workspace.grow under the same allocation budget.
@@ -221,6 +221,7 @@ fn Export(comptime operation: []const u8) type {
 
 fn reject(message: []const u8) u32 {
     output = &.{};
+    issued = 0;
     diagnostic_length = @min(message.len, diagnostic.len);
     @memcpy(diagnostic[0..diagnostic_length], message[0..diagnostic_length]);
     return 2;

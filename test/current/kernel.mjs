@@ -225,7 +225,7 @@ for (let i = 0; i < 12; i++) {
 reusable.releasePrepared(reusablePrepared);
 assert.equal(reusable.usage().workingLive, 0n);
 
-// One instance holds many objects; misuse is refused with InvalidHandle and changes nothing.
+// One instance holds many objects; misuse is refused with InvalidHandle and changes no object.
 {
   const [e, other] = [new WebAssembly.Instance(module, {}).exports, new WebAssembly.Instance(module, {}).exports];
   const words = [BigInt(limits.input), BigInt(limits.working), BigInt(limits.output)];
@@ -257,6 +257,7 @@ assert.equal(reusable.usage().workingLive, 0n);
   const sessions = prepared.flatMap(p => [0, 1].map(() => created(e, e.world_start(11n, p, none(e)))));
   assert.equal(new Set([...prepared, ...sessions]).size, 6);
   const foreign = created(other, other.world_prepare(12n, stage(other, 12n, program)));
+  refused(other, other.world_start(13n, foreign, 0n), "InvalidInstance");
   assert.notEqual(foreign >> 16n, prepared[0] >> 16n);
   const states = sessions.map(s => { assert.equal(e.world_checkpoint(11n, s), 0); return out(e); });
   const live = e.world_working_live();

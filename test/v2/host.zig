@@ -322,3 +322,20 @@ test "a host refuses destroy inside a call and every call while it destroys" {
     try std.testing.expect(teardown.refusals > 0);
     try std.testing.expectEqual(0, teardown.admitted);
 }
+
+test "a host with zero capacities refuses creation and every handle" {
+    const host = try Host.create(a, .{ .prepared = 0, .resident = 0, .runtime = 0 });
+    defer fixtures.release(host);
+    const program = try fixtures.image(false);
+    defer a.free(program);
+    try std.testing.expectError(error.RegistryFull, host.prepare(a, program, .core));
+    try std.testing.expectError(error.RegistryFull, host.admitRuntime(a, program, @splat(0)));
+    for ([_]u64{ 0, 1 << 16, std.math.maxInt(u64) }) |bits| {
+        const prepared: Host.Prepared = @fromBackingInt(bits);
+        const resident: Host.Resident = @fromBackingInt(bits);
+        try std.testing.expectError(error.InvalidHandle, host.start(prepared, a, &.{}));
+        try std.testing.expectError(error.InvalidHandle, host.checkpoint(resident, a));
+    }
+    const census: Host.Census = .{ .prepared = 0, .resident = 0, .runtime = 0 };
+    try std.testing.expectEqual(census, try host.census());
+}
