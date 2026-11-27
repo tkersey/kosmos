@@ -468,7 +468,7 @@ pub const Session = struct {
         errdefer allocator.free(name);
         const payload = try allocator.dupe(u8, try self.bytes(&operation.payload));
         errdefer allocator.free(payload);
-        const request = try protocol.request(.{
+        return .{ .allocator = allocator, .state = state, .request = try protocol.request(.{
             .program_identity = self.program_identity,
             .pending_state_digest = hasher.finalResult(),
             .effect = operation.effect,
@@ -476,8 +476,7 @@ pub const Session = struct {
             .payload_schema = payload_schema,
             .resume_schema = resume_schema,
             .payload = payload,
-        });
-        return .{ .allocator = allocator, .state = state, .request = request, .tenure = .issue() };
+        }) };
     }
 
     pub fn answer(self: *Session, input: []const u8) Error!void {

@@ -438,13 +438,11 @@ pub const OuterInspection = struct {
     envelope: results.Owned(Envelope),
     details: @import("views.zig").Detailed,
     value: OuterView,
-    tenure: tenure.Result,
 
     pub fn deinit(self: *OuterInspection) void {
-        const live = tenure.released(self) orelse return;
-        live.details.deinit();
-        live.envelope.deinit();
-        tenure.retire(live);
+        self.details.deinit();
+        self.envelope.deinit();
+        self.* = undefined;
     }
 };
 
@@ -488,7 +486,6 @@ pub fn inspectOuter(
         .envelope = envelope,
         .details = details,
         .value = .{ .capsule = record, .state = details.value },
-        .tenure = .issue(),
     };
 }
 

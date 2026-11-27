@@ -7,18 +7,15 @@ const heap = @import("store.zig");
 const runtime = @import("../semantic/session.zig");
 const execution = @import("execution.zig");
 const runtime_types = @import("runtime_types.zig");
-const tenure = @import("tenure.zig");
 const Execution = execution.Execution;
 pub const Realization = runtime_types.Realization;
 pub const Error = execution.Error;
 pub const Outcome = struct {
     arena: std.heap.ArenaAllocator,
     record: protocol.Outcome,
-    tenure: tenure.Result,
     pub fn deinit(self: *Outcome) void {
-        const live = tenure.released(self) orelse return;
-        live.arena.deinit();
-        tenure.retire(live);
+        self.arena.deinit();
+        self.* = undefined;
     }
 };
 
@@ -164,7 +161,7 @@ pub fn finishPublication(
         } },
     };
     return .{
-        .outcome = .{ .arena = arena, .record = result, .tenure = .issue() },
+        .outcome = .{ .arena = arena, .record = result },
         .checkpoint = sidecar,
         .pending_digest = pending_digest,
     };

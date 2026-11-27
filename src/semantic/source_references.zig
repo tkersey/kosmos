@@ -1,7 +1,6 @@
 const std = @import("std");
 const source = @import("horos").source;
 const artifact = @import("artifact.zig");
-const tenure = @import("../interpreter_v2/tenure.zig");
 const relocation = source.relation.Relocation;
 pub const Reference = relocation.Reference;
 pub const Value = struct {
@@ -11,12 +10,10 @@ pub const Value = struct {
 pub const Owned = struct {
     arena: std.heap.ArenaAllocator,
     value: Value,
-    tenure: tenure.Result,
 
     pub fn deinit(self: *Owned) void {
-        const live = tenure.released(self) orelse return;
-        live.arena.deinit();
-        tenure.retire(live);
+        self.arena.deinit();
+        self.* = undefined;
     }
 };
 const List = std.ArrayList(Reference);
@@ -59,11 +56,7 @@ pub fn init(
         for (table, rows) |list, *row| row.* = list.items;
         out.* = rows;
     }
-    return .{
-        .arena = arena,
-        .value = .{ .source = digest, .users = result },
-        .tenure = .issue(),
-    };
+    return .{ .arena = arena, .value = .{ .source = digest, .users = result } };
 }
 
 fn collect(

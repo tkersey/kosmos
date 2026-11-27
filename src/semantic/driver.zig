@@ -392,7 +392,7 @@ pub const Driver = struct {
             .payload = payload,
         });
         self.expected_reply = ExpectedReply.fromRequest(request);
-        return .{ .allocator = a, .state = state, .request = request, .tenure = .issue() };
+        return .{ .allocator = a, .state = state, .request = request };
     }
 
     fn currentExpected(self: *Driver) !ExpectedReply {

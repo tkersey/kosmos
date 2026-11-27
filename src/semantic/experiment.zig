@@ -19,13 +19,11 @@ pub const Segment = struct {
     observation: []u8,
     guest_work: u64,
     stage: Stage,
-    tenure: tenure.Result,
 
     pub fn deinit(self: *Segment) void {
-        const live = tenure.released(self) orelse return;
-        live.allocator.free(live.checkpoint);
-        live.allocator.free(live.observation);
-        tenure.retire(live);
+        self.allocator.free(self.checkpoint);
+        self.allocator.free(self.observation);
+        self.* = undefined;
     }
 };
 pub const Pump = union(enum) { suspended, complete: Segment };
@@ -190,7 +188,6 @@ pub const Experiment = struct {
             .observation = try a.dupe(u8, self.observation),
             .guest_work = self.guest_work,
             .stage = self.stage,
-            .tenure = .issue(),
         };
     }
 
