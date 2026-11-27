@@ -63,8 +63,9 @@ The outcome and receipt are produced before the same commit fence. Existing
 `drive`, `driveEncoded`, and `driveInto` delegate to it.
 
 Move a receipt out with `Publication.takeCheckpoint()` before destroying its
-publication. Its bytes are immutable and remain caller-owned after
-`Resident.transferCheckpoint(receipt)`. Transfer checks the exact issuer and
+publication. Its bytes are immutable, and the caller holds the receipt after
+`Resident.transferCheckpoint(receipt)`: it is Kosmos-owned and released through
+its tenure by `deinit`. Transfer checks the exact issuer and
 committed generation, then retires the Resident without another serialization.
 Successful drives stale earlier receipts; failed drives preserve them. Ordinary
 checkpoint inspection does not change generation. `takeCheckpoint` remains the

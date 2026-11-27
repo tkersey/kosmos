@@ -737,8 +737,9 @@ pub const Resident = struct {
         self.retire();
         return bytes;
     }
-    /// Consume only the transfer authorization; the caller still owns the
-    /// receipt and its immutable bytes. No allocation follows these checks.
+    /// Consume only the transfer authorization; the caller still holds the
+    /// receipt, which is Kosmos-owned and released through its tenure, and its
+    /// immutable bytes. No allocation follows these checks.
     pub fn transferCheckpoint(self: *Resident, receipt: *Checkpoint) Error!void {
         const state = try self.enter();
         defer self.leave();
