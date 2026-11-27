@@ -174,8 +174,10 @@ foreign start cut, or with altered guest work), for a lockstep subject a stale
 direct candidate, and handle misuse against a Host the simulator keeps beside
 the subject: a stale resident handle whose slot a new resident took, a released
 preparation, a live handle with its slot or serial altered, a preparation handle
-used as a resident, and another Host's handle. The handle law requires each to
-be refused with `InvalidHandle` and the Host's census, its live residents'
+used as a resident, and another Host's handle. Successive misuse events
+pass their handle to each of the Host's 19 resident operations and 12
+preparation operations in turn, so recorded traces replay unchanged. The handle
+law requires each to be refused with `InvalidHandle` and the Host's census, its live residents'
 checkpoints and the other Host to be unchanged, checked against the simulator's
 own record of which handles it created and retired. After each event executable laws check agreement with
 the oracle, admission (including the realization each constructor selects),

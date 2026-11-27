@@ -6,7 +6,8 @@ const core = @import("../semantic/session.zig");
 const artifact = @import("../semantic/artifact.zig");
 const trusted = @import("../semantic/trusted.zig");
 const Handle = trusted.Artifact;
-const Host = @import("../boundary/host.zig").Host;
+const contract = @import("../boundary/host.zig");
+const Host = contract.Host;
 const capsules = @import("../semantic/capsule.zig");
 const residents = @import("../interpreter_v2/resident.zig");
 const runtime_types = @import("../interpreter_v2/runtime_types.zig");
@@ -1547,6 +1548,7 @@ const Handles = struct {
     count: usize = 0,
     retired: ?Host.Resident = null,
     released: ?Host.Prepared = null,
+    applied: usize = 0,
 
     const capacities: Host.Capacities = .{
         .prepared = 2,
@@ -1629,10 +1631,9 @@ const Handles = struct {
             .foreign => self.alien,
             else => null,
         };
-        if (prepared) |target| {
-            _ = try self.host.start(target, allocator, arguments);
-            return;
-        }
+        defer self.applied += 1;
+        const host = self.host;
+        if (prepared) |target| return usePrepared(host, self.applied, allocator, arguments, target);
         const live = @backingInt(self.live[0]);
         const target: Host.Resident = switch (kind) {
             .stale => self.retired.?,
@@ -1641,7 +1642,7 @@ const Handles = struct {
             .cross_type => @fromBackingInt(@backingInt(self.prepared)),
             .released, .foreign => unreachable,
         };
-        allocator.free(try self.host.takeCheckpoint(target, allocator));
+        return useResident(self.host, self.applied, allocator, target);
     }
 
     fn states(self: *Handles, allocator: std.mem.Allocator) ![residents_max]?[]u8 {
@@ -1928,4 +1929,99 @@ pub fn decode(
         .arguments = arguments,
         .events = events.items,
     };
+}
+
+const unused_scope: contract.Views.Scope = .{
+    .checkpoint = @splat(0),
+    .execution = @splat(0),
+    .guest_revision = 0,
+    .realization_revision = 0,
+    .disclosure = @splat(0),
+};
+
+fn usePrepared(
+    host: *Host,
+    applied: usize,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    target: Host.Prepared,
+) !void {
+    switch (applied % 12) {
+        0 => _ = try host.start(target, allocator, bytes),
+        1 => _ = try host.restore(target, allocator, bytes),
+        2 => try host.releasePrepared(target),
+        3 => _ = try host.derive(target, .core),
+        4 => _ = try host.preparedRealization(target),
+        5 => _ = try host.hooksEnabled(target),
+        6 => _ = try host.runtimeIdentity(target),
+        7 => _ = try host.retainRuntime(target),
+        8 => _ = try host.prepareGuest(target, allocator, bytes),
+        9 => allocator.free(try host.inspect(target, allocator, bytes, unused_scope, null)),
+        10 => allocator.free(try host.inspectDetailed(target, allocator, bytes, unused_scope, .{})),
+        11 => allocator.free(try host.inspectOuter(target, allocator, bytes, .{}, @splat(0))),
+        else => unreachable,
+    }
+}
+
+const Unused = struct {
+    fn publish(
+        _: *anyopaque,
+        _: contract.Capsule.Binding,
+        _: []const u8,
+        _: []const u8,
+    ) contract.Capsule.SwitchDecision {
+        @panic("a refused handle ran its switch owner");
+    }
+};
+
+fn useResident(
+    host: *Host,
+    applied: usize,
+    allocator: std.mem.Allocator,
+    target: Host.Resident,
+) !void {
+    var context: u8 = 0;
+    const owner: contract.Capsule.SwitchOwner = .{
+        .context = &context,
+        .publish = Unused.publish,
+    };
+    const ticket: contract.Ticket = .{
+        .issuer = 0,
+        .generation = 0,
+        .outer_revision = null,
+        .kind = null,
+    };
+    const receipt: contract.Checkpoint = .{
+        .state = &.{},
+        .pending_digest = null,
+        .ticket = ticket,
+    };
+    const binding: contract.Capsule.Binding = .{
+        .artifact = .{ .digest = @splat(0), .bytes = 0 },
+        .guest_revision = 0,
+        .outer_revision = 0,
+        .generation = 0,
+    };
+    switch (applied % 19) {
+        0 => allocator.free(try host.takeCheckpoint(target, allocator)),
+        1 => allocator.free(try host.checkpoint(target, allocator)),
+        2 => try host.close(target),
+        3 => try host.abandon(target),
+        4 => allocator.free(try host.drive(target, allocator, .none, .{})),
+        5 => _ = try host.publish(target, .{ .encoded = allocator }, .none, .{}),
+        6 => try host.beginAdvance(target, .none, 0),
+        7 => _ = try host.pump(target, 0),
+        8 => _ = try host.residentRealization(target),
+        9 => _ = try host.runtimeBinding(target),
+        10 => allocator.free(try host.runtimeBytes(target, allocator)),
+        11 => _ = try host.runtimeObservation(target, allocator),
+        12 => _ = try host.publishCapsule(target, allocator, .guest_cut, provenance),
+        13 => try host.observeStatistics(target),
+        14 => _ = try host.statistics(target),
+        15 => try host.transferCheckpoint(target, receipt),
+        16 => try host.transferCapsule(target, .{ .capsule = &.{}, .ticket = ticket }, .guest_cut),
+        17 => _ = try host.resolveRealization(target, owner),
+        18 => _ = try host.realize(target, binding, @fromBackingInt(0), provenance, owner),
+        else => unreachable,
+    }
 }
