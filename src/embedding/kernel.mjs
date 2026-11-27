@@ -46,8 +46,9 @@ export class Kernel {
     wasmRange(this.#guest.memory, this.#guest.world_input_ptr(), BigInt(owned.length), "input").set(owned);
     return BigInt(owned.length);
   }
-  #token(kind, handle) {
-    if (handle <= 0n) throw kosmosError("WORLD_KERNEL_HANDLE_INVALID", "Kernel returned an invalid handle");
+  #token(kind, issued) {
+    const handle = BigInt.asUintN(64, issued);
+    if (handle === 0n) throw kosmosError("WORLD_KERNEL_HANDLE_INVALID", "Kernel returned an invalid handle");
     const token = Object.freeze({ kind });
     this.#tokens.set(token, { kind, handle, live: true });
     return token;
@@ -59,7 +60,7 @@ export class Kernel {
   }
   #call(name, values) {
     const roles = KERNEL_ROLES[name];
-    if (roles.length !== Object.keys(values).length || !roles.every(role => Object.hasOwn(values, role))) throw new TypeError(` roles differ from the ABI table`);
+    if (roles.length !== Object.keys(values).length || !roles.every(role => Object.hasOwn(values, role))) throw new TypeError(`${name} roles differ from the ABI table`);
     this.#status(this.#guest[name](...roles.map(role => values[role])));
   }
   setLimits({ input, working, output }) {

@@ -225,6 +225,25 @@ for (let i = 0; i < 12; i++) {
 reusable.releasePrepared(reusablePrepared);
 assert.equal(reusable.usage().workingLive, 0n);
 
+// This identity seeds the serial floor at 2^47 - 1, so the first handle sets bit 63.
+{
+  const high = await Kernel.create({ bytes, expectedSha256, instanceId: 3677624007626059569n });
+  high.setLimits(limits);
+  const prepared = high.prepare(reusableImage);
+  const session = high.start(prepared);
+  assert.equal(decodeOutcome(high.drive(session)).kind, "completed");
+  high.close(session);
+  high.releasePrepared(prepared);
+  assert.equal(high.usage().workingLive, 0n);
+  const raw = new WebAssembly.Instance(module, {}).exports;
+  assert.equal(raw.world_initialize(3677624007626059569n), 0);
+  assert.equal(raw.world_set_limits(3677624007626059569n, BigInt(limits.input), BigInt(limits.working), BigInt(limits.output)), 0);
+  assert.equal(raw.world_prepare_input(3677624007626059569n, BigInt(reusableImage.length)), 0);
+  wasmRange(raw.memory, raw.world_input_ptr(), BigInt(reusableImage.length), "input").set(reusableImage);
+  assert.equal(raw.world_prepare(3677624007626059569n, BigInt(reusableImage.length)), 0);
+  assert.equal(BigInt.asUintN(64, raw.world_handle()), 1n << 63n);
+}
+
 // One instance holds many objects; misuse is refused with InvalidHandle and changes no object.
 {
   const [e, other] = [new WebAssembly.Instance(module, {}).exports, new WebAssembly.Instance(module, {}).exports];
@@ -241,7 +260,7 @@ assert.equal(reusable.usage().workingLive, 0n);
   const out = x => new Uint8Array(wasmRange(x.memory, x.world_output_ptr(), x.world_output_len(), "output"));
   const created = (x, status) => {
     assert.equal(status, 0);
-    const handle = x.world_handle();
+    const handle = BigInt.asUintN(64, x.world_handle());
     assert.ok(handle >= 1n << 16n);
     return handle;
   };
