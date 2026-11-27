@@ -213,3 +213,51 @@ comptime {
         assert(Parameters(operation).len <= 8);
     }
 }
+
+fn handleRole(comptime T: type) []const u8 {
+    if (T == Host.Prepared) return "prepared";
+    if (T == Host.Resident) return "resident";
+    if (T == Host.RuntimeArtifact) return "runtime";
+    @compileError("no role for " ++ @typeName(T));
+}
+
+fn fieldRoles(comptime name: []const u8, comptime Field: type) []const []const u8 {
+    if (Field == ?u64) return &.{ name ++ ".present", name };
+    return &.{name};
+}
+
+pub fn roles(comptime operation: []const u8) []const []const u8 {
+    comptime {
+        var result: []const []const u8 = &.{"instance"};
+        for (parameters(operation)) |Parameter| {
+            const T = Parameter.?;
+            if (supplied(T) or T == []const u8) continue;
+            if (handle(T)) {
+                result = result ++ &[_][]const u8{handleRole(T)};
+            } else switch (@typeInfo(T)) {
+                .@"union" => result = result ++ &[_][]const u8{"control"},
+                .@"struct" => |info| for (info.field_names, info.field_types) |name, Field| {
+                    result = result ++ fieldRoles(name, Field);
+                },
+                else => @compileError("no role for " ++ @typeName(T)),
+            }
+        }
+        if (stages(operation)) result = result ++ &[_][]const u8{"input"};
+        assert(result.len == Parameters(operation).len);
+        return result;
+    }
+}
+
+pub const Control = struct { name: []const u8, carries: bool };
+
+pub fn controls() []const Control {
+    comptime {
+        var result: []const Control = &.{};
+        for (leaves(kosmos.Control)) |entry| {
+            const name = if (entry.inner) |inner| entry.outer ++ "_" ++ inner else entry.outer;
+            const carries = entry.Payload == []const u8;
+            result = result ++ &[_]Control{.{ .name = name, .carries = carries }};
+        }
+        return result;
+    }
+}

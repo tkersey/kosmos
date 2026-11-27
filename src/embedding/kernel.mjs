@@ -1,5 +1,6 @@
 // Environment-neutral byte embedding: no filesystem, Node imports, or policy callbacks.
 import { compileKernelWasm, KERNEL_ABI_VERSION, wasmRange } from "./wasm.mjs";
+import { KERNEL_CONTROLS, KERNEL_ROLES } from "./abi.mjs";
 import { copyBytes, u64, UTF8 } from "./wire.mjs";
 import { decodeOutcome } from "./codec.mjs";
 import { kosmosError } from "./errors.mjs";
@@ -56,6 +57,11 @@ export class Kernel {
     if (!entry || !entry.live || entry.kind !== kind) throw kosmosError("WORLD_HANDLE_INVALID", "Handle is released or belongs to another kernel");
     return entry;
   }
+  #call(name, values) {
+    const roles = KERNEL_ROLES[name];
+    if (roles.length !== Object.keys(values).length || !roles.every(role => Object.hasOwn(values, role))) throw new TypeError(` roles differ from the ABI table`);
+    this.#status(this.#guest[name](...roles.map(role => values[role])));
+  }
   setLimits({ input, working, output }) {
     this.#status(this.#guest.world_set_limits(this.#identity, u64(input), u64(working), u64(output)));
   }
@@ -66,52 +72,51 @@ export class Kernel {
   }
   prepare(image) {
     const length = this.#stage(image);
-    this.#status(this.#guest.world_prepare(this.#identity, length));
+    this.#call("world_prepare", { instance: this.#identity, input: length });
     return this.#token("prepared", this.#guest.world_handle());
   }
   releasePrepared(token) {
     const entry = this.#handle(token, "prepared");
-    this.#status(this.#guest.world_release_prepared(this.#identity, entry.handle));
+    this.#call("world_release_prepared", { instance: this.#identity, prepared: entry.handle });
     entry.live = false;
   }
   start(token, args = empty) {
     const entry = this.#handle(token, "prepared"), length = this.#stage(args);
-    this.#status(this.#guest.world_start(this.#identity, entry.handle, length));
+    this.#call("world_start", { instance: this.#identity, prepared: entry.handle, input: length });
     return this.#token("session", this.#guest.world_handle());
   }
   restore(token, state) {
     const entry = this.#handle(token, "prepared"), length = this.#stage(state);
-    this.#status(this.#guest.world_restore(this.#identity, entry.handle, length));
+    this.#call("world_restore", { instance: this.#identity, prepared: entry.handle, input: length });
     return this.#token("session", this.#guest.world_handle());
   }
   drive(token, { control = "none", value = empty, quantum = null, checkpoint = false } = {}) {
     const entry = this.#handle(token, "session");
-    const tags = { none: 0, reply: 1, resume_yield: 2, cancel_text: 3, cancel_bytes: 4 };
-    if (typeof control !== "string" || !Object.hasOwn(tags, control) || typeof checkpoint !== "boolean") throw new TypeError("invalid drive options");
+    const tag = KERNEL_CONTROLS.findIndex(([name]) => name === control);
+    if (typeof control !== "string" || tag < 0 || typeof checkpoint !== "boolean") throw new TypeError("invalid drive options");
     const bytes = typeof value === "string" ? new TextEncoder().encode(value) : copyBytes(value);
-    if ((control === "none" || control === "resume_yield") && bytes.length) throw new TypeError("control takes no payload");
+    if (!KERNEL_CONTROLS[tag][1] && bytes.length) throw new TypeError("control takes no payload");
     const limit = quantum === null ? 0n : u64(quantum);
     const length = this.#stage(bytes);
-    this.#status(this.#guest.world_drive(this.#identity, entry.handle, tags[control], quantum === null ? 0 : 1, limit, checkpoint ? 1 : 0, length));
+    this.#call("world_drive", { instance: this.#identity, resident: entry.handle, control: tag, "quantum.present": quantum === null ? 0 : 1, quantum: limit, checkpoint: checkpoint ? 1 : 0, input: length });
     return this.#bytes();
   }
   checkpoint(token, { transfer = false } = {}) {
     if (typeof transfer !== "boolean") throw new TypeError("transfer must be Boolean");
     const entry = this.#handle(token, "session");
-    const take = transfer ? this.#guest.world_take_checkpoint : this.#guest.world_checkpoint;
-    this.#status(take(this.#identity, entry.handle));
+    this.#call(transfer ? "world_take_checkpoint" : "world_checkpoint", { instance: this.#identity, resident: entry.handle });
     const bytes = this.#bytes();
     if (transfer) entry.live = false;
     return bytes;
   }
   close(token) {
     const entry = this.#handle(token, "session");
-    this.#status(this.#guest.world_close(this.#identity, entry.handle));
+    this.#call("world_close", { instance: this.#identity, resident: entry.handle });
     entry.live = false;
   }
   abandon(token) {
     const entry = this.#handle(token, "session");
-    this.#status(this.#guest.world_abandon(this.#identity, entry.handle));
+    this.#call("world_abandon", { instance: this.#identity, resident: entry.handle });
     entry.live = false;
   }
   usage() {

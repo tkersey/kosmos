@@ -28,6 +28,16 @@ fn vector(comptime types: []const type) []const u8 {
     }
 }
 
+fn strings(comptime values: []const []const u8) []const u8 {
+    comptime {
+        var text: []const u8 = "Object.freeze([";
+        for (values, 0..) |value, index| {
+            text = text ++ (if (index == 0) "" else ", ") ++ "\"" ++ value ++ "\"";
+        }
+        return text ++ "])";
+    }
+}
+
 fn row(
     comptime name: []const u8,
     comptime parameters: []const type,
@@ -53,6 +63,16 @@ fn render() []const u8 {
         }
         for (abi.operations) |operation| {
             text = text ++ row(abi.exportName(operation), wire.Parameters(operation), u32);
+        }
+        text = text ++ "]);\nexport const KERNEL_ROLES = Object.freeze({\n";
+        for (abi.operations) |operation| {
+            const roles = strings(wire.roles(operation));
+            text = text ++ "  " ++ abi.exportName(operation) ++ ": " ++ roles ++ ",\n";
+        }
+        text = text ++ "});\nexport const KERNEL_CONTROLS = Object.freeze([\n";
+        for (wire.controls()) |control| {
+            const carries = if (control.carries) "true" else "false";
+            text = text ++ "  [\"" ++ control.name ++ "\", " ++ carries ++ "],\n";
         }
         return text ++ "]);\n";
     }

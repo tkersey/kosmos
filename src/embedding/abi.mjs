@@ -24,3 +24,21 @@ export const KERNEL_EXPORTS = Object.freeze([
   ["world_close", ["i64", "i64"], ["i32"]],
   ["world_abandon", ["i64", "i64"], ["i32"]],
 ]);
+export const KERNEL_ROLES = Object.freeze({
+  world_prepare: Object.freeze(["instance", "input"]),
+  world_release_prepared: Object.freeze(["instance", "prepared"]),
+  world_start: Object.freeze(["instance", "prepared", "input"]),
+  world_restore: Object.freeze(["instance", "prepared", "input"]),
+  world_drive: Object.freeze(["instance", "resident", "control", "quantum.present", "quantum", "checkpoint", "input"]),
+  world_checkpoint: Object.freeze(["instance", "resident"]),
+  world_take_checkpoint: Object.freeze(["instance", "resident"]),
+  world_close: Object.freeze(["instance", "resident"]),
+  world_abandon: Object.freeze(["instance", "resident"]),
+});
+export const KERNEL_CONTROLS = Object.freeze([
+  ["none", false],
+  ["reply", true],
+  ["resume_yield", false],
+  ["cancel_text", true],
+  ["cancel_bytes", true],
+]);

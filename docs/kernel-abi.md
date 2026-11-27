@@ -50,7 +50,9 @@ number (for `Control`: 0 none, 1 reply, 2 resume_yield, 3 cancellation text,
 its length as the last i64. The kernel supplies the allocator (working for an
 operation that creates an object, output otherwise) and the realization.
 `zig build generate-kernel-abi` writes the same table to
-`src/embedding/abi.mjs`, and `build.zig` takes its export list from `abi.zig`;
+`src/embedding/abi.mjs`, with each operation's parameter roles and the numbered
+control leaves derived from the Host signatures, from which the JS `Kernel` packs
+every call and control tag; and `build.zig` takes its export list from `abi.zig`;
 `check-kernel` fails when `abi.mjs` differs from the generated table.
 
 Initialize once with a nonzero host-selected instance namespace. Every subsequent
