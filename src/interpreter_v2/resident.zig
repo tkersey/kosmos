@@ -457,23 +457,19 @@ pub const Resident = struct {
         generation: u64,
     ) Error!?*Checkpoint {
         const session = &state.session;
-        var receipt: ?*Checkpoint = null;
-        if (finished.checkpoint) |bytes| {
-            const storage = try session.allocator.create(Checkpoint.Storage);
-            errdefer session.allocator.destroy(storage);
-            try state.identity.retain();
-            storage.* = .{
-                .allocator = session.allocator,
-                .bytes = bytes,
-                .pending_digest = finished.pending_digest,
-                .issuer = state.identity,
-                .generation = generation,
-                .outer_revision = outerRevision(session),
-                .tenure = .issue(),
-            };
-            receipt = tenure.seal(Checkpoint, storage);
-            finished.checkpoint = null;
-        }
+        const bytes = finished.checkpoint orelse return null;
+        try state.identity.retain();
+        errdefer state.identity.release();
+        const receipt = try tenure.create(Checkpoint, session.allocator, .{
+            .allocator = session.allocator,
+            .bytes = bytes,
+            .pending_digest = finished.pending_digest,
+            .issuer = state.identity,
+            .generation = generation,
+            .outer_revision = outerRevision(session),
+            .tenure = .issue(),
+        });
+        finished.checkpoint = null;
         return receipt;
     }
 
@@ -700,10 +696,9 @@ pub const Resident = struct {
         const driver = &(try state.session.coreSession()).driver;
         const bytes = try capsules.publish(output, driver, kind, provenance);
         errdefer output.free(bytes);
-        const storage = try output.create(CapsuleReceipt.Storage);
-        errdefer output.destroy(storage);
         try state.identity.retain();
-        storage.* = .{
+        errdefer state.identity.release();
+        return tenure.create(CapsuleReceipt, output, .{
             .allocator = output,
             .bytes = bytes,
             .kind = kind,
@@ -711,8 +706,7 @@ pub const Resident = struct {
             .generation = state.generation,
             .outer_revision = driver.revision,
             .tenure = .issue(),
-        };
-        return tenure.seal(CapsuleReceipt, storage);
+        });
     }
     pub fn transferCapsule(
         self: *Resident,

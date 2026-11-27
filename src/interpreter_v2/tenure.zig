@@ -66,9 +66,12 @@ pub const Quarantine = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
-    fn sealable(self: *const Quarantine, storage: *const anyopaque) bool {
+    fn sealable(self: *const Quarantine, comptime Storage: type, storage: *const Storage) bool {
         const address = @intFromPtr(storage);
-        return self.live.contains(address) and !self.seals.contains(address);
+        const allocation = self.live.get(address) orelse return false;
+        return allocation.len == @sizeOf(Storage) and
+            allocation.alignment == std.mem.Alignment.of(Storage) and
+            !self.seals.contains(address);
     }
 
     fn kind(comptime Handle: type) Kind {
@@ -84,7 +87,7 @@ pub const Quarantine = struct {
     }
 
     fn markSealed(self: *Quarantine, comptime Handle: type, storage: *const Handle.Storage) void {
-        std.debug.assert(self.sealable(storage));
+        std.debug.assert(self.sealable(Handle.Storage, storage));
         self.seals.putAssumeCapacity(@intFromPtr(storage), kind(Handle));
     }
 
@@ -226,7 +229,13 @@ pub fn settled(transaction: anytype) ?@TypeOf(transaction) {
     return if (live.issuer.tenure.advance()) live else null;
 }
 
-pub fn seal(comptime Handle: type, storage: *Handle.Storage) *Handle {
+pub fn create(
+    comptime Handle: type,
+    allocator: std.mem.Allocator,
+    value: Handle.Storage,
+) std.mem.Allocator.Error!*Handle {
+    const storage = try allocator.create(Handle.Storage);
+    storage.* = value;
     if (builtin.is_test) if (installed) |ledger| ledger.quarantine.?.markSealed(Handle, storage);
     return @ptrCast(storage);
 }
@@ -373,12 +382,10 @@ test "a quarantined sealed storage is never reused, so a stale release is refuse
         pub const Storage = struct { tenure: Tracked };
     };
     const allocator = quarantine.allocator();
-    const first = try allocator.create(Handle.Storage);
-    first.* = .{ .tenure = .issue() };
-    const handle = seal(Handle, first);
-    allocator.destroy(released(unseal(Handle, handle)).?);
-    const second = try allocator.create(Handle.Storage);
-    second.* = .{ .tenure = .issue() };
+    const handle = try create(Handle, allocator, .{ .tenure = .issue() });
+    const first = unseal(Handle, handle);
+    allocator.destroy(released(first).?);
+    const second = unseal(Handle, try create(Handle, allocator, .{ .tenure = .issue() }));
     try std.testing.expect(second != first);
     try std.testing.expectEqual(null, released(unseal(Handle, handle)));
     try std.testing.expectEqual(Misuse.released, ledger.misuse.?);
@@ -386,7 +393,7 @@ test "a quarantined sealed storage is never reused, so a stale release is refuse
     try std.testing.expectEqual(0, quarantine.invalid_releases);
 }
 
-test "a quarantine seals only its live storage, and each address once" {
+test "tenure.create seals exactly one live storage of the quarantine, and each address once" {
     var quarantine: Quarantine = .{ .backing = std.testing.allocator };
     defer quarantine.deinit();
     var epochs: [2]u64 = undefined;
@@ -396,19 +403,30 @@ test "a quarantine seals only its live storage, and each address once" {
     const Handle = opaque {
         pub const Storage = struct { tenure: Tracked };
     };
+    const Outer = struct { storage: Handle.Storage, extra: [64]u8 };
+    const size = @sizeOf(Handle.Storage);
     var outside: Handle.Storage = .{ .tenure = .issue() };
-    try std.testing.expect(!quarantine.sealable(&outside));
+    try std.testing.expect(!quarantine.sealable(Handle.Storage, &outside));
     const allocator = quarantine.allocator();
     const storage = try allocator.create(Handle.Storage);
-    storage.* = .{ .tenure = .issue() };
-    try std.testing.expect(quarantine.sealable(storage));
-    const handle = seal(Handle, storage);
-    try std.testing.expect(!quarantine.sealable(storage));
-    allocator.destroy(released(unseal(Handle, handle)).?);
-    try std.testing.expect(!quarantine.sealable(storage));
+    defer allocator.destroy(storage);
+    try std.testing.expect(quarantine.sealable(Handle.Storage, storage));
+    const longer = try allocator.alignedAlloc(u8, .of(Handle.Storage), size + 1);
+    defer allocator.free(longer);
+    try std.testing.expect(!quarantine.sealable(Handle.Storage, @ptrCast(longer.ptr)));
+    const wider = try allocator.alignedAlloc(u8, .@"64", size);
+    defer allocator.free(wider);
+    try std.testing.expect(!quarantine.sealable(Handle.Storage, @ptrCast(wider.ptr)));
+    const outer = try allocator.create(Outer);
+    defer allocator.destroy(outer);
+    try std.testing.expect(!quarantine.sealable(Handle.Storage, &outer.storage));
+    const sealed = unseal(Handle, try create(Handle, allocator, .{ .tenure = .issue() }));
+    try std.testing.expect(!quarantine.sealable(Handle.Storage, sealed));
+    allocator.destroy(released(sealed).?);
+    try std.testing.expect(!quarantine.sealable(Handle.Storage, sealed));
 }
 
-test "an installed ledger lets unseal take only a handle that tenure.seal made as its type" {
+test "an installed ledger lets unseal take only a handle that tenure.create made as its type" {
     var quarantine: Quarantine = .{ .backing = std.testing.allocator };
     defer quarantine.deinit();
     var epochs: [4]u64 = undefined;
@@ -432,14 +450,10 @@ test "an installed ledger lets unseal take only a handle that tenure.seal made a
     try std.testing.expect(!quarantine.sealedAs(Handle, cast));
     var outside: Handle.Storage = .{ .tenure = .issue() };
     try std.testing.expect(!quarantine.sealedAs(Handle, @as(*Handle, @ptrCast(&outside))));
-    const storage = try allocator.create(Handle.Storage);
-    storage.* = .{ .tenure = .issue() };
-    const handle = seal(Handle, storage);
+    const handle = try create(Handle, allocator, .{ .tenure = .issue() });
     try std.testing.expect(quarantine.sealedAs(Handle, handle));
     try std.testing.expect(!quarantine.sealedAs(Other, (Cross{ .handle = handle }).other));
-    const other_storage = try allocator.create(Other.Storage);
-    other_storage.* = .{ .tenure = .issue() };
-    const other = seal(Other, other_storage);
+    const other = try create(Other, allocator, .{ .tenure = .issue() });
     try std.testing.expect(quarantine.sealedAs(Other, other));
     try std.testing.expect(!quarantine.sealedAs(Handle, (Cross{ .other = other }).handle));
     allocator.destroy(released(unseal(Handle, handle)).?);
