@@ -1,6 +1,6 @@
 # Kosmos kernel ABI 4 and byte embedding
 
-`src/kernel/main.zig` compiles one import-free wasm32 module from the stable
+`src/kernel.zig` compiles one import-free wasm32 module from the stable
 evaluator. It defines unshared memory with a declared maximum (256 MiB by default)
 and no start function. Programs are BPI3 data; adding an application does not
 recompile the kernel. Production construction imports Horos's pure data module
@@ -55,13 +55,18 @@ operation that creates an object, output otherwise) and the realization.
 
 Initialize once with a nonzero host-selected instance namespace. Every subsequent
 command checks it. One instance holds up to 16 preparations and 64 residents in
-the Host's registry. A handle is a 16-bit slot and a 48-bit serial; serials are
-never reused, and initialization seeds them from the instance identity, so a
-handle another instance issued names no live object here. Every call resolves
-its handle in every build: a stale, released, forged, cross-type or foreign
-handle rejects with `InvalidHandle` and changes nothing. `world_handle` returns
-the handle the last successful creating call issued and is 0 after any other
-call. A full table rejects with `RegistryFull`. A resident retains its
+the Host's registry and no runtime artifacts or experiments. A handle is a 16-bit slot and a
+48-bit serial; serials are never reused within an instance. Initialization raises
+the instance's serial counter to a floor scattered from its identity over 2^47
+values. Instances with distinct identities therefore issue disjoint serials unless
+their issued ranges meet, which after n issues per instance happens with
+probability below 2n/2^47; instances given the same identity issue the same
+serials and accept each other's handles. The JS `Kernel` draws a random identity
+when the host supplies none. Every call resolves its handle in every build: a
+stale, released, forged, cross-type or foreign handle rejects with
+`InvalidHandle` and changes no object, although the call has consumed its staged
+input. `world_handle` returns the handle the last successful creating call issued
+and is 0 after every other call, including one rejected before it entered. A full table rejects with `RegistryFull`. A resident retains its
 preparation after `world_release_prepared`. Handles do not enter Program, State
 or application values and are not global uniqueness or distributed ownership
 claims.

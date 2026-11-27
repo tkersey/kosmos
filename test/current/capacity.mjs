@@ -51,7 +51,7 @@ for (const arena of ["input", "working", "output"]) {
   assert.equal(capacity.kind, "needs_capacity");
   assert.equal(capacity.arena, arena);
   assert.equal(capacity.state, undefined);
-  // ABI 3 labels allocator observations as lower bounds; only final output is exact.
+  // ABI 4 labels allocator observations as lower bounds; only final output is exact.
   assert.equal(capacity[arena].provenance, arena === "output" ? "exact" : "lower_bound");
   if (arena === "input") assert.equal(capacity.input.bytes, BigInt(command.length));
   if (arena === "output") assert.equal(capacity.output.bytes, BigInt(expected.length));

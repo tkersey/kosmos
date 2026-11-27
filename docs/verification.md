@@ -207,27 +207,32 @@ its laws has one deciding site, and each site has its own checks:
 
 | Law | Deciding site | Checks |
 | --- | --- | --- |
-| A handle names a live object of its type that this Host issued, or the call is refused with `InvalidHandle` and changes nothing | `Registry.resolve`: one bounds check, one load, one compare, in every build | registry tests for stale, released twice, forged slot, forged serial, slot only, zero, all ones, cross-type and another registry's handle, and slot reuse under a new serial; the simulator's handle law; `check-kernel`'s raw-export misuse within one instance and across two |
-| A serial is issued once and never past 2^48 | `serials.issue` | serial tests for order and exhaustion; the kernel seeds the counter from the instance identity, so instances do not share serials |
-| A call made while another call on the same Host runs is refused with `Busy` | `Registry.enter` | registry tests; the Host refusing re-entry from a switch owner, a verifier and a resident's allocator (`test/v2`) |
+| A handle names a live object of its type that this Host issued, or the call is refused with `InvalidHandle` and changes no object | `Registry.resolve`: one bounds check, one load, one compare, in every build | registry tests for stale, released twice, forged slot, forged serial, slot only, zero, all ones, cross-type and another registry's handle, and slot reuse under a new serial; the simulator's handle law; `check-kernel`'s raw-export misuse within one instance and across two |
+| A serial is issued once and never past 2^48 | `serials.issue` | serial tests for order and exhaustion; the kernel raises each instance's counter to a floor scattered from its identity, so instances with distinct identities issue disjoint serials unless their ranges meet (probability below 2n/2^47 after n issues), and instances with the same identity share serials |
+| A call made while another call on the same Host runs, including `destroy` and every call made while `destroy` discards, is refused with `Busy` | `Registry.enter`; `destroy` enters and leaves the registry closed | registry tests; the Host refusing re-entry from a switch owner, a verifier and a resident's allocator, `destroy` inside a call, and calls from allocators while `destroy` discards (`test/v2`) |
+| A zero capacity refuses creation of that kind with `RegistryFull` and every handle of it with `InvalidHandle` | `Registry.create` and `Registry.resolve` over an empty table | registry and Host zero-capacity tests |
 | A creation that fails leaves no object and no slot taken | `Registry.create` reserves, constructs, then commits | out-of-memory creation and initialization cleanup tests; `RegistryFull` at capacity |
 | A consuming operation retires its object only when it succeeds | `Registry.consume` and `Lease.retire` | close of an unfinished resident leaves it live (registry, Host and kernel tests); a failed transfer leaves the resident live (publication tests) |
 | Close releases only a terminal resident, abandon only a fenced one | `Resident.close` and `Resident.abandonFenced`, each wrapped once by the Host | the direct test and the simulator's `slot` law; `check-kernel` |
 | A receipt transfers only the live state that issued it, once | `names(ticket, kind, state)` | the direct test "a receipt ticket transfers only the live state that issued it, once"; publication tests |
-| No contract value reaches Kosmos state except the `*Host` | `src/boundary/values.zig`, at compile time | the walk over both public roots; a fixture per refusal reason; the compile-fail control `test/compile_fail/receipt_identity.zig` |
+| No contract position holds a pointer, slice or allocator outside the allowance below | `src/boundary/values.zig`, at compile time | the walk over both public roots; negative controls for a returned `*const` counter, `[]const` digests and `Allocator`, a lent `?*` counter and an undeclared decoded slice; the compile-fail control `test/compile_fail/receipt_identity.zig` |
 
-The value walk visits every declaration of `root.zig` and `recovery_root.zig`
-but `internal`, with the fields, method signatures and lent callbacks of every
-type it reaches. It refuses a pointer to an opaque type, a function pointer, a
-pointer to anything that holds an allocator, atomic, opaque or function, and a
-generic function. `*Host` is the one exception, and `Capsule.Verifier` and
-`Capsule.SwitchOwner` are the only lent callbacks. It also requires the engines
-(`Session`, the internal `Prepared` and `Resident`, `RuntimeArtifact`,
-`Execution`, the outer session and the guest core) to be unreachable. It cannot
-tell a borrowed `[]const u8` view of Kosmos memory from caller-owned bytes; the
-Host returns only caller-owned bytes by how its operations are written.
-`kosmos.internal` keeps the declarations that hand out pointers. It is outside
-the contract and the walk.
+The value walk visits every declaration of `root.zig` and `recovery_root.zig`,
+the whole public surface, with the fields, method signatures and lent callbacks
+of every type it reaches, and refuses a generic function, an opaque value, a bare
+function type and an atomic anywhere. `*Host` is the one pointer. Lent positions
+(arguments, the arguments of `Capsule.Verifier` and `Capsule.SwitchOwner`, and
+declared value types) admit const slices of data, `[]u8` buffers and allocators.
+Results of operations that take `*Host` admit only `[]u8`. Results of functions
+that take no Host admit `[]u8` and, as whole trees allocated with the allocator
+the caller passes, the decoded types the policy names: `Capsule.Envelope`,
+`Capsule.Command`, `Compiler.Source`, `Compiler.SourceReferences` and the Horos
+source module. A result never holds an allocator. The walk also requires the
+engines, the guest core, the admitted artifact and its view to be unreachable.
+It decides types, not provenance: that each `[]u8` result was allocated with the
+caller's allocator holds by how the operations are written and by the
+leak-checking allocator every test uses. Receipt bytes are the caller's and the
+ticket does not bind them; Kosmos does not check them at transfer.
 
 Two diagnostics remain for defects inside Kosmos that the registry cannot see:
 the debug allocator, which every test uses and which the simulator wraps per run

@@ -32,7 +32,7 @@ including restoration before the first initialization cut.
 | `base/session.zig` | First-order calls, ordinary data operations, physical storage and the selected linear service bridge |
 | Horos data admission/codecs | BPI3/PST3/value validity, canonical bytes, schema and ownership facts |
 | `semantic/driver.zig` | Service commands, base pumping, guest response binding and separate work counters |
-| `semantic/session.zig` and `interpreter_v2/resident.zig` | Public guest API, leases, rollback, publication, local receipts and fenced switching |
+| `semantic/session.zig` and `interpreter_v2/resident.zig` | Guest API behind the Host, leases, rollback, publication, local receipts and fenced switching |
 | `interpreter_v2/execution.zig` | Realization selection, dispatch and fallback to the core at a guest cut |
 | `direct/` | The qualified core pin, direct guest transitions, the lockstep oracle and segment certification |
 | Enclosing host | Runtime approval, external grants, delivery disposition, durable publication, disclosure and distributed custody |
@@ -44,8 +44,9 @@ derivation, lowering evidence and recovery helper images. The execution owner
 must approve that artifact and the work in which it will execute. Artifact bytes,
 hashes and capsule provenance fields confer no external authority.
 
-Native hosts can retain `Prepared.Guest` after admitting an application image and
-inspect its admitted program before selecting an evaluator. `Prepared.initWithGuest`
+The implementation retains `Prepared.Guest` after admitting an application image and
+inspects its admitted program before selecting an evaluator; hosts reach this through
+`Host.prepareGuest`. `Prepared.initWithGuest`
 shares that owner with the packaged evaluator; `Prepared.initWithGuestAndRuntime`
 shares it with an explicitly selected admitted artifact. Both acquire their own
 leases and preserve guest-specific runtime identity checks. The original guest,
@@ -169,7 +170,7 @@ the `core` realization for every artifact, including the packaged one. The
 retained artifact is the core used for lockstep and fallback. `Resident`, the
 fresh `invocation.invokeSelected` path and `invocation.invokePrepared`, which runs
 one fresh invocation on a preparation the host keeps, follow that selection.
-`kosmos.Session` is always the semantic core. The `kernel-realization` build
+`session.Session` is always the semantic core. The `kernel-realization` build
 option selects the realization of the ABI 4 kernel and the native fixture peer;
 ABI 4 exports and formats do not change.
 
@@ -196,8 +197,9 @@ copy of a handle made before `deinit` still holds the core pointer: using or
 releasing that copy after the original is released is undefined, as for any
 other copied owner. The Host keeps its runtime artifacts in its registry, so a
 host holding a public `RuntimeArtifact` handle cannot make such a copy.
-`trusted.Retained` has the same one field. Every public function
-that acts on an artifact takes the handle: `Prepared.initWithRuntime` and
+`trusted.Retained` has the same one field. Every implementation function
+that acts on an artifact takes the handle, and hosts reach each through a Host
+operation on a `RuntimeArtifact` handle: `Prepared.initWithRuntime` and
 `initWithGuestAndRuntime`, `Session.startSelected`, `RuntimeCompiler` and
 `kosmos_recovery.RuntimeCompiler` (derivation, validation, ancestry, the
 approved root and source export), `RuntimeExperiment.Experiment.init` and
@@ -376,7 +378,7 @@ respectively. `abandonFenced` is the only operation that releases a fenced
 resident; the host then resumes the guest on the core from its last certified
 cut or another checkpoint it holds.
 
-`Resident.certify` takes only the segment: a start cut, controls with their
+`Resident.certify`, which the Host does not expose, takes only the segment: a start cut, controls with their
 quanta including replies, an end cut and optional guest work. It replays the
 segment on the guest program and interpreter artifact that the resident itself
 executes, never on a `Prepared` chosen by the host, and returns the start and end
@@ -391,34 +393,47 @@ policy.
 
 ## Ownership boundary
 
-The host contract is the public declarations of `root.zig` and
-`recovery_root.zig` other than `internal`. Only values and handles cross it. The
-one pointer is `*Host`, which the host creates with `Host.create` and destroys
-with `Host.destroy`, which discards every object still live. Preparations,
-residents and runtime artifacts live in the Host's registry and cross as
-`Prepared`, `Resident` and `RuntimeArtifact` handles: a 16-bit slot and a 48-bit
-serial that is never issued twice. Results are values or bytes allocated with
-the caller's allocator. A checkpoint or capsule receipt is caller-owned bytes
-and a ticket naming the state that issued it, and a transfer succeeds only for
-the live state the ticket names, once. `Capsule.Verifier` and
-`Capsule.SwitchOwner` are lent for the one call that runs them. `check-direct`
-refuses at compile time any contract value that reaches Kosmos state except
-`*Host` (see [verification](verification.md)).
+The host contract is every public declaration of `root.zig` and
+`recovery_root.zig`; Kosmos has no other public surface. Only values and handles
+cross it. The one pointer is `*Host`. `Host.create` makes it, and
+`Host.destroy` enters the registry like every other operation: a `destroy` made
+from a callback or an allocator inside another call is refused with `Busy`, and
+while `destroy` discards the live objects it leaves the registry closed, so every
+call their callbacks or allocators make is refused with `Busy`. Preparations,
+residents, runtime artifacts and experiments live in the Host's registry and cross
+as `Prepared`, `Resident`, `RuntimeArtifact` and `Experiment` handles: a 16-bit
+slot and a 48-bit serial that is never issued twice. A capacity may be zero; that
+kind then refuses creation with `RegistryFull` and every handle with
+`InvalidHandle`.
+
+Arguments are lent for the one call: slices of data and `[]u8` buffers the caller
+owns, the caller's allocators, and `Capsule.Verifier` and `Capsule.SwitchOwner`,
+which run only inside the call that takes them. A Host operation's result holds no
+pointer, slice or allocator except `[]u8` allocated with the caller's allocator.
+Functions that take no Host (`Capsule.read`, `Compiler.compile` and `exportSource`,
+`Views.retentionQuery`, `Analysis.example`, `invoke` and the schema functions)
+reach no Kosmos object; besides bytes they may return a decoded tree allocated
+entirely with the allocator the caller passes, which should be an arena. A
+checkpoint or capsule receipt is caller-owned bytes and a ticket naming the state
+that issued it, and a transfer succeeds only for the live state the ticket names,
+once. The ticket does not bind the bytes, which stay the caller's. `check-direct`
+refuses at compile time any pointer, slice or allocator outside this allowance
+(see [verification](verification.md)).
 
 Every call resolves its handle in every build, with one bounds check, one load
 and one compare. A stale, released, forged, cross-type or foreign handle is
-refused with `InvalidHandle` and changes nothing; a call made while another call
-on the same Host runs, such as one from a callback or an allocator, is refused
-with `Busy`; a full table refuses with `RegistryFull`. A failed creation takes no
-slot, and a consuming operation retires its object only when it succeeds.
+refused with `InvalidHandle` and changes no object; a call made while another
+call on the same Host runs, such as one from a callback or an allocator, is
+refused with `Busy`; a full table refuses with `RegistryFull`. A failed creation
+takes no slot, and a consuming operation retires its object only when it
+succeeds.
 
-What remains the host's contract: one thread at a time per Host; no use of a
-Host after `destroy`; an allocator passed to an operation outlives the objects
-and results made with it; each caller-owned result is released once, as any Zig
-owned value. A handle is not a secret: a guessed value equal to a live handle of
-the right type acts on that object. `kosmos.internal` hands out pointers to
-Kosmos state and is outside the contract; nothing in this document describes
-what a host that uses it, or reads a Kosmos object's fields, gets.
+What remains the host's contract: one thread at a time per Host; no use of a Host
+after `destroy` returns; an allocator passed to create an object outlives that
+object and the receipts and segments it issues, which it allocates; each
+caller-owned result is released once, with the allocator that allocated it. A
+handle is not a secret: a guessed value equal to a live handle of the right type
+acts on that object.
 
 ## Driving forms and cut counters
 
