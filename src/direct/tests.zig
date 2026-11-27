@@ -806,6 +806,7 @@ fn encodedChoices(count: usize) ![]u8 {
 }
 
 const ControlCost = struct { schemas: usize, allocated_bytes: usize };
+const Relocating = @import("simulation.zig").Relocating;
 
 fn directControlCost(depth: usize) !ControlCost {
     const image = try choiceSum(depth);
@@ -814,7 +815,8 @@ fn directControlCost(depth: usize) !ControlCost {
     defer a.free(input);
     var prepared = try core.Prepared.initRealization(a, image, .core);
     defer prepared.deinit();
-    var counting = std.testing.FailingAllocator.init(a, .{});
+    var relocating: Relocating = .{ .backing = a };
+    var counting = std.testing.FailingAllocator.init(relocating.allocator(), .{});
     var session = try direct.Session.start(counting.allocator(), &prepared, input);
     defer session.deinit();
     const before = counting.allocated_bytes;
@@ -941,7 +943,8 @@ fn directCheckpointCost(depth: usize) !ControlCost {
     defer a.free(input);
     var prepared = try core.Prepared.initRealization(a, image, .core);
     defer prepared.deinit();
-    var counting = std.testing.FailingAllocator.init(a, .{});
+    var relocating: Relocating = .{ .backing = a };
+    var counting = std.testing.FailingAllocator.init(relocating.allocator(), .{});
     var session = try direct.Session.start(counting.allocator(), &prepared, input);
     defer session.deinit();
     try std.testing.expect(try session.run(pops_max) == .progressed);

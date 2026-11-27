@@ -1380,7 +1380,7 @@ fn unitReply(allocator: std.mem.Allocator, request_bytes: []const u8) ![]u8 {
     });
 }
 
-const Relocating = struct {
+pub const Relocating = struct {
     backing: std.mem.Allocator,
 
     const vtable: std.mem.Allocator.VTable = .{
@@ -1390,7 +1390,7 @@ const Relocating = struct {
         .free = free,
     };
 
-    fn allocator(self: *Relocating) std.mem.Allocator {
+    pub fn allocator(self: *Relocating) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
