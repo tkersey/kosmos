@@ -58,7 +58,7 @@ const Identity = struct {
     }
 };
 
-const CheckpointStorage = struct {
+pub const CheckpointStorage = struct {
     allocator: std.mem.Allocator,
     bytes: []u8,
     pending_digest: ?[32]u8,
@@ -91,7 +91,7 @@ pub const Checkpoint = opaque {
     }
 };
 
-const CapsuleStorage = struct {
+pub const CapsuleStorage = struct {
     allocator: std.mem.Allocator,
     bytes: []u8,
     kind: capsules.Kind,

@@ -3,6 +3,7 @@ const artifact = @import("artifact.zig");
 const trusted = @import("trusted.zig");
 const tenure = @import("../interpreter_v2/tenure.zig");
 const preparation = @import("../interpreter_v2/prepared.zig");
+const receipts = @import("../interpreter_v2/resident.zig");
 const a = std.testing.allocator;
 
 const kosmos_prefix = "src.";
@@ -87,12 +88,21 @@ fn generic(comptime Function: type) bool {
 const Member = struct { name: []const u8, type: type };
 
 fn members(comptime Owner: type) []const Member {
+    return declared(Owner) ++ fields(Owner);
+}
+
+fn declared(comptime Owner: type) []const Member {
     comptime var found: []const Member = &.{};
     inline for (comptime declNames(Owner)) |name| {
         const value = @field(Owner, name);
         const Value = @TypeOf(value);
         found = found ++ &[_]Member{.{ .name = name, .type = if (Value == type) value else Value }};
     }
+    return found;
+}
+
+fn fields(comptime Owner: type) []const Member {
+    comptime var found: []const Member = &.{};
     switch (@typeInfo(Owner)) {
         inline .@"struct", .@"union" => |info| inline for (info.field_names, info.field_types) |
             name,
@@ -176,11 +186,28 @@ test "no public declaration reaches an artifact core, admitted artifact or view"
 }
 
 fn reachable(comptime roots: []const type) []const type {
+    return walk(roots, .fields);
+}
+
+fn contract(comptime roots: []const type) []const type {
+    return walk(roots, .contract);
+}
+
+const Reach = enum { fields, contract };
+
+fn crossed(comptime Owner: type, comptime reach: Reach) []const Member {
+    return switch (reach) {
+        .fields => members(Owner),
+        .contract => if (tenured(Owner)) declared(Owner) else members(Owner),
+    };
+}
+
+fn walk(comptime roots: []const type, comptime reach: Reach) []const type {
     @setEvalBranchQuota(declarations_max);
     comptime var queue: []const type = roots;
     comptime var index = 0;
     inline while (index < queue.len) : (index += 1) {
-        inline for (comptime members(queue[index])) |member| {
+        inline for (comptime crossed(queue[index], reach)) |member| {
             inline for (comptime leaves(member.type)) |Leaf| {
                 if (comptime walkable(Leaf) and !contains(&sealed, Leaf) and !contains(queue, Leaf))
                     queue = queue ++ &[_]type{Leaf};
@@ -245,36 +272,53 @@ fn discharged(comptime T: type) bool {
     return false;
 }
 
+fn releasable(comptime T: type) bool {
+    if (!@hasDecl(T, "deinit")) return false;
+    const info = @typeInfo(@TypeOf(@field(T, "deinit")));
+    return info == .@"fn" and info.@"fn".param_types.len == 1 and
+        info.@"fn".param_types[0] == *T;
+}
+
 fn custodial(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"struct", .@"union" => holdsMemory(T) or tenured(T) or discharged(T),
+        .@"opaque" => releasable(T),
         else => false,
     };
 }
 
+const SealedHandle = struct { handle: type, storage: type };
+
+const sealed_handles = [_]SealedHandle{
+    .{ .handle = receipts.Checkpoint, .storage = receipts.CheckpointStorage },
+    .{ .handle = receipts.CapsuleReceipt, .storage = receipts.CapsuleStorage },
+};
+
+fn handleOf(comptime handles: []const SealedHandle, comptime T: type) ?usize {
+    inline for (handles, 0..) |entry, position| if (entry.handle == T) return position;
+    return null;
+}
+
 const Reviewed = struct { owner: []const u8, reason: []const u8 };
 
-const outer_part = "part of the outer session a tenured driver holds and releases";
+const outside_contract = "reachable only through fields, outside the host contract";
 const caller_result = "a caller-owned result; no Kosmos state refers to it after return";
 const borrowed_input = "a caller-owned input or callback that Kosmos borrows for one call";
 const host_allocator = "a host-owned allocator that holds no Kosmos state";
 
 const reviewed = [_]Reviewed{
-    .{ .owner = "src.base.session.Counter", .reason = "borrows the counters its session reports" },
-    .{ .owner = "src.interpreter_v2.store.Store", .reason = outer_part },
-    .{ .owner = "src.interpreter_v2.store.Backing", .reason = outer_part },
-    .{ .owner = "src.interpreter_v2.store.Journal", .reason = outer_part },
-    .{ .owner = "src.interpreter_v2.activation_frames.Frames", .reason = outer_part },
-    .{ .owner = "src.interpreter_v2.activation_frames.Frames.Journal", .reason = outer_part },
-    .{ .owner = "src.interpreter_v2.activation_slots.Slots(", .reason = outer_part },
-    .{ .owner = "src.interpreter_v2.activation_slots.SlotIterator(", .reason = outer_part },
-    .{ .owner = "src.interpreter_v2.activation_slots.SlotLayout(", .reason = outer_part },
-    .{ .owner = "src.interpreter_v2.custody.Custody", .reason = outer_part },
-    .{ .owner = "src.interpreter_v2.frame_layouts.Layouts", .reason = outer_part },
-    .{
-        .owner = "src.semantic.session.View",
-        .reason = "a session's cached observation, released by its tenured session or transaction",
-    },
+    .{ .owner = "src.base.session.Counter", .reason = outside_contract },
+    .{ .owner = "src.interpreter_v2.store.Store", .reason = outside_contract },
+    .{ .owner = "src.interpreter_v2.store.Backing", .reason = outside_contract },
+    .{ .owner = "src.interpreter_v2.store.Journal", .reason = outside_contract },
+    .{ .owner = "src.interpreter_v2.activation_frames.Frames", .reason = outside_contract },
+    .{ .owner = "src.interpreter_v2.activation_frames.Frames.Journal", .reason = outside_contract },
+    .{ .owner = "src.interpreter_v2.activation_slots.Slots(", .reason = outside_contract },
+    .{ .owner = "src.interpreter_v2.activation_slots.SlotIterator(", .reason = outside_contract },
+    .{ .owner = "src.interpreter_v2.activation_slots.SlotLayout(", .reason = outside_contract },
+    .{ .owner = "src.interpreter_v2.custody.Custody", .reason = outside_contract },
+    .{ .owner = "src.interpreter_v2.frame_layouts.Layouts", .reason = outside_contract },
+    .{ .owner = "src.semantic.session.View", .reason = outside_contract },
     .{
         .owner = "src.semantic.session.Prepared",
         .reason = "two tenured handles; it holds custody only through them",
@@ -318,20 +362,44 @@ fn reviewOf(comptime list: []const Reviewed, comptime T: type) ?usize {
 }
 
 const Names = []const []const u8;
-const Inventory = struct { tenured: Names, unlisted: Names, unreached: Names };
+const Inventory = struct { tenured: Names, unlisted: Names, unreached: Names, misplaced: Names };
 
-fn inventory(comptime roots: []const type, comptime list: []const Reviewed) Inventory {
-    comptime var found: Inventory = .{ .tenured = &.{}, .unlisted = &.{}, .unreached = &.{} };
+fn inventory(
+    comptime roots: []const type,
+    comptime list: []const Reviewed,
+    comptime handles: []const SealedHandle,
+) Inventory {
+    comptime var found: Inventory = .{
+        .tenured = &.{},
+        .unlisted = &.{},
+        .unreached = &.{},
+        .misplaced = &.{},
+    };
     comptime var reached: [list.len]bool = @splat(false);
+    comptime var released: [handles.len]bool = @splat(false);
+    const surface = comptime contract(roots);
     inline for (comptime reachable(roots)) |T| if (comptime custodial(T)) {
-        if (comptime tenured(T)) {
-            found.tenured = found.tenured ++ &[_][]const u8{@typeName(T)};
+        const name = &[_][]const u8{@typeName(T)};
+        if (comptime @typeInfo(T) == .@"opaque") {
+            if (comptime handleOf(handles, T)) |position| {
+                released[position] = true;
+                if (comptime tenured(handles[position].storage)) {
+                    found.tenured = found.tenured ++ name;
+                } else found.unlisted = found.unlisted ++ name;
+            } else found.unlisted = found.unlisted ++ name;
+        } else if (comptime tenured(T)) {
+            found.tenured = found.tenured ++ name;
         } else if (comptime reviewOf(list, T)) |position| {
             reached[position] = true;
-        } else found.unlisted = found.unlisted ++ &[_][]const u8{@typeName(T)};
+            const outside = comptime std.mem.eql(u8, list[position].reason, outside_contract);
+            if (outside == comptime contains(surface, T)) found.misplaced = found.misplaced ++ name;
+        } else found.unlisted = found.unlisted ++ name;
     };
     inline for (list, reached) |entry, seen| if (!seen) {
         found.unreached = found.unreached ++ &[_][]const u8{entry.owner};
+    };
+    inline for (handles, released) |entry, seen| if (!seen) {
+        found.unreached = found.unreached ++ &[_][]const u8{@typeName(entry.handle)};
     };
     return found;
 }
@@ -339,11 +407,13 @@ fn inventory(comptime roots: []const type, comptime list: []const Reviewed) Inve
 const public_roots = [_]type{ @import("../root.zig"), @import("../recovery_root.zig") };
 
 test "every public custody holder is tenured or reviewed with a reason" {
-    const found = comptime inventory(&public_roots, &reviewed);
+    const found = comptime inventory(&public_roots, &reviewed, &sealed_handles);
     for (found.unlisted) |name| std.debug.print("{s} holds custody outside the ledger\n", .{name});
     for (found.unreached) |name| std.debug.print("{s} is reviewed but unreachable\n", .{name});
+    for (found.misplaced) |name| std.debug.print("{s} is reviewed against its reach\n", .{name});
     try std.testing.expectEqual(0, found.unlisted.len);
     try std.testing.expectEqual(0, found.unreached.len);
+    try std.testing.expectEqual(0, found.misplaced.len);
 }
 
 const host_surface = [_][]const u8{
@@ -384,6 +454,14 @@ test "the public roots export the host surface and reach no engine" {
         reached += 1;
     };
     try std.testing.expectEqual(0, reached);
+    const surface = comptime contract(&public_roots);
+    const internal = [_]type{ @import("../base/session.zig").Session, preparation.Core };
+    var exposed: usize = 0;
+    inline for (internal) |Internal| if (comptime contains(surface, Internal)) {
+        std.debug.print("{s} is reachable through the host contract\n", .{@typeName(Internal)});
+        exposed += 1;
+    };
+    try std.testing.expectEqual(0, exposed);
 }
 
 const CustodyFixture = struct {
@@ -397,6 +475,12 @@ const CustodyFixture = struct {
         pub fn lease(_: *Holder) Lease {
             unreachable;
         }
+        pub fn receipt(_: *Holder) *Receipt {
+            unreachable;
+        }
+        pub fn sealed(_: *Holder) *Sealed {
+            unreachable;
+        }
     };
     pub const Transaction = struct {
         mark: usize,
@@ -404,14 +488,38 @@ const CustodyFixture = struct {
         pub fn commit(_: *Transaction, _: *Holder) void {}
     };
     pub const Lease = struct { core: *preparation.Core };
+    pub const Receipt = opaque {
+        pub fn deinit(_: *Receipt) void {}
+    };
+    pub const Sealed = opaque {
+        pub fn deinit(_: *Sealed) void {}
+    };
+    const ReceiptStorage = struct { bytes: []u8 };
+    const SealedStorage = struct { bytes: []u8, tenure: tenure.Tenure };
+    const handles = [_]SealedHandle{
+        .{ .handle = Receipt, .storage = ReceiptStorage },
+        .{ .handle = Sealed, .storage = SealedStorage },
+    };
 };
 
-test "the custody rule selects a transaction and a raw lease left out of the ledger" {
-    const found = comptime inventory(&.{CustodyFixture}, &.{});
-    try std.testing.expectEqual(2, found.unlisted.len);
-    try std.testing.expectEqualStrings(@typeName(CustodyFixture.Transaction), found.unlisted[0]);
-    try std.testing.expectEqualStrings(@typeName(CustodyFixture.Lease), found.unlisted[1]);
-    try std.testing.expectEqual(1, found.tenured.len);
+test "the custody rule selects a transaction, a raw lease and an untenured sealed handle" {
+    const found = comptime inventory(&.{CustodyFixture}, &.{}, &CustodyFixture.handles);
+    const expected = [_]type{
+        CustodyFixture.Transaction,
+        CustodyFixture.Lease,
+        CustodyFixture.Receipt,
+    };
+    try std.testing.expectEqual(expected.len, found.unlisted.len);
+    inline for (expected, found.unlisted) |T, name|
+        try std.testing.expectEqualStrings(@typeName(T), name);
+    try std.testing.expectEqual(2, found.tenured.len);
+    try std.testing.expectEqualStrings(@typeName(CustodyFixture.Sealed), found.tenured[1]);
+    const unpaired = comptime inventory(&.{CustodyFixture}, &.{}, &.{});
+    try std.testing.expectEqual(expected.len + 1, unpaired.unlisted.len);
+    try std.testing.expectEqualStrings(@typeName(CustodyFixture.Sealed), unpaired.unlisted[3]);
+    try std.testing.expect(comptime custodial(receipts.Checkpoint));
+    try std.testing.expect(comptime custodial(receipts.CapsuleReceipt));
+    try std.testing.expect(comptime !custodial(preparation.Core));
     const transactions = [_]type{
         @import("session.zig").Session.Transaction,
         @import("driver.zig").Driver.Transaction,
