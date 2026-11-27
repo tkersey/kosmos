@@ -245,26 +245,34 @@ are not host operations.
 
 The host contract is exactly the public declarations reachable by name from
 `root.zig` and `recovery_root.zig` and their methods: each declaration's type,
-the parameter and return types of its functions, and the fields of the values
-Kosmos hands over or takes as plain data (`Prepared`, results such as
-`Publication`, and borrowed inputs such as `Resident.publish`'s options). Every
-Kosmos-owned object carries a tenure (sessions, drivers and their transactions,
-the outer session, `Resident`, experiments, artifact and guest handles,
-retained cores and exports); reading or writing its fields, and reflecting on
-their types with `@FieldType` or `@typeInfo`, are outside the contract, as in
-any Zig library. `Session.driver`, `driver.selected`, `driver.outer` and
-`Experiment.execution` are such fields: a host that rewrites one, or names the
-outer session's type through them, has left the contract, and no guarantee in
-this document describes what the object then does. A caller-owned result
-(`Publication`, `RuntimeObservation`, `invocation.Outcome`, a pending request,
-an experiment segment, a decoded capsule, command, event or view, an outer
-inspection, source references) carries a result tenure instead, issued when the
-result is produced and released by its `deinit`; its fields stay in the
-contract. The ownership law covers misuse through the contract, including a
-result released twice through a copy. `check-direct` derives the contract's
-types and requires the outer session and the guest core to be outside them (see
-[verification](verification.md)). `Resident` keeps its execution in private
-storage and has none of these fields.
+the parameter and return types of its functions, and the fields of every value
+that is not a Kosmos-owned object (caller-owned results and borrowed inputs
+such as `Resident.publish`'s options).
+
+The ownership law covers Kosmos-owned objects only, whose custody Kosmos
+manages: sessions, drivers, residents, experiments, transactions, sealed
+receipts, artifact and guest handles, and exported sources. Caller-owned
+results returned to the host (`Prepared`, `Publication`, `Pending`, outcomes,
+observations, segments, inspections, decoded definitions and views) are plain
+owned values under Zig convention: the caller releases each exactly once, and a
+copy is an alias; double release of a copy is undefined, like any Zig owned
+value. Kosmos's own code never releases a caller-owned result twice; that is
+what the simulator's laws check.
+
+Every Kosmos-owned object carries a tenure; reading or writing its fields, and
+reflecting on their types with `@FieldType` or `@typeInfo`, are outside the
+contract, as in any Zig library. `Session.driver`, `driver.selected`,
+`driver.outer` and `Experiment.execution` are such fields: a host that rewrites
+one, or names the outer session's type through them, has left the contract, and
+no guarantee in this document describes what the object then does. A
+Kosmos-owned object that a caller-owned result holds, such as a `Publication`'s
+checkpoint receipt or a `Prepared`'s handles, is released through its own tenure
+when the result is released. `check-direct` derives the contract's types,
+requires the outer session and the guest core to be outside them, and places
+every custody holder it reaches in exactly one category: Kosmos-owned,
+caller-owned result, borrowed input, host allocator, or outside the contract
+(see [verification](verification.md)). `Resident` keeps its execution in
+private storage and has none of these fields.
 
 An open transaction pins its execution's realization. `coreSession` is the one
 operation that replaces an execution's engine (the direct fallback, or a

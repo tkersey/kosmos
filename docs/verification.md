@@ -196,11 +196,12 @@ Every run records a trace of its program images and events, and a
 recorded trace replays independently of the generator.
 
 Custody is a heap object or reference-counted core that a public value releases
-by following a pointer it stores. In test builds every holder of custody carries
-a tenure from `interpreter_v2/tenure.zig`, and the simulator's ledger decides
-every use. A simulation installs its ledger before it prepares its guest, its
-subject and oracle preparations and its residents, and removes it only after it
-has retired both residents and released everything it holds, so the ledger
+by following a pointer it stores. In test builds every Kosmos-owned holder of
+custody carries a tenure from `interpreter_v2/tenure.zig`, and the simulator's
+ledger decides every use of one. A simulation installs its ledger before it
+prepares its guest, its subject and oracle preparations and its residents, and
+removes it only after it has retired both residents and released both
+preparations, so the ledger
 covers construction, every event, the final drain and retirement. The ledger
 gives each new holder a serial and an epoch. Under an installed ledger a tenure
 is admitted only when the ledger issued its serial and records it live at the
@@ -219,60 +220,97 @@ the serial first, through the holder's tenure or its release form,
 before it reads, writes or frees through the holder, and the ownership law
 reports the misuse at the event where it occurs. Misuse found while retiring the residents after
 the last event becomes the run's ownership violation, so the report still
-returns. The simulation's subject allocator keeps every freed block mapped and
-filled with `0xaa` until the run ends, so reading a freed holder's tenure reads
-poison instead of faulting. Other builds carry an empty tenure whose checks are
-constant.
+returns. Other builds carry an empty tenure whose checks are constant.
+
+The ledger is sound only while no address it has seen is reused. A sealed
+receipt's handle is the address of its storage and the storage holds the
+receipt's tenure, so a stale handle whose address had been reused for another
+receipt would read that receipt's live tenure and release it. That is the
+ledger's precondition, and it is enforced: `Ledger.install` takes the
+`tenure.Quarantine` through which the subject allocates, which keeps every
+freed block mapped and filled with `0xaa` until the quarantine is released, so
+no address is reused and reading a freed holder's tenure reads poison instead
+of faulting; `tenure.seal`, the only conversion from a storage to its sealed
+handle, asserts in test builds that the storage is live in the installed
+ledger's quarantine; and a quarantine cannot be released while a ledger relies
+on it. The simulator allocates its subject, its oracle and every capsule
+receipt through its quarantine and releases the quarantine only after removing
+the ledger. Transactions do not rely on the precondition: each binds its
+issuer's tenure identity, because a value-typed issuer's stack slot is reused
+whatever the allocator.
 
 The custody set is derived from what types hold, not from what they declare.
 `check-direct`'s custody rule walks every public declaration reachable from
 `root.zig` and `recovery_root.zig` with the exposure rule's walk (fields,
 parameters, returns, pointers, optionals, arrays, error unions and function
 types, into every Kosmos struct, union, enum and opaque type) and selects every
-opaque type with a public release, which is how a sealed handle such as
-`Checkpoint` or `CapsuleReceipt` frees the storage its pointer is cast to: any
-public function that takes the handle mutably, or takes it const and returns
-nothing, whatever its name. It also selects every struct or union that holds
-custody by its structure: a field that, through optionals, arrays, error unions
-and by-value structs and unions (Kosmos's or the standard library's), holds a
-mutable pointer or slice, which is how owned memory, an allocator and a
-container appear, or any pointer to an opaque type, which is how a counted
-reference appears; a tenure; or an obligation, a type a custody holder's
-function returns and whose own function takes that holder back, as a transaction
-is. Each selected opaque handle must declare its storage as `Storage`, the type
-its own casts use, and that storage must carry a tenure. Each selected struct or
-union must carry a tenure (a Kosmos-owned object's `tenure.Tenure`, or a
-caller-owned result's `tenure.Result`), be carried, or appear on a reviewed list
-with its reason, and every reviewed entry must be reached. A carried type is not
-an obligation and either holds custody only inside tenured parts (a session's
-`Prepared`, `Driver.Pump`, `Experiment.Pump`) or declares no function and holds,
-outside its Kosmos parts, nothing but plain bytes (`Published`,
-`invocation.Finished`, `Resident.Publish`, the outer session's `Counter` and its
-store's and frames' journals): it offers no release of its own, so what it holds
-is released by its tenured parts or by its tenured container, or is a byte slice
-handed to the caller like any returned slice. The selection used to be syntactic
-(types declaring `deinit`, `release` or `close`) and missed every transaction,
-which releases through commit and rollback; at `7632de2`, against `8588c4e`'s
-reviewed list, the derived rule reports thirteen holders outside the ledger,
-among them all six engine transactions. Until the `6ad1ff6` round the rule never
-selected an opaque type, so the receipts' tenures were outside it; that round
-listed each handle with its storage by hand, and this one reads the storage the
-handle declares and selects the handle by any release rather than by a `deinit`.
-A fixture is the negative control: a tenured holder; an untenured transaction it
-issues and takes back; a struct holding a raw guest-core pointer; a result with a
-`deinit` and no tenure, the shape of `Publication` at `6ad1ff6`; two sealed
-handles with a `deinit`, one whose declared storage carries a tenure and one
-whose storage does not; a handle released by a const `close` that declares no
-storage; a handle whose only function reads; a tenured result; a union with a
-`deinit` over a tenured result; and a union of a tenured result and bytes. The
-rule must report exactly the transaction, the lease, the untenured result, the
-untenured handle and the `close` handle, count the tenured holder, the tenured
-handle, its storage and the tenured result as tenured, carry both unions, and
-leave the reading handle unselected. The same
-predicate selects the core session's, driver's, outer session's, execution's,
-lockstep's and direct session's transactions and the guest handle without
-counting their tenure fields, and a comptime check requires every caller-owned
-result the host receives to carry `tenure.Result`.
+opaque type that declares a public function whose receiver is the handle,
+mutable or const, whatever the function does, which is how a sealed handle such
+as `Checkpoint` or `CapsuleReceipt` is used. It also selects every struct or
+union that holds custody by its structure: a field that, through optionals,
+arrays, error unions and by-value structs and unions (Kosmos's or the standard
+library's), holds a mutable pointer or slice, which is how owned memory, an
+allocator and a container appear, or any pointer to an opaque type, which is
+how a counted reference appears; a tenure; or an obligation, a type a custody
+holder's function returns and whose own function takes that holder back, as a
+transaction is.
+
+Each selected holder falls in exactly one of five categories, and each category
+is decided by a predicate:
+
+- Kosmos-owned: a struct carrying `tenure.Tenure`, or an opaque handle whose
+  declared `Storage` carries one and whose body, read from its source file at
+  compile time, contains no cast of its own, so the handle reaches its storage
+  only through `tenure.unseal`, whose result is the declared `Storage`, and is
+  made from it only by `tenure.seal`.
+- Outside the contract: an untenured holder absent from the contract walk
+  (below), so reachable only through fields of Kosmos-owned objects.
+- Caller-owned result, listed by type: it holds Kosmos custody only as whole
+  Kosmos-owned objects (a tenured struct or a sealed handle) or other results,
+  and none of its functions takes Kosmos custody through a parameter other than
+  its receiver, so it exposes no method that releases Kosmos-owned custody
+  except through that custody's own tenure.
+- Borrowed input, listed by type: it holds no Kosmos custody at all and
+  declares no function that takes it mutably.
+- Host allocator, listed by type: it implements `std.mem.Allocator` through
+  `allocator(*T)`, or is a part of a listed host allocator that does, and holds
+  no Kosmos custody beyond such parts.
+
+Every other selected holder in the contract is a Kosmos-owned holder without a
+tenure, and the rule reports it. It also reports a listed holder whose
+predicate fails, a listed holder that is Kosmos-owned or outside the contract,
+and a listed entry no walk reaches. The selection used to be syntactic (types
+declaring `deinit`, `release` or `close`) and missed every transaction, which
+releases through commit and rollback; at `7632de2`, against `8588c4e`'s reviewed
+list, the derived rule reports thirteen holders outside the ledger, among them
+all six engine transactions. Until the `6ad1ff6` round the rule never selected
+an opaque type; that round listed each handle with its storage by hand, the
+`c57cec0` round read the storage each handle declares and selected a handle by
+any release, and this round selects it by any receiver and reads its body for
+casts. At `c57cec0` the rule also carried unions and function-free structs that
+held plain bytes, and accepted borrowed inputs and host allocators by a
+free-text reason; the categories' predicates replace both.
+
+The fixture in `src/semantic/custody_fixture.zig` is the negative control. The
+rule must count as Kosmos-owned a tenured holder, a sealed handle whose body
+reaches its tenured storage through `tenure.unseal`, and two tenured storages;
+as caller-owned results a result holding a sealed handle, a union with a
+`deinit` over it, and a union of it and bytes; as a borrowed input options of
+bytes and a host context; as host allocators a pool with `allocator` and its
+block; and as outside the contract the holder's field-only journal. It must
+report as Kosmos-owned holders without a tenure a transaction the holder issues
+and takes back, a struct holding a raw guest-core pointer and the guest core
+itself, a handle whose storage has no tenure, a handle that declares a tenured
+storage but casts itself to another struct, a handle released by a const
+`close` that declares no storage, a handle whose only function reads, and an
+unlisted result with a `deinit`; and as failing their listed category a result
+whose `deinit` takes the Kosmos-owned holder, a result holding an untenured
+transaction, and a borrowed input holding the Kosmos-owned holder. Listing the
+tenured holder as a result or the journal as a borrowed input is reported as
+misplaced, and an entry for a type that does not exist as unreached. The same
+predicate counts the core session's, driver's, outer session's, execution's,
+lockstep's and direct session's transactions and the guest handle as
+Kosmos-owned, and both receipts as sealed handles.
 
 The surface was shrunk before the rule was applied. The public roots export
 what Protean, and PAREDROS through Protean, uses, plus `package_version` (the
@@ -286,51 +324,46 @@ a direct session or a lockstep pair, their transactions, or the direct engine's
 callbacks; a law requires both.
 
 The host contract is the public declarations reachable by name from `root.zig`
-and `recovery_root.zig` and their methods. Reading or writing a field of a
-Kosmos-owned object, a value that carries a `tenure.Tenure` (sessions, drivers
-and their transactions, the outer session, `Resident`, experiments, artifact and
-guest handles, retained cores, exports and receipt storage), and reflecting on
-such a field's type (`@FieldType`, or `@typeInfo` of its fields) are outside the
-contract, as in any Zig library; the fields of a value Kosmos hands over or takes
-as plain data (`Prepared`, borrowed inputs, and caller-owned results, which carry
-a `tenure.Result`) are part of it. The ownership law covers misuse through the
-contract. `check-direct` derives the contract's types with a second walk from
-the same roots that crosses every declaration, function parameter and return,
-and the fields of every type except a Kosmos-owned object. A reviewed holder
-whose reason is that it is reachable only through fields must be absent from
-that surface, and every other reviewed holder present, so the reason is derived
-rather than asserted; the surface law also requires the outer session
-(`base.Session`) and the guest core to be absent. The outer session is therefore
-not host API: a host reaches it only through fields such as
-`Session.driver.outer`, or by naming their types with `@FieldType`. It still
-carries a tenure (issued when it starts or restores, advanced by `begin` and by
-its transaction's settle, released by `deinit`), so engine code that releases a
-copy twice or settles a transaction after its session is gone is refused under
-the ledger.
+and `recovery_root.zig` and their methods, with the fields of every value that
+is not a Kosmos-owned object.
 
-At this head the field walk reaches 240 types (235 at `6ad1ff6`, 255 at
-`7632de2`), the contract walk 196 of them, and the custody rule selects 68.
-Thirty are tenured: `Session` and its transaction, the `Driver` and its
-transaction, the outer session and its transaction, `Resident`,
-`RuntimeExperiment.Experiment`, `RuntimeArtifact`, `trusted.Retained`, the guest
-handle `Prepared.Guest`, `ExportedSource`, `ExportedRecoverySource`, `Checkpoint`
-and `CapsuleReceipt` and their storage, and thirteen caller-owned results:
-`Publication`, `RuntimeObservation`, `invocation.Outcome`, `Pending`,
-`Experiment.Segment`, `OuterInspection`, `views.Detailed`,
-`source_references.Owned` and the five `results.Owned` instances. Thirteen are
-carried: a session's `Prepared`, `Driver.Pump` and `Experiment.Pump` hold
-custody only inside tenured parts, and `Published`, `invocation.Finished`,
-`Resident.Publish`, the outer session's `Counter`, `Store.Journal` and
-`Frames.Journal`, and the slot iterators' visits and layout branches declare no
-function and hold only plain bytes outside their Kosmos parts. The other 25 are
-reviewed under 20 entries, 16 of them reachable only through fields; no
-caller-owned result is reviewed:
+The ownership law covers Kosmos-owned objects only, whose custody Kosmos
+manages: sessions, drivers, residents, experiments, transactions, sealed
+receipts, artifact and guest handles, and exported sources. Caller-owned
+results returned to the host (`Prepared`, `Publication`, `Pending`, outcomes,
+observations, segments, inspections, decoded definitions and views) are plain
+owned values under Zig convention: the caller releases each exactly once, and a
+copy is an alias; double release of a copy is undefined, like any Zig owned
+value. Kosmos's own code never releases a caller-owned result twice; that is
+what the simulator's laws check.
 
-| Reason | Reviewed holders |
-| --- | --- |
-| Reachable only through fields, outside the host contract | the outer session's `Store`, `Store.Backing` and `Frames`, both `Slots` instances and their readers, iterators and layout nodes, `Custody`, `Layouts`, the session's cached observation `View`, the receipt storage's issuer `Identity`, and the frozen `compiler.SourceDefinition` an export holds |
-| A caller-owned input or callback Kosmos borrows for one call | `Resident.Destination`, `capsule.Verifier` and `SwitchOwner`, both compilers' `Options`, `Author` |
-| A host-owned allocator that holds no Kosmos state | `AllocationBudget`, `Workspace` and its `Block` |
+Reading or writing a field of a Kosmos-owned object, and reflecting on such a
+field's type (`@FieldType`, or `@typeInfo` of its fields), are outside the
+contract, as in any Zig library. `check-direct` derives the contract's types
+with a second walk from the same roots that crosses every declaration, function
+parameter and return, and the fields of every type except a Kosmos-owned
+object, so the custody rule's outside category is derived rather than asserted;
+the surface law also requires the outer session (`base.Session`) and the guest
+core to be absent. The outer session is therefore not host API: a host reaches
+it only through fields such as `Session.driver.outer`, or by naming their types
+with `@FieldType`. It still carries a tenure (issued when it starts or restores,
+advanced by `begin` and by its transaction's settle, released by `deinit`), so
+engine code that releases a copy twice or settles a transaction after its
+session is gone is refused under the ledger.
+
+At this head the field walk reaches 239 types (240 at `c57cec0`, 235 at
+`6ad1ff6`, 255 at `7632de2`), the contract walk 193 of them (196 at `c57cec0`,
+whose result tenure brought its type, the tracked tenure and the issuer identity
+into the contract), and the custody rule selects 69 (68 at `c57cec0`; the guest
+core is now selected by its receiver):
+
+| Category | Count | Holders |
+| --- | --- | --- |
+| Kosmos-owned | 17 | `Session` and its transaction, the `Driver` and its transaction, the outer session and its transaction, `Resident`, `RuntimeExperiment.Experiment`, `RuntimeArtifact`, `trusted.Retained`, the guest handle `Prepared.Guest`, `ExportedSource`, `ExportedRecoverySource`, and `Checkpoint` and `CapsuleReceipt` and their storage |
+| Caller-owned result | 18 | `Prepared`, `Publication`, `Published`, `RuntimeObservation`, `invocation.Outcome` and `Finished`, `Pending`, `Driver.Pump`, `Experiment.Pump` and `Segment`, `OuterInspection`, `views.Detailed`, `source_references.Owned` and the five `results.Owned` instances |
+| Borrowed input | 7 | `Resident.Destination` and `Publish`, `capsule.Verifier` and `SwitchOwner`, both compilers' `Options`, `Author` |
+| Host allocator | 3 | `AllocationBudget`, `Workspace` and its `Block` |
+| Outside the contract | 24 | the outer session's `Counter`, `Store`, `Store.Backing`, `Store.Journal`, `Frames` and `Frames.Journal`, both `Slots` instances and their readers, iterators, visits, layout nodes and layout branches, `Custody`, `Layouts`, the guest core, the session's cached observation `View`, the receipt storage's issuer `Identity`, and the frozen `compiler.SourceDefinition` an export holds |
 
 | Custody | Holders | Reads, writes and releases | Check |
 | --- | --- | --- | --- |
@@ -340,27 +373,23 @@ caller-owned result is reviewed:
 | Outer session storage (store, frames, guest lease), internal | `base.Session` (`Driver.outer`) | `begin`, its transaction's `commit` and `rollback`, `deinit` | the outer session's tenure: `begin` and a settle advance it, `deinit` releases it |
 | Execution fallback preparation (heap) and lockstep pair (heap `Lockstep`), internal | `Execution` (inside `Resident`, `invocation`) | every dispatch, `retainPrepared`, `coreSession` (which destroys the pair or the direct session, and refuses while a transaction is open), `deinit` | the execution's tenure, as before |
 | Resident state (execution, issuer identity, switch storage) | `Resident` | every operation through `enter`, `resolveRealization` and `abandonFenced`; retirement by `takeCheckpoint`, `close`, both transfers, `abandonFenced` | the resident's tenure, checked by every entrance, which also requires the execution's tenure, and released by retirement |
-| Checkpoint and capsule receipt storage (heap, holding an issuer reference) | receipt pointers, `Publication.checkpoint` | `bytes`, `pendingStateDigest`, `kind`, both transfers, `deinit` | a tenure in the storage each handle declares as `Storage` and casts its pointer to, since the pointer is the whole handle; a released receipt's tenure reads the quarantined poison. The custody rule selects both opaque handles by their public release and requires their declared storage to carry the tenure |
-| Caller-owned results (arenas, owned bytes, a receipt pointer, a pending request's bytes) | `Publication`, `RuntimeObservation`, `invocation.Outcome`, `base.Pending`, `Experiment.Segment`, `results.Owned` (`RuntimeCapsule.read` and `readCommand`, `RuntimeViews.capture`, `decodeReplayOutput`, the driver's events), `OuterInspection`, `views.Detailed`, `source_references.Owned` | `deinit`, `Publication.takeCheckpoint` | the result's `tenure.Result`, issued when it is produced: `deinit` is `tenure.released` and `takeCheckpoint` advances it, so a result released twice, through a copy or the original, and a stale copy released after `takeCheckpoint`, are refused under the ledger |
+| Checkpoint and capsule receipt storage (heap, holding an issuer reference) | receipt pointers, `Publication.checkpoint` | `bytes`, `pendingStateDigest`, `kind`, both transfers, `deinit` | a tenure in the storage each handle declares as `Storage`, since the pointer is the whole handle; the handle is made only by `tenure.seal`, which requires the storage to be live in the installed ledger's quarantine, and reaches its storage only through `tenure.unseal`, so a released receipt's tenure reads the quarantined poison. The custody rule selects both opaque handles by their receivers and requires their declared storage to carry the tenure and their bodies to cast nothing themselves |
+| Caller-owned results (arenas, owned bytes, a pending request's bytes; a receipt or handles as whole Kosmos-owned objects) | `Prepared`, `Publication`, `RuntimeObservation`, `invocation.Outcome`, `base.Pending`, `Experiment.Segment`, `results.Owned` (`RuntimeCapsule.read` and `readCommand`, `RuntimeViews.capture`, `decodeReplayOutput`, the driver's events), `OuterInspection`, `views.Detailed`, `source_references.Owned` | `deinit`, `Publication.takeCheckpoint` | none of their own: plain owned values the caller releases once. A Kosmos-owned object a result holds is released through its own tenure, and the result predicate keeps every other Kosmos custody out of results |
 | Driver parts (guest handle, artifact handle, outer session, command and initial bytes) | `Driver` (`Session.driver`, `Experiment.execution`, capsule restore and rehydration results) | `begin`, `submit`, `pump`, `exchange`, `checkpoint`, `pendingBinding`, `prepareProjectedReply`, `reply`, `replyExpected`, `driver.runtime`, `deinit` | the driver's tenure, advanced by every method and released by `deinit`; `driver.runtime` is `tenure.held` then `trusted.view` |
 | Experiment driver and observation bytes | `RuntimeExperiment.Experiment` | `begin`, `pump`, `completedSegment`, `checkpointOuter`, `deinit` | the experiment's tenure |
 | Export arena, definition and transport | `ExportedSource`, `ExportedRecoverySource` | `deinit` | the export's tenure, besides each retained core's |
 | Session and pair storage | core session, and internally the direct session and `Lockstep` | every method and release | their tenures, as before |
 
 A host that operates on a field of a Kosmos-owned object acts outside the host
-contract (see [executable semantics](executable-semantics.md)). A caller-owned
-result is owned data whose fields the host reads, and its release is the
-ledger's: a host that copies a result and releases both copies, or releases one
-twice, is refused as released before anything is freed, and a ledger test
-releases a `Publication` (encoded and recorded), its `invocation.Outcome` and a
-`RuntimeObservation` through a copy and the original. `projection.Owned` and
-`SourceDefinition` belong to the frozen 9.3.0 source closure and cannot carry a
-tenure without changing it, so neither reaches the host any more: every public
-decoder (`RuntimeCapsule.read` and `readCommand`, `RuntimeViews.capture`,
-`decodeReplayOutput`, the driver's events) returns `results.Owned`, which has
-the same `arena` and `value` fields and a result tenure, and the compiler
-namespaces no longer export `SourceDefinition`, which is now reachable only
-through the fields of exports. The tenure is the ledger's own record.
+contract (see [executable semantics](executable-semantics.md)). The `c57cec0`
+round gave every public decoder (`RuntimeCapsule.read` and `readCommand`,
+`RuntimeViews.capture`, `decodeReplayOutput`, the driver's events) the return
+type `results.Owned` so that it could carry a result tenure, because
+`projection.Owned` belongs to the frozen 9.3.0 source closure, and stopped
+exporting `SourceDefinition` from the compiler namespaces. Both stay: with the
+tenure removed, `results.Owned` has the same `arena` and `value` fields as
+`projection.Owned`, and `SourceDefinition` is reachable only through the fields
+of exports, outside the contract. The tenure is the ledger's own record.
 
 Seventeen confirmed defects of the direct realization were each restored alone
 through a re-injection toggle in a scratch worktree, and the simulation's 48
@@ -549,8 +578,8 @@ under the ledger and the simulation's quarantining allocator. A transaction was
 bound to its issuer's address rather than its identity: `s.begin()`, then
 `s.deinit()` and `s = try Session.start(...)` in the same variable, then
 `t.commit()` settled on the new session and ended the process at `6ad1ff6` with
-`attempt to use null value` at `store.zig:216`, no misuse recorded. At this head
-`begin` also records the issuer's tenure identity and `tenure.settled` refuses as
+`attempt to use null value` at `store.zig:216`, no misuse recorded. Since
+`c57cec0` `begin` also records the issuer's tenure identity and `tenure.settled` refuses as
 released, before it releases or advances anything, unless the issuer's current
 tenure bears it; the probe returns with the misuse recorded, and a ledger test
 settles a transaction of each of the six kinds after another owner has taken its
@@ -559,11 +588,44 @@ issuer's place and requires the new owner's own transaction to settle cleanly. A
 `6ad1ff6` with a segmentation fault at `0xaaaaaaaaaaaaaaba` in
 `ArenaAllocator.deinit` for a recorded outcome; for an encoded one the ledger
 refused only the receipt's second release and the outcome bytes were freed twice
-(one invalid release at the quarantining allocator). At this head both are
-refused as released before anything is freed, with no invalid release. Without a
-ledger both probes still fault, as any copied owner does outside test builds.
-A 1,000-seed sweep (15000000 to 15000999, 528 `transact` events) ran clean at
-`4f01dda`, whose test build this head shares.
+(one invalid release at the quarantining allocator). At `c57cec0`, whose results
+carried a result tenure, both were refused as released before anything was
+freed; the next round moved results out of the ownership law (below). A 1,000-seed
+sweep (15000000 to 15000999, 528 `transact` events) ran clean at `4f01dda`.
+
+The review of `c57cec0` found that a result tenure did not make a result's
+release safe. A result's own fields hold custody no tenure covers (every
+result's arena, `views.Detailed`'s Horos snapshot owner, the writable tenure
+field itself), so `var o = try r.drive(...); var c = o; c.arena.deinit();
+o.deinit();` recorded no misuse and then faulted at `0xaaaaaaaaaaaaaaba`. It
+also found that a sealed receipt released twice was refused only because the
+simulator's quarantining allocator never reuses an address, that the custody
+rule still accepted untenured holders in the contract as carried or by a
+free-text reason, that the sealed-handle rule trusted each handle's declared
+`Storage` and selected handles by receiver shape, and that `Resident.drive`,
+`driveEncoded` and `driveInto` issued a publication's result tenure and never
+released it. The owner then drew the boundary stated above, and this round
+builds it. No result carries a tenure: three drives under a ledger issue 6
+tenures at this head against 14 at `c57cec0`, and `tenure.Result` is gone. The
+reviewer's result probe is outside the ownership law and behaves as any doubly
+released Zig value: at this head, as at `c57cec0`, it records no misuse and
+faults at `0xaaaaaaaaaaaaaaba`. A receipt probe releases a checkpoint receipt,
+publishes another and releases the first again. With the subject allocating
+through an allocator that reuses a freed receipt storage's address, at
+`c57cec0` the second receipt takes the first's address and the stale release
+frees it with no misuse recorded (its bytes then read empty); at this head the
+first receipt's issuance stops at `tenure.seal`'s assertion, because its storage
+is not in the ledger's quarantine. With the subject allocating through the
+quarantine, both heads refuse the stale release as released and leave the
+second receipt live. The simulator had broken the precondition itself: at
+`c57cec0` its oracle and its capsule receipts allocated through the backing
+allocator, and with those three allocations restored at this head the pinned
+simulation stops at the assertion on the oracle's first capsule publication.
+Replacing `Checkpoint`'s `tenure.unseal` with a cast of its own makes the custody
+rule report `Checkpoint` as a Kosmos-owned holder without a tenure and
+`Publication` as failing its category, since the receipt it holds is no longer a
+whole Kosmos-owned object. A 1,000-seed sweep (16000000 to 16000999, 487
+`transact` events) ran clean at `37e8488`, whose code this head shares.
 
 The 42 traces in `test/direct/simulation` are pairwise distinct. The nine pinned in the
 `8588c4e` round are named above; the round before added nine, from `copied-direct-resident.ksim`
