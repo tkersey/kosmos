@@ -19,11 +19,6 @@ pub fn view(handle: *const Artifact) Error!View {
     return .{ .core = unseal(handle.sealed orelse return error.InvalidState) };
 }
 
-pub fn held(handle: *const Artifact) View {
-    std.debug.assert(handle.sealed != null);
-    return .{ .core = unseal(handle.sealed.?) };
-}
-
 pub fn adopt(core: *artifact.Core) Artifact {
     return .{ .sealed = seal(core) };
 }

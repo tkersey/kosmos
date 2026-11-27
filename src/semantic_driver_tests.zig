@@ -262,7 +262,7 @@ test "packaged specialized realization carries independently checked recovery an
         const inspected = try @import("semantic/realization.zig").inspect(
             a,
             &pump.outer,
-            driver.runtime(&pump),
+            try driver.runtime(&pump),
             guest.admitted(),
         );
         try std.testing.expect(inspected.committed > 0);
@@ -452,7 +452,7 @@ test "host pump binds guest ERS3 while retaining private operation microprogress
     try std.testing.expectError(error.InvalidBridge, pump.outer.replyBridge(@splat(0), 0, &.{}));
     try std.testing.expectError(
         error.InvalidBridge,
-        pump.outer.replyBridge(driver.runtime(&pump).program().identity(), 1, &.{}),
+        pump.outer.replyBridge((try driver.runtime(&pump)).program().identity(), 1, &.{}),
     );
     try expectPumpRollback(&pump, &statistics);
     try expectPumpObservations(&pump, &expected);

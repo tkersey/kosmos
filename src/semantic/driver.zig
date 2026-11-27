@@ -105,7 +105,7 @@ pub const Driver = struct {
         errdefer lease.release();
         var retained = try selected.clone();
         errdefer retained.deinit();
-        const executed = trusted.held(&retained);
+        const executed = try trusted.view(&retained);
         if (executed.guest()) |identity| if (!std.mem.eql(
             u8,
             &identity,
@@ -164,7 +164,7 @@ pub const Driver = struct {
         else
             try self.outer.begin();
         errdefer if (transaction) |*active| active.rollback(&self.outer);
-        try self.outer.replyBridge(runtime(self).program().identity(), 0, bytes);
+        try self.outer.replyBridge((try runtime(self)).program().identity(), 0, bytes);
         if (transaction) |*active| active.commit(&self.outer);
         self.allocator.free(self.command);
         self.command = bytes;
@@ -230,7 +230,7 @@ pub const Driver = struct {
 
     fn acceptCut(self: *Driver, event: service.Event, operation: Operation, revision: u64) !void {
         if (event != .cut) return error.InvalidServiceEvent;
-        const hooks = runtime(self).bundle().hooks;
+        const hooks = (try runtime(self)).bundle().hooks;
         if (hooks.enabled() != (event.cut.trace != null))
             return error.InvalidServiceEvent;
         if (event.cut.trace) |trace| {
@@ -276,7 +276,7 @@ pub const Driver = struct {
         return @import("realization.zig").guestCut(
             self.allocator,
             &self.outer,
-            runtime(self),
+            try runtime(self),
             self.guest.admitted(),
         );
     }
@@ -422,8 +422,8 @@ pub const Driver = struct {
     }
 };
 
-pub fn runtime(execution: *const Driver) trusted.View {
-    return trusted.held(&execution.selected);
+pub fn runtime(execution: *const Driver) trusted.Error!trusted.View {
+    return trusted.view(&execution.selected);
 }
 
 pub fn admitInitial(

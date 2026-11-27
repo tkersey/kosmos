@@ -44,11 +44,11 @@ fn retainedCacheRange(
     const pending = (try outer.store.get(outer.roots.pending.?)).pending;
     const frame = try outer.frames.get(pending.continuation.id);
     const reader = try outer.frames.slots.reader(frame.view);
-    for (driver.runtime(owner).bundle().recovery.anchors) |anchor| {
+    for ((try driver.runtime(owner)).bundle().recovery.anchors) |anchor| {
         if (anchor.function != frame.function or anchor.role != .published_service) continue;
         const state = try values.split(try reader.at(@intCast(anchor.parameters[0].slot)));
         const machine = try values.split(state.fields[
-            @intCast(driver.runtime(owner).bundle().recovery.layout.service_machine)
+            @intCast((try driver.runtime(owner)).bundle().recovery.layout.service_machine)
         ]);
         const cache_field = @backingInt(@import("machine.zig").Field.cache);
         const tree = try values.split(machine.fields[cache_field]);
@@ -631,7 +631,7 @@ fn advanceRecovery(selected: *trusted.Artifact, prepared: *base.Prepared) !void 
         const inspected = try @import("realization.zig").inspect(
             a,
             &owner.outer,
-            driver.runtime(&owner),
+            try driver.runtime(&owner),
             owner.guest.admitted(),
         );
         try std.testing.expect(inspected.committed != 0);
@@ -716,7 +716,7 @@ fn restoreTerminatorCut(
     const inspected = try @import("realization.zig").inspect(
         a,
         &owner.outer,
-        driver.runtime(owner),
+        try driver.runtime(owner),
         owner.guest.admitted(),
     );
     try std.testing.expect(inspected.committed > 0);
@@ -1616,13 +1616,13 @@ fn inspectCloneCursor(
             &parameters,
             cursor,
             progress,
-            driver.runtime(owner).bundle().guest != null,
+            (try driver.runtime(owner)).bundle().guest != null,
         )) return;
         try validateCloneCursor(owner, &values, &parameters, cursor);
         const inspection = try @import("realization.zig").inspect(
             a,
             &owner.outer,
-            driver.runtime(owner),
+            try driver.runtime(owner),
             owner.guest.admitted(),
         );
         try std.testing.expect(inspection.committed > 0);
@@ -1650,7 +1650,8 @@ fn mixedCloneRegion(owner: *driver.Driver, regions: []const CloneRegion) !?Clone
         };
         const tree = if (region.tree) argument else (try values.split(argument)).fields[2];
         const contents = try rawFrameContents(&values, tree);
-        const raw_present = contents.raw.len > 0 or driver.runtime(owner).bundle().guest == null;
+        const unbound = (try driver.runtime(owner)).bundle().guest == null;
+        const raw_present = contents.raw.len > 0 or unbound;
         if (raw_present and contents.references > 0) return region;
     }
     return null;
@@ -1671,7 +1672,7 @@ fn transferCloneRegion(
     const inspection = try @import("realization.zig").inspect(
         a,
         &owner.outer,
-        driver.runtime(owner),
+        try driver.runtime(owner),
         owner.guest.admitted(),
     );
     try std.testing.expect(inspection.committed > 0);
@@ -1880,7 +1881,7 @@ fn validateCloneCursor(
     parameters: []const data.graph.Value,
     cursor: u64,
 ) !void {
-    const helper = driver.runtime(owner).helpers()[3].program();
+    const helper = (try driver.runtime(owner)).helpers()[3].program();
     const entry = helper.functions[@intCast(helper.roots.entry)];
     try std.testing.expectEqual(@as(usize, 4), entry.inputs.len);
     var bytes: std.ArrayList(u8) = .empty;
@@ -1904,7 +1905,7 @@ fn validateCloneCursor(
     try bytes.appendSlice(a, &std.mem.toBytes(cursor));
     var validator = try base.Session.start(
         a,
-        driver.runtime(owner).helperExecutable(3),
+        (try driver.runtime(owner)).helperExecutable(3),
         bytes.items,
         .{},
     );

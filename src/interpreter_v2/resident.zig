@@ -502,7 +502,7 @@ pub const Resident = struct {
     }
     fn binding(state: *State) Error!capsules.Binding {
         const driver = &(try state.session.coreSession()).driver;
-        const selected = drivers.runtime(driver);
+        const selected = try drivers.runtime(driver);
         return .{
             .artifact = .{
                 .digest = selected.identity(),
@@ -526,7 +526,7 @@ pub const Resident = struct {
     pub fn runtimeBytes(self: *Resident, a: std.mem.Allocator) ![]u8 {
         const state = try self.enter();
         defer self.leave();
-        return drivers.runtime(&(try state.session.coreSession()).driver).encode(a);
+        return (try drivers.runtime(&(try state.session.coreSession()).driver)).encode(a);
     }
     pub fn runtimeObservation(self: *Resident, a: std.mem.Allocator) !RuntimeObservation {
         const state = try self.enter();

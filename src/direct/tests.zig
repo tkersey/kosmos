@@ -482,7 +482,8 @@ test "the direct engine pins the packaged semantic core it is qualified against"
     defer prepared.deinit();
     const pinned = &qualification.artifact_sha256;
     try std.testing.expectEqualSlices(u8, pinned, &try prepared.runtime.identity());
-    try std.testing.expectEqualSlices(u8, pinned, &trusted.held(&prepared.runtime).core.identity);
+    const executed = try trusted.view(&prepared.runtime);
+    try std.testing.expectEqualSlices(u8, pinned, &executed.core.identity);
     const builtin = @import("packaged_runtime").bytes;
     try std.testing.expectEqualSlices(u8, pinned, &artifact.digest(builtin));
     try std.testing.expectEqualStrings(
@@ -841,7 +842,7 @@ test "qualification follows the executed core and no label beside it" {
     defer a.free(input);
     var rewritten = try rewrittenRuntime();
     defer rewritten.deinit();
-    var forged = trusted.held(&rewritten).borrow();
+    var forged = (try trusted.view(&rewritten)).borrow();
     forged.identity = qualification.artifact_sha256;
     const wrapped = trusted.adopt(forged.core.?);
     var prepared = try core.Prepared.initWithRuntime(a, image, &wrapped);
@@ -882,7 +883,7 @@ test "a forged identity label cannot validate a derivation against another root"
     try RuntimeCompiler.validateAgainst(a, &derived, &parent);
     var other = try rewrittenRuntime();
     defer other.deinit();
-    var forged = trusted.held(&other).borrow();
+    var forged = (try trusted.view(&other)).borrow();
     forged.identity = try parent.identity();
     const wrapped = trusted.adopt(forged.core.?);
     try std.testing.expectEqual(
@@ -1039,6 +1040,29 @@ test "a capsule entrance admits the selected realization before it consumes cust
     const qualified_cut = try transferredCut(&qualified, input);
     defer qualified_cut.deinit();
     try expectCapsuleResumedOnCore(&qualified, qualified_cut);
+}
+
+test "a session whose runtime handle was released refuses with InvalidState" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    var prepared = try core.Prepared.init(a, image);
+    defer prepared.deinit();
+    var session = try core.Session.start(a, &prepared, input);
+    defer session.deinit();
+    try session.submitAdvance(.none, 1, null);
+    session.driver.selected.deinit();
+    try std.testing.expectEqual(null, session.trace());
+    try std.testing.expectError(error.InvalidState, session.pump(std.math.maxInt(u64)));
+    var absent = try core.Session.start(a, &prepared, input);
+    defer absent.deinit();
+    var selected = absent.driver.selected;
+    absent.driver.selected.sealed = null;
+    defer selected.deinit();
+    try std.testing.expectEqual(null, absent.trace());
+    try std.testing.expectError(error.InvalidState, absent.checkpoint(a));
+    try std.testing.expectError(error.InvalidState, absent.run(null));
 }
 
 test "a diverged lockstep refuses to become a core session" {
@@ -2317,7 +2341,8 @@ test "the packaged semantic core keeps the Kosmos 9.3.0 artifact identity" {
     try std.testing.expectEqualStrings(release_9_3_0.artifact_sha256, &identity);
     var prepared = try core.Prepared.init(a, release_9_3_0.image);
     defer prepared.deinit();
-    const executed = std.fmt.bytesToHex(trusted.held(&prepared.runtime).core.identity, .lower);
+    const view = try trusted.view(&prepared.runtime);
+    const executed = std.fmt.bytesToHex(view.core.identity, .lower);
     try std.testing.expectEqualStrings(release_9_3_0.artifact_sha256, &executed);
 }
 

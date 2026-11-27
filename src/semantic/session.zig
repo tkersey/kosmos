@@ -325,13 +325,16 @@ pub const Session = struct {
         self.driver.outer.store.statistics = if (statistics) |value| &value.storage else null;
     }
     fn attachCounters(self: *Session) void {
-        self.driver.outer.entry_counter = if (self.statistics) |statistics| .{
-            .functions = driver.runtime(&self.driver).bundle().template_entries,
-            .count = &statistics.multi_templates,
+        const selected = driver.runtime(&self.driver) catch null;
+        const bundle = if (selected) |view| view.bundle() else null;
+        const statistics = if (bundle != null) self.statistics else null;
+        self.driver.outer.entry_counter = if (statistics) |counted| .{
+            .functions = bundle.?.template_entries,
+            .count = &counted.multi_templates,
         } else null;
-        self.driver.outer.return_counter = if (self.statistics) |statistics| .{
-            .functions = driver.runtime(&self.driver).bundle().branch_returns,
-            .count = &statistics.branch_activations,
+        self.driver.outer.return_counter = if (statistics) |counted| .{
+            .functions = bundle.?.branch_returns,
+            .count = &counted.branch_activations,
         } else null;
     }
     fn clearView(self: *Session) void {
@@ -434,9 +437,10 @@ pub const Session = struct {
     pub fn trace(self: *const Session) ?service.instrumentation.Output {
         if (!self.tenure.current()) return null;
         const cut = self.driver.last_cut orelse return null;
+        const selected = driver.runtime(&self.driver) catch return null;
         return .{
-            .source = driver.runtime(&self.driver).bundle().manifest.source,
-            .realization = driver.runtime(&self.driver).identity(),
+            .source = selected.bundle().manifest.source,
+            .realization = selected.identity(),
             .guest = self.driver.guest.admitted().identity(),
             .guest_revision = self.driver.guest_revision,
             .trace = cut.trace orelse return null,
@@ -528,7 +532,7 @@ pub const Session = struct {
         var state = try realization.guestCut(
             self.allocator,
             &self.driver.outer,
-            driver.runtime(&self.driver),
+            try driver.runtime(&self.driver),
             self.driver.guest.admitted(),
         );
         defer state.deinit();

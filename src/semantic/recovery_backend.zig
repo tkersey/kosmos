@@ -123,7 +123,7 @@ pub fn compile(a: Allocator, options: legacy.Options) !Compiled {
         return err;
     };
     defer admitted.deinit();
-    const view = trusted.held(&admitted);
+    const view = try trusted.view(&admitted);
     try preflight(view);
     try validatePrepared(a, view, &definition, &inputs);
     return result;

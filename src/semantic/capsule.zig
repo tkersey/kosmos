@@ -79,7 +79,7 @@ pub fn publish(
 ) ![]u8 {
     if (pump.closed) return error.InvalidState;
     if (kind == .guest_cut and pump.operation != null) return error.GuestCutUnavailable;
-    const selected = driver.runtime(pump);
+    const selected = try driver.runtime(pump);
     const checked = try realization.inspect(a, &pump.outer, selected, pump.guest.admitted());
     if (pump.operation != .initialize and
         checked.committed == 0) return error.MissingRecoveryAnchor;
@@ -164,7 +164,7 @@ pub fn rehydrate(
     const destination = try trusted.view(target);
     if (!data.record.equal(
         artifact.Requirements,
-        driver.runtime(original).bundle().manifest.requirements,
+        (try driver.runtime(original)).bundle().manifest.requirements,
         destination.bundle().manifest.requirements,
     )) return error.IncompatibleRuntime;
     const revision = try std.math.add(u64, original.revision, 1);
@@ -402,7 +402,7 @@ fn validateRestored(a: std.mem.Allocator, result: *driver.Driver, record: Record
         const checked = try realization.inspect(
             a,
             &result.outer,
-            driver.runtime(result),
+            try driver.runtime(result),
             result.guest.admitted(),
         );
         if (result.operation != .initialize and
@@ -411,7 +411,7 @@ fn validateRestored(a: std.mem.Allocator, result: *driver.Driver, record: Record
             var cut = try realization.guestCut(
                 a,
                 &result.outer,
-                driver.runtime(result),
+                try driver.runtime(result),
                 result.guest.admitted(),
             );
             defer cut.deinit();

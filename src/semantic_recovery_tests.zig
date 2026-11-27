@@ -255,7 +255,7 @@ const Run = struct {
             const inspected = try @import("semantic/realization.zig").inspect(
                 a,
                 &owner.outer,
-                driver.runtime(owner),
+                try driver.runtime(owner),
                 owner.guest.admitted(),
             );
             if (anchor.role == .clone_context and inspected.clone_contexts != 0) {

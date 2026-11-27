@@ -187,10 +187,11 @@ pub const Experiment = struct {
     }
 
     pub fn checkpointOuter(self: *Experiment, a: std.mem.Allocator) ![]u8 {
+        const selected = try driver.runtime(&self.execution);
         const checkpoint = try self.execution.outer.checkpoint(a);
         defer a.free(checkpoint);
         return projection.encode(Record, a, .{
-            .runtime = driver.runtime(&self.execution).identity(),
+            .runtime = selected.identity(),
             .guest = self.execution.guest.admitted().identity(),
             .phase = self.phase,
             .stage = self.stage,

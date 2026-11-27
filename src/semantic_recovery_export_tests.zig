@@ -224,7 +224,7 @@ fn expectOrdinaryRoots(
     defer a.free(bytes);
     var admitted = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer admitted.deinit();
-    var ordinary = try legacy.exportBuiltinSource(a, &trusted.held(&admitted).borrow());
+    var ordinary = try legacy.exportBuiltinSource(a, &(try trusted.view(&admitted)).borrow());
     defer ordinary.deinit();
     const roots = @import("semantic/recovery_roles.zig").roots(&ordinary.definition);
     try std.testing.expect(data.record.equal(@TypeOf(roots), ordinary.value.generic_roles, roots));
