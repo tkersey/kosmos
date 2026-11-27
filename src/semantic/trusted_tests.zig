@@ -279,38 +279,58 @@ fn discharged(comptime T: type) bool {
     return false;
 }
 
-fn yieldsNothing(comptime Result: ?type) bool {
-    const Returned = Result orelse return true;
-    return switch (@typeInfo(Returned)) {
-        .void => true,
-        .error_union => |info| info.payload == void,
-        else => false,
-    };
-}
-
-fn releases(comptime Handle: type) bool {
+fn handled(comptime Handle: type) bool {
     inline for (comptime declNames(Handle)) |name| {
         const Function = @TypeOf(@field(Handle, name));
         if (@typeInfo(Function) != .@"fn") continue;
-        const info = @typeInfo(Function).@"fn";
-        if (info.param_types.len == 0) continue;
-        const Receiver = info.param_types[0] orelse return true;
-        if (Receiver == *Handle) return true;
-        if (Receiver == *const Handle and yieldsNothing(info.return_type)) return true;
+        const parameters = @typeInfo(Function).@"fn".param_types;
+        if (parameters.len == 0) continue;
+        const Receiver = parameters[0] orelse return true;
+        if (Receiver == *Handle or Receiver == *const Handle) return true;
     }
     return false;
+}
+
+fn body(comptime Handle: type) []const u8 {
+    @setEvalBranchQuota(declarations_max);
+    const name = @typeName(Handle)[kosmos_prefix.len..];
+    const split = std.mem.lastIndexOfScalar(u8, name, '.').?;
+    comptime var path: []const u8 = "../";
+    inline for (name[0..split]) |byte| path = path ++ &[_]u8{if (byte == '.') '/' else byte};
+    const text = @embedFile(path ++ ".zig");
+    const opening = "pub const " ++ name[split + 1 ..] ++ " = opaque {";
+    const start = (std.mem.indexOf(u8, text, opening) orelse
+        @compileError(@typeName(Handle) ++ " is not declared at the top of its file")) + opening.len;
+    var depth: usize = 1;
+    var index: usize = start;
+    while (depth != 0) : (index += 1) switch (text[index]) {
+        '{' => depth += 1,
+        '}' => depth -= 1,
+        '"', '\'' => |quote| {
+            index += 1;
+            while (text[index] != quote) : (index += 1) {
+                if (text[index] == '\\') index += 1;
+            }
+        },
+        '/', '\\' => |mark| if (text[index + 1] == mark) {
+            while (text[index] != '\n') index += 1;
+        },
+        else => {},
+    };
+    return text[start .. index - 1];
 }
 
 fn sealedStorage(comptime Handle: type) bool {
     if (!@hasDecl(Handle, "Storage")) return false;
     const Storage = @field(Handle, "Storage");
-    return @TypeOf(Storage) == type and tenured(Storage);
+    if (@TypeOf(Storage) != type or !tenured(Storage)) return false;
+    return std.mem.indexOf(u8, body(Handle), "@ptrCast") == null;
 }
 
 fn custodial(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"struct", .@"union" => holdsMemory(T) or tenured(T) or discharged(T),
-        .@"opaque" => releases(T),
+        .@"opaque" => handled(T),
         else => false,
     };
 }
@@ -629,7 +649,12 @@ fn expectNames(comptime expected: []const type, found: Names) !void {
 
 test "the custody rule classifies every holder by predicate and refuses each misfit" {
     const found = comptime inventory(&.{fixture}, &fixture_listed);
-    try expectNames(&.{ fixture.Holder, fixture.Sealed, fixture.Sealed.Storage }, found.of(.kosmos_owned));
+    try expectNames(&.{
+        fixture.Holder,
+        fixture.Sealed,
+        fixture.Sealed.Storage,
+        fixture.Forged.Storage,
+    }, found.of(.kosmos_owned));
     try expectNames(&.{ fixture.Result, fixture.Composed, fixture.Plain }, found.of(.result));
     try expectNames(&.{fixture.Options}, found.of(.borrowed));
     try expectNames(&.{ fixture.Pool, fixture.Pool.Block }, found.of(.host_allocator));
@@ -638,8 +663,11 @@ test "the custody rule classifies every holder by predicate and refuses each mis
         fixture.Transaction,
         fixture.Lease,
         fixture.Receipt,
+        fixture.Forged,
         fixture.Closable,
+        fixture.Viewed,
         fixture.Released,
+        preparation.Core,
     }, found.untenured);
     try expectNames(&.{ fixture.Releasing, fixture.Parted, fixture.Lent }, found.failing);
     try std.testing.expectEqual(0, found.misplaced.len);
@@ -651,10 +679,8 @@ test "the custody rule classifies every holder by predicate and refuses each mis
     });
     try expectNames(&.{ fixture.Holder, @FieldType(fixture.Holder, "journal") }, misfits.misplaced);
     try std.testing.expectEqual(1, misfits.unreached.len);
-    try std.testing.expect(comptime !custodial(fixture.Viewed));
     try std.testing.expect(comptime kosmosOwned(receipts.Checkpoint));
     try std.testing.expect(comptime kosmosOwned(receipts.CapsuleReceipt));
-    try std.testing.expect(comptime !custodial(preparation.Core));
     const transactions = [_]type{
         @import("session.zig").Session.Transaction,
         @import("driver.zig").Driver.Transaction,

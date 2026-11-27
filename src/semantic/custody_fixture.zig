@@ -19,6 +19,9 @@ pub const Holder = struct {
     pub fn sealed(_: *Holder) *Sealed {
         unreachable;
     }
+    pub fn forged(_: *Holder) *Forged {
+        unreachable;
+    }
     pub fn closable(_: *Holder) *Closable {
         unreachable;
     }
@@ -65,7 +68,19 @@ pub const Receipt = opaque {
 pub const Sealed = opaque {
     pub const Storage = struct { bytes: []u8, tenure: tenure.Tenure };
 
-    pub fn deinit(_: *Sealed) void {}
+    pub fn deinit(self: *Sealed) void {
+        _ = tenure.released(tenure.unseal(Sealed, self));
+    }
+};
+
+pub const Forged = opaque {
+    pub const Storage = struct { bytes: []u8, tenure: tenure.Tenure };
+    const Actual = struct { bytes: []u8 };
+
+    pub fn deinit(self: *Forged) void {
+        const actual: *Actual = @ptrCast(@alignCast(self));
+        actual.* = undefined;
+    }
 };
 
 pub const Closable = opaque {

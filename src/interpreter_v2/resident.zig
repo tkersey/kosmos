@@ -72,11 +72,8 @@ pub const Checkpoint = opaque {
         tenure: tenure.Tenure,
     };
 
-    fn storage(self: *const Checkpoint) *Storage {
-        return @ptrCast(@alignCast(@constCast(self)));
-    }
     fn owner(self: *const Checkpoint) ?*Storage {
-        return tenure.held(self.storage());
+        return tenure.held(tenure.unseal(Checkpoint, self));
     }
     pub fn bytes(self: *const Checkpoint) []const u8 {
         return (self.owner() orelse return &.{}).bytes;
@@ -85,7 +82,7 @@ pub const Checkpoint = opaque {
         return (self.owner() orelse return null).pending_digest;
     }
     pub fn deinit(self: *Checkpoint) void {
-        const live = tenure.released(self.storage()) orelse return;
+        const live = tenure.released(tenure.unseal(Checkpoint, self)) orelse return;
         const allocator = live.allocator;
         live.issuer.release();
         allocator.free(live.bytes);
@@ -105,11 +102,8 @@ pub const CapsuleReceipt = opaque {
         tenure: tenure.Tenure,
     };
 
-    fn storage(self: *const CapsuleReceipt) *Storage {
-        return @ptrCast(@alignCast(@constCast(self)));
-    }
     fn owner(self: *const CapsuleReceipt) ?*Storage {
-        return tenure.held(self.storage());
+        return tenure.held(tenure.unseal(CapsuleReceipt, self));
     }
     pub fn bytes(self: *const CapsuleReceipt) []const u8 {
         return (self.owner() orelse return &.{}).bytes;
@@ -118,7 +112,7 @@ pub const CapsuleReceipt = opaque {
         return (self.owner() orelse return null).kind;
     }
     pub fn deinit(self: *CapsuleReceipt) void {
-        const live = tenure.released(self.storage()) orelse return;
+        const live = tenure.released(tenure.unseal(CapsuleReceipt, self)) orelse return;
         const allocator = live.allocator;
         live.issuer.release();
         allocator.free(live.bytes);
@@ -476,7 +470,7 @@ pub const Resident = struct {
                 .outer_revision = outerRevision(session),
                 .tenure = .issue(),
             };
-            receipt = @ptrCast(storage);
+            receipt = tenure.seal(Checkpoint, storage);
             finished.checkpoint = null;
         }
         return receipt;
@@ -717,7 +711,7 @@ pub const Resident = struct {
             .outer_revision = driver.revision,
             .tenure = .issue(),
         };
-        return @ptrCast(storage);
+        return tenure.seal(CapsuleReceipt, storage);
     }
     pub fn transferCapsule(
         self: *Resident,

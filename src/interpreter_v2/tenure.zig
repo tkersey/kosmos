@@ -119,6 +119,14 @@ pub fn settled(transaction: anytype) ?@TypeOf(transaction) {
     return if (live.issuer.tenure.advance()) live else null;
 }
 
+pub fn seal(comptime Handle: type, storage: *Handle.Storage) *Handle {
+    return @ptrCast(storage);
+}
+
+pub fn unseal(comptime Handle: type, handle: *const Handle) *Handle.Storage {
+    return @ptrCast(@alignCast(@constCast(handle)));
+}
+
 pub fn retire(owner: anytype) void {
     const retired = owner.tenure;
     owner.* = undefined;
