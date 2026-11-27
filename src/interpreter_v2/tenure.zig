@@ -14,6 +14,7 @@ comptime {
 pub const Ledger = struct {
     epochs: []u64,
     identity: u64,
+    quarantine: ?*const Quarantine = null,
     issued: usize = 0,
     misuse: ?Misuse = null,
     exhausted: bool = false,
@@ -25,19 +26,103 @@ pub const Ledger = struct {
         return .{ .epochs = epochs, .identity = ledgers };
     }
 
-    pub fn install(self: *Ledger) void {
+    pub fn install(self: *Ledger, quarantine: *const Quarantine) void {
         std.debug.assert(installed == null);
+        self.quarantine = quarantine;
         installed = self;
     }
 
     pub fn uninstall(self: *Ledger) void {
         std.debug.assert(installed == self);
         installed = null;
+        self.quarantine = null;
     }
 
     fn refuse(self: *Ledger, misuse: Misuse) bool {
         if (self.misuse == null) self.misuse = misuse;
         return false;
+    }
+};
+
+pub const Quarantine = struct {
+    backing: std.mem.Allocator,
+    live: std.AutoArrayHashMapUnmanaged(usize, Live) = .empty,
+    quarantined: std.ArrayList(Block) = .empty,
+    invalid_releases: usize = 0,
+
+    const poison: u8 = 0xaa;
+    const Live = struct { len: usize, alignment: std.mem.Alignment };
+    const Block = struct { address: usize, live: Live };
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = std.mem.Allocator.noRemap,
+        .free = free,
+    };
+
+    pub fn allocator(self: *Quarantine) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    pub fn holds(self: *const Quarantine, memory: *const anyopaque) bool {
+        return self.live.contains(@intFromPtr(memory));
+    }
+
+    fn of(context: *anyopaque) *Quarantine {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const self = of(context);
+        self.live.ensureUnusedCapacity(self.backing, 1) catch return null;
+        self.quarantined.ensureUnusedCapacity(self.backing, self.live.count() + 1) catch
+            return null;
+        const result = self.backing.rawAlloc(len, alignment, ret) orelse return null;
+        self.live.putAssumeCapacity(@intFromPtr(result), .{ .len = len, .alignment = alignment });
+        return result;
+    }
+
+    fn resize(
+        context: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        len: usize,
+        ret: usize,
+    ) bool {
+        const self = of(context);
+        const entry = self.live.getPtr(@intFromPtr(memory.ptr)) orelse {
+            self.invalid_releases += 1;
+            return false;
+        };
+        if (!self.backing.rawResize(memory, alignment, len, ret)) return false;
+        entry.len = len;
+        return true;
+    }
+
+    fn free(context: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
+        const self = of(context);
+        const removed = self.live.fetchSwapRemove(@intFromPtr(memory.ptr)) orelse {
+            self.invalid_releases += 1;
+            return;
+        };
+        @memset(memory.ptr[0..removed.value.len], poison);
+        self.quarantined.appendAssumeCapacity(.{ .address = removed.key, .live = removed.value });
+    }
+
+    pub fn deinit(self: *Quarantine) void {
+        if (installed) |ledger| std.debug.assert(ledger.quarantine != @as(?*const Quarantine, self));
+        for (self.quarantined.items) |block| {
+            const memory: [*]u8 = @ptrFromInt(block.address);
+            self.backing.rawFree(memory[0..block.live.len], block.live.alignment, 0);
+        }
+        var entries = self.live.iterator();
+        while (entries.next()) |entry| {
+            const memory: [*]u8 = @ptrFromInt(entry.key_ptr.*);
+            self.backing.rawFree(memory[0..entry.value_ptr.len], entry.value_ptr.alignment, 0);
+        }
+        self.quarantined.deinit(self.backing);
+        self.live.deinit(self.backing);
+        self.* = undefined;
     }
 };
 
@@ -120,6 +205,7 @@ pub fn settled(transaction: anytype) ?@TypeOf(transaction) {
 }
 
 pub fn seal(comptime Handle: type, storage: *Handle.Storage) *Handle {
+    if (builtin.is_test) if (installed) |ledger| std.debug.assert(ledger.quarantine.?.holds(storage));
     return @ptrCast(storage);
 }
 
@@ -160,9 +246,11 @@ const Untracked = struct {
 };
 
 test "a ledger refuses a released or stale session copy before it is touched" {
+    var quarantine: Quarantine = .{ .backing = std.testing.allocator };
+    defer quarantine.deinit();
     var epochs: [4]u64 = undefined;
     var ledger: Ledger = .init(&epochs);
-    ledger.install();
+    ledger.install(&quarantine);
     defer ledger.uninstall();
     var live = Tracked.issue();
     const stale = live;
@@ -186,15 +274,17 @@ test "a ledger refuses a released or stale session copy before it is touched" {
 }
 
 test "an installed ledger refuses every tenure it does not record as live" {
+    var quarantine: Quarantine = .{ .backing = std.testing.allocator };
+    defer quarantine.deinit();
     var epochs: [2]u64 = undefined;
     var earlier_epochs: [1]u64 = undefined;
     var earlier: Ledger = .init(&earlier_epochs);
-    earlier.install();
+    earlier.install(&quarantine);
     const foreign = Tracked.issue();
     earlier.uninstall();
     var ledger: Ledger = .init(&epochs);
     const before = Tracked.issue();
-    ledger.install();
+    ledger.install(&quarantine);
     defer ledger.uninstall();
     const Owner = struct { tenure: Tracked };
     const poisoned: Tracked = .{
@@ -227,9 +317,11 @@ test "an installed ledger refuses every tenure it does not record as live" {
 }
 
 test "a ledger refuses an issuer that no longer bears the identity a settle recorded" {
+    var quarantine: Quarantine = .{ .backing = std.testing.allocator };
+    defer quarantine.deinit();
     var epochs: [2]u64 = undefined;
     var ledger: Ledger = .init(&epochs);
-    ledger.install();
+    ledger.install(&quarantine);
     defer ledger.uninstall();
     var first = Tracked.issue();
     const recorded = first.identity();
@@ -244,4 +336,28 @@ test "a ledger refuses an issuer that no longer bears the identity a settle reco
     ledger.misuse = null;
     try std.testing.expect(second.bears(second.identity()));
     try std.testing.expectEqual(null, ledger.misuse);
+}
+
+test "a quarantined sealed storage is never reused, so a stale release is refused" {
+    var quarantine: Quarantine = .{ .backing = std.testing.allocator };
+    defer quarantine.deinit();
+    var epochs: [2]u64 = undefined;
+    var ledger: Ledger = .init(&epochs);
+    ledger.install(&quarantine);
+    defer ledger.uninstall();
+    const Handle = opaque {
+        pub const Storage = struct { tenure: Tracked };
+    };
+    const allocator = quarantine.allocator();
+    const first = try allocator.create(Handle.Storage);
+    first.* = .{ .tenure = .issue() };
+    const handle = seal(Handle, first);
+    allocator.destroy(released(unseal(Handle, handle)).?);
+    const second = try allocator.create(Handle.Storage);
+    second.* = .{ .tenure = .issue() };
+    try std.testing.expect(second != first);
+    try std.testing.expectEqual(null, released(unseal(Handle, handle)));
+    try std.testing.expectEqual(Misuse.released, ledger.misuse.?);
+    allocator.destroy(released(second).?);
+    try std.testing.expectEqual(0, quarantine.invalid_releases);
 }

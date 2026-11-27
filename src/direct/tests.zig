@@ -2438,9 +2438,11 @@ test "a ledger refuses a copied or reapplied transaction of every kind" {
     defer a.free(image);
     const input = try workloads.arguments(a, .multi_shot, 0);
     defer a.free(input);
+    var quarantine: tenures.Quarantine = .{ .backing = a };
+    defer quarantine.deinit();
     var epochs: [1 << 12]u64 = undefined;
     var ledger: tenures.Ledger = .init(&epochs);
-    ledger.install();
+    ledger.install(&quarantine);
     defer ledger.uninstall();
     var prepared = try core.Prepared.initRealization(a, image, .direct);
     defer prepared.deinit();
@@ -2482,15 +2484,15 @@ test "a ledger refuses a transaction of every kind once its issuer is released" 
     defer a.free(image);
     const input = try workloads.arguments(a, .multi_shot, 0);
     defer a.free(input);
+    var quarantine: tenures.Quarantine = .{ .backing = a };
+    defer quarantine.deinit();
     var epochs: [1 << 12]u64 = undefined;
     var ledger: tenures.Ledger = .init(&epochs);
-    ledger.install();
+    ledger.install(&quarantine);
     defer ledger.uninstall();
     var prepared = try core.Prepared.initRealization(a, image, .direct);
     defer prepared.deinit();
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const owned = arena.allocator();
+    const owned = quarantine.allocator();
     var session = try core.Session.start(owned, &prepared, input);
     try expectReleasedIssuerRefused(&ledger, &session);
     const initial: @import("../semantic/service.zig").Initial = .{ .arguments = input };
@@ -2532,15 +2534,15 @@ test "a ledger refuses a transaction of every kind once another issuer takes its
     defer a.free(image);
     const input = try workloads.arguments(a, .multi_shot, 0);
     defer a.free(input);
+    var quarantine: tenures.Quarantine = .{ .backing = a };
+    defer quarantine.deinit();
     var epochs: [1 << 12]u64 = undefined;
     var ledger: tenures.Ledger = .init(&epochs);
-    ledger.install();
+    ledger.install(&quarantine);
     defer ledger.uninstall();
     var prepared = try core.Prepared.initRealization(a, image, .direct);
     defer prepared.deinit();
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const owned = arena.allocator();
+    const owned = quarantine.allocator();
     var session = try core.Session.start(owned, &prepared, input);
     try expectReplacedIssuerRefused(&ledger, &session, try core.Session.start(
         owned,

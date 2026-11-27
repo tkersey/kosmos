@@ -269,89 +269,6 @@ fn foreignCut(allocator: std.mem.Allocator) ![]u8 {
     return session.checkpoint(allocator);
 }
 
-const Ownership = struct {
-    backing: std.mem.Allocator,
-    live: std.AutoArrayHashMapUnmanaged(usize, Live) = .empty,
-    quarantined: std.ArrayList(Block) = .empty,
-    invalid_releases: usize = 0,
-
-    const poison: u8 = 0xaa;
-    const Live = struct { len: usize, alignment: std.mem.Alignment };
-    const Block = struct { address: usize, live: Live };
-    const vtable: std.mem.Allocator.VTable = .{
-        .alloc = alloc,
-        .resize = resize,
-        .remap = std.mem.Allocator.noRemap,
-        .free = free,
-    };
-
-    fn allocator(self: *Ownership) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    fn of(context: *anyopaque) *Ownership {
-        return @ptrCast(@alignCast(context));
-    }
-
-    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
-        const self = of(context);
-        self.live.ensureUnusedCapacity(self.backing, 1) catch return null;
-        self.quarantined.ensureUnusedCapacity(self.backing, self.live.count() + 1) catch
-            return null;
-        const result = self.backing.rawAlloc(len, alignment, ret) orelse return null;
-        self.live.putAssumeCapacity(@intFromPtr(result), .{ .len = len, .alignment = alignment });
-        return result;
-    }
-
-    fn resize(
-        context: *anyopaque,
-        memory: []u8,
-        alignment: std.mem.Alignment,
-        len: usize,
-        ret: usize,
-    ) bool {
-        const self = of(context);
-        const entry = self.live.getPtr(@intFromPtr(memory.ptr)) orelse {
-            self.invalid_releases += 1;
-            return false;
-        };
-        if (!self.backing.rawResize(memory, alignment, len, ret)) return false;
-        entry.len = len;
-        return true;
-    }
-
-    fn free(context: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
-        const self = of(context);
-        const removed = self.live.fetchSwapRemove(@intFromPtr(memory.ptr)) orelse {
-            self.invalid_releases += 1;
-            return;
-        };
-        @memset(memory.ptr[0..removed.value.len], poison);
-        self.quarantined.appendAssumeCapacity(.{ .address = removed.key, .live = removed.value });
-    }
-
-    fn reclaim(self: *Ownership) void {
-        for (self.quarantined.items) |block| {
-            const memory: [*]u8 = @ptrFromInt(block.address);
-            self.backing.rawFree(memory[0..block.live.len], block.live.alignment, 0);
-        }
-        self.quarantined.clearRetainingCapacity();
-        var entries = self.live.iterator();
-        while (entries.next()) |entry| {
-            const memory: [*]u8 = @ptrFromInt(entry.key_ptr.*);
-            self.backing.rawFree(memory[0..entry.value_ptr.len], entry.value_ptr.alignment, 0);
-        }
-        self.live.clearRetainingCapacity();
-    }
-
-    fn deinit(self: *Ownership) void {
-        self.reclaim();
-        self.quarantined.deinit(self.backing);
-        self.live.deinit(self.backing);
-        self.* = undefined;
-    }
-};
-
 const Fence = enum { diverged, mismatched };
 
 fn refusal(fence: Fence) anyerror {
@@ -416,7 +333,7 @@ const Simulator = struct {
     driven: u64 = 0,
     subject_prepared: core.Prepared,
     oracle_prepared: core.Prepared,
-    ownership: Ownership,
+    ownership: tenure.Quarantine,
     relocating: Relocating,
     ledger: tenure.Ledger,
     failing: std.testing.FailingAllocator,
@@ -437,8 +354,9 @@ const Simulator = struct {
     fn init(self: *Simulator, allocator: std.mem.Allocator, input: Input) !void {
         const epochs = try allocator.alloc(u64, tenures_max);
         errdefer allocator.free(epochs);
+        self.ownership = .{ .backing = allocator };
         self.ledger = .init(epochs);
-        self.ledger.install();
+        self.ledger.install(&self.ownership);
         errdefer self.ledger.uninstall();
         var guest: ?core.Prepared.Guest = if (input.trace.header.preparation == .image)
             null
@@ -484,10 +402,10 @@ const Simulator = struct {
         if (self.stale) |bytes| self.allocator.free(bytes);
         if (self.last.request) |bytes| self.allocator.free(bytes);
         self.events.deinit(self.allocator);
-        self.ownership.deinit();
         self.oracle_prepared.deinit();
         self.subject_prepared.deinit();
         self.ledger.uninstall();
+        self.ownership.deinit();
         self.allocator.free(self.ledger.epochs);
         self.* = undefined;
     }
@@ -593,7 +511,8 @@ const Simulator = struct {
         try self.labelLaw();
         if (self.subject_prepared.realization != constructed(self.header.preparation))
             return self.violated(.admission, "a constructor selected another realization");
-        self.oracle = try Resident.start(self.allocator, &self.oracle_prepared, self.arguments);
+        const oracle = self.ownership.allocator();
+        self.oracle = try Resident.start(oracle, &self.oracle_prepared, self.arguments);
         try self.oracle.?.setStatistics(&self.oracle_statistics);
         try self.enter(.{ .arguments = self.arguments }, self.header.realization, null);
     }
@@ -903,7 +822,11 @@ const Simulator = struct {
         defer self.allocator.free(saved);
         try self.releaseSubject();
         retire(&self.oracle, self.allocator);
-        self.oracle = try Resident.restore(self.allocator, &self.oracle_prepared, saved);
+        self.oracle = try Resident.restore(
+            self.ownership.allocator(),
+            &self.oracle_prepared,
+            saved,
+        );
         try self.oracle.?.setStatistics(&self.oracle_statistics);
         try self.enter(.{ .state = saved }, event.realization, event.fraction);
         try self.keepStale(saved);
@@ -1046,21 +969,21 @@ const Simulator = struct {
     }
 
     fn capsule(self: *Simulator, selected: Realization) !void {
+        const allocator = self.ownership.allocator();
         if (self.fence) |fence| return self.refusedByFence(
-            self.subject.?.publishCapsule(self.allocator, .guest_cut, provenance),
+            self.subject.?.publishCapsule(allocator, .guest_cut, provenance),
             fence,
         );
         const oracle = &self.oracle.?;
-        const expected = oracle.publishCapsule(self.allocator, .guest_cut, provenance) catch |err| {
+        const expected = oracle.publishCapsule(allocator, .guest_cut, provenance) catch |err| {
             if (runtime_types.resourceFailure(err)) |resource| return resource;
-            if (self.subject.?.publishCapsule(self.allocator, .guest_cut, provenance)) |published| {
+            if (self.subject.?.publishCapsule(allocator, .guest_cut, provenance)) |published| {
                 published.deinit();
                 return self.violated(.agreement, "a capsule published where the core refused");
             } else |_| return;
         };
         defer expected.deinit();
         const subject = &self.subject.?;
-        const allocator = self.allocator;
         const observed = subject.publishCapsule(allocator, .guest_cut, provenance) catch |err| {
             if (self.detected(err)) return;
             const refused = "a capsule was refused where the core published";
@@ -1073,7 +996,7 @@ const Simulator = struct {
         self.subject = null;
         var custody: Custody = .{ .capsule = capsules.reference(expected.bytes()) };
         self.oracle = try Resident.restoreCapsule(
-            self.allocator,
+            allocator,
             &self.oracle_prepared,
             expected.bytes(),
             custody.verifier(),
