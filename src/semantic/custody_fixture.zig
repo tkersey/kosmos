@@ -69,7 +69,7 @@ pub const Sealed = opaque {
     pub const Storage = struct { bytes: []u8, tenure: tenure.Tenure };
 
     pub fn deinit(self: *Sealed) void {
-        _ = tenure.released(tenure.unseal(Sealed, self));
+        _ = tenure.released(tenure.unseal(Sealed, self) orelse return);
     }
 };
 
@@ -87,7 +87,7 @@ pub const Minted = opaque {
     pub const Storage = struct { bytes: []u8, tenure: tenure.Tenure };
 
     pub fn deinit(self: *Minted) void {
-        _ = tenure.released(tenure.unseal(Minted, self));
+        _ = tenure.released(tenure.unseal(Minted, self) orelse return);
     }
 };
 
@@ -100,7 +100,7 @@ pub const Addressed = opaque {
     pub const Storage = struct { bytes: []u8, tenure: tenure.Tenure };
 
     pub fn deinit(self: *Addressed) void {
-        _ = tenure.released(tenure.unseal(Addressed, self));
+        _ = tenure.released(tenure.unseal(Addressed, self) orelse return);
     }
 };
 

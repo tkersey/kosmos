@@ -73,7 +73,7 @@ pub const Checkpoint = opaque {
     };
 
     fn owner(self: *const Checkpoint) ?*Storage {
-        return tenure.held(tenure.unseal(Checkpoint, self));
+        return tenure.held(tenure.unseal(Checkpoint, self) orelse return null);
     }
     pub fn bytes(self: *const Checkpoint) []const u8 {
         return (self.owner() orelse return &.{}).bytes;
@@ -82,7 +82,8 @@ pub const Checkpoint = opaque {
         return (self.owner() orelse return null).pending_digest;
     }
     pub fn deinit(self: *Checkpoint) void {
-        const live = tenure.released(tenure.unseal(Checkpoint, self)) orelse return;
+        const storage = tenure.unseal(Checkpoint, self) orelse return;
+        const live = tenure.released(storage) orelse return;
         live.issuer.release();
         live.allocator.free(live.bytes);
         tenure.destroy(Checkpoint, live);
@@ -102,7 +103,7 @@ pub const CapsuleReceipt = opaque {
     };
 
     fn owner(self: *const CapsuleReceipt) ?*Storage {
-        return tenure.held(tenure.unseal(CapsuleReceipt, self));
+        return tenure.held(tenure.unseal(CapsuleReceipt, self) orelse return null);
     }
     pub fn bytes(self: *const CapsuleReceipt) []const u8 {
         return (self.owner() orelse return &.{}).bytes;
@@ -111,7 +112,8 @@ pub const CapsuleReceipt = opaque {
         return (self.owner() orelse return null).kind;
     }
     pub fn deinit(self: *CapsuleReceipt) void {
-        const live = tenure.released(tenure.unseal(CapsuleReceipt, self)) orelse return;
+        const storage = tenure.unseal(CapsuleReceipt, self) orelse return;
+        const live = tenure.released(storage) orelse return;
         live.issuer.release();
         live.allocator.free(live.bytes);
         tenure.destroy(CapsuleReceipt, live);
