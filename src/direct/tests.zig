@@ -2587,3 +2587,40 @@ test "a ledger refuses a transaction of every kind once another issuer takes its
     ));
     try std.testing.expect(!ledger.exhausted);
 }
+
+test "a ledger lets each receipt Kosmos seals reach its storage and refuses it once released" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    var quarantine: tenures.Quarantine = .{ .backing = a };
+    defer quarantine.deinit();
+    var epochs: [1 << 12]u64 = undefined;
+    var ledger: tenures.Ledger = .init(&epochs);
+    ledger.install(&quarantine);
+    defer ledger.uninstall();
+    var prepared = try core.Prepared.initRealization(a, image, .core);
+    defer prepared.deinit();
+    const owned = quarantine.allocator();
+    var resident = try Resident.start(owned, &prepared, input);
+    defer if (resident.live) releaseResident(&resident);
+    owned.free(try resident.driveEncoded(owned, .none, .{ .quantum = 3 }));
+    const cut = try resident.publishCapsule(owned, .guest_cut, provenance);
+    try std.testing.expectEqual(.guest_cut, cut.kind().?);
+    try std.testing.expect(cut.bytes().len != 0);
+    cut.deinit();
+    try std.testing.expectEqual(null, ledger.misuse);
+    try std.testing.expectEqual(0, cut.bytes().len);
+    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
+    ledger.misuse = null;
+    var published = try resident.publish(.{ .encoded = owned }, .none, .{
+        .quantum = 3,
+        .checkpoint = .receipt,
+    });
+    defer published.deinit();
+    const receipt = published.checkpoint.?;
+    try std.testing.expect(receipt.bytes().len != 0);
+    try resident.transferCheckpoint(receipt);
+    try std.testing.expectEqual(null, ledger.misuse);
+    try std.testing.expectEqual(0, quarantine.invalid_releases);
+}
