@@ -8,7 +8,6 @@ const Observation = @import("observe.zig").Observation;
 const driver = @import("driver.zig");
 const base = @import("../base/session.zig");
 const Prepared = @import("../interpreter_v2/prepared.zig").Prepared;
-const tenure = @import("../interpreter_v2/tenure.zig");
 
 pub const Control = service.Control;
 pub const Stage = enum { initialized, advanced };
@@ -50,7 +49,6 @@ pub const Experiment = struct {
     stage: Stage = .initialized,
     guest_work: u64 = 0,
     observation: []u8 = &.{},
-    tenure: tenure.Tenure,
 
     pub fn init(
         a: std.mem.Allocator,
@@ -65,19 +63,16 @@ pub const Experiment = struct {
         const initial: service.Initial = .{ .state = decoded.state };
         return .{
             .execution = try driver.Driver.start(a, &prepared, runtime, initial),
-            .tenure = .issue(),
         };
     }
 
     pub fn deinit(self: *Experiment) void {
-        if (!self.tenure.release()) return;
         self.execution.allocator.free(self.observation);
         self.execution.deinit();
         self.* = undefined;
     }
 
     pub fn begin(self: *Experiment, control: Control, guest_quantum: u64) !void {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.phase != .ready) return error.OperationInProgress;
         if (control == .answer) try self.execution.prepareProjectedReply();
         try self.execution.submit(.{ .advance = .{
@@ -91,7 +86,6 @@ pub const Experiment = struct {
     }
 
     pub fn pump(self: *Experiment, base_quantum: u64) !Pump {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.phase == .ready) return error.NoOperation;
         if (base_quantum == 0) return .suspended;
         var transaction = try self.execution.begin();
@@ -143,7 +137,6 @@ pub const Experiment = struct {
     }
 
     pub fn completedSegment(self: *Experiment, a: std.mem.Allocator) !Segment {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.phase != .ready) return error.OperationInProgress;
         if (self.execution.closed or self.execution.operation != null)
             return error.InvalidExperiment;
@@ -192,7 +185,6 @@ pub const Experiment = struct {
     }
 
     pub fn checkpointOuter(self: *Experiment, a: std.mem.Allocator) ![]u8 {
-        if (!self.tenure.advance()) return error.InvalidState;
         const selected = try driver.runtime(&self.execution);
         const checkpoint = try self.execution.outer.checkpoint(a);
         defer a.free(checkpoint);
@@ -238,7 +230,6 @@ pub const Experiment = struct {
             .stage = record.value.stage,
             .guest_work = record.value.guest_work,
             .observation = observation,
-            .tenure = .issue(),
         };
         if (result.phase == .ready) {
             var completed = try result.completedSegment(a);
@@ -332,6 +323,5 @@ fn restoreExecution(
         .last_cut = record.last_cut,
         .revision = record.revision,
         .guest_revision = record.guest_revision,
-        .tenure = .issue(),
     };
 }

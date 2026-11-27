@@ -10,7 +10,6 @@ pub const instrumentation = @import("semantic/instrumentation.zig");
 pub const experiment = @import("semantic/experiment.zig");
 pub const transformation = @import("semantic/transformation.zig");
 pub const runtime_types = @import("interpreter_v2/runtime_types.zig");
-pub const tenure = @import("interpreter_v2/tenure.zig");
 pub const execution = @import("interpreter_v2/execution.zig");
 pub const direct = @import("direct/session.zig");
 pub const lockstep = @import("direct/lockstep.zig");

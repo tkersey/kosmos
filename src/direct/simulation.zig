@@ -9,7 +9,6 @@ const Handle = trusted.Artifact;
 const capsules = @import("../semantic/capsule.zig");
 const residents = @import("../interpreter_v2/resident.zig");
 const runtime_types = @import("../interpreter_v2/runtime_types.zig");
-const tenure = @import("../interpreter_v2/tenure.zig");
 const workloads = @import("../semantic_workloads.zig");
 const RuntimeCompiler = @import("../root.zig").internal.RuntimeCompiler;
 const RecoveryCompiler = @import("../recovery_root.zig").internal.RuntimeCompiler;
@@ -29,7 +28,7 @@ pub const Law = enum {
     agreement,
     admission,
     resource,
-    ownership,
+    release,
     fence,
     certification,
     fallback,
@@ -46,7 +45,7 @@ pub const Law = enum {
             .agreement => semantics ++ "requests, outcomes and rejection names follow the core",
             .admission => semantics ++ "only the pinned core starts, restores or resumes direct",
             .resource => semantics ++ "a resource failure is that failure and latches nothing",
-            .ownership => tiger ++ "retained state has one owner that releases it once",
+            .release => tiger ++ "retained state has one owner that releases it once",
             .fence => semantics ++ "a fenced resident refuses every operation but abandonFenced",
             .certification => semantics ++ "certify replays the resident's own segment and fences",
             .fallback => semantics ++ "a fallback reports the last cut as a core resident does",
@@ -135,7 +134,6 @@ pub const Report = struct {
 
 pub const kind_count = @typeInfo(EventKind).@"enum".field_names.len;
 const events_max = 48;
-const tenures_max = 1 << 20;
 const cuts_max = 4096;
 const containers_per_blob = 3;
 const quanta = [_]?u64{ null, 0, 1, 1, 2, 3, 5, 17, 256 };
@@ -215,7 +213,7 @@ pub const Interpreters = struct {
 };
 
 fn relabel(executed: *const Handle) Handle {
-    return .{ .sealed = executed.sealed, .tenure = executed.tenure };
+    return .{ .sealed = executed.sealed };
 }
 
 fn executesItsLabels(allocator: std.mem.Allocator, handle: *const Handle) !bool {
@@ -332,9 +330,8 @@ const Simulator = struct {
     driven: u64 = 0,
     subject_prepared: core.Prepared,
     oracle_prepared: core.Prepared,
-    ownership: tenure.Quarantine,
+    debug: std.heap.DebugAllocator(.{}),
     relocating: Relocating,
-    ledger: tenure.Ledger,
     failing: std.testing.FailingAllocator,
     subject: ?Resident = null,
     oracle: ?Resident = null,
@@ -351,12 +348,6 @@ const Simulator = struct {
     violation: ?Violation = null,
 
     fn init(self: *Simulator, allocator: std.mem.Allocator, input: Input) !void {
-        const epochs = try allocator.alloc(u64, tenures_max);
-        errdefer allocator.free(epochs);
-        self.ownership = .{ .backing = allocator };
-        self.ledger = .init(epochs);
-        self.ledger.install(&self.ownership);
-        errdefer self.ledger.uninstall();
         var guest: ?core.Prepared.Guest = if (input.trace.header.preparation == .image)
             null
         else
@@ -372,7 +363,6 @@ const Simulator = struct {
         else
             core.Prepared.initWithRuntime(allocator, image, runtime);
         errdefer oracle_prepared.deinit();
-        const ledger = self.ledger;
         self.* = .{
             .allocator = allocator,
             .interpreters = input.interpreters,
@@ -385,12 +375,11 @@ const Simulator = struct {
             .frontier = input.frontier,
             .subject_prepared = subject_prepared,
             .oracle_prepared = oracle_prepared,
-            .ownership = .{ .backing = allocator },
-            .ledger = ledger,
+            .debug = .{ .backing_allocator = allocator },
             .relocating = undefined,
             .failing = undefined,
         };
-        self.relocating = .{ .backing = self.ownership.allocator() };
+        self.relocating = .{ .backing = self.debug.allocator() };
         self.failing = std.testing.FailingAllocator.init(self.relocating.allocator(), .{});
     }
 
@@ -403,9 +392,7 @@ const Simulator = struct {
         self.events.deinit(self.allocator);
         self.oracle_prepared.deinit();
         self.subject_prepared.deinit();
-        self.ledger.uninstall();
-        self.ownership.deinit();
-        self.allocator.free(self.ledger.epochs);
+        _ = self.debug.deinit();
         self.* = undefined;
     }
 
@@ -420,11 +407,7 @@ const Simulator = struct {
         reference: ?anyerror,
         subject: ?anyerror,
     ) error{LawViolated} {
-        if (self.violation == null) self.violation = if (self.misused()) |misuse| .{
-            .law = .ownership,
-            .event = self.events.items.len,
-            .detail = misuse,
-        } else .{
+        if (self.violation == null) self.violation = .{
             .law = law,
             .event = self.events.items.len,
             .detail = detail,
@@ -446,28 +429,12 @@ const Simulator = struct {
     }
 
     fn simulate(self: *Simulator) !void {
-        self.exercise() catch |err| {
-            if (self.misused()) |misuse| return self.violated(.ownership, misuse);
-            return err;
-        };
-        if (self.misused()) |misuse| return self.violated(.ownership, misuse);
-        if (self.ledger.exhausted) return error.UnboundedSimulation;
+        try self.exercise();
     }
 
     fn settle(self: *Simulator) !void {
         retire(&self.subject, self.allocator);
         retire(&self.oracle, self.allocator);
-        if (self.ledger.exhausted) return error.UnboundedSimulation;
-        if (self.misused()) |misuse| return self.violated(.ownership, misuse);
-        if (self.ownership.invalid_releases != 0)
-            return self.violated(.ownership, "a retired resident made an invalid release");
-    }
-
-    fn misused(self: *const Simulator) ?[]const u8 {
-        return switch (self.ledger.misuse orelse return null) {
-            .released => "released custody was used or released again",
-            .stale => "a stale copy of custody was used or released",
-        };
     }
 
     fn exercise(self: *Simulator) !void {
@@ -477,10 +444,6 @@ const Simulator = struct {
             try self.events.append(self.allocator, event);
             self.kinds[@backingInt(std.meta.activeTag(event))] += 1;
             try self.apply(event);
-            if (self.misused()) |misuse| return self.violated(.ownership, misuse);
-            if (self.ledger.exhausted) return error.UnboundedSimulation;
-            if (self.ownership.invalid_releases != 0)
-                return self.violated(.ownership, "an event made an invalid release");
         }
         try self.finish();
         try self.costLaw();
@@ -510,7 +473,7 @@ const Simulator = struct {
         try self.labelLaw();
         if (self.subject_prepared.realization != constructed(self.header.preparation))
             return self.violated(.admission, "a constructor selected another realization");
-        const oracle = self.ownership.allocator();
+        const oracle = self.debug.allocator();
         self.oracle = try Resident.start(oracle, &self.oracle_prepared, self.arguments);
         try self.oracle.?.setStatistics(&self.oracle_statistics);
         try self.enter(.{ .arguments = self.arguments }, self.header.realization, null);
@@ -572,8 +535,6 @@ const Simulator = struct {
         };
         self.failing.fail_index = std.math.maxInt(usize);
         retire(&exhausted, self.allocator);
-        if (self.ownership.invalid_releases != 0)
-            return self.violated(.ownership, "an exhausted entrance made an invalid release");
     }
 
     fn control(self: *Simulator, arena: std.mem.Allocator, event: Publish) !protocol.Control {
@@ -755,11 +716,10 @@ const Simulator = struct {
     fn indexed(self: *Simulator) !void {
         if (self.fence != null) return;
         const resident = residents.simulation.execution(&self.subject.?);
-        const execution = tenure.held(resident) orelse return;
-        const session: *direct.Session = switch (execution.realized) {
+        const session: *direct.Session = switch (resident.realized) {
             .core => return,
-            .direct => |*selected| tenure.held(selected) orelse return,
-            .lockstep => |pair| (pair.sessions() orelse return).candidate,
+            .direct => |*selected| selected,
+            .lockstep => |pair| &pair.candidate,
         };
         var blobs: usize = 0;
         for (session.store.blob_alive.items) |alive| blobs += @intFromBool(alive);
@@ -822,7 +782,7 @@ const Simulator = struct {
         try self.releaseSubject();
         retire(&self.oracle, self.allocator);
         self.oracle = try Resident.restore(
-            self.ownership.allocator(),
+            self.debug.allocator(),
             &self.oracle_prepared,
             saved,
         );
@@ -969,7 +929,7 @@ const Simulator = struct {
     }
 
     fn capsule(self: *Simulator, selected: Realization) !void {
-        const allocator = self.ownership.allocator();
+        const allocator = self.debug.allocator();
         if (self.fence) |fence| return self.refusedByFence(
             self.subject.?.publishCapsule(allocator, .guest_cut, provenance),
             fence,
@@ -1043,8 +1003,8 @@ const Simulator = struct {
 
     fn transact(self: *Simulator, closing: Settle) !void {
         if (self.fence != null) return;
-        const subject = tenure.held(residents.simulation.execution(&self.subject.?)) orelse return;
-        const oracle = tenure.held(residents.simulation.execution(&self.oracle.?)) orelse return;
+        const subject = residents.simulation.execution(&self.subject.?);
+        const oracle = residents.simulation.execution(&self.oracle.?);
         const before = try subject.realization();
         var opened = subject.begin() catch return;
         var reference = oracle.begin() catch |err| {
@@ -1078,9 +1038,7 @@ const Simulator = struct {
         if (self.fence != null or self.faulted) return;
         const stale = self.stale orelse return;
         if (try self.subject.?.realization() != .lockstep) return;
-        const resident = residents.simulation.execution(&self.subject.?);
-        const execution = tenure.held(resident) orelse return;
-        const pair = tenure.held(execution.realized.lockstep) orelse return;
+        const pair = residents.simulation.execution(&self.subject.?).realized.lockstep;
         var replacement = direct.Session.restore(
             self.failing.allocator(),
             &self.subject_prepared,
@@ -1116,8 +1074,8 @@ const Simulator = struct {
             self.subject = null;
         }
         retire(&self.oracle, self.allocator);
-        if (self.ownership.invalid_releases != 0 or self.ownership.live.count() != 0)
-            return self.violated(.ownership, "a released resident left allocations behind");
+        if (self.debug.detectLeaks() != 0)
+            return self.violated(.release, "a released resident left allocations behind");
     }
 
     fn drain(self: *Simulator) !void {
@@ -1171,17 +1129,14 @@ const Simulator = struct {
         const executed = try root.identity();
         var released = try root.clone();
         released.deinit();
-        if (self.misused()) |misuse| return self.violated(.ownership, misuse);
         inline for (.{ RuntimeCompiler, RecoveryCompiler }) |Compiler| {
             const approved = try Compiler.approvedRootIdentity(&candidate);
             if (!std.mem.eql(u8, &approved, &executed))
                 return self.violated(.ancestry, "the approved root followed a relabelled handle");
             const refused = Compiler.approvedRootIdentity(&released);
-            const probed = self.ledger.misuse;
-            self.ledger.misuse = null;
             if (refused) |_| {
                 return self.violated(.ancestry, "a released artifact named an approved root");
-            } else |err| if (err != error.InvalidState or probed != .released)
+            } else |err| if (err != error.InvalidState)
                 return self.violated(.ancestry, "a released artifact was refused otherwise");
         }
         const parent = try interpreters.packaged.identity();
@@ -1424,7 +1379,7 @@ const CostRun = struct {
     }
 
     fn projection(self: *CostRun) !usize {
-        const session = tenure.held(&self.session) orelse return error.InvalidState;
+        const session = &self.session;
         if (session.store.encoded_sequences.count() == 0) return 0;
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();

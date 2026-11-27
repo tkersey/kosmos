@@ -10,7 +10,6 @@ const heap = @import("../interpreter_v2/store.zig");
 const bindings = @import("../interpreter_v2/activation_frames.zig");
 const read = @import("../interpreter_v2/operands.zig").read;
 const profile = @import("profile.zig");
-const tenure = @import("../interpreter_v2/tenure.zig");
 const protocol = data.invocation;
 pub const Prepared = @import("../interpreter_v2/prepared.zig").Prepared;
 pub const Error = @import(
@@ -63,57 +62,49 @@ pub const Session = struct {
     /// effect on control, values or grants and is never serialized.
     entry_counter: ?Counter = null,
     return_counter: ?Counter = null,
-    tenure: tenure.Tenure,
 
     pub const Transaction = struct {
         issuer: *Session,
-        issuer_identity: tenure.Identity,
         roots: g.Roots,
         status: g.Status,
         terminal: ?g.NodeRef,
         poisoned: bool,
         transitions: usize,
         collection_remaining: usize,
-        tenure: tenure.Tenure,
 
         pub fn commit(self: *Transaction) void {
-            const live = tenure.settled(self) orelse return;
-            const session = live.issuer;
+            const session = self.issuer;
             session.store.commit();
             session.frames.commit();
-            tenure.retire(live);
+            self.* = undefined;
         }
         pub fn rollback(self: *Transaction) void {
-            const live = tenure.settled(self) orelse return;
-            const session = live.issuer;
+            const session = self.issuer;
             session.frames.rollback(session.store.nodes.items.len);
             session.store.rollback();
-            session.roots = live.roots;
-            session.status = live.status;
-            session.terminal = live.terminal;
-            session.poisoned = live.poisoned;
-            session.transitions = live.transitions;
-            session.collection_remaining = live.collection_remaining;
-            tenure.retire(live);
+            session.roots = self.roots;
+            session.status = self.status;
+            session.terminal = self.terminal;
+            session.poisoned = self.poisoned;
+            session.transitions = self.transitions;
+            session.collection_remaining = self.collection_remaining;
+            self.* = undefined;
         }
     };
 
     pub fn begin(self: *Session) Error!Transaction {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.poisoned) return error.InvalidState;
         try self.store.begin();
         errdefer self.store.rollback();
         try self.frames.begin(self.store.nodes.items.len);
         return .{
             .issuer = self,
-            .issuer_identity = self.tenure.identity(),
             .roots = self.roots,
             .status = self.status,
             .terminal = self.terminal,
             .poisoned = self.poisoned,
             .transitions = self.transitions,
             .collection_remaining = self.collection_remaining,
-            .tenure = .issue(),
         };
     }
 
@@ -410,7 +401,6 @@ pub const Session = struct {
             .value_facts = core.admitted().schemaFacts(),
             .frames = frames,
             .store = .{ .allocator = allocator },
-            .tenure = .issue(),
         };
     }
 
@@ -472,15 +462,14 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
-        const live = tenure.released(self) orelse return;
-        var temporary = live.step_scratch.promote(live.allocator);
+        var temporary = self.step_scratch.promote(self.allocator);
         temporary.deinit();
-        live.edge_values.deinit(live.allocator);
-        live.frames.deinit();
-        live.store.deinit();
-        live.flow.deinit();
-        live.prepared.deinit();
-        tenure.retire(live);
+        self.edge_values.deinit(self.allocator);
+        self.frames.deinit();
+        self.store.deinit();
+        self.flow.deinit();
+        self.prepared.deinit();
+        self.* = undefined;
     }
 
     pub fn checkpoint(self: *Session, allocator: std.mem.Allocator) Error![]u8 {

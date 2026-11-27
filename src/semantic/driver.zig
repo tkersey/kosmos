@@ -9,7 +9,6 @@ const trusted = @import("trusted.zig");
 const service = @import("service.zig");
 const projection = @import("projection.zig");
 const results = @import("results.zig");
-const tenure = @import("../interpreter_v2/tenure.zig");
 const protocol = data.invocation;
 
 pub const Operation = enum { initialize, advance, observe, project, finish };
@@ -47,11 +46,9 @@ pub const Driver = struct {
     closed: bool = false,
     transaction_active: bool = false,
     statistics: ?*@import("../interpreter_v2/runtime_types.zig").Statistics = null,
-    tenure: tenure.Tenure,
 
     pub const Transaction = struct {
         issuer: *Driver,
-        issuer_identity: tenure.Identity,
         outer: base.Session.Transaction,
         operation: ?Operation,
         command: []u8,
@@ -60,38 +57,34 @@ pub const Driver = struct {
         revision: u64,
         guest_revision: u64,
         closed: bool,
-        tenure: tenure.Tenure,
 
         pub fn commit(self: *Transaction) void {
-            const live = tenure.settled(self) orelse return;
-            const owner = live.issuer;
-            live.outer.commit();
-            owner.allocator.free(live.command);
+            const owner = self.issuer;
+            self.outer.commit();
+            owner.allocator.free(self.command);
             owner.transaction_active = false;
             owner.releaseInitial();
-            tenure.retire(live);
+            self.* = undefined;
         }
         pub fn rollback(self: *Transaction) void {
-            const live = tenure.settled(self) orelse return;
-            const owner = live.issuer;
-            live.outer.rollback();
+            const owner = self.issuer;
+            self.outer.rollback();
             owner.allocator.free(owner.command);
-            owner.command = live.command;
-            owner.operation = live.operation;
-            owner.last_cut = live.last_cut;
-            owner.expected_reply = live.expected_reply;
-            owner.revision = live.revision;
-            owner.guest_revision = live.guest_revision;
-            owner.closed = live.closed;
+            owner.command = self.command;
+            owner.operation = self.operation;
+            owner.last_cut = self.last_cut;
+            owner.expected_reply = self.expected_reply;
+            owner.revision = self.revision;
+            owner.guest_revision = self.guest_revision;
+            owner.closed = self.closed;
             owner.transaction_active = false;
-            tenure.retire(live);
+            self.* = undefined;
         }
     };
 
     /// The enclosing publication fence can include several private exchanges
     /// and output allocation. Journals retain only changed base storage.
     pub fn begin(self: *Driver) !Transaction {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.transaction_active) return error.InvalidState;
         const command = try self.allocator.dupe(u8, self.command);
         errdefer self.allocator.free(command);
@@ -99,7 +92,6 @@ pub const Driver = struct {
         self.transaction_active = true;
         return .{
             .issuer = self,
-            .issuer_identity = self.tenure.identity(),
             .outer = outer,
             .operation = self.operation,
             .command = command,
@@ -108,7 +100,6 @@ pub const Driver = struct {
             .revision = self.revision,
             .guest_revision = self.guest_revision,
             .closed = self.closed,
-            .tenure = .issue(),
         };
     }
 
@@ -151,11 +142,9 @@ pub const Driver = struct {
             .selected = retained,
             .initial = input,
             .outer = try base.Session.start(a, executed.executable(), arguments, executed.bridge()),
-            .tenure = .issue(),
         };
     }
     pub fn deinit(self: *Driver) void {
-        if (!self.tenure.release()) return;
         self.allocator.free(self.command);
         self.allocator.free(self.initial);
         self.outer.deinit();
@@ -173,7 +162,6 @@ pub const Driver = struct {
     /// Submit exactly once. Pumping after suspension never re-applies this
     /// command. A failed submission leaves the previous event retryable.
     pub fn submit(self: *Driver, command: service.Command) !void {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.closed or self.operation != null) return error.OperationInProgress;
         if (command == .advance and command.advance.control == .answer)
             try self.admitAnswer(command.advance.control.answer);
@@ -201,7 +189,6 @@ pub const Driver = struct {
 
     /// The budget counts base transitions. It is never reported as guest work.
     pub fn pump(self: *Driver, budget: ?u64) !Pump {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.closed) return .closed;
         const operation = self.operation orelse return error.NoOperation;
         const revision = try std.math.add(u64, self.revision, 1);
@@ -288,7 +275,6 @@ pub const Driver = struct {
 
     /// Demanded reconstruction, never a complete shadow on each guest step.
     pub fn checkpoint(self: *Driver, a: std.mem.Allocator) ![]u8 {
-        if (!self.tenure.advance()) return error.InvalidState;
         var canonical = try self.projectState();
         defer canonical.deinit();
         return data.state_image.emitWith(self.allocator, canonical.state, a);
@@ -305,7 +291,6 @@ pub const Driver = struct {
     }
 
     pub fn pendingBinding(self: *Driver, a: std.mem.Allocator, materialize: bool) !base.Pending {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.statistics) |statistics| {
             statistics.state_projections +|= 1;
             statistics.pending_bindings +|= 1;
@@ -316,7 +301,6 @@ pub const Driver = struct {
     }
 
     pub fn prepareProjectedReply(self: *Driver) !void {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.closed or self.operation != null or self.last_cut == null or
             self.last_cut.?.status != .parked) return error.InvalidState;
         const actual = try self.outer.observe();
@@ -419,7 +403,6 @@ pub const Driver = struct {
     /// ERS3 is checked against the real guest request and result schema before
     /// the value enters the private source service. The bridge has no grant.
     pub fn reply(self: *Driver, bytes: []const u8, quantum: u64) !void {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.operation != null) return error.OperationInProgress;
         try self.replyExpected(bytes, try self.currentExpected(), quantum);
     }
@@ -430,7 +413,6 @@ pub const Driver = struct {
         expected: ExpectedReply,
         quantum: u64,
     ) !void {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.operation != null) return error.OperationInProgress;
         var response = try protocol.decode(protocol.Result, self.allocator, bytes);
         defer response.deinit();
@@ -450,8 +432,7 @@ pub const Driver = struct {
 };
 
 pub fn runtime(execution: *const Driver) trusted.Error!trusted.View {
-    const live = tenure.held(execution) orelse return error.InvalidState;
-    return trusted.view(&live.selected);
+    return trusted.view(&execution.selected);
 }
 
 pub fn admitInitial(

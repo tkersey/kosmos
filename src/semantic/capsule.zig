@@ -8,7 +8,6 @@ const service = @import("service.zig");
 const driver = @import("driver.zig");
 const projection = @import("projection.zig");
 const results = @import("results.zig");
-const tenure = @import("../interpreter_v2/tenure.zig");
 const realization = @import("realization.zig");
 const base = @import("../base/session.zig");
 const preparation = @import("../interpreter_v2/prepared.zig");
@@ -396,7 +395,6 @@ fn restoreOuterExecution(
         .last_cut = record.last_cut,
         .revision = record.outer_revision,
         .guest_revision = record.guest_revision,
-        .tenure = .issue(),
     };
 }
 

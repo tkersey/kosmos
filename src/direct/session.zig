@@ -14,8 +14,6 @@ const control = @import("control.zig");
 const unwind = @import("unwind.zig");
 const advance = @import("advance.zig");
 const qualification = @import("qualification.zig");
-const tenures = @import("../interpreter_v2/tenure.zig");
-const Tenure = tenures.Tenure;
 const protocol = data.invocation;
 pub const Prepared = @import("../semantic/session.zig").Prepared;
 pub const Statistics = runtime_types.Statistics;
@@ -47,7 +45,6 @@ pub const Session = struct {
     collection_cursors: usize = 8,
     pending_blob_collection: bool = false,
     statistics: ?*Statistics = null,
-    tenure: Tenure,
 
     pub const Cut = struct {
         guest_work: u64 = 0,
@@ -66,7 +63,6 @@ pub const Session = struct {
 
     pub const Transaction = struct {
         issuer: *Session,
-        issuer_identity: tenures.Identity,
         roots: g.Roots,
         status: g.Status,
         terminal: ?g.NodeRef,
@@ -75,42 +71,37 @@ pub const Session = struct {
         cut: Cut,
         collection_cursors: usize,
         pending_blob_collection: bool,
-        tenure: Tenure,
 
         pub fn commit(self: *Transaction) void {
-            const live = tenures.settled(self) orelse return;
-            const session = live.issuer;
+            const session = self.issuer;
             session.store.commit();
             session.frames.commit();
-            tenures.retire(live);
+            self.* = undefined;
         }
         pub fn rollback(self: *Transaction) void {
-            const live = tenures.settled(self) orelse return;
-            const session = live.issuer;
+            const session = self.issuer;
             session.offsets.clear();
             session.frames.rollback(session.store.nodes.items.len);
             session.store.rollback();
-            session.roots = live.roots;
-            session.status = live.status;
-            session.terminal = live.terminal;
-            session.poisoned = live.poisoned;
-            session.transitions = live.transitions;
-            session.cut = live.cut;
-            session.collection_cursors = live.collection_cursors;
-            session.pending_blob_collection = live.pending_blob_collection;
-            tenures.retire(live);
+            session.roots = self.roots;
+            session.status = self.status;
+            session.terminal = self.terminal;
+            session.poisoned = self.poisoned;
+            session.transitions = self.transitions;
+            session.cut = self.cut;
+            session.collection_cursors = self.collection_cursors;
+            session.pending_blob_collection = self.pending_blob_collection;
+            self.* = undefined;
         }
     };
 
     pub fn begin(self: *Session) Error!Transaction {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.poisoned) return error.InvalidState;
         try self.store.begin();
         errdefer self.store.rollback();
         try self.frames.begin(self.store.nodes.items.len);
         return .{
             .issuer = self,
-            .issuer_identity = self.tenure.identity(),
             .roots = self.roots,
             .status = self.status,
             .terminal = self.terminal,
@@ -119,7 +110,6 @@ pub const Session = struct {
             .cut = self.cut,
             .collection_cursors = self.collection_cursors,
             .pending_blob_collection = self.pending_blob_collection,
-            .tenure = .issue(),
         };
     }
 
@@ -157,7 +147,6 @@ pub const Session = struct {
             .frames = frames,
             .store = .{ .allocator = allocator },
             .offsets = .{ .allocator = allocator },
-            .tenure = .issue(),
         };
     }
 
@@ -198,19 +187,15 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
-        if (!self.tenure.release()) return;
-        const tenure = self.tenure;
         self.offsets.deinit();
         self.frames.deinit();
         self.store.deinit();
         self.flow.deinit();
         self.prepared.deinit();
         self.* = undefined;
-        self.tenure = tenure;
     }
 
     pub fn setStatistics(self: *Session, statistics: ?*Statistics) void {
-        if (!self.tenure.advance()) return;
         self.statistics = statistics;
         self.store.statistics = if (statistics) |value| &value.storage else null;
     }
@@ -227,7 +212,6 @@ pub const Session = struct {
     }
 
     pub fn checkpoint(self: *Session, allocator: std.mem.Allocator) Error![]u8 {
-        if (!self.tenure.advance()) return error.InvalidState;
         return (try self.serializeCheckpoint(.{ .allocate = allocator }, null)).bytes.?;
     }
 
@@ -236,7 +220,6 @@ pub const Session = struct {
         destination: data.state_image.Destination,
         hasher: ?*std.crypto.hash.sha2.Sha256,
     ) Error!data.state_image.Serialization {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.poisoned) return error.InvalidState;
         if (self.statistics) |statistics| statistics.state_projections +|= 1;
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
@@ -314,7 +297,6 @@ pub const Session = struct {
         return control.takeCapture(self, value);
     }
     pub fn terminalExit(self: *const Session) Error!g.Exit {
-        if (!self.tenure.current()) return error.InvalidState;
         const node = try self.store.get(self.terminal orelse return error.InvalidState);
         return switch (node) {
             .exit => |exit| exit,
@@ -339,7 +321,6 @@ pub const Session = struct {
         try unwind.failValues(self, value, saved.parent, values);
     }
     pub fn cancel(self: *Session, reason: data.invocation.Reason) Error!void {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.poisoned or self.terminal != null) return error.InvalidState;
         if (reason == .text and !std.unicode.utf8ValidateSlice(reason.text))
             return error.InvalidUtf8;
@@ -361,7 +342,6 @@ pub const Session = struct {
     }
 
     pub fn bytes(self: *Session, value: *const g.Value) Error![]const u8 {
-        if (!self.tenure.advance()) return error.InvalidState;
         return self.evaluator(self.allocator).bytes(value);
     }
 
@@ -378,12 +358,10 @@ pub const Session = struct {
     }
 
     pub fn isTerminal(self: *const Session) bool {
-        if (!self.tenure.current()) return false;
         return self.terminal != null;
     }
 
     pub fn observe(self: *Session) Error!Observation {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.poisoned) return error.InvalidState;
         if (self.terminal != null) {
             const exit = try self.terminalExit();
@@ -409,7 +387,6 @@ pub const Session = struct {
     }
 
     pub fn run(self: *Session, quantum: ?u64) Error!Observation {
-        if (!self.tenure.advance()) return error.InvalidState;
         const exchanged = quantum != 0 and self.terminal == null;
         var steps: u64 = 0;
         while (self.terminal == null and (self.status == .active or self.status == .unwinding) and
@@ -424,14 +401,12 @@ pub const Session = struct {
     }
 
     pub fn step(self: *Session) Error!void {
-        if (!self.tenure.advance()) return error.InvalidState;
         const work = try advance.step(self, 1);
         try advance.finishRetention(self);
         self.cut = try self.cut.settled(work, false);
     }
 
     pub fn resumeYield(self: *Session) Error!void {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.poisoned or self.status != .yielded) return error.InvalidState;
         self.cut = try self.cut.settled(0, true);
         self.status = .active;
@@ -446,7 +421,6 @@ pub const Session = struct {
         allocator: std.mem.Allocator,
         materialize: bool,
     ) Error!Pending {
-        if (!self.tenure.advance()) return error.InvalidState;
         if (self.poisoned or self.terminal != null or self.status != .parked)
             return error.InvalidState;
         if (self.statistics) |statistics| statistics.pending_bindings +|= 1;
@@ -480,7 +454,6 @@ pub const Session = struct {
     }
 
     pub fn answer(self: *Session, input: []const u8) Error!void {
-        if (!self.tenure.advance()) return error.InvalidState;
         var response = try protocol.decode(protocol.Result, self.allocator, input);
         defer response.deinit();
         var expected = try self.pendingBinding(self.allocator, false);
@@ -489,7 +462,6 @@ pub const Session = struct {
     }
 
     pub fn answerExpected(self: *Session, input: []const u8, expected: ExpectedReply) Error!void {
-        if (!self.tenure.advance()) return error.InvalidState;
         var response = try protocol.decode(protocol.Result, self.allocator, input);
         defer response.deinit();
         try self.admitReply(response.value, expected);

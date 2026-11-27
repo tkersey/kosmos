@@ -4,7 +4,6 @@ const old = @import("horos");
 const current = @import("horos_recovery");
 const artifact = runtime.artifact;
 const trusted = runtime.trusted;
-const tenure = runtime.tenure;
 const backend = @import("recovery_backend.zig");
 const legacy = runtime.compiler;
 const roles = @import("recovery_roles.zig");
@@ -44,10 +43,8 @@ pub const ExportedRecoverySource = struct {
     retained: trusted.Retained,
     definition: legacy.SourceDefinition,
     transport: opt.Decoded,
-    tenure: tenure.Tenure,
 
     pub fn deinit(self: *ExportedRecoverySource) void {
-        if (!self.tenure.release()) return;
         self.transport.deinit();
         self.definition.deinit();
         trusted.release(&self.retained);
@@ -103,7 +100,6 @@ pub fn exportRecoverySource(
         .retained = retained,
         .definition = definition,
         .transport = validated.proof,
-        .tenure = .issue(),
     };
 }
 

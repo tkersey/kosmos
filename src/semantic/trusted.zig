@@ -2,7 +2,6 @@ const std = @import("std");
 const data = @import("horos_data");
 const artifact = @import("artifact.zig");
 const profile = @import("../base/profile.zig");
-const tenure = @import("../interpreter_v2/tenure.zig");
 
 pub const Error = error{InvalidState};
 
@@ -17,30 +16,27 @@ fn unseal(sealed: *Sealed) *artifact.Core {
 }
 
 pub fn view(handle: *const Artifact) Error!View {
-    const live = tenure.held(handle) orelse return error.InvalidState;
-    return .{ .core = unseal(live.sealed orelse return error.InvalidState) };
+    return .{ .core = unseal(handle.sealed orelse return error.InvalidState) };
 }
 
 pub fn adopt(core: *artifact.Core) Artifact {
-    return .{ .sealed = seal(core), .tenure = .issue() };
+    return .{ .sealed = seal(core) };
 }
 
-pub const Retained = struct { sealed: ?*Sealed, tenure: tenure.Tenure };
+pub const Retained = struct { sealed: ?*Sealed };
 
 pub fn keep(admitted: ?artifact.Admitted) Retained {
     const kept_core = if (admitted) |owned| seal(owned.core.?) else null;
-    return .{ .sealed = kept_core, .tenure = .issue() };
+    return .{ .sealed = kept_core };
 }
 
 pub fn kept(retained: *const Retained) Error!View {
-    const live = tenure.held(retained) orelse return error.InvalidState;
-    return .{ .core = unseal(live.sealed orelse return error.InvalidState) };
+    return .{ .core = unseal(retained.sealed orelse return error.InvalidState) };
 }
 
 pub fn release(retained: *Retained) void {
-    const live = tenure.released(retained) orelse return;
-    const sealed = live.sealed orelse return;
-    live.sealed = null;
+    const sealed = retained.sealed orelse return;
+    retained.sealed = null;
     unseal(sealed).release();
 }
 
@@ -125,7 +121,6 @@ pub const View = struct {
 
 pub const Artifact = struct {
     sealed: ?*Sealed,
-    tenure: tenure.Tenure,
 
     pub const Digest = artifact.Digest;
     pub const Bundle = artifact.Bundle;
@@ -137,9 +132,8 @@ pub const Artifact = struct {
     }
 
     pub fn deinit(self: *Artifact) void {
-        const live = tenure.released(self) orelse return;
-        const sealed = live.sealed orelse return;
-        live.sealed = null;
+        const sealed = self.sealed orelse return;
+        self.sealed = null;
         unseal(sealed).release();
     }
 

@@ -570,7 +570,6 @@ fn splitLockstep(
             prepared,
             inputs[1],
         ),
-        .tenure = .issue(),
     };
 }
 
@@ -1083,7 +1082,6 @@ test "a diverged lockstep refuses to become a core session" {
     var execution: Execution = .{
         .allocator = a,
         .realized = .{ .lockstep = pair },
-        .tenure = .issue(),
     };
     defer execution.deinit();
     try std.testing.expectError(error.RealizationDiverged, execution.run(16));
@@ -2411,181 +2409,6 @@ test "a realization never switches under an open transaction on any arm" {
         const saved = try execution.checkpoint(a);
         a.free(saved);
     };
-}
-
-const tenures = @import("../interpreter_v2/tenure.zig");
-const drivers = @import("../semantic/driver.zig");
-
-fn expectTransactionsRefused(ledger: *tenures.Ledger, owner: anytype) !void {
-    var transaction = try owner.begin();
-    var copy = transaction;
-    transaction.commit();
-    copy.commit();
-    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
-    ledger.misuse = null;
-    var reapplied = try owner.begin();
-    reapplied.rollback();
-    reapplied.rollback();
-    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
-    ledger.misuse = null;
-    var live = try owner.begin();
-    live.rollback();
-    try std.testing.expectEqual(null, ledger.misuse);
-}
-
-test "a ledger refuses a copied or reapplied transaction of every kind" {
-    const image = try workloads.image(a, .multi_shot);
-    defer a.free(image);
-    const input = try workloads.arguments(a, .multi_shot, 0);
-    defer a.free(input);
-    var quarantine: tenures.Quarantine = .{ .backing = a };
-    defer quarantine.deinit();
-    var epochs: [1 << 12]u64 = undefined;
-    var ledger: tenures.Ledger = .init(&epochs);
-    ledger.install(&quarantine);
-    defer ledger.uninstall();
-    var prepared = try core.Prepared.initRealization(a, image, .direct);
-    defer prepared.deinit();
-    var session = try core.Session.start(a, &prepared, input);
-    defer session.deinit();
-    try expectTransactionsRefused(&ledger, &session);
-    var driver = try drivers.Driver.start(a, &prepared.guest, &prepared.runtime, .{
-        .arguments = input,
-    });
-    defer driver.deinit();
-    try expectTransactionsRefused(&ledger, &driver);
-    try expectTransactionsRefused(&ledger, &driver.outer);
-    var execution = try Execution.start(a, &prepared, input);
-    defer execution.deinit();
-    try expectTransactionsRefused(&ledger, &execution);
-    var pair = try Lockstep.start(a, &prepared, input);
-    defer pair.deinit();
-    try expectTransactionsRefused(&ledger, &pair);
-    var candidate = try DirectSession.start(a, &prepared, input);
-    defer candidate.deinit();
-    try expectTransactionsRefused(&ledger, &candidate);
-    try std.testing.expect(!ledger.exhausted);
-}
-
-fn expectReleasedIssuerRefused(ledger: *tenures.Ledger, owner: anytype) !void {
-    var transaction = try owner.begin();
-    var copy = transaction;
-    owner.deinit();
-    transaction.commit();
-    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
-    ledger.misuse = null;
-    copy.rollback();
-    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
-    ledger.misuse = null;
-}
-
-test "a ledger refuses a transaction of every kind once its issuer is released" {
-    const image = try workloads.image(a, .multi_shot);
-    defer a.free(image);
-    const input = try workloads.arguments(a, .multi_shot, 0);
-    defer a.free(input);
-    var quarantine: tenures.Quarantine = .{ .backing = a };
-    defer quarantine.deinit();
-    var epochs: [1 << 12]u64 = undefined;
-    var ledger: tenures.Ledger = .init(&epochs);
-    ledger.install(&quarantine);
-    defer ledger.uninstall();
-    var prepared = try core.Prepared.initRealization(a, image, .direct);
-    defer prepared.deinit();
-    const owned = quarantine.allocator();
-    var session = try core.Session.start(owned, &prepared, input);
-    try expectReleasedIssuerRefused(&ledger, &session);
-    const initial: @import("../semantic/service.zig").Initial = .{ .arguments = input };
-    var driver = try drivers.Driver.start(owned, &prepared.guest, &prepared.runtime, initial);
-    try expectReleasedIssuerRefused(&ledger, &driver);
-    var holder = try drivers.Driver.start(owned, &prepared.guest, &prepared.runtime, initial);
-    try expectReleasedIssuerRefused(&ledger, &holder.outer);
-    holder.deinit();
-    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
-    ledger.misuse = null;
-    var execution = try Execution.start(owned, &prepared, input);
-    try expectReleasedIssuerRefused(&ledger, &execution);
-    var pair = try Lockstep.start(owned, &prepared, input);
-    try expectReleasedIssuerRefused(&ledger, &pair);
-    var candidate = try DirectSession.start(owned, &prepared, input);
-    try expectReleasedIssuerRefused(&ledger, &candidate);
-    try std.testing.expect(!ledger.exhausted);
-}
-
-fn expectReplacedIssuerRefused(
-    ledger: *tenures.Ledger,
-    owner: anytype,
-    replacement: @TypeOf(owner.*),
-) !void {
-    var transaction = try owner.begin();
-    owner.deinit();
-    owner.* = replacement;
-    transaction.commit();
-    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
-    ledger.misuse = null;
-    var current = try owner.begin();
-    current.commit();
-    owner.deinit();
-    try std.testing.expectEqual(null, ledger.misuse);
-}
-
-test "a ledger refuses a transaction of every kind once another issuer takes its place" {
-    const image = try workloads.image(a, .multi_shot);
-    defer a.free(image);
-    const input = try workloads.arguments(a, .multi_shot, 0);
-    defer a.free(input);
-    var quarantine: tenures.Quarantine = .{ .backing = a };
-    defer quarantine.deinit();
-    var epochs: [1 << 12]u64 = undefined;
-    var ledger: tenures.Ledger = .init(&epochs);
-    ledger.install(&quarantine);
-    defer ledger.uninstall();
-    var prepared = try core.Prepared.initRealization(a, image, .direct);
-    defer prepared.deinit();
-    const owned = quarantine.allocator();
-    var session = try core.Session.start(owned, &prepared, input);
-    try expectReplacedIssuerRefused(&ledger, &session, try core.Session.start(
-        owned,
-        &prepared,
-        input,
-    ));
-    const initial: @import("../semantic/service.zig").Initial = .{ .arguments = input };
-    var driver = try drivers.Driver.start(owned, &prepared.guest, &prepared.runtime, initial);
-    try expectReplacedIssuerRefused(&ledger, &driver, try drivers.Driver.start(
-        owned,
-        &prepared.guest,
-        &prepared.runtime,
-        initial,
-    ));
-    const scalar = try workloads.image(a, .scalar);
-    defer a.free(scalar);
-    const scalar_input = try workloads.arguments(a, .scalar, 0);
-    defer a.free(scalar_input);
-    var guest = try core.Prepared.Guest.init(a, scalar);
-    defer guest.deinit();
-    const Outer = @import("../base/session.zig").Session;
-    var outer = try Outer.start(owned, &guest, scalar_input, .{});
-    try expectReplacedIssuerRefused(&ledger, &outer, try Outer.start(
-        owned,
-        &guest,
-        scalar_input,
-        .{},
-    ));
-    var execution = try Execution.start(owned, &prepared, input);
-    try expectReplacedIssuerRefused(&ledger, &execution, try Execution.start(
-        owned,
-        &prepared,
-        input,
-    ));
-    var pair = try Lockstep.start(owned, &prepared, input);
-    try expectReplacedIssuerRefused(&ledger, &pair, try Lockstep.start(owned, &prepared, input));
-    var candidate = try DirectSession.start(owned, &prepared, input);
-    try expectReplacedIssuerRefused(&ledger, &candidate, try DirectSession.start(
-        owned,
-        &prepared,
-        input,
-    ));
-    try std.testing.expect(!ledger.exhausted);
 }
 
 test "a receipt ticket transfers only the live state that issued it, once" {

@@ -1009,17 +1009,19 @@ test "behavior: resident progress defers checkpoint publication until explicitly
     try testing.expectEqualDeep(pending.record, polled.record);
 }
 
-test "behavior: resident gate rejects reentrant observation during allocator callbacks" {
+test "behavior: a host refuses re-entry from the resident's allocator callbacks" {
+    const contract = @import("kosmos");
     const Callback = struct {
         child: std.mem.Allocator,
-        resident: ?*Resident = null,
+        host: ?*contract.Host = null,
+        resident: contract.Resident = undefined,
         attempted: bool = false,
         observed: ?anyerror = null,
         fn alloc(pointer: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
             const self: *@This() = @ptrCast(@alignCast(pointer));
-            if (self.resident != null and !self.attempted) {
+            if (self.host != null and !self.attempted) {
                 self.attempted = true;
-                if (self.resident.?.checkpoint(self.child)) |bytes| {
+                if (self.host.?.checkpoint(self.resident, self.child)) |bytes| {
                     self.child.free(bytes);
                     self.observed = error.AcceptedReentrancy;
                 } else |err| self.observed = err;
@@ -1037,8 +1039,13 @@ test "behavior: resident gate rejects reentrant observation during allocator cal
     defer compiled.deinit();
     const image = try programBytes(compiled.program);
     defer testing.allocator.free(image);
-    var prepared = try kosmos.Prepared.init(testing.allocator, image);
-    defer prepared.deinit();
+    const host = try contract.Host.create(testing.allocator, .{
+        .prepared = 1,
+        .resident = 1,
+        .runtime = 1,
+    });
+    defer host.destroy();
+    const prepared = try host.prepare(testing.allocator, image, contract.default_realization);
     var callback: Callback = .{ .child = testing.allocator };
     const allocator: std.mem.Allocator = .{ .ptr = &callback, .vtable = &.{
         .alloc = Callback.alloc,
@@ -1046,11 +1053,10 @@ test "behavior: resident gate rejects reentrant observation during allocator cal
         .resize = std.mem.Allocator.noResize,
         .remap = std.mem.Allocator.noRemap,
     } };
-    var resident = try Resident.start(allocator, &prepared, &.{ 42, 0, 0, 0, 0, 0, 0, 0 });
-    defer releaseResident(&resident);
-    callback.resident = &resident;
-    var result = try resident.drive(testing.allocator, .none, .{ .quantum = 1 });
-    defer result.deinit();
+    callback.resident = try host.start(prepared, allocator, &.{ 42, 0, 0, 0, 0, 0, 0, 0 });
+    callback.host = host;
+    const encoded = try host.drive(callback.resident, testing.allocator, .none, .{ .quantum = 1 });
+    testing.allocator.free(encoded);
     try testing.expect(callback.attempted);
     try testing.expectEqual(error.Busy, callback.observed.?);
 }

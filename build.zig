@@ -1878,19 +1878,16 @@ const Walk = struct {
 };
 
 fn recoverySources(b: *std.Build) []const []const u8 {
-    return recoveryClosure(b.allocator, b.graph.io, b.root) catch |err|
+    return recoveryClosure(b) catch |err|
         std.debug.panic("recovery source closure: {t}", .{err});
 }
 
-fn recoveryClosure(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    directory: std.Build.Cache.Path,
-) ![]const []const u8 {
-    const covered = try closureLiterals(arena, io, directory, core_closure_list);
+fn recoveryClosure(b: *std.Build) ![]const []const u8 {
+    const arena = b.allocator;
+    const covered = try closureLiterals(b, core_closure_list);
     var walk: Walk = .{
         .arena = arena,
-        .members = try aggregatorMembers(arena, io, directory, runtime_aggregator),
+        .members = try aggregatorMembers(b, runtime_aggregator),
     };
     try walk.queue.appendSlice(arena, &recovery_roots);
     var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
@@ -1903,23 +1900,19 @@ fn recoveryClosure(
         const path = walk.queue.items[position];
         if ((try seen.getOrPut(arena, path)).found_existing) continue;
         if (!std.mem.eql(u8, path, runtime_aggregator))
-            try appendImports(&walk, path, try readSource(arena, io, directory, path));
+            try appendImports(&walk, path, try readSource(b, path));
         if (covered.contains(path)) continue;
         try result.append(arena, try relativeTo(arena, recovery_directory, path));
     }
     return error.SourceLimit;
 }
 
-fn readSource(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    directory: std.Build.Cache.Path,
-    path: []const u8,
-) ![:0]const u8 {
+fn readSource(b: *std.Build, path: []const u8) ![:0]const u8 {
+    b.dependOnFileContents(b.path(path));
     const limit: std.Io.Limit = .limited(closure_source_bytes_max);
-    const source = try directory.join(arena, path);
+    const source = try b.root.join(b.allocator, path);
     const handle = source.root_dir.handle;
-    return handle.readFileAllocOptions(io, source.sub_path, arena, limit, .of(u8), 0);
+    return handle.readFileAllocOptions(b.graph.io, source.sub_path, b.allocator, limit, .of(u8), 0);
 }
 
 fn importedPath(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
@@ -1932,24 +1925,15 @@ fn importedPath(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
     return if (std.mem.endsWith(u8, name, ".zig")) name else null;
 }
 
-fn parsedSource(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    directory: std.Build.Cache.Path,
-    path: []const u8,
-) !Ast {
-    const tree = try Ast.parse(arena, try readSource(arena, io, directory, path), .{});
+fn parsedSource(b: *std.Build, path: []const u8) !Ast {
+    const tree = try Ast.parse(b.allocator, try readSource(b, path), .{});
     if (tree.errors.len != 0) return error.UnparsedSource;
     return tree;
 }
 
-fn closureLiterals(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    directory: std.Build.Cache.Path,
-    path: []const u8,
-) !Names {
-    const tree = try parsedSource(arena, io, directory, path);
+fn closureLiterals(b: *std.Build, path: []const u8) !Names {
+    const arena = b.allocator;
+    const tree = try parsedSource(b, path);
     const parent = std.fs.path.dirnamePosix(path) orelse ".";
     var result: Names = .empty;
     for (0..tree.tokens.len) |token| {
@@ -1963,13 +1947,9 @@ fn closureLiterals(
     return result;
 }
 
-fn aggregatorMembers(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    directory: std.Build.Cache.Path,
-    path: []const u8,
-) !Names {
-    const tree = try parsedSource(arena, io, directory, path);
+fn aggregatorMembers(b: *std.Build, path: []const u8) !Names {
+    const arena = b.allocator;
+    const tree = try parsedSource(b, path);
     const parent = std.fs.path.dirnamePosix(path) orelse ".";
     var result: Names = .empty;
     for (0..tree.nodes.len) |index| {

@@ -8,7 +8,6 @@ const Statistics = @import("runtime_types.zig").Statistics;
 const capsules = @import("../semantic/capsule.zig");
 const runtime = @import("../semantic/session.zig");
 const drivers = @import("../semantic/driver.zig");
-const tenure = @import("tenure.zig");
 const serials = @import("../boundary/serials.zig");
 const Execution = @import("execution.zig").Execution;
 const invocation = runtime.invocation;
@@ -17,7 +16,6 @@ const certification = @import("../direct/certification.zig");
 pub const Segment = certification.Segment;
 pub const Certificate = certification.Certificate;
 pub const Error = certification.Error || serials.Error || error{
-    Busy,
     CertificationFenced,
     StaleSegment,
     UnfinishedSession,
@@ -168,7 +166,6 @@ pub const simulation = if (@import("builtin").is_test) struct {
     }
     pub fn discard(resident: *Resident) void {
         std.debug.assert(resident.live);
-        if (!resident.tenure.release()) return;
         const state = resident.owner();
         state.session.deinit();
         state.expected = null;
@@ -177,15 +174,13 @@ pub const simulation = if (@import("builtin").is_test) struct {
 } else struct {};
 
 /// Owning, non-copyable by contract. Caller keeps this handle at a stable address
-/// while operations are in flight; the gate rejects concurrent/reentrant calls.
+/// while operations are in flight.
 pub const Resident = struct {
     // Inline private representation preserves the existing allocation domain.
     // Only owner() interprets these bytes; native low-level mutation belongs to
     // the separate Session API, which always recomputes expected bindings.
     storage: [@sizeOf(State)]u8 align(@alignOf(State)) = undefined,
     live: bool = false,
-    gate: std.atomic.Value(bool) = .init(false),
-    tenure: tenure.Tenure,
 
     pub fn start(
         allocator: std.mem.Allocator,
@@ -232,7 +227,7 @@ pub const Resident = struct {
         const issuer = try serials.issue();
         const session = try entrance(allocator, prepared, input);
         // No fallible work follows successful custody consumption.
-        var result: Resident = .{ .tenure = .issue() };
+        var result: Resident = .{};
         result.owner().* = .{ .session = session, .issuer = issuer };
         result.live = true;
         return result;
@@ -242,27 +237,11 @@ pub const Resident = struct {
         return state;
     }
     fn enter(self: *Resident) Error!*State {
-        if (self.gate.cmpxchgStrong(
-            false,
-            true,
-            .acquire,
-            .monotonic,
-        ) != null) return error.Busy;
-        if (!self.tenure.advance()) {
-            self.gate.store(false, .release);
-            return error.InvalidState;
-        }
-        if (self.live) {
-            const state = self.owner();
-            if (tenure.held(&state.session) != null and
-                state.fence == null and state.switching == null) return state;
-            self.gate.store(false, .release);
-            if (tenure.held(&state.session) == null) return error.InvalidState;
-            if (state.fence) |fence| return fence.refusal();
-            return error.PublicationUncertain;
-        }
-        self.gate.store(false, .release);
-        return error.InvalidState;
+        if (!self.live) return error.InvalidState;
+        const state = self.owner();
+        if (state.fence) |fence| return fence.refusal();
+        if (state.switching != null) return error.PublicationUncertain;
+        return state;
     }
     fn leave(self: *Resident) void {
         // No mutable engine borrow escapes this closed owner. Its next drive
@@ -272,7 +251,6 @@ pub const Resident = struct {
             if (state.fence == null and state.session.diverged()) state.fence = .diverged;
             endMutableBorrows(&state.session);
         }
-        self.gate.store(false, .release);
     }
 
     /// Every publication route shares one commit fence, including allocation of
@@ -344,13 +322,12 @@ pub const Resident = struct {
     }
 
     fn compactCommitted(execution: *Execution) void {
-        const session = tenure.held(execution) orelse return;
-        switch (session.realized) {
-            .core => |*core| if (tenure.held(core)) |live| compactStore(&live.driver.outer.store),
-            .direct => |*direct| if (tenure.held(direct)) |live| compactStore(&live.store),
-            .lockstep => |pair| if (pair.sessions()) |live| {
-                compactStore(&live.reference.driver.outer.store);
-                compactStore(&live.candidate.store);
+        switch (execution.realized) {
+            .core => |*core| compactStore(&core.driver.outer.store),
+            .direct => |*direct| compactStore(&direct.store),
+            .lockstep => |pair| {
+                compactStore(&pair.reference.driver.outer.store);
+                compactStore(&pair.candidate.store);
             },
         }
     }
@@ -363,14 +340,12 @@ pub const Resident = struct {
     }
 
     fn endMutableBorrows(execution: *Execution) void {
-        const session = tenure.held(execution) orelse return;
-        switch (session.realized) {
-            .core => |*core| if (tenure.held(core)) |live|
-                live.driver.outer.frames.endMutableBorrows(),
-            .direct => |*direct| if (tenure.held(direct)) |live| live.frames.endMutableBorrows(),
-            .lockstep => |pair| if (pair.sessions()) |live| {
-                live.reference.driver.outer.frames.endMutableBorrows();
-                live.candidate.frames.endMutableBorrows();
+        switch (execution.realized) {
+            .core => |*core| core.driver.outer.frames.endMutableBorrows(),
+            .direct => |*direct| direct.frames.endMutableBorrows(),
+            .lockstep => |pair| {
+                pair.reference.driver.outer.frames.endMutableBorrows();
+                pair.candidate.frames.endMutableBorrows();
             },
         }
     }
@@ -572,16 +547,6 @@ pub const Resident = struct {
         self: *Resident,
         publisher: capsules.SwitchOwner,
     ) Error!capsules.SwitchDecision {
-        if (self.gate.cmpxchgStrong(
-            false,
-            true,
-            .acquire,
-            .monotonic,
-        ) != null) return error.Busy;
-        if (!self.tenure.advance()) {
-            self.gate.store(false, .release);
-            return error.InvalidState;
-        }
         defer self.leave();
         if (!self.live or self.owner().switching == null) return error.InvalidState;
         return settleSwitch(self.owner(), publisher);
@@ -706,14 +671,6 @@ pub const Resident = struct {
             };
     }
     pub fn abandonFenced(self: *Resident) Error!void {
-        if (self.gate.cmpxchgStrong(
-            false,
-            true,
-            .acquire,
-            .monotonic,
-        ) != null) return error.Busy;
-        defer self.gate.store(false, .release);
-        if (!self.tenure.current()) return error.InvalidState;
         if (!self.live or self.owner().fence == null) return error.InvalidState;
         self.retire();
     }
@@ -734,7 +691,7 @@ pub const Resident = struct {
         self.retire();
     }
     fn retire(self: *Resident) void {
-        if (!self.tenure.release()) return;
+        std.debug.assert(self.live);
         const state = self.owner();
         state.session.deinit();
         state.expected = null;
@@ -750,17 +707,11 @@ pub const Resident = struct {
     pub fn diagnostics(self: *Resident) Error!Diagnostics {
         const state = try self.enter();
         defer self.leave();
-        const session = tenure.held(&state.session) orelse return error.InvalidState;
+        const session = &state.session;
         return switch (session.realized) {
-            .core => |*core| outerDiagnostics(
-                &(tenure.held(core) orelse return error.InvalidState).driver.outer,
-            ),
-            .lockstep => |pair| outerDiagnostics(
-                &(pair.sessions() orelse return error.InvalidState).reference.driver.outer,
-            ),
-            .direct => |*direct| directDiagnostics(
-                tenure.held(direct) orelse return error.InvalidState,
-            ),
+            .core => |*core| outerDiagnostics(&core.driver.outer),
+            .lockstep => |pair| outerDiagnostics(&pair.reference.driver.outer),
+            .direct => |*direct| directDiagnostics(direct),
         };
     }
     fn directDiagnostics(session: anytype) Diagnostics {

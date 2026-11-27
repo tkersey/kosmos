@@ -3,7 +3,6 @@
 const std = @import("std");
 const data = @import("horos_data");
 const Layouts = @import("frame_layouts.zig").Layouts;
-const tenure = @import("tenure.zig");
 pub const Error = data.program_image.Error || error{InvalidState};
 pub const Contract = struct { payload: []const u8, resume_value: []const u8 };
 
@@ -58,8 +57,7 @@ fn release(core: *Core) void {
 }
 
 pub fn live(guest: *const Prepared) Error!*Core {
-    const owner = tenure.held(guest) orelse return error.InvalidState;
-    return owner.core orelse error.InvalidState;
+    return guest.core orelse error.InvalidState;
 }
 
 pub fn frameLayouts(guest: *const Prepared) Error!*const Layouts {
@@ -71,7 +69,6 @@ pub fn frameLayouts(guest: *const Prepared) Error!*const Layouts {
 /// when their allocators, including this preparation's allocator, support it.
 pub const Prepared = struct {
     core: ?*Core,
-    tenure: tenure.Tenure,
 
     pub fn init(allocator: std.mem.Allocator, image: []const u8) Error!Prepared {
         const decoded = try data.program_image.Admitted.decode(allocator, image);
@@ -98,18 +95,17 @@ pub const Prepared = struct {
             .contracts = contracts,
             .layouts = layouts,
         };
-        return .{ .core = @ptrCast(core), .tenure = .issue() };
+        return .{ .core = @ptrCast(core) };
     }
 
     pub fn clone(self: *const Prepared) Error!Prepared {
         const core = try live(self);
         try retain(core);
-        return .{ .core = core, .tenure = .issue() };
+        return .{ .core = core };
     }
     pub fn deinit(self: *Prepared) void {
-        const owner = tenure.released(self) orelse return;
-        const core = owner.core orelse return;
-        owner.core = null;
+        const core = self.core orelse return;
+        self.core = null;
         release(core);
     }
     pub fn admitted(self: *const Prepared) Error!*const data.program_image.Admitted {

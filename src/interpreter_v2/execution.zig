@@ -11,7 +11,6 @@ const qualification = @import("../direct/qualification.zig");
 const artifact = @import("../semantic/artifact.zig");
 const trusted = @import("../semantic/trusted.zig");
 const capsules = @import("../semantic/capsule.zig");
-const tenure = @import("tenure.zig");
 pub const Realization = runtime_types.Realization;
 pub const Observation = runtime_types.Observation;
 pub const ExpectedReply = runtime_types.ExpectedReply;
@@ -27,7 +26,6 @@ pub const Execution = struct {
     allocator: std.mem.Allocator,
     realized: Realized,
     fallback: ?*core.Prepared = null,
-    tenure: tenure.Tenure,
 
     pub const Capsule = struct {
         origin: *const trusted.Artifact,
@@ -43,33 +41,29 @@ pub const Execution = struct {
 
     pub const Transaction = struct {
         issuer: *Execution,
-        issuer_identity: tenure.Identity,
         engine: union(Realization) {
             core: core.Session.Transaction,
             direct: direct.Session.Transaction,
             lockstep: lockstep.Lockstep.Transaction,
         },
-        tenure: tenure.Tenure,
 
         pub fn commit(self: *Transaction) void {
-            const live = tenure.settled(self) orelse return;
-            if (!live.pinned()) return;
-            switch (live.engine) {
+            if (!self.pinned()) return;
+            switch (self.engine) {
                 inline else => |*transaction| transaction.commit(),
             }
-            tenure.retire(live);
+            self.* = undefined;
         }
         pub fn rollback(self: *Transaction) void {
-            const live = tenure.settled(self) orelse return;
-            if (!live.pinned()) return;
-            switch (live.engine) {
+            if (!self.pinned()) return;
+            switch (self.engine) {
                 inline else => |*transaction| transaction.rollback(),
             }
-            tenure.retire(live);
+            self.* = undefined;
         }
 
         fn pinned(self: *const Transaction) bool {
-            const selected = self.issuer.engine() orelse return false;
+            const selected = self.issuer.engine();
             return switch (self.engine) {
                 inline else => |*transaction, tag| selected == tag and
                     @field(selected, @tagName(tag)) == transaction.issuer,
@@ -124,7 +118,6 @@ pub const Execution = struct {
         var result: Execution = .{
             .allocator = allocator,
             .realized = realized,
-            .tenure = .issue(),
         };
         errdefer result.deinit();
         result.fallback = try fallbackFor(allocator, prepared);
@@ -176,7 +169,6 @@ pub const Execution = struct {
         return .{
             .allocator = allocator,
             .realized = .{ .core = try core.Session.fromDriver(restored) },
-            .tenure = .issue(),
         };
     }
 
@@ -186,59 +178,51 @@ pub const Execution = struct {
         lockstep: *lockstep.Lockstep,
     };
 
-    fn engine(self: *Execution) ?Engine {
-        const live = tenure.held(self) orelse return null;
-        return switch (live.realized) {
+    fn engine(self: *Execution) Engine {
+        return switch (self.realized) {
             .core => |*session| .{ .core = session },
             .direct => |*session| .{ .direct = session },
             .lockstep => |pair| .{ .lockstep = pair },
         };
     }
 
-    fn custody(self: *Execution) Error!*Execution {
-        return tenure.held(self) orelse error.InvalidState;
-    }
-
     pub fn diverged(self: *Execution) bool {
-        return switch (self.engine() orelse return false) {
+        return switch (self.engine()) {
             .lockstep => |pair| pair.diverged(),
             .core, .direct => false,
         };
     }
 
     pub fn retainPrepared(self: *Execution) Error!core.Prepared {
-        const live = try self.custody();
-        return switch (live.realized) {
+        return switch (self.realized) {
             .core => |*session| shared(session),
-            .lockstep => |pair| shared(&(tenure.held(pair) orelse
-                return error.InvalidState).reference),
+            .lockstep => |pair| shared(&pair.reference),
             .direct => |*session| core.share(
-                &(tenure.held(session) orelse return error.InvalidState).prepared,
-                &(live.fallback orelse return error.RealizationUnsupported).runtime,
+                &session.prepared,
+                &(self.fallback orelse return error.RealizationUnsupported).runtime,
             ),
         };
     }
 
     fn shared(session: *core.Session) Error!core.Prepared {
-        const live = tenure.held(session) orelse return error.InvalidState;
-        return core.share(&live.driver.guest, &live.driver.selected);
+        return core.share(&session.driver.guest, &session.driver.selected);
     }
 
     pub fn realization(self: *Execution) Error!Realization {
-        return std.meta.activeTag(self.engine() orelse return error.InvalidState);
+        return std.meta.activeTag(self.engine());
     }
 
     pub fn currentCore(self: *Execution) ?*core.Session {
-        return switch (self.engine() orelse return null) {
-            .core => |session| tenure.held(session),
+        return switch (self.engine()) {
+            .core => |session| session,
             else => null,
         };
     }
 
     pub fn coreSession(self: *Execution) Error!*core.Session {
-        const selected = self.engine() orelse return error.InvalidState;
+        const selected = self.engine();
         if (selected != .core) try self.switchToCore(selected);
-        return tenure.held(&self.realized.core) orelse error.InvalidState;
+        return &self.realized.core;
     }
 
     fn switchToCore(self: *Execution, selected: Engine) Error!void {
@@ -246,31 +230,21 @@ pub const Execution = struct {
         switch (selected) {
             .core => unreachable,
             .lockstep => |pair| {
-                const live = tenure.held(pair) orelse return error.InvalidState;
-                try live.usable();
-                const reference = try live.intoReference();
-                self.allocator.destroy(live);
+                try pair.usable();
+                const reference = try pair.intoReference();
+                self.allocator.destroy(pair);
                 self.realized = .{ .core = reference };
             },
             .direct => |session| try self.fallBack(session),
         }
-        _ = self.tenure.advance();
     }
 
     fn transacting(selected: Engine) bool {
         return switch (selected) {
-            .core => |session| if (tenure.held(session)) |live|
-                live.driver.transaction_active
-            else
-                false,
-            .direct => |session| if (tenure.held(session)) |live|
-                live.store.journal != null
-            else
-                false,
-            .lockstep => |pair| if (pair.sessions()) |live|
-                live.reference.driver.transaction_active or live.candidate.store.journal != null
-            else
-                false,
+            .core => |session| session.driver.transaction_active,
+            .direct => |session| session.store.journal != null,
+            .lockstep => |pair| pair.reference.driver.transaction_active or
+                pair.candidate.store.journal != null,
         };
     }
 
@@ -279,13 +253,12 @@ pub const Execution = struct {
         const saved = session.checkpoint(self.allocator) catch |refused|
             return unprojectable(refused);
         defer self.allocator.free(saved);
-        const live = tenure.held(session) orelse return error.InvalidState;
         var reference = try core.Session.restore(self.allocator, prepared, saved);
-        reference.setStatistics(live.statistics);
-        reference.transitions = live.transitions;
-        reference.driver.guest_revision = live.cut.guest_revision;
-        if (reference.driver.last_cut) |*cut| cut.guest_work = live.cut.guest_work;
-        live.deinit();
+        reference.setStatistics(session.statistics);
+        reference.transitions = session.transitions;
+        reference.driver.guest_revision = session.cut.guest_revision;
+        if (reference.driver.last_cut) |*cut| cut.guest_work = session.cut.guest_work;
+        session.deinit();
         self.realized = .{ .core = reference };
     }
 
@@ -298,102 +271,97 @@ pub const Execution = struct {
     }
 
     pub fn deinit(self: *Execution) void {
-        const live = tenure.released(self) orelse return;
-        switch (live.realized) {
+        switch (self.realized) {
             .core => |*session| session.deinit(),
             .direct => |*session| session.deinit(),
-            .lockstep => |pair| if (tenure.held(pair)) |owned| {
-                owned.deinit();
-                live.allocator.destroy(owned);
+            .lockstep => |pair| {
+                pair.deinit();
+                self.allocator.destroy(pair);
             },
         }
-        release(live.allocator, live.fallback);
-        const retired = live.tenure;
-        live.* = undefined;
-        live.tenure = retired;
+        release(self.allocator, self.fallback);
+        self.* = undefined;
     }
 
     pub fn begin(self: *Execution) Error!Transaction {
         return .{
             .issuer = self,
-            .issuer_identity = self.tenure.identity(),
-            .engine = switch (self.engine() orelse return error.InvalidState) {
+            .engine = switch (self.engine()) {
                 inline else => |session, tag| @unionInit(
                     @FieldType(Transaction, "engine"),
                     @tagName(tag),
                     try session.begin(),
                 ),
             },
-            .tenure = .issue(),
         };
     }
 
     pub fn transitions(self: *Execution) usize {
-        return switch (self.engine() orelse return 0) {
-            .core => |session| (tenure.held(session) orelse return 0).transitions,
-            .direct => |session| (tenure.held(session) orelse return 0).transitions,
+        return switch (self.engine()) {
+            .core => |session| session.transitions,
+            .direct => |session| session.transitions,
             .lockstep => |pair| pair.transitions(),
         };
     }
 
     pub fn statistics(self: *Execution) ?*Statistics {
-        return switch (self.engine() orelse return null) {
-            .core => |session| (tenure.held(session) orelse return null).statistics,
-            .direct => |session| (tenure.held(session) orelse return null).statistics,
+        return switch (self.engine()) {
+            .core => |session| session.statistics,
+            .direct => |session| session.statistics,
             .lockstep => |pair| pair.statistics(),
         };
     }
 
     pub fn setStatistics(self: *Execution, value: ?*Statistics) void {
-        switch (self.engine() orelse return) {
+        switch (self.engine()) {
             inline else => |session| session.setStatistics(value),
         }
     }
 
     pub fn isTerminal(self: *Execution) bool {
-        return switch (self.engine() orelse return false) {
+        return switch (self.engine()) {
             inline else => |session| session.isTerminal(),
         };
     }
 
     pub fn observe(self: *Execution) Error!Observation {
-        return switch (self.engine() orelse return error.InvalidState) {
+        return switch (self.engine()) {
             inline else => |session| session.observe(),
         };
     }
 
     pub fn run(self: *Execution, quantum: ?u64) Error!Observation {
-        return switch (self.engine() orelse return error.InvalidState) {
+        return switch (self.engine()) {
             inline else => |session| session.run(quantum),
         };
     }
 
     pub fn step(self: *Execution) Error!void {
-        return switch (self.engine() orelse return error.InvalidState) {
+        return switch (self.engine()) {
             inline else => |session| session.step(),
         };
     }
 
     pub fn resumeYield(self: *Execution) Error!void {
-        return switch (self.engine() orelse return error.InvalidState) {
+        return switch (self.engine()) {
             inline else => |session| session.resumeYield(),
         };
     }
 
     pub fn cancel(self: *Execution, reason: protocol.Reason) Error!void {
-        return switch (self.engine() orelse return error.InvalidState) {
+        return switch (self.engine()) {
             inline else => |session| session.cancel(reason),
         };
     }
 
     pub fn answer(self: *Execution, input: []const u8) Error!void {
-        return switch (self.engine() orelse return error.InvalidState) {
+        return switch (self.engine()) {
             inline else => |session| session.answer(input),
         };
     }
 
     pub fn answerExpected(self: *Execution, input: []const u8, expected: ExpectedReply) Error!void {
-        return switch (self.engine() orelse return error.InvalidState) {
+        return switch (self.engine()) {
             inline else => |session| session.answerExpected(input, expected),
         };
     }
@@ -403,7 +371,7 @@ pub const Execution = struct {
         allocator: std.mem.Allocator,
         materialize: bool,
     ) Error!core.Pending {
-        return switch (self.engine() orelse return error.InvalidState) {
+        return switch (self.engine()) {
             inline else => |session| session.pendingBinding(allocator, materialize),
         };
     }
@@ -413,19 +381,19 @@ pub const Execution = struct {
     }
 
     pub fn checkpoint(self: *Execution, allocator: std.mem.Allocator) Error![]u8 {
-        return switch (self.engine() orelse return error.InvalidState) {
+        return switch (self.engine()) {
             inline else => |session| session.checkpoint(allocator),
         };
     }
 
     pub fn bytes(self: *Execution, value: *const g.Value) Error![]const u8 {
-        return switch (self.engine() orelse return error.InvalidState) {
+        return switch (self.engine()) {
             inline else => |session| session.bytes(value),
         };
     }
 
     pub fn terminalExit(self: *Execution) Error!g.Exit {
-        return switch (self.engine() orelse return error.InvalidState) {
+        return switch (self.engine()) {
             inline else => |session| session.terminalExit(),
         };
     }
