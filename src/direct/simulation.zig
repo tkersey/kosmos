@@ -1635,10 +1635,17 @@ const Programs = struct {
 };
 
 pub const pinned_traces = [_][]const u8{
-    @embedFile("../../test/direct/simulation/carried-label-wrapper.ksim"),
     @embedFile("../../test/direct/simulation/capsule-admission.ksim"),
+    @embedFile("../../test/direct/simulation/carried-label-wrapper.ksim"),
     @embedFile("../../test/direct/simulation/catalog-cost-and-ancestry.ksim"),
     @embedFile("../../test/direct/simulation/certification-start-refusal.ksim"),
+    @embedFile("../../test/direct/simulation/copied-artifact-handle.ksim"),
+    @embedFile("../../test/direct/simulation/copied-direct-execution.ksim"),
+    @embedFile("../../test/direct/simulation/copied-direct-resident.ksim"),
+    @embedFile("../../test/direct/simulation/copied-driver.ksim"),
+    @embedFile("../../test/direct/simulation/copied-experiment.ksim"),
+    @embedFile("../../test/direct/simulation/copied-export.ksim"),
+    @embedFile("../../test/direct/simulation/copied-guest-lease.ksim"),
     @embedFile("../../test/direct/simulation/copied-resident-release.ksim"),
     @embedFile("../../test/direct/simulation/core-label-forgery.ksim"),
     @embedFile("../../test/direct/simulation/diverged-core-session.ksim"),
@@ -1652,11 +1659,13 @@ pub const pinned_traces = [_][]const u8{
     @embedFile("../../test/direct/simulation/moved-pair-release.ksim"),
     @embedFile("../../test/direct/simulation/one-sided-resource.ksim"),
     @embedFile("../../test/direct/simulation/projection-schema-facts.ksim"),
+    @embedFile("../../test/direct/simulation/released-capsule-receipt.ksim"),
     @embedFile("../../test/direct/simulation/released-reference-move.ksim"),
     @embedFile("../../test/direct/simulation/shared-projection-refusal.ksim"),
     @embedFile("../../test/direct/simulation/stale-pair-corrupt-tag.ksim"),
     @embedFile("../../test/direct/simulation/stale-pair-poisoned-read.ksim"),
     @embedFile("../../test/direct/simulation/stale-pair-release.ksim"),
+    @embedFile("../../test/direct/simulation/substituted-retained-core.ksim"),
     @embedFile("../../test/direct/simulation/unprojectable-cut-propagation.ksim"),
     @embedFile("../../test/direct/simulation/unqualified-interpreter.ksim"),
 };
