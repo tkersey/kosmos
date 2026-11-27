@@ -235,60 +235,87 @@ quarantine is released, so while it is held the quarantine never reuses one of
 its addresses and reading a freed holder's tenure reads poison instead of
 faulting. A quarantine cannot be released while a ledger relies on it. It
 establishes the precondition only for handles created through it while it is
-held: once it is released its memory returns to its backing allocator, and a
-later quarantine may place another receipt at the address of a handle kept from
-the earlier one. The simulator allocates its subject, its oracle and every
-capsule receipt through its quarantine, directly or through allocators that pass
-every allocation and release straight to it, and releases the quarantine only
-after removing the ledger. Transactions do not rely on the precondition: each
-binds its issuer's tenure identity, because a value-typed issuer's stack slot is
-reused whatever the allocator.
+held: a handle created before its ledger was installed, or through an earlier
+quarantine since released, whose memory has returned to the backing allocator,
+may share its address with a receipt the quarantine places. The simulator
+allocates its subject, its oracle and every capsule receipt through its
+quarantine, directly or through allocators that pass every allocation and
+release straight to it, and releases the quarantine only after removing the
+ledger. Transactions do not rely on the precondition: each binds its issuer's
+tenure identity, because a value-typed issuer's stack slot is reused whatever
+the allocator.
 
-A sealed handle's storage is allocated by `tenure` itself.
-`tenure.create(Handle, allocator, value)` allocates exactly one `Handle.Storage`
-through `allocator`, stores `value` in it and returns it as a `*Handle`; no
-other function makes a sealed handle, and both receipt issuances, in
-`makeReceipt` and `publishCapsule`, call it. A receipt's release reaches its
-storage through `tenure.unseal` and destroys it as one `Handle.Storage`. That a
+A sealed handle's storage is allocated and released by `tenure` itself.
+`tenure.create(Handle, allocator, fields)` allocates exactly one
+`Handle.Storage` through `allocator`, stores `fields` in it (a
+`tenure.Fields(Handle)`, which has every field of the `Storage` except
+`allocator` and `tenure`), sets its `allocator` to the allocator it allocated
+through and its `tenure` to a newly issued one, and returns it as a `*Handle`.
+A caller therefore cannot give a receipt a copied tenure, or a release
+allocator other than the one that allocated its storage. No other function
+makes a sealed handle, and both receipt issuances, in `makeReceipt` and
+`publishCapsule`, call it. A receipt's release reaches its storage through
+`tenure.unseal` and frees it with `tenure.destroy(Handle, storage)`, which
+destroys exactly one `Handle.Storage` through the storage's `allocator`. That a
 handle comes from `tenure.create` as its own type is decided by `tenure` at the
-handle's use. The quarantine records each address `tenure.create` sealed while
-its ledger was installed, live or freed, with the handle type it was sealed as,
-until the quarantine is released. In test builds under an installed ledger,
-`tenure.create` asserts that its storage is a live allocation of the quarantine,
-of exactly the `Storage`'s size and alignment, whose address is not recorded,
-and records it with its handle type, so an allocator layered over the quarantine
-that hands a sealed storage, or a block of another size, to a new receipt stops
-there; the quarantine counts a release whose length or alignment differs from
-the block's as an invalid release, so a storage released as another type is
-reported; and `tenure.unseal`, the one operation through which Kosmos turns a
-handle into its storage (every receipt accessor, both transfers and both
-releases), asserts that the handle's address is recorded with the handle's own
-type. A handle made any other way, by a cast in any file, a cast to an alias of
-its type, an `extern union` reinterpretation, from storage outside the
-quarantine, from memory allocated as bytes or as another type, from a `Storage`
-that is a field of a larger allocation, or from a handle or storage sealed as
-another handle type (a `*Checkpoint` made from a sealed `*CapsuleReceipt`, or
-the reverse), therefore stops at its first use under the ledger, before its
-storage is read; since only `tenure.create` records an address, Kosmos code
-cannot have such memory recorded as a handle. A stale handle whose sealed
-storage was freed passes the assertion, since its address stays recorded with
-its type, and its tenure, read from the poison, is refused as released.
-`check-direct` publishes a capsule receipt and a checkpoint receipt under the
-ledger, reads and releases both and transfers the checkpoint receipt, and the
-simulator publishes capsule receipts but never a checkpoint receipt. Not
-covered: builds and tests without an installed ledger, including every
-production build; a handle made another way on a path no test or simulation
-drives under the ledger; a cast from a handle to any other pointer type,
-including its own `Storage`, which reaches the storage without `tenure.unseal`
-and which the cast check reports only in the handle's own file, inside the
-handle's body or with a destination that is unwritten or names the handle; a
-handle kept after the quarantine it was created through is released, whose
-address a later quarantine may give to another receipt of its type, which the
-kept handle then reads and releases as its own; and an allocator layered over
-the quarantine that gives a sealed storage's memory to a holder that is never
-sealed. The custody rule's cast check (below) is kept as a backstop: it reports
-at compile time a cast written to a handle or its `Storage` in the handle's own
-file, and does not decide where a handle comes from.
+handle's use. The quarantine counts its allocations, keeps the address of its
+newest block, and records each address `tenure.create` sealed while its ledger
+was installed, live or freed, with the handle type it was sealed as, until the
+quarantine is released. In test builds under an installed ledger:
+
+- `tenure.create` reads the quarantine's allocation count before it allocates,
+  and afterwards asserts that the quarantine made exactly one allocation during
+  the call, that this allocation is the storage, that it has exactly the
+  `Storage`'s size and alignment and that its address is not recorded; it then
+  records the address with its handle type. An allocator that passes each
+  allocation straight to the quarantine, as `std.testing.FailingAllocator` and
+  the simulator's `Relocating` do, passes. One that serves the storage from
+  memory it already holds (a fixed buffer, an arena, a pool or a free list over
+  quarantine blocks allocated as bytes, as another type or released to it by
+  another holder) makes no quarantine allocation during the call, or one that
+  is not the storage, and stops there, as does one that passes on a block of
+  another size.
+- `tenure.destroy` asserts that the release reached the quarantine, so that the
+  storage's block is no longer live there. An allocator that keeps a released
+  storage, and could give its memory to a holder that is never sealed, stops at
+  the release.
+- The quarantine counts a release whose length or alignment differs from the
+  block's as an invalid release, so a storage released as a type of another size
+  or alignment is reported.
+- `tenure.unseal`, the one operation through which Kosmos turns a handle into
+  its storage (every receipt accessor, both transfers and both releases),
+  asserts that the handle's address is recorded with the handle's own type.
+
+A handle made any other way, by a cast in any file, a cast to an alias of its
+type, an `extern union` reinterpretation, from storage outside the quarantine,
+from memory allocated as bytes or as another type, from a `Storage` that is a
+field of a larger allocation, or from a handle or storage sealed as another
+handle type (a `*Checkpoint` made from a sealed `*CapsuleReceipt`, or the
+reverse), therefore stops at its first use under the ledger, before its storage
+is read. Only `tenure.create` records an address, and only that of the block the
+quarantine allocated during the call, so memory another holder already holds
+cannot be recorded as a handle. A stale handle whose sealed storage was freed
+passes the assertion, since its address stays recorded with its type, and its
+tenure, read from the poison, is refused as released. `check-direct` publishes a
+capsule receipt and a checkpoint receipt under the ledger, reads and releases
+both and transfers the checkpoint receipt, and the simulator publishes capsule
+receipts but never a checkpoint receipt. Not covered: builds and tests without
+an installed ledger, including every production build; a handle made another
+way on a path no test or simulation drives under the ledger; a cast or
+reinterpretation (such as an `extern union`) from a handle to any other pointer
+type, including its own `Storage`, which reaches the storage without
+`tenure.unseal`, and which the cast check reports only when it is a cast in the
+handle's own file, inside the handle's body or with a destination that is
+unwritten or names the handle; a handle not created through the quarantine
+while it is held (before its ledger was installed, or through an earlier
+quarantine since released), whose address the quarantine may give to a receipt
+of its type, which that handle then reads and releases as its own; a sealed
+storage released other than through `tenure.destroy`, through an allocator that
+keeps its memory and gives it to a holder that is never sealed; and an allocator
+that gives a live sealed storage's memory to another holder. The custody rule's
+cast check (below) is kept as a backstop: it reports at compile time a cast
+written to a handle or its `Storage` in the handle's own file, and does not
+decide where a handle comes from.
 
 The custody set is derived from what types hold, not from what they declare.
 `check-direct`'s custody rule walks every public declaration reachable from
@@ -428,7 +455,7 @@ core is now selected by its receiver):
 | Outer session storage (store, frames, guest lease), internal | `base.Session` (`Driver.outer`) | `begin`, its transaction's `commit` and `rollback`, `deinit` | the outer session's tenure: `begin` and a settle advance it, `deinit` releases it |
 | Execution fallback preparation (heap) and lockstep pair (heap `Lockstep`), internal | `Execution` (inside `Resident`, `invocation`) | every dispatch, `retainPrepared`, `coreSession` (which destroys the pair or the direct session, and refuses while a transaction is open), `deinit` | the execution's tenure, as before |
 | Resident state (execution, issuer identity, switch storage) | `Resident` | every operation through `enter`, `resolveRealization` and `abandonFenced`; retirement by `takeCheckpoint`, `close`, both transfers, `abandonFenced` | the resident's tenure, checked by every entrance, which also requires the execution's tenure, and released by retirement |
-| Checkpoint and capsule receipt storage (heap, holding an issuer reference) | receipt pointers, `Publication.checkpoint` | `bytes`, `pendingStateDigest`, `kind`, both transfers, `deinit` | a tenure in the storage each handle declares as `Storage`, since the pointer is the whole handle; `tenure.create` allocates the storage as exactly one `Storage`, and under the ledger requires it to be a live quarantine block of that size and alignment whose address was never sealed before and records the handle type it seals as; the quarantine counts a release of another length or alignment as invalid; and `tenure.unseal`, through which every accessor, transfer and release reaches the storage, requires the handle's address to be one `tenure.create` sealed as the handle's own type, so a handle made any other way, including from a receipt of the other type, stops at its first use and a released receipt's tenure reads the quarantined poison. As a backstop, the custody rule selects both opaque handles by their receivers and requires their declared storage to carry the tenure, their bodies to cast nothing, and no cast in `resident.zig` to be written to them |
+| Checkpoint and capsule receipt storage (heap, holding an issuer reference) | receipt pointers, `Publication.checkpoint` | `bytes`, `pendingStateDigest`, `kind`, both transfers, `deinit` | a tenure in the storage each handle declares as `Storage`, since the pointer is the whole handle; `tenure.create` allocates the storage as exactly one `Storage`, issues its tenure and records the allocator it allocated through, and under the ledger requires it to be the one block the quarantine allocated during the call, of that size and alignment, whose address was never sealed before, and records the handle type it seals as; `tenure.destroy` frees it through that allocator and under the ledger requires the release to reach the quarantine; the quarantine counts a release of another length or alignment as invalid; and `tenure.unseal`, through which every accessor, transfer and release reaches the storage, requires the handle's address to be one `tenure.create` sealed as the handle's own type, so a handle made any other way, including from a receipt of the other type, stops at its first use and a released receipt's tenure reads the quarantined poison. As a backstop, the custody rule selects both opaque handles by their receivers and requires their declared storage to carry the tenure, their bodies to cast nothing, and no cast in `resident.zig` to be written to them |
 | Caller-owned results (arenas, owned bytes, a pending request's bytes; a receipt or handles as whole Kosmos-owned objects) | `Prepared`, `Publication`, `RuntimeObservation`, `invocation.Outcome`, `base.Pending`, `Experiment.Segment`, `results.Owned` (`RuntimeCapsule.read` and `readCommand`, `RuntimeViews.capture`, `decodeReplayOutput`, the driver's events), `OuterInspection`, `views.Detailed`, `source_references.Owned` | `deinit`, `Publication.takeCheckpoint` | none of their own: plain owned values the caller releases once. A Kosmos-owned object a result holds is released through its own tenure, and the result predicate keeps every other Kosmos custody out of results |
 | Driver parts (guest handle, artifact handle, outer session, command and initial bytes) | `Driver` (`Session.driver`, `Experiment.execution`, capsule restore and rehydration results) | `begin`, `submit`, `pump`, `exchange`, `checkpoint`, `pendingBinding`, `prepareProjectedReply`, `reply`, `replyExpected`, `driver.runtime`, `deinit` | the driver's tenure, advanced by every method and released by `deinit`; `driver.runtime` is `tenure.held` then `trusted.view` |
 | Experiment driver and observation bytes | `RuntimeExperiment.Experiment` | `begin`, `pump`, `completedSegment`, `checkpointOuter`, `deinit` | the experiment's tenure |
@@ -830,7 +857,9 @@ a type 8 bytes shorter. In the receipt harness each mint stops at
 embedded mints run silently, the embedded one poisoning the holder's other
 field. The shorter release is counted as an invalid release at `dce2e3f` and is
 silent at `142e8c7`. Over the 103 pinned simulation runs each capsule defect
-fires in the same 34 runs (108 receipts). At `dce2e3f`, each run in its own
+fires in the same 34 runs, which make 108 receipts when they run to the end; at
+`dce2e3f` the shorter release stops each of them at its first invalid release,
+after 68 receipts in all. At `dce2e3f`, each run in its own
 process, every capsule mint stops in exactly those 34 runs at `tenure.unseal`'s
 assertion at the receipt's first use, and the shorter release is reported by the
 ownership law as an invalid release in each of them; the other 69 runs are
@@ -845,6 +874,60 @@ stops only the capsule defects, in runs that the existing seeds and traces
 already make, and the tenure unit tests cover the new checks. A 1,000-seed sweep
 (20000000 to 20000999) ran clean at `dce2e3f`, which differs from this head only
 in documentation.
+
+The review of `c6cf7b9` found that `tenure.create` sealed whatever its caller's
+allocator returned. An allocator that served the `Storage` from a quarantine
+block another holder still held, such as a fixed buffer over memory allocated as
+bytes or as another type of the `Storage`'s size and alignment, or a pool or
+free list recycling such a block, had that block recorded as sealed; every use
+of the handle passed `tenure.unseal` while the other holder overwrote the
+storage, and nothing was reported. It also found that `tenure.create` took the
+tenure and the release allocator from its caller's value, so a caller could give
+a receipt a copied tenure, or a release allocator other than the one that
+allocated it. This round has the quarantine count its allocations and keep the
+address of its newest block. `tenure.create` asserts that the quarantine made
+exactly one allocation during the call and that it is the storage, issues the
+storage's tenure and records the allocator it allocated through, which callers
+no longer pass. Both releases free the storage through `tenure.destroy`, which
+asserts that the release reached the quarantine (above). The tenure unit tests
+fail with the allocation-count comparison removed from `tenure.create`'s
+precondition, which a fixed buffer over a block allocated as bytes then passes;
+with the newest-block comparison removed, which a pool that allocates a fresh
+block but returns a recycled one then passes; and with the check that a release
+left the quarantine's live blocks made constant, which a pool that keeps a
+released storage then passes. The screen's cases were run at `tenure` level
+under a ledger, at `707a8fa` and at `c6cf7b9`: a fixed buffer over a block
+allocated as bytes, a fixed buffer over a block allocated as another type, a
+free list that recycles a block another holder released to it, and a free list
+that keeps a released receipt's storage and gives it to a holder that is never
+sealed. At `c6cf7b9` each runs silently. The first three seal the other holder's
+memory and the handle reads that holder's writes, a zeroed tenure being accepted
+as untracked; in the fourth the released receipt's stale handle is accepted and
+reads the new holder's write. No misuse or invalid release is recorded, and the
+block stays live in the quarantine. At `707a8fa` the first three stop at
+`tenure.create`'s assertion and the fourth at `tenure.destroy`'s. Three creates
+that choose their own tenure or allocator were also run: a copied tenure passed
+as the whole storage value, a copied tenure passed as the `tenure` field, and a
+release allocator other than the one allocated through. At `c6cf7b9` the copied
+tenure gives two receipts one serial; once the first is released the second is
+refused as released, and its storage stays live in the quarantine, never freed.
+The other allocator's release never reaches the quarantine, which keeps the
+block live and records no misuse and no invalid release. At `707a8fa` none of
+the three compiles, since `tenure.Fields` has no `tenure` or `allocator` field.
+A harness also published a capsule receipt under the ledger through
+`Resident.publishCapsule` with a free list layered over the quarantine as its
+allocator. When the free list held a block of the storage's size that another
+holder had released to it, at `c6cf7b9` the receipt was sealed at that block and
+read the holder's zeroing (its bytes then read empty) with no misuse or invalid
+release; at `707a8fa` the publication stopped at `tenure.create`'s assertion,
+the quarantine having made no allocation during the call. When the free list
+kept the receipt's released storage and gave it to a holder that is never
+sealed, at `c6cf7b9` the stale receipt was accepted and read the holder's
+zeroing; at `707a8fa` the release stopped at `tenure.destroy`'s assertion. That
+harness build is optimized, so these stop sites were read from a line printed
+just before each assertion in the scratch copy of `tenure.zig`. A 1,000-seed
+sweep (21000000 to 21000999) ran clean at `707a8fa`, which differs from this
+head only in documentation.
 
 The 47 traces in `test/direct/simulation` are pairwise distinct. The five pinned
 in the `f39b7d0` round are `foreign-issuer-transaction.ksim`,
