@@ -1,0 +1,75 @@
+const std = @import("std");
+const horos = @import("horos");
+const data = horos.data;
+const a = std.testing.allocator;
+pub const argument = [_]u8{ 42, 0, 0, 0, 0, 0, 0, 0 };
+const kosmos = @import("kosmos");
+const Host = kosmos.Host;
+pub const capacities: Host.Capacities = .{ .prepared = 4, .resident = 4, .runtime = 2 };
+
+pub fn image(external: bool) ![]u8 {
+    var b = horos.source.Builder.init(a);
+    defer b.deinit();
+    const integer = try b.scalar(u64);
+    const unit = try b.scalar(void);
+    const effect = try b.effect(.{
+        .identity = "publication/test",
+        .payload = unit,
+        .result = unit,
+    });
+    const entry = try b.declare(&.{integer}, integer, if (external) &.{effect} else &.{}, &.{});
+    const returned = try b.pure(try b.reference(b.parameter(entry, 0)));
+    const body = if (external)
+        try b.bind(try b.variable(unit), try b.term(.{ .perform = .{
+            .effect = effect,
+            .payload = try b.constant(void, {}),
+        } }), returned)
+    else
+        try b.term(.{ .yield_then = returned });
+    try b.define(entry, body);
+    var compiled = try horos.program.compile(a, b.module(entry, unit));
+    defer compiled.deinit();
+    const bytes = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    errdefer a.free(bytes);
+    _ = try compiled.encode(a, bytes);
+    return bytes;
+}
+
+pub const Fixture = struct {
+    host: *Host,
+    program: []u8,
+    prepared: Host.Prepared,
+
+    pub fn init(external: bool, realization: kosmos.Realization) !Fixture {
+        const host = try Host.create(a, capacities);
+        errdefer host.destroy();
+        const program = try image(external);
+        errdefer a.free(program);
+        return .{
+            .host = host,
+            .program = program,
+            .prepared = try host.prepare(a, program, realization),
+        };
+    }
+    pub fn deinit(self: *Fixture) void {
+        self.host.destroy();
+        a.free(self.program);
+    }
+    pub fn start(self: *Fixture) !Host.Resident {
+        return self.host.start(self.prepared, a, &argument);
+    }
+    pub fn restore(self: *Fixture, state: []const u8) !Host.Resident {
+        return self.host.restore(self.prepared, a, state);
+    }
+    pub fn publish(
+        self: *Fixture,
+        resident: Host.Resident,
+        control: kosmos.Control,
+        quantum: ?u64,
+    ) !kosmos.Publication {
+        return self.host.publish(resident, .{ .record = a }, control, .{
+            .quantum = quantum,
+            .checkpoint = .receipt,
+        });
+    }
+};

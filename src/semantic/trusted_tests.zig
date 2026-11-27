@@ -671,7 +671,10 @@ const host_surface = [_][]const u8{
     "RuntimeCompiler",        "RuntimeViews",      "RuntimeAnalysis",
     "RuntimeInstrumentation", "RuntimeExperiment", "RuntimeTransformation",
     "invocation",             "Workspace",         "AllocationBudget",
-    "Statistics",
+    "Statistics",             "Host",              "Capsule",
+    "Control",                "Destination",       "Drive",
+    "Publish",                "CheckpointMode",    "Ticket",
+    "Pump",                   "Digest",
 };
 
 test "the public roots export the host surface and reach no engine" {

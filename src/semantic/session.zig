@@ -104,6 +104,9 @@ pub const Prepared = struct {
         self.guest.deinit();
         self.runtime.deinit();
     }
+    pub fn discard(self: *Prepared) void {
+        self.deinit();
+    }
     pub fn storageBytes(self: *const Prepared) Error!usize {
         return try self.guest.storageBytes() +
             try self.runtime.storageBytes();

@@ -726,6 +726,13 @@ pub const Resident = struct {
         self.retire();
     }
 
+    pub fn discard(self: *Resident) void {
+        if (self.live) if (self.owner().switching) |pending| {
+            self.owner().switching = null;
+            pending.deinit();
+        };
+        self.retire();
+    }
     fn retire(self: *Resident) void {
         if (!self.tenure.release()) return;
         const state = self.owner();

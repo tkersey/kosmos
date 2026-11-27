@@ -143,6 +143,10 @@ pub const Artifact = struct {
         unseal(sealed).release();
     }
 
+    pub fn discard(self: *Artifact) void {
+        self.deinit();
+    }
+
     pub fn clone(self: *const Artifact) !Artifact {
         return (try view(self)).retain();
     }
