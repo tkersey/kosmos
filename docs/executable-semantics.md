@@ -245,8 +245,8 @@ are not host operations.
 
 The host contract is exactly the public declarations reachable by name from
 `root.zig` and `recovery_root.zig` and their methods: each declaration's type,
-the parameter and return types of its functions, and the fields of the untenured
-values Kosmos hands over or takes as plain data (`Prepared`, results such as
+the parameter and return types of its functions, and the fields of the values
+Kosmos hands over or takes as plain data (`Prepared`, results such as
 `Publication`, and borrowed inputs such as `Resident.publish`'s options). Every
 Kosmos-owned object carries a tenure (sessions, drivers and their transactions,
 the outer session, `Resident`, experiments, artifact and guest handles,
@@ -255,9 +255,14 @@ their types with `@FieldType` or `@typeInfo`, are outside the contract, as in
 any Zig library. `Session.driver`, `driver.selected`, `driver.outer` and
 `Experiment.execution` are such fields: a host that rewrites one, or names the
 outer session's type through them, has left the contract, and no guarantee in
-this document describes what the object then does. The ownership law covers
-misuse through the contract. `check-direct` derives the contract's types and
-requires the outer session and the guest core to be outside them (see
+this document describes what the object then does. A caller-owned result
+(`Publication`, `RuntimeObservation`, `invocation.Outcome`, a pending request,
+an experiment segment, a decoded capsule, command, event or view, an outer
+inspection, source references) carries a result tenure instead, issued when the
+result is produced and released by its `deinit`; its fields stay in the
+contract. The ownership law covers misuse through the contract, including a
+result released twice through a copy. `check-direct` derives the contract's
+types and requires the outer session and the guest core to be outside them (see
 [verification](verification.md)). `Resident` keeps its execution in private
 storage and has none of these fields.
 
@@ -267,12 +272,13 @@ lockstep moving to its reference session); it derives from the engine's own
 journals whether a transaction is open and, if one is, refuses with
 `InvalidState` and leaves the engine and the transaction as they were. An
 execution's transaction settled after its execution changed realization is
-refused and changes nothing. Every engine transaction records
-the owner its `begin` was called on, and `commit` and `rollback` take no owner:
-a transaction settles only on its issuer, and under the ledger a transaction
-whose issuer is released is refused. The simulator's `transact` event
-opens a transaction on the subject and the oracle, attempts the switch, and
-commits or rolls back both under the transaction law.
+refused and leaves the engine unchanged. Every engine transaction records the
+owner its `begin` was called on and that owner's tenure identity, and `commit`
+and `rollback` take no owner: a transaction settles only on its issuer, and under
+the ledger a transaction whose issuer is released, or whose issuer's address now
+holds another owner, is refused before anything is settled. The simulator's
+`transact` event opens a transaction on the subject and the oracle, attempts the
+switch, and commits or rolls back both under the transaction law.
 `check-direct` walks every public declaration reachable from `root.zig` and
 `recovery_root.zig`: the type of each declaration, field, function parameter
 and return, through pointers, optionals, arrays, error unions and function
