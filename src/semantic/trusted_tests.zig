@@ -544,6 +544,7 @@ test "every engine transaction settles only on the issuer that began it" {
     inline for (issuers) |Issuer| {
         const Transaction = Issuer.Transaction;
         try std.testing.expect(@FieldType(Transaction, "issuer") == *Issuer);
+        try std.testing.expect(@FieldType(Transaction, "issuer_identity") == tenure.Identity);
         try std.testing.expect(@typeInfo(@TypeOf(Issuer.begin)).@"fn".param_types[0] == *Issuer);
         inline for (.{ Transaction.commit, Transaction.rollback }) |settle| {
             const parameters = @typeInfo(@TypeOf(settle)).@"fn".param_types;

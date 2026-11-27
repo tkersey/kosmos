@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 pub const Misuse = enum { released, stale };
 
 pub const Tenure = if (builtin.is_test) Tracked else Untracked;
+pub const Identity = if (builtin.is_test) struct { ledger: u64, serial: usize } else struct {};
 
 pub const Ledger = struct {
     epochs: []u64,
@@ -73,6 +74,16 @@ const Tracked = struct {
         return true;
     }
 
+    pub fn identity(self: Tracked) Identity {
+        return .{ .ledger = self.ledger, .serial = self.serial };
+    }
+
+    pub fn bears(self: Tracked, issued: Identity) bool {
+        const ledger = installed orelse return true;
+        if (!std.meta.eql(self.identity(), issued)) return ledger.refuse(.released);
+        return self.current();
+    }
+
     pub fn advance(self: *Tracked) bool {
         if (!self.current()) return false;
         const ledger = self.recorded() orelse return true;
@@ -98,7 +109,9 @@ pub fn released(owner: anytype) ?@TypeOf(owner) {
 }
 
 pub fn settled(transaction: anytype) ?@TypeOf(transaction) {
-    const live = released(transaction) orelse return null;
+    const live = held(transaction) orelse return null;
+    if (!live.issuer.tenure.bears(live.issuer_identity)) return null;
+    if (!live.tenure.release()) return null;
     return if (live.issuer.tenure.advance()) live else null;
 }
 
@@ -111,6 +124,14 @@ pub fn retire(owner: anytype) void {
 const Untracked = struct {
     pub fn issue() Untracked {
         return .{};
+    }
+
+    pub inline fn identity(_: Untracked) Identity {
+        return .{};
+    }
+
+    pub inline fn bears(_: Untracked, _: Identity) bool {
+        return true;
     }
 
     pub inline fn current(_: Untracked) bool {
@@ -191,4 +212,24 @@ test "an installed ledger refuses every tenure it does not record as live" {
     try std.testing.expectEqual(null, held(&live));
     try std.testing.expectEqual(null, released(&live));
     try std.testing.expectEqual(Misuse.released, ledger.misuse.?);
+}
+
+test "a ledger refuses an issuer that no longer bears the identity a settle recorded" {
+    var epochs: [2]u64 = undefined;
+    var ledger: Ledger = .init(&epochs);
+    ledger.install();
+    defer ledger.uninstall();
+    var first = Tracked.issue();
+    const recorded = first.identity();
+    try std.testing.expect(first.bears(recorded));
+    try std.testing.expect(first.release());
+    const second = Tracked.issue();
+    try std.testing.expect(!second.bears(recorded));
+    try std.testing.expectEqual(Misuse.released, ledger.misuse.?);
+    ledger.misuse = null;
+    try std.testing.expect(!first.bears(recorded));
+    try std.testing.expectEqual(Misuse.released, ledger.misuse.?);
+    ledger.misuse = null;
+    try std.testing.expect(second.bears(second.identity()));
+    try std.testing.expectEqual(null, ledger.misuse);
 }

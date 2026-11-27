@@ -2509,3 +2509,79 @@ test "a ledger refuses a transaction of every kind once its issuer is released" 
     try expectReleasedIssuerRefused(&ledger, &candidate);
     try std.testing.expect(!ledger.exhausted);
 }
+
+fn expectReplacedIssuerRefused(
+    ledger: *tenures.Ledger,
+    owner: anytype,
+    replacement: @TypeOf(owner.*),
+) !void {
+    var transaction = try owner.begin();
+    owner.deinit();
+    owner.* = replacement;
+    transaction.commit();
+    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
+    ledger.misuse = null;
+    var current = try owner.begin();
+    current.commit();
+    owner.deinit();
+    try std.testing.expectEqual(null, ledger.misuse);
+}
+
+test "a ledger refuses a transaction of every kind once another issuer takes its place" {
+    const image = try workloads.image(a, .multi_shot);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .multi_shot, 0);
+    defer a.free(input);
+    var epochs: [1 << 12]u64 = undefined;
+    var ledger: tenures.Ledger = .init(&epochs);
+    ledger.install();
+    defer ledger.uninstall();
+    var prepared = try core.Prepared.initRealization(a, image, .direct);
+    defer prepared.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    var session = try core.Session.start(owned, &prepared, input);
+    try expectReplacedIssuerRefused(&ledger, &session, try core.Session.start(
+        owned,
+        &prepared,
+        input,
+    ));
+    const initial: @import("../semantic/service.zig").Initial = .{ .arguments = input };
+    var driver = try drivers.Driver.start(owned, &prepared.guest, &prepared.runtime, initial);
+    try expectReplacedIssuerRefused(&ledger, &driver, try drivers.Driver.start(
+        owned,
+        &prepared.guest,
+        &prepared.runtime,
+        initial,
+    ));
+    const scalar = try workloads.image(a, .scalar);
+    defer a.free(scalar);
+    const scalar_input = try workloads.arguments(a, .scalar, 0);
+    defer a.free(scalar_input);
+    var guest = try core.Prepared.Guest.init(a, scalar);
+    defer guest.deinit();
+    const Outer = @import("../base/session.zig").Session;
+    var outer = try Outer.start(owned, &guest, scalar_input, .{});
+    try expectReplacedIssuerRefused(&ledger, &outer, try Outer.start(
+        owned,
+        &guest,
+        scalar_input,
+        .{},
+    ));
+    var execution = try Execution.start(owned, &prepared, input);
+    try expectReplacedIssuerRefused(&ledger, &execution, try Execution.start(
+        owned,
+        &prepared,
+        input,
+    ));
+    var pair = try Lockstep.start(owned, &prepared, input);
+    try expectReplacedIssuerRefused(&ledger, &pair, try Lockstep.start(owned, &prepared, input));
+    var candidate = try DirectSession.start(owned, &prepared, input);
+    try expectReplacedIssuerRefused(&ledger, &candidate, try DirectSession.start(
+        owned,
+        &prepared,
+        input,
+    ));
+    try std.testing.expect(!ledger.exhausted);
+}

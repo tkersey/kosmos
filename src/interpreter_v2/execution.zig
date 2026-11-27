@@ -43,6 +43,7 @@ pub const Execution = struct {
 
     pub const Transaction = struct {
         issuer: *Execution,
+        issuer_identity: tenure.Identity,
         engine: union(Realization) {
             core: core.Session.Transaction,
             direct: direct.Session.Transaction,
@@ -51,7 +52,7 @@ pub const Execution = struct {
         tenure: tenure.Tenure,
 
         pub fn commit(self: *Transaction) void {
-            const live = tenure.released(self) orelse return;
+            const live = tenure.settled(self) orelse return;
             if (!live.pinned()) return;
             switch (live.engine) {
                 inline else => |*transaction| transaction.commit(),
@@ -59,7 +60,7 @@ pub const Execution = struct {
             tenure.retire(live);
         }
         pub fn rollback(self: *Transaction) void {
-            const live = tenure.released(self) orelse return;
+            const live = tenure.settled(self) orelse return;
             if (!live.pinned()) return;
             switch (live.engine) {
                 inline else => |*transaction| transaction.rollback(),
@@ -315,6 +316,7 @@ pub const Execution = struct {
     pub fn begin(self: *Execution) Error!Transaction {
         return .{
             .issuer = self,
+            .issuer_identity = self.tenure.identity(),
             .engine = switch (self.engine() orelse return error.InvalidState) {
                 inline else => |session, tag| @unionInit(
                     @FieldType(Transaction, "engine"),

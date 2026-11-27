@@ -67,6 +67,7 @@ pub const Session = struct {
 
     pub const Transaction = struct {
         issuer: *Session,
+        issuer_identity: tenure.Identity,
         roots: g.Roots,
         status: g.Status,
         terminal: ?g.NodeRef,
@@ -105,6 +106,7 @@ pub const Session = struct {
         try self.frames.begin(self.store.nodes.items.len);
         return .{
             .issuer = self,
+            .issuer_identity = self.tenure.identity(),
             .roots = self.roots,
             .status = self.status,
             .terminal = self.terminal,

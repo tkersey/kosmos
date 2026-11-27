@@ -28,6 +28,7 @@ pub const Lockstep = struct {
 
     pub const Transaction = struct {
         issuer: *Lockstep,
+        issuer_identity: tenure.Identity,
         reference: core.Session.Transaction,
         candidate: direct.Session.Transaction,
         poisoned: bool,
@@ -142,6 +143,7 @@ pub const Lockstep = struct {
         errdefer reference.rollback();
         return .{
             .issuer = self,
+            .issuer_identity = self.tenure.identity(),
             .reference = reference,
             .candidate = try self.candidate.begin(),
             .poisoned = self.poisoned,

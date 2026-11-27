@@ -47,6 +47,7 @@ pub const Driver = struct {
 
     pub const Transaction = struct {
         issuer: *Driver,
+        issuer_identity: tenure.Identity,
         outer: base.Session.Transaction,
         operation: ?Operation,
         command: []u8,
@@ -94,6 +95,7 @@ pub const Driver = struct {
         self.transaction_active = true;
         return .{
             .issuer = self,
+            .issuer_identity = self.tenure.identity(),
             .outer = outer,
             .operation = self.operation,
             .command = command,

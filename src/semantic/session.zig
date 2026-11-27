@@ -224,6 +224,7 @@ pub const Session = struct {
 
     pub const Transaction = struct {
         issuer: *Session,
+        issuer_identity: tenures.Identity,
         driver: driver.Driver.Transaction,
         view: ?View,
         transitions: usize,
@@ -251,6 +252,7 @@ pub const Session = struct {
         self.view = null;
         return .{
             .issuer = self,
+            .issuer_identity = self.tenure.identity(),
             .driver = transaction,
             .view = view,
             .transitions = self.transitions,
