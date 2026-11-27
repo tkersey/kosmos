@@ -177,6 +177,128 @@ test "no public declaration reaches an artifact core, admitted artifact or view"
     try std.testing.expectEqual(0, @typeInfo(trusted.Retained).@"struct".decl_names.len);
 }
 
+fn reachable(comptime roots: []const type) []const type {
+    @setEvalBranchQuota(declarations_max);
+    comptime var queue: []const type = roots;
+    comptime var index = 0;
+    inline while (index < queue.len) : (index += 1) {
+        inline for (comptime members(queue[index])) |member| {
+            inline for (comptime leaves(member.type)) |Leaf| {
+                if (comptime walkable(Leaf) and !contains(&sealed, Leaf) and !contains(queue, Leaf))
+                    queue = queue ++ &[_]type{Leaf};
+            }
+        }
+    }
+    return queue;
+}
+
+fn declares(comptime T: type, comptime name: []const u8) bool {
+    inline for (comptime declNames(T)) |declared| {
+        if (comptime std.mem.eql(u8, declared, name)) return true;
+    }
+    return false;
+}
+
+fn owning(comptime T: type) bool {
+    return declares(T, "deinit") or declares(T, "release") or declares(T, "close");
+}
+
+fn tenured(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct" => @hasField(T, "tenure") and @FieldType(T, "tenure") == tenure.Tenure,
+        else => false,
+    };
+}
+
+const Custody = enum { storage, counted, composite, ledger, component, result };
+const Classified = struct { owner: []const u8, custody: Custody };
+
+const classified = [_]Classified{
+    .{ .owner = "src.interpreter_v2.resident.Checkpoint", .custody = .storage },
+    .{ .owner = "src.interpreter_v2.resident.CapsuleReceipt", .custody = .storage },
+    .{ .owner = "src.interpreter_v2.prepared.Core", .custody = .counted },
+    .{ .owner = "src.semantic.session.Prepared", .custody = .composite },
+    .{ .owner = "src.interpreter_v2.tenure.Tracked", .custody = .ledger },
+    .{ .owner = "src.base.session.Session", .custody = .component },
+    .{ .owner = "src.interpreter_v2.store.Store", .custody = .component },
+    .{ .owner = "src.interpreter_v2.activation_frames.Frames", .custody = .component },
+    .{ .owner = "src.interpreter_v2.element_offsets.ElementOffsets", .custody = .component },
+    .{ .owner = "src.interpreter_v2.frame_layouts.Layouts", .custody = .component },
+    .{ .owner = "src.interpreter_v2.custody.Custody", .custody = .component },
+    .{ .owner = "src.interpreter_v2.activation_slots.Slots(", .custody = .component },
+    .{ .owner = "src.interpreter_v2.resident.Publication", .custody = .result },
+    .{ .owner = "src.interpreter_v2.resident.RuntimeObservation", .custody = .result },
+    .{ .owner = "src.base.session.Pending", .custody = .result },
+    .{ .owner = "src.interpreter_v2.invocation.Outcome", .custody = .result },
+    .{ .owner = "src.semantic.driver.Pump", .custody = .result },
+    .{ .owner = "src.semantic.experiment.Segment", .custody = .result },
+    .{ .owner = "src.semantic.capsule.OuterInspection", .custody = .result },
+    .{ .owner = "src.semantic.views.Detailed", .custody = .result },
+    .{ .owner = "src.semantic.source_references.Owned", .custody = .result },
+    .{ .owner = "src.semantic.compiler.SourceDefinition", .custody = .result },
+    .{ .owner = "src.semantic.projection.Owned(", .custody = .result },
+};
+
+fn classOf(comptime T: type) ?usize {
+    const name = @typeName(T);
+    inline for (classified, 0..) |entry, position| {
+        const generic_owner = comptime std.mem.endsWith(u8, entry.owner, "(");
+        if (comptime if (generic_owner)
+            std.mem.startsWith(u8, name, entry.owner)
+        else
+            std.mem.eql(u8, name, entry.owner)) return position;
+    }
+    return null;
+}
+
+const Names = []const []const u8;
+const Inventory = struct { tenured: Names, unlisted: Names, unreached: Names };
+
+fn inventory(comptime roots: []const type) Inventory {
+    comptime var result: Inventory = .{ .tenured = &.{}, .unlisted = &.{}, .unreached = &.{} };
+    comptime var reached: [classified.len]bool = @splat(false);
+    inline for (comptime reachable(roots)) |T| if (comptime owning(T)) {
+        if (comptime tenured(T)) {
+            result.tenured = result.tenured ++ &[_][]const u8{@typeName(T)};
+        } else if (comptime classOf(T)) |position| {
+            reached[position] = true;
+        } else result.unlisted = result.unlisted ++ &[_][]const u8{@typeName(T)};
+    };
+    inline for (classified, reached) |entry, seen| if (!seen) {
+        result.unreached = result.unreached ++ &[_][]const u8{entry.owner};
+    };
+    return result;
+}
+
+test "every public owner holds its custody under a tenure or a listed custody class" {
+    const roots = [_]type{ @import("../root.zig"), @import("../recovery_root.zig") };
+    const found = comptime inventory(&roots);
+    for (found.unlisted) |name| std.debug.print("{s} owns custody outside the ledger\n", .{name});
+    for (found.unreached) |name| std.debug.print("{s} is listed but unreachable\n", .{name});
+    try std.testing.expectEqual(0, found.unlisted.len);
+    try std.testing.expectEqual(0, found.unreached.len);
+    const expected = [_][]const u8{
+        "src.semantic.session.Session",
+        "src.interpreter_v2.resident.Resident",
+        "src.interpreter_v2.execution.Execution",
+        "src.direct.session.Session",
+        "src.direct.lockstep.Lockstep",
+        "src.semantic.trusted.Artifact",
+        "src.semantic.driver.Driver",
+        "src.interpreter_v2.prepared.Prepared",
+        "src.semantic.runtime_compiler.ExportedSource",
+        "src.semantic.experiment.Experiment",
+        "src.semantic.recovery_export.ExportedRecoverySource",
+    };
+    for (expected) |name| {
+        var present = false;
+        for (found.tenured) |owner| present = present or std.mem.eql(u8, owner, name);
+        if (!present) std.debug.print("{s} lost its tenure\n", .{name});
+        try std.testing.expect(present);
+    }
+    try std.testing.expectEqual(expected.len, found.tenured.len);
+}
+
 const Fixture = struct {
     pub const Holder = struct { runtime: artifact.Admitted };
     pub const Pointed = struct { core: *artifact.Core };
