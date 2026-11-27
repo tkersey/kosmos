@@ -994,7 +994,7 @@ const Custody = struct {
     }
 };
 
-fn transferredCut(prepared: *const core.Prepared, input: []const u8) !*CapsuleReceipt {
+fn transferredCut(prepared: *const core.Prepared, input: []const u8) !CapsuleReceipt {
     var source = try Resident.start(a, prepared, input);
     defer if (source.live) releaseResident(&source);
     a.free(try source.driveEncoded(a, .none, .{ .quantum = 3 }));
@@ -1004,7 +1004,7 @@ fn transferredCut(prepared: *const core.Prepared, input: []const u8) !*CapsuleRe
     return cut;
 }
 
-fn expectCapsuleResumedOnCore(prepared: *const core.Prepared, cut: *const CapsuleReceipt) !void {
+fn expectCapsuleResumedOnCore(prepared: *const core.Prepared, cut: CapsuleReceipt) !void {
     var custody: Custody = .{ .capsule = capsules.reference(cut.bytes()) };
     var resumed = try Resident.restoreCapsule(a, prepared, cut.bytes(), custody.verifier());
     defer if (resumed.live) closeResident(&resumed);
@@ -1904,7 +1904,7 @@ const ReceiptDrive = struct {
         if (self.reply) |bytes| a.free(bytes);
         self.transcript.deinit();
     }
-    fn publish(self: *ReceiptDrive, resident: *Resident) !*resident_types.Checkpoint {
+    fn publish(self: *ReceiptDrive, resident: *Resident) !resident_types.Checkpoint {
         var published = try resident.publish(.{ .encoded = a }, self.control.?, .{
             .quantum = receipt_quantum,
             .checkpoint = .receipt,
@@ -2588,39 +2588,67 @@ test "a ledger refuses a transaction of every kind once another issuer takes its
     try std.testing.expect(!ledger.exhausted);
 }
 
-test "a ledger lets each receipt Kosmos seals reach its storage and refuses it once released" {
+test "a receipt ticket transfers only the live state that issued it, once" {
     const image = try workloads.image(a, .multi_shot);
     defer a.free(image);
     const input = try workloads.arguments(a, .multi_shot, 0);
     defer a.free(input);
-    var quarantine: tenures.Quarantine = .{ .backing = a };
-    defer quarantine.deinit();
-    var epochs: [1 << 12]u64 = undefined;
-    var ledger: tenures.Ledger = .init(&epochs);
-    ledger.install(&quarantine);
-    defer ledger.uninstall();
     var prepared = try core.Prepared.initRealization(a, image, .core);
     defer prepared.deinit();
-    const owned = quarantine.allocator();
-    var resident = try Resident.start(owned, &prepared, input);
+    var resident = try Resident.start(a, &prepared, input);
     defer if (resident.live) releaseResident(&resident);
-    owned.free(try resident.driveEncoded(owned, .none, .{ .quantum = 3 }));
-    const cut = try resident.publishCapsule(owned, .guest_cut, provenance);
-    try std.testing.expectEqual(.guest_cut, cut.kind().?);
-    try std.testing.expect(cut.bytes().len != 0);
-    cut.deinit();
-    try std.testing.expectEqual(null, ledger.misuse);
-    try std.testing.expectEqual(0, cut.bytes().len);
-    try std.testing.expectEqual(tenures.Misuse.released, ledger.misuse.?);
-    ledger.misuse = null;
-    var published = try resident.publish(.{ .encoded = owned }, .none, .{
-        .quantum = 3,
+    var twin = try Resident.start(a, &prepared, input);
+    defer if (twin.live) releaseResident(&twin);
+    a.free(try resident.driveEncoded(a, .none, .{ .quantum = 3 }));
+    a.free(try twin.driveEncoded(a, .none, .{ .quantum = 3 }));
+    const cut = try resident.publishCapsule(a, .guest_cut, provenance);
+    defer cut.deinit();
+    const twin_cut = try twin.publishCapsule(a, .guest_cut, provenance);
+    defer twin_cut.deinit();
+    try std.testing.expectEqual(cut.ticket.generation, twin_cut.ticket.generation);
+    try std.testing.expectEqual(cut.ticket.outer_revision, twin_cut.ticket.outer_revision);
+    try std.testing.expect(cut.ticket.issuer != twin_cut.ticket.issuer);
+    try expectTicketsRefused(&resident, cut);
+    const outer = resident.transferCapsule(cut, .outer_execution);
+    try std.testing.expectError(error.InvalidState, outer);
+    const copy = cut;
+    try resident.transferCapsule(cut, .guest_cut);
+    try std.testing.expect(!resident.live);
+    try std.testing.expectError(error.InvalidState, resident.transferCapsule(copy, .guest_cut));
+    try std.testing.expectError(error.InvalidState, twin.transferCapsule(copy, .guest_cut));
+    var bumped = try twin.publish(.{ .record = a }, .none, .{
+        .quantum = 0,
         .checkpoint = .receipt,
     });
-    defer published.deinit();
-    const receipt = published.checkpoint.?;
-    try std.testing.expect(receipt.bytes().len != 0);
-    try resident.transferCheckpoint(receipt);
-    try std.testing.expectEqual(null, ledger.misuse);
-    try std.testing.expectEqual(0, quarantine.invalid_releases);
+    defer bumped.deinit();
+    try std.testing.expectError(error.InvalidState, twin.transferCapsule(twin_cut, .guest_cut));
+    var as_capsule = bumped.checkpoint.?;
+    as_capsule.ticket.kind = .guest_cut;
+    try std.testing.expectError(error.InvalidState, twin.transferCheckpoint(as_capsule));
+    try twin.transferCheckpoint(bumped.checkpoint.?);
+    try std.testing.expectError(error.InvalidState, twin.transferCheckpoint(bumped.checkpoint.?));
+}
+
+fn expectTicketsRefused(resident: *Resident, cut: CapsuleReceipt) !void {
+    const fields = .{ "issuer", "generation" };
+    inline for (fields) |name| {
+        var forged = cut;
+        @field(forged.ticket, name) +%= 1;
+        const refused = resident.transferCapsule(forged, .guest_cut);
+        try std.testing.expectError(error.InvalidState, refused);
+    }
+    var revised = cut;
+    revised.ticket.outer_revision = cut.ticket.outer_revision.? +% 1;
+    const stale = resident.transferCapsule(revised, .guest_cut);
+    try std.testing.expectError(error.InvalidState, stale);
+    var checkpointed = cut;
+    checkpointed.ticket.kind = null;
+    const unkinded = resident.transferCapsule(checkpointed, .guest_cut);
+    try std.testing.expectError(error.InvalidState, unkinded);
+    try std.testing.expectError(error.InvalidState, resident.transferCheckpoint(.{
+        .allocator = a,
+        .state = cut.capsule,
+        .pending_digest = null,
+        .ticket = cut.ticket,
+    }));
 }

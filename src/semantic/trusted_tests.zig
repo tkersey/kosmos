@@ -472,6 +472,8 @@ const classified = [_]Listed{
     .{ .owner = "src.interpreter_v2.resident.Publication", .kind = .result },
     .{ .owner = "src.interpreter_v2.resident.Published", .kind = .result },
     .{ .owner = "src.interpreter_v2.resident.RuntimeObservation", .kind = .result },
+    .{ .owner = "src.interpreter_v2.resident.Checkpoint", .kind = .result },
+    .{ .owner = "src.interpreter_v2.resident.CapsuleReceipt", .kind = .result },
     .{ .owner = "src.interpreter_v2.invocation.Outcome", .kind = .result },
     .{ .owner = "src.interpreter_v2.invocation.Finished", .kind = .result },
     .{ .owner = "src.base.session.Pending", .kind = .result },
@@ -776,8 +778,8 @@ test "the custody rule classifies every holder by predicate and refuses each mis
     });
     try expectNames(&.{ fixture.Holder, @FieldType(fixture.Holder, "journal") }, misfits.misplaced);
     try std.testing.expectEqual(1, misfits.unreached.len);
-    try std.testing.expect(comptime kosmosOwned(receipts.Checkpoint));
-    try std.testing.expect(comptime kosmosOwned(receipts.CapsuleReceipt));
+    try std.testing.expect(comptime !kosmosOwned(receipts.Checkpoint));
+    try std.testing.expect(comptime !kosmosOwned(receipts.CapsuleReceipt));
     const transactions = [_]type{
         @import("session.zig").Session.Transaction,
         @import("driver.zig").Driver.Transaction,

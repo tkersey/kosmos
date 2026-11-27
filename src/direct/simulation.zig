@@ -783,8 +783,8 @@ const Simulator = struct {
             value.deinit();
         } else if (T == []u8) {
             self.allocator.free(value.*);
-        } else if (T == *residents.CapsuleReceipt) {
-            value.*.deinit();
+        } else if (T == residents.CapsuleReceipt) {
+            value.deinit();
         }
     }
 
