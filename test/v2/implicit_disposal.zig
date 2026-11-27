@@ -1,6 +1,6 @@
 const std = @import("std");
 const h = @import("horos");
-const k = @import("kosmos").internal;
+const k = @import("../../src/semantic/session.zig");
 const a = std.testing.allocator;
 const Exit = enum { failure, instruction_fault, cancellation };
 const Call = enum {

@@ -6,6 +6,13 @@ const session = @import("../semantic/session.zig");
 const residents = @import("../interpreter_v2/resident.zig");
 const trusted = @import("../semantic/trusted.zig");
 const capsules = @import("../semantic/capsule.zig");
+const functions = @import("functions.zig");
+const views = @import("../semantic/views.zig");
+const service = @import("../semantic/service.zig");
+const instrumentation = @import("../semantic/instrumentation.zig");
+const experiments = @import("../semantic/experiment.zig");
+const compiler = @import("../semantic/runtime_compiler.zig");
+const preparation = @import("../interpreter_v2/prepared.zig");
 const runtime_types = @import("../interpreter_v2/runtime_types.zig");
 
 pub const Error = registry.Error;
@@ -15,27 +22,62 @@ pub const Statistics = runtime_types.Statistics;
 pub const Control = protocol.Control;
 pub const Drive = residents.Drive;
 pub const Publish = residents.Publish;
-pub const Destination = residents.Destination;
 pub const CheckpointMode = @FieldType(Publish, "checkpoint");
-pub const Publication = residents.Publication;
-pub const Published = residents.Published;
-pub const Checkpoint = residents.Checkpoint;
-pub const CapsuleReceipt = residents.CapsuleReceipt;
 pub const Ticket = residents.Ticket;
-pub const RuntimeObservation = residents.RuntimeObservation;
-pub const Pump = session.Session.Pump;
 pub const Digest = trusted.Artifact.Digest;
+const Hooks = instrumentation.Hooks;
+const TraceOutput = instrumentation.Output;
+const Cut = service.Cut;
 
-pub const Capsule = struct {
-    pub const Kind = capsules.Kind;
-    pub const Reference = capsules.Reference;
-    pub const Record = capsules.Record;
-    pub const Provenance = capsules.Provenance;
-    pub const Binding = capsules.Binding;
-    pub const Verifier = capsules.Verifier;
-    pub const SwitchOwner = capsules.SwitchOwner;
-    pub const SwitchDecision = capsules.SwitchDecision;
-    pub const reference = capsules.reference;
+pub const Destination = union(enum) { encoded: std.mem.Allocator, buffer: []u8 };
+pub const Published = union(enum) { encoded: []u8, buffer: usize };
+pub const Checkpoint = struct { state: []u8, pending_digest: ?[32]u8, ticket: Ticket };
+pub const CapsuleReceipt = struct {
+    capsule: []u8,
+    ticket: Ticket,
+
+    pub fn kind(self: CapsuleReceipt) ?Capsule.Kind {
+        return self.ticket.kind;
+    }
+};
+pub const Publication = struct {
+    outcome: Published,
+    checkpoint: ?Checkpoint,
+    trace: ?TraceOutput,
+    guest_work: u64,
+};
+pub const RuntimeObservation = struct {
+    observation: []u8,
+    guest_work: u64,
+    binding: Capsule.Binding,
+};
+pub const Pump = union(enum) { suspended, cut: Cut, observation, projection, closed };
+pub const Manifest = struct {
+    image: Digest,
+    source: Digest,
+    guest: ?Digest,
+    specialization: ?Digest,
+    hooks: Hooks,
+    code_bytes: u64,
+    derived: bool,
+};
+pub const Requirements = struct { base: []u8, admission: []u8, bridge: []u8 };
+
+pub const Capsule = functions.Capsule;
+pub const Views = functions.Views;
+
+pub const ExperimentControl = experiments.Control;
+pub const ExperimentSegment = struct {
+    checkpoint: []u8,
+    observation: []u8,
+    guest_work: u64,
+    stage: experiments.Stage,
+};
+pub const ExperimentPump = union(enum) { suspended, complete: ExperimentSegment };
+pub const ExperimentStatus = struct {
+    phase: experiments.Phase,
+    stage: experiments.Stage,
+    guest_work: u64,
 };
 
 const Running = struct {
@@ -75,7 +117,31 @@ const Running = struct {
     }
 };
 
-const Objects = registry.Registry(&.{ session.Prepared, Running, trusted.Artifact });
+const Trial = struct {
+    experiment: experiments.Experiment,
+
+    fn start(
+        allocator: std.mem.Allocator,
+        image: []const u8,
+        runtime: *const trusted.Artifact,
+        checkpoint: []const u8,
+    ) !Trial {
+        return .{ .experiment = try .init(allocator, image, runtime, checkpoint) };
+    }
+    fn restore(
+        allocator: std.mem.Allocator,
+        image: []const u8,
+        runtime: *const trusted.Artifact,
+        capsule: []const u8,
+    ) !Trial {
+        return .{ .experiment = try .restore(allocator, image, runtime, capsule) };
+    }
+    pub fn discard(self: *Trial) void {
+        self.experiment.deinit();
+    }
+};
+
+const Objects = registry.Registry(&.{ session.Prepared, Running, trusted.Artifact, Trial });
 
 const State = struct {
     allocator: std.mem.Allocator,
@@ -86,8 +152,19 @@ pub const Host = opaque {
     pub const Prepared = registry.Handle(session.Prepared);
     pub const Resident = registry.Handle(Running);
     pub const RuntimeArtifact = registry.Handle(trusted.Artifact);
-    pub const Capacities = struct { prepared: u16, resident: u16, runtime: u16 };
-    pub const Census = struct { prepared: usize, resident: usize, runtime: usize };
+    pub const Experiment = registry.Handle(Trial);
+    pub const Capacities = struct {
+        prepared: u16,
+        resident: u16,
+        runtime: u16,
+        experiment: u16 = 0,
+    };
+    pub const Census = struct {
+        prepared: usize,
+        resident: usize,
+        runtime: usize,
+        experiment: usize = 0,
+    };
 
     fn objects(self: *Host) *Objects {
         const owner: *State = @ptrCast(@alignCast(self));
@@ -104,6 +181,7 @@ pub const Host = opaque {
             capacities.prepared,
             capacities.resident,
             capacities.runtime,
+            capacities.experiment,
         }) };
         return @ptrCast(owner);
     }
@@ -121,6 +199,7 @@ pub const Host = opaque {
             .prepared = table.live(session.Prepared),
             .resident = table.live(Running),
             .runtime = table.live(trusted.Artifact),
+            .experiment = table.live(Trial),
         };
     }
 
@@ -136,11 +215,74 @@ pub const Host = opaque {
         const arguments = .{ allocator, bytes, expected };
         return table.create(trusted.Artifact, trusted.Artifact.init, arguments);
     }
+    pub fn copyRuntime(self: *Host, runtime: RuntimeArtifact) !RuntimeArtifact {
+        const table = self.objects();
+        const held = try table.lease(trusted.Artifact, runtime);
+        defer held.leave();
+        return table.create(trusted.Artifact, trusted.Artifact.clone, .{held.object});
+    }
     pub fn releaseRuntime(self: *Host, runtime: RuntimeArtifact) Error!void {
         return self.objects().consume(trusted.Artifact, runtime, trusted.Artifact.discard, .{});
     }
     pub fn artifactIdentity(self: *Host, runtime: RuntimeArtifact) !Digest {
         return self.objects().call(trusted.Artifact, runtime, trusted.Artifact.identity, .{});
+    }
+    pub fn encodeRuntime(
+        self: *Host,
+        runtime: RuntimeArtifact,
+        output: std.mem.Allocator,
+    ) ![]u8 {
+        return self.objects().call(trusted.Artifact, runtime, trusted.Artifact.encode, .{output});
+    }
+    pub fn runtimeManifest(self: *Host, runtime: RuntimeArtifact) !Manifest {
+        return self.objects().call(trusted.Artifact, runtime, readManifest, .{});
+    }
+    pub fn runtimeRequirements(
+        self: *Host,
+        runtime: RuntimeArtifact,
+        output: std.mem.Allocator,
+    ) !Requirements {
+        return self.objects().call(trusted.Artifact, runtime, readRequirements, .{output});
+    }
+    pub fn approvedRootIdentity(self: *Host, runtime: RuntimeArtifact) !Digest {
+        const approved = compiler.approvedRootIdentity;
+        return self.objects().call(trusted.Artifact, runtime, approved, .{});
+    }
+    pub fn validateRuntime(
+        self: *Host,
+        runtime: RuntimeArtifact,
+        scratch: std.mem.Allocator,
+    ) !void {
+        const held = try self.objects().lease(trusted.Artifact, runtime);
+        defer held.leave();
+        return compiler.validate(scratch, held.object);
+    }
+    pub fn validateRuntimeAgainst(
+        self: *Host,
+        candidate: RuntimeArtifact,
+        ancestor: RuntimeArtifact,
+        scratch: std.mem.Allocator,
+    ) !void {
+        const table = self.objects();
+        const held = try table.lease(trusted.Artifact, candidate);
+        defer held.leave();
+        const parent = try table.resolve(trusted.Artifact, ancestor);
+        return compiler.validateAgainst(scratch, held.object, parent);
+    }
+    pub fn deriveRecord(
+        self: *Host,
+        ancestor: RuntimeArtifact,
+        output: std.mem.Allocator,
+        guest: []const u8,
+        proposal: compiler.RecordProposal,
+        options: compiler.DeriveOptions,
+    ) ![]u8 {
+        const held = try self.objects().lease(trusted.Artifact, ancestor);
+        defer held.leave();
+        var program = try preparation.Prepared.init(output, guest);
+        defer program.deinit();
+        const admitted = try program.admitted();
+        return compiler.deriveRecord(output, held.object, admitted, proposal, options);
     }
 
     pub fn prepare(
@@ -212,6 +354,55 @@ pub const Host = opaque {
         defer held.leave();
         return table.create(trusted.Artifact, trusted.Artifact.clone, .{&held.object.runtime});
     }
+    pub fn inspect(
+        self: *Host,
+        prepared: Prepared,
+        output: std.mem.Allocator,
+        state: []const u8,
+        scope: Views.Scope,
+        nodes: ?[]const bool,
+    ) ![]u8 {
+        const held = try self.objects().lease(session.Prepared, prepared);
+        defer held.leave();
+        const guest = try held.object.guest.admitted();
+        const binding = try viewBinding(held.object, guest, scope);
+        var view = try views.capture(output, guest, state, binding, nodes);
+        defer view.deinit();
+        return views.encode(output, view.value);
+    }
+    pub fn inspectDetailed(
+        self: *Host,
+        prepared: Prepared,
+        output: std.mem.Allocator,
+        state: []const u8,
+        scope: Views.Scope,
+        disclosure: Views.Disclosure,
+    ) ![]u8 {
+        const held = try self.objects().lease(session.Prepared, prepared);
+        defer held.leave();
+        const guest = try held.object.guest.admitted();
+        const binding = try viewBinding(held.object, guest, scope);
+        var view = try views.captureDetailed(output, guest, state, binding, disclosure);
+        defer view.deinit();
+        return views.encodeDetailed(output, view.value);
+    }
+    pub fn inspectOuter(
+        self: *Host,
+        prepared: Prepared,
+        output: std.mem.Allocator,
+        capsule: []const u8,
+        disclosure: Views.Disclosure,
+        disclosure_identity: Digest,
+    ) ![]u8 {
+        const held = try self.objects().lease(session.Prepared, prepared);
+        defer held.leave();
+        const guest = try held.object.guest.admitted();
+        const runtime = &held.object.runtime;
+        const identity = disclosure_identity;
+        var view = try capsules.inspectOuter(output, guest, runtime, capsule, disclosure, identity);
+        defer view.deinit();
+        return capsules.encodeOuterView(output, view.value);
+    }
 
     pub fn start(
         self: *Host,
@@ -269,7 +460,21 @@ pub const Host = opaque {
     ) !Publication {
         const held = try self.objects().lease(Running, resident);
         defer held.leave();
-        return held.object.resident.publish(destination, control, options);
+        const selected: residents.Destination = switch (destination) {
+            .encoded => |allocator| .{ .encoded = allocator },
+            .buffer => |buffer| .{ .buffer = buffer },
+        };
+        const published = try held.object.resident.publish(selected, control, options);
+        return .{
+            .outcome = switch (published.outcome) {
+                .encoded => |bytes| .{ .encoded = bytes },
+                .buffer => |bytes| .{ .buffer = bytes.len },
+                .record => unreachable,
+            },
+            .checkpoint = if (published.checkpoint) |receipt| checkpointOf(receipt) else null,
+            .trace = published.trace,
+            .guest_work = published.guest_work,
+        };
     }
     pub fn beginAdvance(
         self: *Host,
@@ -284,7 +489,17 @@ pub const Host = opaque {
     pub fn pump(self: *Host, resident: Resident, base_quantum: u64) !Pump {
         const held = try self.objects().lease(Running, resident);
         defer held.leave();
-        return held.object.resident.pump(base_quantum);
+        var progress = try held.object.resident.pump(base_quantum);
+        defer progress.deinit();
+        return switch (progress) {
+            .suspended => .suspended,
+            .closed => .closed,
+            .event => |event| switch (event.value) {
+                .cut => |cut| .{ .cut = cut },
+                .observation => .observation,
+                .projection => .projection,
+            },
+        };
     }
     pub fn checkpoint(self: *Host, resident: Resident, output: std.mem.Allocator) ![]u8 {
         const held = try self.objects().lease(Running, resident);
@@ -313,7 +528,12 @@ pub const Host = opaque {
     ) !RuntimeObservation {
         const held = try self.objects().lease(Running, resident);
         defer held.leave();
-        return held.object.resident.runtimeObservation(output);
+        const observed = try held.object.resident.runtimeObservation(output);
+        return .{
+            .observation = observed.observation,
+            .guest_work = observed.guest_work,
+            .binding = observed.binding,
+        };
     }
     pub fn publishCapsule(
         self: *Host,
@@ -324,7 +544,8 @@ pub const Host = opaque {
     ) !CapsuleReceipt {
         const held = try self.objects().lease(Running, resident);
         defer held.leave();
-        return held.object.resident.publishCapsule(output, kind, provenance);
+        const receipt = try held.object.resident.publishCapsule(output, kind, provenance);
+        return .{ .capsule = receipt.capsule, .ticket = receipt.ticket };
     }
     pub fn realize(
         self: *Host,
@@ -370,7 +591,7 @@ pub const Host = opaque {
     pub fn transferCheckpoint(self: *Host, resident: Resident, receipt: Checkpoint) !void {
         const held = try self.objects().lease(Running, resident);
         defer held.leave();
-        try held.object.resident.transferCheckpoint(receipt);
+        try held.object.resident.transfer(receipt.ticket, null);
         held.retire();
     }
     pub fn transferCapsule(
@@ -381,7 +602,7 @@ pub const Host = opaque {
     ) !void {
         const held = try self.objects().lease(Running, resident);
         defer held.leave();
-        try held.object.resident.transferCapsule(receipt, kind);
+        try held.object.resident.transfer(receipt.ticket, kind);
         held.retire();
     }
     pub fn close(self: *Host, resident: Resident) !void {
@@ -396,8 +617,114 @@ pub const Host = opaque {
         try held.object.resident.abandonFenced();
         held.retire();
     }
+
+    pub fn startExperiment(
+        self: *Host,
+        runtime: RuntimeArtifact,
+        allocator: std.mem.Allocator,
+        image: []const u8,
+        checkpoint_bytes: []const u8,
+    ) !Experiment {
+        const table = self.objects();
+        const held = try table.lease(trusted.Artifact, runtime);
+        defer held.leave();
+        const arguments = .{ allocator, image, held.object, checkpoint_bytes };
+        return table.create(Trial, Trial.start, arguments);
+    }
+    pub fn restoreExperiment(
+        self: *Host,
+        runtime: RuntimeArtifact,
+        allocator: std.mem.Allocator,
+        image: []const u8,
+        capsule: []const u8,
+    ) !Experiment {
+        const table = self.objects();
+        const held = try table.lease(trusted.Artifact, runtime);
+        defer held.leave();
+        return table.create(Trial, Trial.restore, .{ allocator, image, held.object, capsule });
+    }
+    pub fn beginExperiment(
+        self: *Host,
+        experiment: Experiment,
+        control: ExperimentControl,
+        guest_quantum: u64,
+    ) !void {
+        const held = try self.objects().lease(Trial, experiment);
+        defer held.leave();
+        return held.object.experiment.begin(control, guest_quantum);
+    }
+    pub fn pumpExperiment(
+        self: *Host,
+        experiment: Experiment,
+        base_quantum: u64,
+    ) !ExperimentPump {
+        const held = try self.objects().lease(Trial, experiment);
+        defer held.leave();
+        return switch (try held.object.experiment.pump(base_quantum)) {
+            .suspended => .suspended,
+            .complete => |segment| .{ .complete = segmentOf(segment) },
+        };
+    }
+    pub fn experimentSegment(
+        self: *Host,
+        experiment: Experiment,
+        output: std.mem.Allocator,
+    ) !ExperimentSegment {
+        const held = try self.objects().lease(Trial, experiment);
+        defer held.leave();
+        return segmentOf(try held.object.experiment.completedSegment(output));
+    }
+    pub fn checkpointExperiment(
+        self: *Host,
+        experiment: Experiment,
+        output: std.mem.Allocator,
+    ) ![]u8 {
+        const held = try self.objects().lease(Trial, experiment);
+        defer held.leave();
+        return held.object.experiment.checkpointOuter(output);
+    }
+    pub fn experimentStatus(self: *Host, experiment: Experiment) Error!ExperimentStatus {
+        const held = try self.objects().lease(Trial, experiment);
+        defer held.leave();
+        const value = &held.object.experiment;
+        return .{ .phase = value.phase, .stage = value.stage, .guest_work = value.guest_work };
+    }
+    pub fn releaseExperiment(self: *Host, experiment: Experiment) Error!void {
+        return self.objects().consume(Trial, experiment, Trial.discard, .{});
+    }
 };
 
+fn checkpointOf(receipt: residents.Checkpoint) Checkpoint {
+    return .{
+        .state = receipt.state,
+        .pending_digest = receipt.pending_digest,
+        .ticket = receipt.ticket,
+    };
+}
+fn segmentOf(segment: experiments.Segment) ExperimentSegment {
+    return .{
+        .checkpoint = segment.checkpoint,
+        .observation = segment.observation,
+        .guest_work = segment.guest_work,
+        .stage = segment.stage,
+    };
+}
+fn viewBinding(
+    prepared: *const session.Prepared,
+    guest: *const @import("horos_data").program_image.Admitted,
+    scope: Views.Scope,
+) trusted.Error!views.Binding {
+    return .{
+        .guest = guest.identity(),
+        .core = (try prepared.runtime.bundle()).manifest.source,
+        .realization = try prepared.runtime.identity(),
+        .checkpoint = scope.checkpoint,
+        .execution = scope.execution,
+        .guest_revision = scope.guest_revision,
+        .realization_revision = scope.realization_revision,
+        .disclosure = scope.disclosure,
+    };
+}
 fn deriveFrom(
     source: *const session.Prepared,
     selected: Realization,
@@ -414,4 +741,28 @@ fn readHooks(prepared: *const session.Prepared) trusted.Error!bool {
 }
 fn readIdentity(prepared: *const session.Prepared) trusted.Error!Digest {
     return prepared.runtime.identity();
+}
+fn readManifest(runtime: *const trusted.Artifact) trusted.Error!Manifest {
+    const bundle = try runtime.bundle();
+    return .{
+        .image = bundle.manifest.image,
+        .source = bundle.manifest.source,
+        .guest = bundle.guest,
+        .specialization = bundle.specialization,
+        .hooks = bundle.hooks,
+        .code_bytes = bundle.image.len,
+        .derived = bundle.lineage != null,
+    };
+}
+fn readRequirements(
+    runtime: *const trusted.Artifact,
+    output: std.mem.Allocator,
+) (trusted.Error || std.mem.Allocator.Error)!Requirements {
+    const required = (try runtime.bundle()).manifest.requirements;
+    const base = try output.dupe(u8, required.base);
+    errdefer output.free(base);
+    const admission = try output.dupe(u8, required.admission);
+    errdefer output.free(admission);
+    const bridge = try output.dupe(u8, required.bridge);
+    return .{ .base = base, .admission = admission, .bridge = bridge };
 }

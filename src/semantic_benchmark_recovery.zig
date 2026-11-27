@@ -1,7 +1,9 @@
 const std = @import("std");
 const data = @import("horos_data");
 const native = @import("native_baseline");
-const kosmos = @import("recovery_root.zig").internal;
+const kosmos = @import("semantic/session.zig");
+const implementation = @import("runtime_sources.zig");
+const recovery_compiler = @import("semantic/recovery_compiler.zig");
 const bench = @import("semantic_benchmark.zig");
 const artifact = @import("semantic/artifact.zig");
 const packaged = @import("semantic_packaged.zig");
@@ -110,7 +112,7 @@ fn compileOptions(
     context: Context,
     kind: Realization,
     optimized: bool,
-) kosmos.RuntimeCompiler.Options {
+) recovery_compiler.Options {
     return .{
         .guest = if (kind == .specialized) context.guest else null,
         .horos_package = packaged.horos_package,
@@ -125,19 +127,19 @@ const ConstructionTiming = struct {
     independent_validation_ns: i96,
 };
 
-fn timeConstruction(context: Context, options: kosmos.RuntimeCompiler.Options) !ConstructionTiming {
+fn timeConstruction(context: Context, options: recovery_compiler.Options) !ConstructionTiming {
     const a = context.a;
     var start = bench.now(context.io);
-    const bytes = try kosmos.RuntimeCompiler.compile(a, options);
+    const bytes = try recovery_compiler.compile(a, options);
     const compile_ns = bench.elapsed(context.io, start);
     defer a.free(bytes);
     const expected = artifact.digest(bytes);
     start = bench.now(context.io);
-    var admitted = try kosmos.RuntimeArtifact.init(a, bytes, expected);
+    var admitted = try implementation.trusted.Artifact.init(a, bytes, expected);
     const admission_ns = bench.elapsed(context.io, start);
     defer admitted.deinit();
     start = bench.now(context.io);
-    try kosmos.RuntimeCompiler.validate(a, &admitted);
+    try recovery_compiler.validate(a, &admitted);
     return .{
         .artifact = admitted.identity(),
         .compile_ns = compile_ns,
@@ -158,15 +160,16 @@ fn buildMetered(context: Context, kind: Realization, optimized: bool) !Built {
             .policy = options.policy,
         },
     ) else null;
-    const bytes = if (built) |checked| checked.bytes else try kosmos.RuntimeCompiler.compile(
+    const bytes = if (built) |checked| checked.bytes else try recovery_compiler.compile(
         construction.allocator(),
         options,
     );
     defer construction.allocator().free(bytes);
-    var admitted = try kosmos.RuntimeArtifact.init(context.a, bytes, artifact.digest(bytes));
+    const digest = artifact.digest(bytes);
+    var admitted = try implementation.trusted.Artifact.init(context.a, bytes, digest);
     defer admitted.deinit();
     var validation = bench.meter(context.a);
-    try kosmos.RuntimeCompiler.validate(validation.allocator(), &admitted);
+    try recovery_compiler.validate(validation.allocator(), &admitted);
     if (validation.live != 0) return error.LeakedValidation;
     const bundle = try admitted.bundle();
     const proof = if (optimized) try recoveryShape(context.a, bundle.evidence) else null;
@@ -179,7 +182,7 @@ fn buildMetered(context: Context, kind: Realization, optimized: bool) !Built {
         .optimized = optimized,
         .compiler_policy = bundle.manifest.compiler.policy,
         .horos_package = bundle.manifest.compiler.horos_package,
-        .artifact = std.fmt.bytesToHex(admitted.identity(), .lower),
+        .artifact = std.fmt.bytesToHex(try admitted.identity(), .lower),
         .image = std.fmt.bytesToHex(admitted.program().identity(), .lower),
         .artifact_bytes = bytes.len,
         .image_bytes = bundle.image.len,
@@ -240,7 +243,7 @@ fn recoveryShape(a: Allocator, bytes: []const u8) !ProofShape {
     var decoded = try current.source.recovery_optimization.decode(
         a,
         recovery,
-        kosmos.RuntimeCompiler.recovery_limits,
+        recovery.recovery_limits,
     );
     defer decoded.deinit();
     return .{
@@ -350,7 +353,7 @@ fn counted(context: Context, prepared: *const kosmos.Prepared) !struct {
     observed: Observations,
 } {
     var m = bench.meter(context.a);
-    var stats: kosmos.Statistics = .{};
+    var stats: implementation.runtime_types.Statistics = .{};
     var cost: Counters = .{};
     var observed: Observations = .{};
     {

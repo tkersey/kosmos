@@ -1,32 +1,22 @@
 const std = @import("std");
-const ordinary = @import("kosmos").internal;
 const checked = @import("kosmos_recovery");
-
-comptime {
-    for (std.meta.declarations(ordinary)) |name| {
-        if (std.mem.eql(u8, name, "RuntimeCompiler")) continue;
-        if (@field(ordinary, name) != @field(checked, name)) @compileError(name);
-    }
-    const validate = @typeInfo(@TypeOf(checked.RuntimeCompiler.validate)).@"fn";
-    if (ordinary.RuntimeCompiler.SourceModule != checked.RuntimeCompiler.SourceModule or
-        validate.param_types[1] != *const ordinary.RuntimeArtifact or
-        !@hasDecl(checked.RuntimeCompiler, "exportRecoverySource"))
-        @compileError("incompatible recovery compiler");
-}
 
 test "checked generic source compiles, validates and exports through ordinary admission" {
     const a = std.testing.allocator;
-    const compiler = checked.RuntimeCompiler;
-    const bytes = try compiler.compile(a, .{ .scalar_field_reuse = true });
+    const bytes = try checked.Compiler.compile(a, null, .{ .scalar_field_reuse = true });
     defer a.free(bytes);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    var admitted = try ordinary.RuntimeArtifact.init(a, bytes, digest);
-    defer admitted.deinit();
-    try compiler.validate(a, &admitted);
-    var source = try compiler.exportRecoverySource(a, &admitted);
-    defer source.deinit();
-    try std.testing.expectEqual(digest, source.value.realization);
-    try std.testing.expect(source.value.guest == null);
-    try std.testing.expect(source.value.selected.module.functions.len > 0);
+    const host = try checked.Host.create(a, .{ .prepared = 0, .resident = 0, .runtime = 1 });
+    defer host.destroy() catch |err| std.debug.panic("{s}", .{@errorName(err)});
+    const admitted = try host.admitRuntime(a, bytes, digest);
+    try std.testing.expectEqual(digest, try host.artifactIdentity(admitted));
+    try host.releaseRuntime(admitted);
+    try checked.Compiler.validate(a, bytes, digest);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const source = try checked.Compiler.exportSource(arena.allocator(), bytes, digest);
+    try std.testing.expectEqual(digest, source.realization);
+    try std.testing.expect(source.guest == null);
+    try std.testing.expect(source.selected.module.functions.len > 0);
 }

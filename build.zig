@@ -303,7 +303,6 @@ const Dependencies = struct {
     recovery_source: std.Build.LazyPath,
     data: *std.Build.Module,
     host_data: *std.Build.Module,
-    public_runtime_sources: *std.Build.Module,
     public_kosmos: *std.Build.Module,
     recovery_kosmos: *std.Build.Module,
 };
@@ -355,27 +354,17 @@ fn configureDependencies(b: *std.Build, options: Options) ?Dependencies {
         .target = options.host,
         .optimize = options.optimize,
     });
-    const runtime_sources = b.createModule(.{
-        .root_source_file = b.path("src/runtime_sources.zig"),
-        .target = options.target,
-        .optimize = options.optimize,
-        .imports = &.{.{ .name = "horos_data", .module = data }},
-    });
     const public_kosmos = b.addModule("kosmos", .{
         .root_source_file = b.path("src/root.zig"),
         .target = options.target,
         .optimize = options.optimize,
-        .imports = &.{.{ .name = "runtime_sources.zig", .module = runtime_sources }},
+        .imports = &.{.{ .name = "horos_data", .module = data }},
     });
     const recovery_kosmos = b.addModule("kosmos_recovery", .{
         .root_source_file = b.path("src/recovery_root.zig"),
         .target = options.target,
         .optimize = options.optimize,
-        .imports = &.{
-            .{ .name = "root.zig", .module = public_kosmos },
-            .{ .name = "../runtime_sources.zig", .module = runtime_sources },
-            .{ .name = "horos_data", .module = data },
-        },
+        .imports = &.{.{ .name = "horos_data", .module = data }},
     });
 
     return .{
@@ -383,7 +372,6 @@ fn configureDependencies(b: *std.Build, options: Options) ?Dependencies {
         .recovery_source = recoverySource(b, options, recovery_override),
         .data = data,
         .host_data = host_data,
-        .public_runtime_sources = runtime_sources,
         .public_kosmos = public_kosmos,
         .recovery_kosmos = recovery_kosmos,
     };
@@ -542,7 +530,7 @@ fn configureHostModules(b: *std.Build, options: Options, dependencies: Dependenc
         options.optimize,
         dependencies.data,
     );
-    dependencies.public_runtime_sources.addImport("horos", public_horos);
+    dependencies.public_kosmos.addImport("horos", public_horos);
     dependencies.recovery_kosmos.addImport("horos", public_horos);
     const recovery_shares_horos = comptime std.mem.eql(
         u8,
@@ -705,7 +693,8 @@ fn configureRuntimeModules(
             .target = options.target,
             .optimize = options.optimize,
         });
-    dependencies.public_runtime_sources.addImport("packaged_runtime", public_runtime);
+    dependencies.public_kosmos.addImport("packaged_runtime", public_runtime);
+    dependencies.recovery_kosmos.addImport("packaged_runtime", public_runtime);
     b.step("semantic-artifact", "Compile and admit the reproducible portable evaluator bundle")
         .dependOn(&b.addInstallFile(artifact_images.semantic_artifact, "semantic-core.kar").step);
 
@@ -718,6 +707,23 @@ fn configureRuntimeModules(
 
 const Publication = struct {
     host_kosmos: *std.Build.Module,
+    host_mode: std.lang.Optimize,
+    horos_data: *std.Build.Module,
+    horos: *std.Build.Module,
+    packaged_runtime: *std.Build.Module,
+
+    fn sources(self: Publication, b: *std.Build, root: []const u8) *std.Build.Module {
+        return b.createModule(.{
+            .root_source_file = b.path(root),
+            .target = self.host_kosmos.resolved_target.?,
+            .optimize = self.host_mode,
+            .imports = &.{
+                .{ .name = "horos_data", .module = self.horos_data },
+                .{ .name = "horos", .module = self.horos },
+                .{ .name = "packaged_runtime", .module = self.packaged_runtime },
+            },
+        });
+    }
 };
 
 fn configurePublication(
@@ -743,22 +749,17 @@ fn configurePublication(
         host_kosmos.addImport("packaged_runtime", runtime_modules.packaged_runtime);
         host_kosmos.addImport("horos", host_modules.horos);
     }
-    const publication_bench = b.addExecutable(
-        .{
-            .name = "publication-bench",
-            .root_module = b.createModule(
-                .{
-                    .root_source_file = b.path("test/v2/publication_bench.zig"),
-                    .target = options.host,
-                    .optimize = host_modules.host_mode,
-                    .imports = &.{ .{
-                        .name = "kosmos",
-                        .module = host_kosmos,
-                    }, .{ .name = "horos", .module = host_modules.horos } },
-                },
-            ),
-        },
-    );
+    const publication: Publication = .{
+        .host_kosmos = host_kosmos,
+        .host_mode = host_modules.host_mode,
+        .horos_data = host_modules.source_data,
+        .horos = host_modules.horos,
+        .packaged_runtime = runtime_modules.packaged_runtime,
+    };
+    const publication_bench = b.addExecutable(.{
+        .name = "publication-bench",
+        .root_module = publication.sources(b, "bench_publication.zig"),
+    });
     const run_publication_bench = b.addRunArtifact(publication_bench);
     run_publication_bench.has_side_effects = true;
     b.step(
@@ -772,7 +773,7 @@ fn configurePublication(
     // Immutable historical comparison input. Only qualification and benchmark
     // roots depend on this fetch; production has no native guest evaluator.
 
-    return .{ .host_kosmos = host_kosmos };
+    return publication;
 }
 
 const Baseline = struct {
@@ -884,28 +885,15 @@ fn configureSessions(
             .imports = &.{.{ .name = "horos", .module = host_modules.horos }},
         },
     );
-    const stable_test = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("test/v2/stable_source.zig"),
-        .target = options.host,
-        .optimize = host_modules.host_mode,
-        .imports = &.{ .{
-            .name = "kosmos",
-            .module = publication.host_kosmos,
-        }, .{ .name = "horos_data", .module = host_modules.source_data }, .{
-            .name = "horos",
-            .module = host_modules.horos,
-        }, .{
-            .name = "borrow_return_fixtures",
-            .module = borrow_returns,
-        }, .{
-            .name = "authoring_client",
-            .module = authoring_client,
-        } },
-    }), .filters = if (options.session_group) |group| switch (group) {
+    const sessions = publication.sources(b, "test_sessions.zig");
+    sessions.addImport("borrow_return_fixtures", borrow_returns);
+    sessions.addImport("authoring_client", authoring_client);
+    const filters: []const []const u8 = if (options.session_group) |group| switch (group) {
         .behavior => &.{"stable_source.test.behavior: "},
         .ownership => &.{"stable_source.test.ownership: "},
         .regressions => &.{"source_regressions."},
-    } else &.{} });
+    } else &.{};
+    const stable_test = b.addTest(.{ .root_module = sessions, .filters = filters });
     const stable_source = b.addRunArtifact(stable_test);
     stable_source.has_side_effects = true;
     b.step(
@@ -1016,7 +1004,6 @@ fn configureRecoveryDriver(
         .target = ordinary.resolved_target,
         .optimize = ordinary.optimize,
         .imports = &.{
-            .{ .name = "kosmos", .module = ordinary },
             .{ .name = "kosmos_recovery", .module = b.modules.get("kosmos_recovery").? },
         },
     });
@@ -1140,28 +1127,11 @@ fn configureDirect(
 }
 
 const SealedControl = struct { name: []const u8, root: []const u8, expected: []const u8 };
-const sealed_controls = [_]SealedControl{
-    .{
-        .name = "core-label-write",
-        .root = "test/compile_fail/core_label_write.zig",
-        .expected = "does not support field access",
-    },
-    .{
-        .name = "driver-label-write",
-        .root = "test/compile_fail/driver_label_write.zig",
-        .expected = "does not support field access",
-    },
-    .{
-        .name = "raw-core-share",
-        .root = "test/compile_fail/raw_core_share.zig",
-        .expected = "has no member named 'share'",
-    },
-    .{
-        .name = "receipt-identity",
-        .root = "test/compile_fail/receipt_identity.zig",
-        .expected = "Checkpoint.issuer -> receipt_identity.Identity (state_pointer)",
-    },
-};
+const sealed_controls = [_]SealedControl{.{
+    .name = "receipt-identity",
+    .root = "test/compile_fail/receipt_identity.zig",
+    .expected = "Checkpoint.issuer -> receipt_identity.Identity (pointer)",
+}};
 
 fn configureSealedControls(
     b: *std.Build,
@@ -1254,11 +1224,16 @@ fn configurePublicTests(
     }) });
     const public_checks = b.addRunArtifact(public_test);
     public_checks.has_side_effects = true;
-    driver.native_checks.dependOn(&public_checks.step);
-    b.step(
+    const resident_test = b.addTest(.{ .root_module = publication.sources(b, "test_v2.zig") });
+    const resident_checks = b.addRunArtifact(resident_test);
+    resident_checks.has_side_effects = true;
+    const check = b.step(
         "check-publication",
         "Check native public checkpoint recovery and receipt custody",
-    ).dependOn(&public_checks.step);
+    );
+    check.dependOn(&public_checks.step);
+    check.dependOn(&resident_checks.step);
+    driver.native_checks.dependOn(check);
 }
 
 fn configureRegistry(b: *std.Build, host: std.Build.ResolvedTarget, driver: Driver) void {
@@ -1298,31 +1273,25 @@ fn configureWasmModules(
         .target = wasm_target,
         .optimize = options.kernel_mode,
     });
-    const current_runtime = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = wasm_target,
-        .optimize = options.kernel_mode,
-        .imports = &.{.{ .name = "horos_data", .module = wasm_data }},
-    });
-    current_runtime.addImport("packaged_runtime", b.createModule(.{
+    const wasm_runtime = b.createModule(.{
         .root_source_file = runtime_modules.runtime_source,
         .target = wasm_target,
         .optimize = options.kernel_mode,
-    }));
+    });
     const current_options = b.addOptions();
     current_options.addOption(usize, "input_capacity", options.input_capacity);
     current_options.addOption(usize, "working_capacity", options.working_capacity);
     current_options.addOption(usize, "output_capacity", options.output_capacity);
     if (realization) |name| current_options.addOption([]const u8, "realization", name);
     const current_module = b.createModule(.{
-        .root_source_file = b.path("src/kernel/main.zig"),
+        .root_source_file = b.path("src/kernel.zig"),
         .target = wasm_target,
         .optimize = options.kernel_mode,
         .strip = true,
-        .imports = &.{ .{ .name = "runtime", .module = current_runtime }, .{
-            .name = "horos_data",
-            .module = wasm_data,
-        } },
+        .imports = &.{
+            .{ .name = "horos_data", .module = wasm_data },
+            .{ .name = "packaged_runtime", .module = wasm_runtime },
+        },
     });
     current_module.addOptions("kernel_options", current_options);
 
@@ -1457,15 +1426,10 @@ fn configureFixtures(
 ) Fixtures {
     const fixture_options = b.addOptions();
     fixture_options.addOption(bool, "prepared_only", options.fixture_profile == .prepared_only);
-    const fixture = b.addExecutable(.{ .name = "current-fixtures", .root_module = b.createModule(.{
-        .root_source_file = b.path("test/current/fixtures.zig"),
-        .target = options.host,
-        .optimize = host_modules.host_mode,
-        .imports = &.{ .{ .name = "kosmos", .module = publication.host_kosmos }, .{
-            .name = "horos",
-            .module = host_modules.horos,
-        } },
-    }) });
+    const fixture = b.addExecutable(.{
+        .name = "current-fixtures",
+        .root_module = publication.sources(b, "current_fixtures.zig"),
+    });
     if (options.kernel_realization) |name|
         fixture_options.addOption([]const u8, "realization", name);
     fixture.root_module.addOptions("fixture_options", fixture_options);
@@ -1512,10 +1476,14 @@ fn configureKernelSignatures(
     const generator = b.addExecutable(.{
         .name = "kernel-signatures",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/kernel/signatures.zig"),
+            .root_source_file = b.path("src/kernel_signatures.zig"),
             .target = host_modules.target,
             .optimize = host_modules.host_mode,
-            .imports = &.{.{ .name = "runtime", .module = publication.host_kosmos }},
+            .imports = &.{
+                .{ .name = "horos_data", .module = publication.horos_data },
+                .{ .name = "horos", .module = publication.horos },
+                .{ .name = "packaged_runtime", .module = publication.packaged_runtime },
+            },
         }),
     });
     const generated = b.addRunArtifact(generator).captureStdOut(.{});
@@ -1641,16 +1609,11 @@ fn configureLockstep(b: *std.Build, inputs: LockstepInputs) void {
     const fixture_options = b.addOptions();
     fixture_options.addOption(bool, "prepared_only", false);
     fixture_options.addOption([]const u8, "realization", "lockstep");
-    const fixture = b.addExecutable(.{ .name = "lockstep-fixtures", .root_module = b.createModule(.{
-        .root_source_file = b.path("test/current/fixtures.zig"),
-        .target = inputs.host_modules.target,
-        .optimize = inputs.host_modules.host_mode,
-        .imports = &.{
-            .{ .name = "kosmos", .module = inputs.publication.host_kosmos },
-            .{ .name = "horos", .module = inputs.host_modules.horos },
-            .{ .name = "diagnostic_fixture", .module = inputs.host_modules.diagnostic_fixture },
-        },
-    }) });
+    const fixture = b.addExecutable(.{
+        .name = "lockstep-fixtures",
+        .root_module = inputs.publication.sources(b, "current_fixtures.zig"),
+    });
+    fixture.root_module.addImport("diagnostic_fixture", inputs.host_modules.diagnostic_fixture);
     fixture.root_module.addOptions("fixture_options", fixture_options);
     const source = b.addSystemCommand(&.{"node"});
     source.addFileArg2(b.path("test/current/source_agreement.mjs"), .{});

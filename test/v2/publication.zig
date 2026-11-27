@@ -16,10 +16,10 @@ test "encoded publication charges only final bytes to an exact output budget" {
             const reference = try fixture.start();
             const original = try host.checkpoint(reference, a);
             defer a.free(original);
-            var expected = try host.publish(reference, .{ .encoded = a }, .none, .{
+            const expected = try host.publish(reference, .{ .encoded = a }, .none, .{
                 .checkpoint = mode,
             });
-            defer expected.deinit();
+            defer fixtures.releasePublication(expected);
             const output = try a.alloc(u8, expected.outcome.encoded.len);
             defer a.free(output);
             const resident = try fixture.restore(original);
@@ -31,14 +31,13 @@ test "encoded publication charges only final bytes to an exact output budget" {
             defer a.free(unchanged);
             try std.testing.expectEqualSlices(u8, original, unchanged);
             var exact = std.heap.FixedBufferAllocator.init(output);
-            var actual = try host.publish(resident, .{ .encoded = exact.allocator() }, .none, .{
+            const actual = try host.publish(resident, .{ .encoded = exact.allocator() }, .none, .{
                 .checkpoint = mode,
             });
-            defer actual.deinit();
+            defer if (actual.checkpoint) |receipt| a.free(receipt.state);
             try std.testing.expectEqualSlices(u8, expected.outcome.encoded, actual.outcome.encoded);
             if (expected.checkpoint) |checkpoint| {
-                const published = actual.checkpoint.?.bytes();
-                try std.testing.expectEqualSlices(u8, checkpoint.bytes(), published);
+                try std.testing.expectEqualSlices(u8, checkpoint.state, actual.checkpoint.?.state);
             }
             a.free(try host.takeCheckpoint(reference, a));
             a.free(try host.takeCheckpoint(resident, a));
@@ -52,10 +51,10 @@ test "one receipt publication binds exact pending bytes and transfer performs no
     const host = fixture.host;
     const resident = try fixture.start();
     try host.observeStatistics(resident);
-    var publication = try host.publish(resident, .{ .encoded = a }, .none, .{
+    const publication = try host.publish(resident, .{ .encoded = a }, .none, .{
         .checkpoint = .receipt,
     });
-    defer publication.deinit();
+    defer a.free(publication.outcome.encoded);
     try std.testing.expectEqual(1, (try host.statistics(resident)).state_projections);
     try std.testing.expectEqual(1, (try host.statistics(resident)).pending_bindings);
     const encoded = publication.outcome.encoded;
@@ -68,18 +67,18 @@ test "one receipt publication binds exact pending bytes and transfer performs no
         outcome.value.requested.request,
     );
     defer request.deinit();
-    const receipt = publication.takeCheckpoint().?;
-    defer receipt.deinit();
-    const digest = data.invocation.stateDigest(receipt.bytes());
+    const receipt = publication.checkpoint.?;
+    defer a.free(receipt.state);
+    const digest = data.invocation.stateDigest(receipt.state);
     try std.testing.expectEqualSlices(u8, &digest, &request.value.binding.pending_state_digest);
-    try std.testing.expectEqualSlices(u8, &digest, &receipt.pendingStateDigest().?);
+    try std.testing.expectEqualSlices(u8, &digest, &receipt.pending_digest.?);
     const ordinary = try host.checkpoint(resident, a);
     defer a.free(ordinary);
-    try std.testing.expectEqualSlices(u8, ordinary, receipt.bytes());
+    try std.testing.expectEqualSlices(u8, ordinary, receipt.state);
     try host.transferCheckpoint(resident, receipt);
     try std.testing.expectError(error.InvalidHandle, host.transferCheckpoint(resident, receipt));
     try std.testing.expectError(error.InvalidHandle, host.statistics(resident));
-    const restored = try fixture.restore(receipt.bytes());
+    const restored = try fixture.restore(receipt.state);
     try std.testing.expectError(error.InvalidState, host.transferCheckpoint(restored, receipt));
     const reply = try data.invocation.encodeOwned(data.invocation.Result, a, .{
         .request_identity = request.value.request_identity,
@@ -88,10 +87,10 @@ test "one receipt publication binds exact pending bytes and transfer performs no
     defer a.free(reply);
     var terminal = try fixture.publish(restored, .{ .reply = reply }, null);
     defer terminal.deinit();
-    try std.testing.expectEqualSlices(u8, &argument, terminal.outcome.record.record.completed);
+    try std.testing.expectEqualSlices(u8, &argument, terminal.outcome.value.completed);
     const terminal_bytes = try host.checkpoint(restored, a);
     defer a.free(terminal_bytes);
-    try std.testing.expectEqualSlices(u8, terminal_bytes, terminal.checkpoint.?.bytes());
+    try std.testing.expectEqualSlices(u8, terminal_bytes, terminal.receipt().state);
     try host.close(restored);
     try std.testing.expectEqual(0, (try host.census()).resident);
 }
@@ -103,37 +102,37 @@ test "equal content cannot transfer a foreign stale consumed or prior-incarnatio
     const resident = try fixture.start();
     var first = try fixture.publish(resident, .none, null);
     defer first.deinit();
-    const other = try fixture.restore(first.checkpoint.?.bytes());
+    const other = try fixture.restore(first.receipt().state);
     var foreign = try fixture.publish(other, .none, 0);
     defer foreign.deinit();
-    try std.testing.expectEqualSlices(u8, first.checkpoint.?.bytes(), foreign.checkpoint.?.bytes());
+    try std.testing.expectEqualSlices(u8, first.receipt().state, foreign.receipt().state);
     try std.testing.expectError(
         error.InvalidState,
-        host.transferCheckpoint(resident, foreign.checkpoint.?),
+        host.transferCheckpoint(resident, foreign.receipt()),
     );
     var later = try fixture.publish(resident, .none, 0);
     defer later.deinit();
-    try std.testing.expectEqualSlices(u8, first.checkpoint.?.bytes(), later.checkpoint.?.bytes());
+    try std.testing.expectEqualSlices(u8, first.receipt().state, later.receipt().state);
     try std.testing.expectError(
         error.InvalidState,
-        host.transferCheckpoint(resident, first.checkpoint.?),
+        host.transferCheckpoint(resident, first.receipt()),
     );
     const fallback = try host.takeCheckpoint(resident, a);
     defer a.free(fallback);
     const successor = try fixture.restore(fallback);
     try std.testing.expectError(
         error.InvalidState,
-        host.transferCheckpoint(successor, later.checkpoint.?),
+        host.transferCheckpoint(successor, later.receipt()),
     );
     var fresh = try fixture.publish(successor, .none, 0);
     defer fresh.deinit();
-    try host.transferCheckpoint(successor, fresh.checkpoint.?);
-    const again = try fixture.restore(fresh.checkpoint.?.bytes());
+    try host.transferCheckpoint(successor, fresh.receipt());
+    const again = try fixture.restore(fresh.receipt().state);
     try std.testing.expectError(
         error.InvalidState,
-        host.transferCheckpoint(again, fresh.checkpoint.?),
+        host.transferCheckpoint(again, fresh.receipt()),
     );
-    try host.transferCheckpoint(other, foreign.checkpoint.?);
+    try host.transferCheckpoint(other, foreign.receipt());
     try std.testing.expectEqual(1, (try host.census()).resident);
 }
 
@@ -153,12 +152,12 @@ test "buffer failure after receipt construction preserves state and prior receip
     ));
     const unchanged = try host.checkpoint(resident, a);
     defer a.free(unchanged);
-    try std.testing.expectEqualSlices(u8, before.checkpoint.?.bytes(), unchanged);
-    try host.transferCheckpoint(resident, before.checkpoint.?);
-    const restored = try fixture.restore(before.checkpoint.?.bytes());
+    try std.testing.expectEqualSlices(u8, before.receipt().state, unchanged);
+    try host.transferCheckpoint(resident, before.receipt());
+    const restored = try fixture.restore(before.receipt().state);
     var retry = try fixture.publish(restored, .resume_yield, null);
     defer retry.deinit();
-    try std.testing.expectEqualSlices(u8, &argument, retry.outcome.record.record.completed);
+    try std.testing.expectEqualSlices(u8, &argument, retry.outcome.value.completed);
 }
 
 test "polling yielded state without a checkpoint performs no projection" {
@@ -167,12 +166,13 @@ test "polling yielded state without a checkpoint performs no projection" {
     const host = fixture.host;
     const resident = try fixture.start();
     try host.observeStatistics(resident);
-    var yielded = try host.publish(resident, .{ .record = a }, .none, .{});
+    const published = try host.publish(resident, .{ .encoded = a }, .none, .{});
+    var yielded = try fixtures.Published.read(published);
     defer yielded.deinit();
-    try std.testing.expect(yielded.outcome.record.record == .yielded);
+    try std.testing.expect(yielded.outcome.value == .yielded);
     try std.testing.expectEqual(0, (try host.statistics(resident)).state_projections);
-    var poll = try host.publish(resident, .{ .record = a }, .none, .{ .quantum = 0 });
-    defer poll.deinit();
+    const poll = try host.publish(resident, .{ .encoded = a }, .none, .{ .quantum = 0 });
+    defer fixtures.releasePublication(poll);
     try std.testing.expectEqual(0, (try host.statistics(resident)).state_projections);
 }
 
@@ -185,18 +185,17 @@ test "moved receipt outlives a temporary publication output allocator" {
         var temporary = std.heap.ArenaAllocator.init(a);
         defer temporary.deinit();
         const destination: kosmos.Destination = .{ .encoded = temporary.allocator() };
-        var publication = try host.publish(resident, destination, .none, .{
+        const publication = try host.publish(resident, destination, .none, .{
             .checkpoint = .receipt,
         });
-        defer publication.deinit();
-        break :blk publication.takeCheckpoint().?;
+        break :blk publication.checkpoint.?;
     };
-    defer receipt.deinit();
+    defer a.free(receipt.state);
     try host.transferCheckpoint(resident, receipt);
-    const restored = try fixture.restore(receipt.bytes());
+    const restored = try fixture.restore(receipt.state);
     var result = try fixture.publish(restored, .resume_yield, null);
     defer result.deinit();
-    try std.testing.expectEqualSlices(u8, &argument, result.outcome.record.record.completed);
+    try std.testing.expectEqualSlices(u8, &argument, result.outcome.value.completed);
 }
 
 test "receipt publication allocation failure rolls back and allows exact retry" {
@@ -211,7 +210,7 @@ test "receipt publication allocation failure rolls back and allows exact retry" 
         failing.fail_index = failing.alloc_index + failures;
         failing.resize_fail_index = failing.resize_index;
         const destination: kosmos.Destination = .{ .encoded = failing.allocator() };
-        var publication = host.publish(resident, destination, .resume_yield, .{
+        const publication = host.publish(resident, destination, .resume_yield, .{
             .checkpoint = .receipt,
         }) catch |err| {
             failing.fail_index = std.math.maxInt(usize);
@@ -219,14 +218,14 @@ test "receipt publication allocation failure rolls back and allows exact retry" 
             try std.testing.expectEqual(error.OutOfMemory, err);
             const unchanged = try host.checkpoint(resident, a);
             defer a.free(unchanged);
-            try std.testing.expectEqualSlices(u8, before.checkpoint.?.bytes(), unchanged);
+            try std.testing.expectEqualSlices(u8, before.receipt().state, unchanged);
             var retry = try fixture.publish(resident, .resume_yield, null);
             defer retry.deinit();
-            try std.testing.expectEqualSlices(u8, &argument, retry.outcome.record.record.completed);
-            try host.transferCheckpoint(resident, retry.checkpoint.?);
+            try std.testing.expectEqualSlices(u8, &argument, retry.outcome.value.completed);
+            try host.transferCheckpoint(resident, retry.receipt());
             continue;
         };
-        defer publication.deinit();
+        defer fixtures.releasePublication(publication);
         failing.fail_index = std.math.maxInt(usize);
         failing.resize_fail_index = std.math.maxInt(usize);
         try std.testing.expect(failures > 0);

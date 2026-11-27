@@ -1,5 +1,6 @@
 //! Public production runtime retains exact reply contracts under exclusive ownership.
-const runtime = @import("kosmos").internal;
+const runtime = @import("../../src/semantic/session.zig");
+const implementation = @import("../../src/runtime_sources.zig");
 // Independent response rejection and lifecycle checks for Resident-owned facts.
 const std = @import("std");
 const horos = @import("horos");
@@ -380,7 +381,7 @@ test "bounded resident reply uses retained binding and consumes control once" {
     defer a.free(reply);
     const invalid = try encodeReply(first.record.requested.request, &.{1});
     defer a.free(invalid);
-    var stats: runtime.Statistics = .{};
+    var stats: implementation.runtime_types.Statistics = .{};
     try owner.setStatistics(&stats);
     try std.testing.expectError(error.NonCanonical, owner.beginAdvance(.{ .reply = invalid }, 100));
     try std.testing.expectEqual(@as(u64, 0), stats.state_projections);

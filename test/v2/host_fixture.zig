@@ -5,7 +5,12 @@ const a = std.testing.allocator;
 pub const argument = [_]u8{ 42, 0, 0, 0, 0, 0, 0, 0 };
 const kosmos = @import("kosmos");
 const Host = kosmos.Host;
-pub const capacities: Host.Capacities = .{ .prepared = 4, .resident = 4, .runtime = 2 };
+pub const capacities: Host.Capacities = .{
+    .prepared = 4,
+    .resident = 4,
+    .runtime = 2,
+    .experiment = 2,
+};
 
 pub fn image(external: bool) ![]u8 {
     var b = horos.source.Builder.init(a);
@@ -70,10 +75,34 @@ pub const Fixture = struct {
         resident: Host.Resident,
         control: kosmos.Control,
         quantum: ?u64,
-    ) !kosmos.Publication {
-        return self.host.publish(resident, .{ .record = a }, control, .{
+    ) !Published {
+        return .read(try self.host.publish(resident, .{ .encoded = a }, control, .{
             .quantum = quantum,
             .checkpoint = .receipt,
-        });
+        }));
     }
 };
+
+pub const Published = struct {
+    publication: kosmos.Publication,
+    outcome: data.invocation.Owned(data.invocation.Outcome),
+
+    pub fn read(publication: kosmos.Publication) !Published {
+        errdefer releasePublication(publication);
+        const encoded = publication.outcome.encoded;
+        const outcome = try data.invocation.decode(data.invocation.Outcome, a, encoded);
+        return .{ .publication = publication, .outcome = outcome };
+    }
+    pub fn receipt(self: *const Published) kosmos.Checkpoint {
+        return self.publication.checkpoint.?;
+    }
+    pub fn deinit(self: *Published) void {
+        self.outcome.deinit();
+        releasePublication(self.publication);
+    }
+};
+
+pub fn releasePublication(publication: kosmos.Publication) void {
+    a.free(publication.outcome.encoded);
+    if (publication.checkpoint) |receipt| a.free(receipt.state);
+}

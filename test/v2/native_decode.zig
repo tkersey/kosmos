@@ -1,7 +1,8 @@
 //! The baseline generator is fixed to Horos 4.0.0 / Kosmos 7.0.0.
 const std = @import("std");
 const horos = @import("horos");
-const kosmos = @import("kosmos").internal;
+const kosmos = @import("../../src/semantic/session.zig");
+const implementation = @import("../../src/runtime_sources.zig");
 const a = std.testing.allocator;
 
 fn digest(bytes: []const u8) [32]u8 {
@@ -221,7 +222,7 @@ test "large bytes in parked multi-shot template survive transfer and repeated ac
     }
     try resident.transferCheckpoint(receipt);
     var restored = try kosmos.Resident.restore(a, &prepared, receipt.bytes());
-    var statistics: kosmos.Statistics = .{};
+    var statistics: implementation.runtime_types.Statistics = .{};
     try restored.setStatistics(&statistics);
     var result = try restored.drive(a, .resume_yield, .{});
     defer result.deinit();

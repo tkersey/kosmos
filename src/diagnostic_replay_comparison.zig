@@ -1,16 +1,17 @@
 const std = @import("std");
 const data = @import("horos_data");
 const source = @import("horos").source;
-const kosmos = @import("root.zig").internal;
+const kosmos = @import("semantic/session.zig");
+const implementation = @import("runtime_sources.zig");
 const projection = @import("semantic/projection.zig");
 const artifact = @import("semantic/artifact.zig");
 const service = @import("semantic/service.zig");
 const Observation = @import("semantic/observe.zig").Observation;
 const Author = @import("semantic/author.zig").Author;
 const example = @import("diagnostic_replay_example.zig");
-const queries = kosmos.RuntimeViews.queries;
-const Experiment = kosmos.RuntimeExperiment.Experiment;
-const Segment = kosmos.RuntimeExperiment.Segment;
+const queries = implementation.views.queries;
+const Experiment = implementation.experiment.Experiment;
+const Segment = implementation.experiment.Segment;
 
 pub const Report = struct {
     reference: [32]u8,
@@ -41,10 +42,10 @@ fn complete(experiment: *Experiment) !Segment {
 pub fn run(
     a: std.mem.Allocator,
     image: []const u8,
-    reference: *const kosmos.RuntimeArtifact,
-    candidate: *const kosmos.RuntimeArtifact,
+    reference: *const implementation.trusted.Artifact,
+    candidate: *const implementation.trusted.Artifact,
     checkpoint: []const u8,
-    bound: kosmos.RuntimeViews.Binding,
+    bound: implementation.views.Binding,
 ) !Report {
     var left = try Experiment.init(a, image, reference, checkpoint);
     defer left.deinit();
@@ -64,9 +65,9 @@ fn compareCuts(
     a: std.mem.Allocator,
     left: *Experiment,
     right: *Experiment,
-    bound: kosmos.RuntimeViews.Binding,
-    reference: *const kosmos.RuntimeArtifact,
-    candidate: *const kosmos.RuntimeArtifact,
+    bound: implementation.views.Binding,
+    reference: *const implementation.trusted.Artifact,
+    candidate: *const implementation.trusted.Artifact,
 ) !Report {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -120,11 +121,11 @@ fn compareCuts(
 }
 
 const Comparison = struct {
-    reference: *const kosmos.RuntimeArtifact,
-    candidate: *const kosmos.RuntimeArtifact,
+    reference: *const implementation.trusted.Artifact,
+    candidate: *const implementation.trusted.Artifact,
     left: *const Experiment,
     right: *const Experiment,
-    bound: kosmos.RuntimeViews.Binding,
+    bound: implementation.views.Binding,
     lhs: []const queries.Observation,
     rhs: []const queries.Observation,
     states_equal: bool,
@@ -196,9 +197,9 @@ fn query(a: std.mem.Allocator, c: Comparison) !Report {
 
 pub fn wrongObservation(
     a: std.mem.Allocator,
-    root: *const kosmos.RuntimeArtifact,
+    root: *const implementation.trusted.Artifact,
     guest: *const data.program_image.Admitted,
-) !kosmos.RuntimeArtifact {
+) !implementation.trusted.Artifact {
     var definition = try @import("semantic/compiler.zig").SourceDefinition.init(
         a,
         (try root.bundle()).guest != null,
@@ -210,14 +211,14 @@ pub fn wrongObservation(
         definition.machine,
     );
     try corruptCompletion(&definition.builder, observe);
-    const bytes = try kosmos.RuntimeCompiler.derive(a, root, guest, .{
+    const bytes = try implementation.runtime_compiler.derive(a, root, guest, .{
         .selected = definition.module(),
         .steps = &.{},
     }, .{ .horos_package = (try root.bundle()).manifest.compiler.horos_package });
     defer a.free(bytes);
-    var candidate = try kosmos.RuntimeArtifact.init(a, bytes, artifact.digest(bytes));
+    var candidate = try implementation.trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     errdefer candidate.deinit();
-    if (kosmos.RuntimeCompiler.validateAgainst(a, &candidate, root)) |_| {
+    if (implementation.runtime_compiler.validateAgainst(a, &candidate, root)) |_| {
         return error.ExpectedCandidateRejection;
     } else |err| {
         if (err != error.InvalidRelation) return err;

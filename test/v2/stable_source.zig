@@ -1,7 +1,8 @@
 const std = @import("std");
 const horos = @import("horos");
 const source = horos.source;
-const kosmos = @import("kosmos").internal;
+const kosmos = @import("../../src/semantic/session.zig");
+const implementation = @import("../../src/runtime_sources.zig");
 const Session = kosmos.Session;
 const testing = std.testing;
 const Resident = kosmos.Resident;
@@ -1010,7 +1011,7 @@ test "behavior: resident progress defers checkpoint publication until explicitly
 }
 
 test "behavior: a host refuses re-entry from the resident's allocator callbacks" {
-    const contract = @import("kosmos");
+    const contract = @import("../../src/root.zig");
     const Callback = struct {
         child: std.mem.Allocator,
         host: ?*contract.Host = null,
@@ -3071,7 +3072,7 @@ test "behavior: handler continuation preserves staged operands across checkpoint
 fn prepareContractFailure(
     allocator: std.mem.Allocator,
     image: []const u8,
-    runtime: *const kosmos.RuntimeArtifact,
+    runtime: *const implementation.trusted.Artifact,
 ) !void {
     var prepared = try kosmos.Prepared.initWithRuntime(allocator, image, runtime);
     defer prepared.deinit();

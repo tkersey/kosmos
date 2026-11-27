@@ -1,6 +1,7 @@
 const std = @import("std");
 const data = @import("horos_data");
-const kosmos = @import("root.zig").internal;
+const kosmos = @import("semantic/session.zig");
+const implementation = @import("runtime_sources.zig");
 const projection = @import("semantic/projection.zig");
 const artifact = @import("semantic/artifact.zig");
 const example = @import("diagnostic_replay_example.zig");
@@ -9,9 +10,9 @@ const Observation = @import("semantic/observe.zig").Observation;
 pub const Origin = struct {
     allocator: std.mem.Allocator,
     owner: kosmos.Resident,
-    publication: kosmos.Publication,
-    binding: kosmos.RuntimeCapsule.Binding,
-    observed: kosmos.RuntimeObservation,
+    publication: kosmos.resident_types.Publication,
+    binding: implementation.capsule.Binding,
+    observed: kosmos.resident_types.RuntimeObservation,
 
     pub fn init(a: std.mem.Allocator, prepared: *const kosmos.Prepared, input: []const u8) !Origin {
         var owner = try kosmos.Resident.start(a, prepared, input);
@@ -77,7 +78,7 @@ pub const Origin = struct {
         self: *const Origin,
         guest: [32]u8,
         core: [32]u8,
-    ) kosmos.RuntimeViews.Binding {
+    ) implementation.views.Binding {
         return .{
             .guest = guest,
             .core = core,
@@ -99,7 +100,7 @@ fn close(owner: *kosmos.Resident, a: std.mem.Allocator) void {
 
 pub const Recording = struct {
     arena: std.heap.ArenaAllocator,
-    exchanges: [2]kosmos.RuntimeAnalysis.ReplayExchange,
+    exchanges: [2]implementation.analysis.ReplayExchange,
     terminal: Observation,
     checkpoint: []const u8,
     acquired: u64,
@@ -151,10 +152,10 @@ fn publishReply(
     a: std.mem.Allocator,
     owned: std.mem.Allocator,
     origin: *Origin,
-    prior: *const kosmos.Publication,
+    prior: *const kosmos.resident_types.Publication,
     recording: *Recording,
     index: usize,
-) !kosmos.Publication {
+) !kosmos.resident_types.Publication {
     var decoded_request = try data.invocation.decode(
         data.invocation.Request,
         a,
@@ -254,8 +255,8 @@ fn rejectedOutput(
 fn verifyPublication(
     a: std.mem.Allocator,
     origin: *Origin,
-    published: *const kosmos.Publication,
-    before: kosmos.RuntimeCapsule.Binding,
+    published: *const kosmos.resident_types.Publication,
+    before: implementation.capsule.Binding,
     index: usize,
 ) !void {
     const trace = published.trace orelse return error.MissingTrace;

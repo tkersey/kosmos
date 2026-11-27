@@ -1,7 +1,7 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
-const abi = @import("abi.zig");
-const wire = @import("wire.zig");
+const abi = @import("kernel/abi.zig");
+const wire = @import("kernel/wire.zig");
 
 pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;

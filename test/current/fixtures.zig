@@ -1,12 +1,13 @@
 const std = @import("std");
 const horos = @import("horos");
-const runtime = @import("kosmos").internal;
+const runtime = @import("../../src/semantic/session.zig");
+const implementation = @import("../../src/runtime_sources.zig");
 const fixture_options = @import("fixture_options");
 const realization: runtime.Realization = if (@hasDecl(fixture_options, "realization"))
     std.meta.stringToEnum(runtime.Realization, fixture_options.realization) orelse
         @compileError("invalid fixture realization")
 else
-    runtime.default_realization;
+    implementation.runtime_types.default_realization;
 
 pub fn main(init: std.process.Init) !void {
     var arguments = std.process.Args.Iterator.init(init.minimal.args);
@@ -199,18 +200,18 @@ fn specializedInvoke(a: std.mem.Allocator, io: std.Io, output: *std.Io.Writer) !
     defer command.deinit();
     const guest = try data.program_image.Admitted.decode(a, command.value.image);
     defer guest.deinit();
-    const artifact = try runtime.RuntimeCompiler.compile(a, .{
+    const artifact = try implementation.runtime_compiler.compile(a, .{
         .guest = guest,
         .horos_package = "qualified-kernel-fixture",
     });
     defer a.free(artifact);
-    var selected = try runtime.RuntimeArtifact.init(
+    var selected = try implementation.trusted.Artifact.init(
         a,
         artifact,
-        runtime.RuntimeCapsule.reference(artifact).digest,
+        implementation.capsule.reference(artifact).digest,
     );
     defer selected.deinit();
-    try runtime.RuntimeCompiler.validate(a, &selected);
+    try implementation.runtime_compiler.validate(a, &selected);
     var prepared = try runtime.Prepared.initWithRuntime(
         a,
         command.value.image,

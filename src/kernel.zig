@@ -3,19 +3,20 @@
 const std = @import("std");
 const data = @import("horos_data");
 const protocol = data.invocation;
-const kosmos = @import("runtime");
-const runtime = kosmos.internal;
-const Arena = runtime.Workspace;
-const Budget = runtime.AllocationBudget;
+const kosmos = @import("root.zig");
+const serials = @import("boundary/serials.zig");
+const invocation = @import("interpreter_v2/invocation.zig");
+const Arena = @import("interpreter_v2/arena.zig").Arena;
+const Budget = @import("interpreter_v2/allocation_budget.zig").Budget;
 const options = @import("kernel_options");
-const abi = @import("abi.zig");
-const wire = @import("wire.zig");
+const abi = @import("kernel/abi.zig");
+const wire = @import("kernel/wire.zig");
 const Host = kosmos.Host;
-const realization: runtime.Realization = if (@hasDecl(options, "realization"))
-    std.meta.stringToEnum(runtime.Realization, options.realization) orelse
+const realization: kosmos.Realization = if (@hasDecl(options, "realization"))
+    std.meta.stringToEnum(kosmos.Realization, options.realization) orelse
         @compileError("invalid kernel realization")
 else
-    runtime.default_realization;
+    kosmos.default_realization;
 const capacities: Host.Capacities = .{ .prepared = 16, .resident = 64, .runtime = 0 };
 
 // The allowance is a logical limit, not an eager reservation. Larger workloads
@@ -80,7 +81,7 @@ pub fn kosmos_initialize(identity: u64) callconv(.c) u32 {
     working_budget = .{ .parent = workspace.allocator(), .limit = options.working_capacity };
     output_budget = .{ .parent = workspace.allocator(), .limit = options.output_capacity };
     host = Host.create(workspace.allocator(), capacities) catch return reject("InvalidCapacity");
-    runtime.serials.seed(identity);
+    serials.seed(identity);
     instance = identity;
     return 0;
 }
@@ -158,7 +159,7 @@ pub fn kosmos_invoke(identity: u64, length: u64) callconv(.c) u32 {
     if (!enter(identity)) return 2;
     defer busy = false;
     const bytes = takeInput(length) catch |err| return failed(err);
-    return publish(runtime.invocation.invokeBytesSelected(
+    return publish(invocation.invokeBytesSelected(
         working_budget.allocator(),
         output_budget.allocator(),
         bytes,

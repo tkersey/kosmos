@@ -643,7 +643,7 @@ pub const Resident = struct {
     pub fn transferCheckpoint(self: *Resident, receipt: Checkpoint) Error!void {
         return self.transfer(receipt.ticket, null);
     }
-    fn transfer(self: *Resident, ticket: Ticket, kind: ?capsules.Kind) Error!void {
+    pub fn transfer(self: *Resident, ticket: Ticket, kind: ?capsules.Kind) Error!void {
         const state = try self.enter();
         defer self.leave();
         if (!names(ticket, kind, state)) return error.InvalidState;

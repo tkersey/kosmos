@@ -1,15 +1,16 @@
 const std = @import("std");
 const data = @import("horos_data");
 const source = @import("horos").source;
-const kosmos = @import("root.zig").internal;
+const kosmos = @import("semantic/session.zig");
+const implementation = @import("runtime_sources.zig");
 const projection = @import("semantic/projection.zig");
 const artifact = @import("semantic/artifact.zig");
 const base = @import("base/session.zig");
 const fixture = @import("diagnostic_fixture");
 const publication = @import("diagnostic_replay_publication.zig");
 const comparison = @import("diagnostic_replay_comparison.zig");
-const analysis = kosmos.RuntimeAnalysis;
-const views = kosmos.RuntimeViews;
+const analysis = implementation.analysis;
+const views = implementation.views;
 const queries = views.queries;
 
 pub const hidden = fixture.hidden;
@@ -164,18 +165,20 @@ fn runBounded(a: std.mem.Allocator) !Report {
     const input = try arguments(a);
     defer a.free(input);
     const packaged = @import("packaged_runtime").bytes;
-    var root = try kosmos.RuntimeArtifact.init(a, packaged, artifact.digest(packaged));
+    var root = try implementation.trusted.Artifact.init(a, packaged, artifact.digest(packaged));
     defer root.deinit();
-    const instrumented_bytes = try kosmos.RuntimeCompiler.compile(a, .{
+    const instrumented_bytes = try implementation.runtime_compiler.compile(a, .{
         .horos_package = (try root.bundle()).manifest.compiler.horos_package,
         .hooks = .{ .control = true, .storage = true },
     });
     defer a.free(instrumented_bytes);
-    var instrumented = try kosmos.RuntimeArtifact.init(a, instrumented_bytes, artifact.digest(
+    var instrumented = try implementation.trusted.Artifact.init(
+        a,
         instrumented_bytes,
-    ));
+        artifact.digest(instrumented_bytes),
+    );
     defer instrumented.deinit();
-    try kosmos.RuntimeCompiler.validate(a, &instrumented);
+    try implementation.runtime_compiler.validate(a, &instrumented);
     var prepared = try kosmos.Prepared.initWithRuntime(a, image, &instrumented);
     defer prepared.deinit();
     var origin = try publication.Origin.init(a, &prepared, input);
@@ -192,8 +195,8 @@ fn runBounded(a: std.mem.Allocator) !Report {
 fn investigations(
     a: std.mem.Allocator,
     image: []const u8,
-    root: *const kosmos.RuntimeArtifact,
-    instrumented: *const kosmos.RuntimeArtifact,
+    root: *const implementation.trusted.Artifact,
+    instrumented: *const implementation.trusted.Artifact,
     prepared: *const kosmos.Prepared,
     origin: *publication.Origin,
     live: *publication.Origin,

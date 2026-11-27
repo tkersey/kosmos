@@ -1,7 +1,7 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
 const assert = std.debug.assert;
-const kosmos = @import("runtime");
+const kosmos = @import("../root.zig");
 const abi = @import("abi.zig");
 
 const Host = kosmos.Host;

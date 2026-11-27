@@ -57,7 +57,7 @@ test "a host releases a preparation while its residents keep running" {
     try std.testing.expectEqual(0, (try host.census()).prepared);
     var yielded = try fixture.publish(resident, .none, null);
     defer yielded.deinit();
-    try std.testing.expect(yielded.outcome.record.record == .yielded);
+    try std.testing.expect(yielded.outcome.value == .yielded);
     try std.testing.expectError(error.UnfinishedSession, host.close(resident));
     try std.testing.expectError(error.InvalidState, host.abandon(resident));
     try std.testing.expectEqual(1, (try host.census()).resident);
@@ -66,7 +66,7 @@ test "a host releases a preparation while its residents keep running" {
     try std.testing.expectEqualSlices(
         u8,
         &fixtures.argument,
-        completed.outcome.record.record.completed,
+        completed.outcome.value.completed,
     );
     try host.close(resident);
     try std.testing.expectEqual(0, (try host.census()).resident);
@@ -156,11 +156,11 @@ test "a host refuses re-entry from the callbacks it runs" {
     try std.testing.expectEqual(error.Busy, probe.observed.?);
     try std.testing.expectEqual(binding, try host.runtimeBinding(resident));
     const cut = try host.publishCapsule(resident, a, .guest_cut, provenance);
-    defer cut.deinit();
+    defer a.free(cut.capsule);
     try std.testing.expectEqual(.guest_cut, cut.kind().?);
     try host.transferCapsule(resident, cut, .guest_cut);
     probe.observed = null;
-    const resumed = try host.restoreCapsule(fixture.prepared, a, cut.bytes(), probe.verifier());
+    const resumed = try host.restoreCapsule(fixture.prepared, a, cut.capsule, probe.verifier());
     try std.testing.expectEqual(2, probe.calls);
     try std.testing.expectEqual(error.Busy, probe.observed.?);
     try std.testing.expectEqual(.core, try host.residentRealization(resumed));
@@ -226,8 +226,8 @@ test "destroying a host discards every live object, including an uncertain switc
     const prepared = try host.prepare(a, program, .core);
     const runtime = try host.retainRuntime(prepared);
     const resident = try host.start(prepared, a, &fixtures.argument);
-    var yielded = try host.publish(resident, .{ .record = a }, .none, .{});
-    defer yielded.deinit();
+    const yielded = try host.publish(resident, .{ .encoded = a }, .none, .{});
+    defer fixtures.releasePublication(yielded);
     const bytes = try host.runtimeBytes(resident, a);
     defer a.free(bytes);
     _ = try host.admitRuntime(a, bytes, try host.artifactIdentity(runtime));
@@ -338,4 +338,86 @@ test "a host with zero capacities refuses creation and every handle" {
     }
     const census: Host.Census = .{ .prepared = 0, .resident = 0, .runtime = 0 };
     try std.testing.expectEqual(census, try host.census());
+}
+
+test "a host serves runtime, view, capsule and experiment values" {
+    var fixture: Fixture = try .init(false, .core);
+    defer fixture.deinit();
+    const host = fixture.host;
+    const resident = try fixture.start();
+    var yielded = try fixture.publish(resident, .none, null);
+    defer yielded.deinit();
+    const runtime = try host.retainRuntime(fixture.prepared);
+    const copy = try host.copyRuntime(runtime);
+    const identity = try host.artifactIdentity(runtime);
+    try std.testing.expectEqual(identity, try host.approvedRootIdentity(copy));
+    const encoded = try host.encodeRuntime(copy, a);
+    defer a.free(encoded);
+    try std.testing.expectEqual(identity, Capsule.reference(encoded).digest);
+    const manifest = try host.runtimeManifest(copy);
+    try std.testing.expect(!manifest.derived);
+    try std.testing.expectEqual(encoded.len > manifest.code_bytes, true);
+    const required = try host.runtimeRequirements(copy, a);
+    defer for ([_][]u8{ required.base, required.admission, required.bridge }) |text| a.free(text);
+    try std.testing.expect(required.base.len > 0);
+    try host.releaseRuntime(copy);
+    const state = try host.checkpoint(resident, a);
+    defer a.free(state);
+    const scope: kosmos.Views.Scope = .{
+        .checkpoint = Capsule.reference(state).digest,
+        .execution = @splat(3),
+        .guest_revision = 1,
+        .realization_revision = 0,
+        .disclosure = @splat(4),
+    };
+    const view = try host.inspect(fixture.prepared, a, state, scope, null);
+    defer a.free(view);
+    try std.testing.expect(view.len > 0);
+    const cut = try host.publishCapsule(resident, a, .guest_cut, provenance);
+    defer a.free(cut.capsule);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const envelope = try Capsule.read(arena.allocator(), cut.capsule);
+    try std.testing.expectEqual(.guest_cut, envelope.record.kind);
+    try std.testing.expectEqualSlices(u8, state, envelope.checkpoint);
+    const experiment = try host.startExperiment(runtime, a, fixture.program, state);
+    const segment = while (true) switch (try host.pumpExperiment(experiment, 31)) {
+        .suspended => {},
+        .complete => |done| break done,
+    };
+    defer for ([_][]u8{ segment.checkpoint, segment.observation }) |bytes| a.free(bytes);
+    try std.testing.expectEqualSlices(u8, state, segment.checkpoint);
+    try std.testing.expectEqual(.ready, (try host.experimentStatus(experiment)).phase);
+    const outer = try host.checkpointExperiment(experiment, a);
+    defer a.free(outer);
+    try host.releaseExperiment(experiment);
+    try std.testing.expectError(error.InvalidHandle, host.experimentStatus(experiment));
+    const restored = try host.restoreExperiment(runtime, a, fixture.program, outer);
+    try host.releaseExperiment(restored);
+}
+
+test "the compiler, view and analysis functions return values the caller owns" {
+    const bytes = try kosmos.Compiler.compile(a, null, .{ .horos_package = "host-test" });
+    defer a.free(bytes);
+    const digest = Capsule.reference(bytes).digest;
+    const host = try Host.create(a, fixtures.capacities);
+    defer fixtures.release(host);
+    const runtime = try host.admitRuntime(a, bytes, digest);
+    try host.validateRuntime(runtime, a);
+    try host.validateRuntimeAgainst(runtime, runtime, a);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const source = try kosmos.Compiler.exportSource(arena.allocator(), bytes, digest);
+    try std.testing.expectEqual(digest, source.realization);
+    try std.testing.expect(source.guest == null);
+    const module = source.generic.module;
+    const references = try kosmos.Compiler.sourceReferences(arena.allocator(), module);
+    try std.testing.expectEqual(source.generic.digest, references.source);
+    const query = try kosmos.Views.retentionQuery(arena.allocator());
+    try std.testing.expect(query.functions.len > 0);
+    const example = try kosmos.Analysis.example(arena.allocator());
+    try std.testing.expect(example.functions.len > 0);
+    const schema = try kosmos.Views.schema(a);
+    defer a.free(schema);
+    try std.testing.expect(schema.len > 0);
 }

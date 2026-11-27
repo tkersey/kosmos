@@ -1,7 +1,7 @@
 const std = @import("std");
 const horos = @import("horos");
 const data = horos.data;
-const analysis = @import("kosmos").internal.RuntimeAnalysis;
+const analysis = @import("../../src/semantic/analysis.zig");
 const fixture = @import("diagnostic_fixture");
 
 fn guestImage(a: std.mem.Allocator) ![]u8 {

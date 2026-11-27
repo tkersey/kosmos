@@ -1,7 +1,8 @@
 const std = @import("std");
 const source = @import("horos").source;
 const data = @import("horos_data");
-const kosmos = @import("root.zig").internal;
+const kosmos = @import("semantic/session.zig");
+const implementation = @import("runtime_sources.zig");
 const native = @import("native_baseline");
 const base = @import("base/session.zig");
 const projection = @import("semantic/projection.zig");
@@ -14,8 +15,8 @@ pub const Context = struct {
     a: std.mem.Allocator,
     io: std.Io,
     output: *std.Io.Writer,
-    generic: *const kosmos.RuntimeArtifact,
-    instrumented: *const kosmos.RuntimeArtifact,
+    generic: *const implementation.trusted.Artifact,
+    instrumented: *const implementation.trusted.Artifact,
 };
 const Case = enum { matching, first_mismatch, later_mismatch };
 const Run = struct {
