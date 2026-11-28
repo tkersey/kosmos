@@ -45,8 +45,8 @@ The rows from `world_prepare` on are the `Host` operations listed in
 derives each one's parameters from the native signature: a handle is i64, a
 Boolean is i32 0 or 1, `?u64` is an i32 presence flag and an i64 that must be 0
 when absent, a struct is its fields in order, a tagged union is an i32 leaf
-number (for `Control`: 0 none, 1 reply, 2 resume_yield, 3 cancellation text,
-4 cancellation bytes), and one `[]const u8` parameter is the staged input with
+number (for `Control`: 0 `none`, 1 `reply`, 2 `resume_yield`, 3 `cancel_text`,
+4 `cancel_bytes`, the names `Kernel.drive` accepts), and one `[]const u8` parameter is the staged input with
 its length as the last i64. The kernel supplies the allocator (working for an
 operation that creates an object, output otherwise) and the realization.
 `zig build generate-kernel-abi` writes the same table to
@@ -62,13 +62,22 @@ the Host's registry and no runtime artifacts or experiments. A handle is a 16-bi
 the instance's serial counter to a floor scattered from its identity over 2^47
 values. Instances with distinct identities therefore issue disjoint serials unless
 their issued ranges meet, which after n issues per instance happens with
-probability below 2n/2^47; instances given the same identity issue the same
+probability below 2n/2^47 when the two identities are drawn independently and
+uniformly, as the JS `Kernel` draws them; for identities the host chooses,
+whether two ranges meet is a fixed fact of those identities. Instances given the
+same identity issue the same
 serials and accept each other's handles. The JS `Kernel` draws a random identity
 when the host supplies none. Every call resolves its handle in every build: a
 stale, released, forged, cross-type or foreign handle rejects with
 `InvalidHandle` and changes no object, although the call has consumed its staged
-input. `world_handle` returns the handle the last successful creating call issued
-and is 0 after every other call, including one rejected before it entered. A full table rejects with `RegistryFull`. A resident retains its
+input. `world_handle` returns the handle that the last status-returning export
+issued, read as an unsigned 64-bit value, and 0 when that export created no
+object. Every status-returning export (`world_initialize`, `world_set_limits`,
+`world_prepare_input`, `world_invoke` and the Host operations) resets it on entry
+and on every rejection, including one refused before it entered; the accessor
+exports (`world_abi_version`, `world_input_ptr`, `world_input_capacity`,
+`world_output_ptr`, `world_output_len`, `world_error_ptr`, `world_error_len`,
+`world_handle`, `world_working_live` and `world_working_peak`) leave it unchanged. A full table rejects with `RegistryFull`. A resident retains its
 preparation after `world_release_prepared`. Handles do not enter Program, State
 or application values and are not global uniqueness or distributed ownership
 claims.

@@ -1,11 +1,14 @@
 # Request-checked replay
 
-`RuntimeAnalysis.replay` constructs an ordinary effect-free Horos program that
+The internal `replay` of `src/semantic/analysis.zig` constructs an ordinary
+effect-free Horos program that
 interprets one exact admitted guest start against supplied request/response data.
 It compares each actual effect and complete canonical request payload before
 admitting the corresponding response against the actual result schema. It has no
-external dispatch adapter. Existing `hypotheticalReply` and `interpretation`
-remain positional hypothetical analyses, including their existing yield policy.
+external dispatch adapter. The public `kosmos` module does not export replay;
+the example below imports the analysis module from the source tree. The internal
+`hypotheticalReply` and the public `Analysis.interpretation` remain positional
+hypothetical analyses, including their existing yield policy.
 
 Run the complete offline example from a source checkout with exact Zig 0.17.1:
 
@@ -25,7 +28,7 @@ checkpoint, request binding and receipt remain unchanged by the analyses.
 ## Construction and ownership
 
 ```zig
-const analysis = kosmos.RuntimeAnalysis;
+const analysis = @import("semantic/analysis.zig");
 const replay = try analysis.replay(&builder, admitted_guest, .{
     .checkpoint = authorized_checkpoint_bytes,
 }, .{});
@@ -67,7 +70,7 @@ terminal comparisons still inspect the bytes required by their contracts.
 
 ## Ordinary input and output records
 
-All public records are exported through `RuntimeAnalysis`. They use existing
+The records are declared in `src/semantic/analysis_replay.zig`. They use existing
 Horos schemas and canonical value encoding, with no new envelope or journal.
 
 | Record | Fields |

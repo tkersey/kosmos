@@ -13,8 +13,9 @@ and cleanup are program data. The environment supplies typed external results. S
 [executable semantics](docs/executable-semantics.md) for realization selection,
 the runtime artifacts, specialization, reconstruction, and trusted boundaries.
 
-[Request-checked replay](docs/diagnostic-replay.md) runs supplied transcripts as
-offline ordinary programs and composes scoped views with finite runtime comparisons.
+The in-repository [request-checked replay](docs/diagnostic-replay.md) example runs
+supplied transcripts as offline ordinary programs and composes scoped views with
+finite runtime comparisons; its program builder is internal.
 
 Kosmos `9.4.0` requires exact Zig `0.17.1`; source builds use published Horos 8.1.0.
 It consumes BPI3 programs and PST3 states through ABI 4. See the
@@ -53,12 +54,17 @@ are executable operations, not physical handle destruction. Use `setLimits` to
 select input, working and output budgets.
 
 Native consumers create a `kosmos.Host` with fixed capacities and call its
-operations with `Prepared`, `Resident` and `RuntimeArtifact` handles. Every call
-resolves its handle, so a stale, released, forged or foreign handle is refused
-with `InvalidHandle`. Results are values or bytes in the caller's allocator; the
+operations with `Prepared`, `Resident`, `RuntimeArtifact` and `Experiment`
+handles; `Capacities.experiment` defaults to 0. Every call resolves its handle,
+so a stale, released, forged or foreign handle is refused with `InvalidHandle`.
+Results are values or bytes in the caller's allocator. Every allocator passed
+to a Host must stay valid until `Host.destroy` returns, and using a Host after
+`destroy` is a contract violation; the
 [ownership boundary](docs/executable-semantics.md#ownership-boundary) states the
-rest. The public module holds only the Host, its handles and value types, and
-functions that take and return values; nothing else is public. Execution admits ordinary bytes through Horos's data module.
+rest, and the generated [host API reference](docs/host-api.md) names every
+operation and value. The public module holds only the Host, its handles and value
+types, and functions that take and return values; nothing else is public.
+Execution admits ordinary bytes through Horos's data module.
 Build-time artifact generation uses Horos authoring and specialization.
 
 `host.publish(resident, destination, control, options)` is the native publication
@@ -120,8 +126,15 @@ local import name.
 app.root_module.addImport("kosmos", dependency.module("kosmos_recovery"));
 ```
 
-`kosmos_recovery` is the ordinary surface with the checked compiler as
-`Compiler`; select one of the two modules in a compilation.
+`kosmos_recovery` declares exactly the names of `kosmos` (the checked root does
+not compile otherwise). Its `Host` and `Compiler` are built over the checked
+compiler: `Host.validateRuntime`, `Host.validateRuntimeAgainst` and
+`Compiler.validate` all call the checked compiler's validation, which dispatches
+on the artifact's compiler policy, so they decide every artifact alike.
+`Compiler.Options` adds `scalar_field_reuse`, and `Compiler.exportSource` exports
+`kosmos.source-lower/3` artifacts as the checked source bundle. `Policy`,
+`RecordProposal`, `DeriveOptions`, `SourceReferences` and `sourceReferences` are
+the ordinary ones. Select one of the two modules in a compilation.
 The recovery module authenticates the `horos_recovery` pin in `build.zig.zon`.
 For an offline checked build, run `zig build prefetch-recovery -p /path/to/packages`
 from the Kosmos source directory while online. This populates the directory with

@@ -40,28 +40,26 @@ both:
   fenced mismatch and recovery from the last certified cut; certification bound
   to the resident's own guest and interpreter; fallback to the core at a guest
   cut; a diverged lockstep refusing every resident operation and the core
-  fallback until `abandonFenced`; close releasing only a terminal resident and
+  fallback until `Host.abandon`; close releasing only a terminal resident and
   abandon only a fenced one; linear decoding of encoded collection elements
   and checkpoints that do not re-derive schema facts; a lockstep restore whose
   cut comparison exhausts memory at every allocation; 256 pinned fuzz seeds; 48
-  pinned resident simulation seeds and the 21 recorded traces (below); public declarations that reach an artifact core,
-  `artifact.Admitted` or `trusted.View`, and three compile-fail controls for the
-  label forgeries a host could write before the handle was sealed; the
-  host-contract surface and the value boundary (below); every engine transaction
+  pinned resident simulation seeds and the 21 recorded traces (below); the value
+  boundary over both public roots, which reaches no artifact core,
+  `artifact.Admitted` or `trusted.View` (below); every engine transaction
   settling only on its issuer; a receipt ticket transferring only the live state
   that issued it, once; a running session whose runtime handle is released or null
   returning `InvalidState` from its cut check, run and checkpoint; for an interpreter
   artifact other than the pinned core, refusal of the direct and
   lockstep realizations by the direct session, lockstep, execution, resident and
   capsule entrances before any allocation or input consumption, and refusal of
-  certification, while the same `Prepared` still runs on the core; a
-  `Prepared.Guest` shared through `Prepared.initWithGuest` publishing identical
-  transcripts and receipts on the core, direct and lockstep realizations, and the
-  same guest shared with a rewritten interpreter through
-  `Prepared.initWithGuestAndRuntime` refused by every direct and lockstep
+  certification, while the same preparation still runs on the core; one admitted
+  guest shared with the packaged evaluator publishing identical transcripts and
+  receipts on the core, direct and lockstep realizations, and the same guest
+  shared with a rewritten interpreter refused by every direct and lockstep
   entrance with `RealizationUnqualified`; that a stored
   identity label beside the executed core cannot qualify it, nor validate a
-  derivation through the public `RuntimeCompiler` against another root; and
+  derivation against another root; and
   equality of the pin with the builtin artifact's admitted identity and the
   packaged digest.
   It also witnesses publication as the core's driving form (below), and that the
@@ -159,12 +157,11 @@ sequence of variants through pops, variant switches and product unpacking, or
 the cleanup-disposal-owned fixture, whose drive steps to a drawn transition
 count and cancels there at quantum zero; an interpreter (the pinned core, a
 rewritten interpreter, or the rewritten interpreter relabelled the only way a
-host can, by a handle literal around its sealed pointer); a subject realization;
-and a preparation:
-from the image through `Prepared.initWithRuntime`, or from one admitted
-`Prepared.Guest`, released before the run, that the oracle shares through
-`Prepared.initWithGuestAndRuntime` and the subject through the same constructor
-or, for the pinned core, `Prepared.initWithGuest`. Version 1 traces, recorded
+host can reach in the internal handle's tests, by a handle literal around its
+sealed pointer); a subject realization; and a preparation: from the image under
+the interpreter, or from one admitted guest, released before the run, that the
+oracle shares under the interpreter and the subject under the same interpreter or,
+for the pinned core, the packaged evaluator. Version 1 traces, recorded
 before that dimension, replay as image preparations. A core resident over the
 same interpreter is the oracle, and both receive the same events: publications
 of every control at drawn quanta, a publication or restore under an injected
@@ -172,14 +169,17 @@ allocation failure, restores and capsule resumptions on a drawn realization,
 core-only observations, certification of recorded segments (genuine, from a
 foreign start cut, or with altered guest work), for a lockstep subject a stale
 direct candidate, and handle misuse against a Host the simulator keeps beside
-the subject: a stale resident handle whose slot a new resident took, a released
-preparation, a live handle with its slot or serial altered, a preparation handle
-used as a resident, and another Host's handle. Successive misuse events
-pass their handle to each of the Host's 19 resident operations and 12
-preparation operations in turn, so recorded traces replay unchanged. The handle
-law requires each to be refused with `InvalidHandle` and the Host's census, its live residents'
-checkpoints and the other Host to be unchanged, checked against the simulator's
-own record of which handles it created and retired. After each event executable laws check agreement with
+the subject, which holds a live object of every handle kind. A misuse event
+makes one invalid handle of every kind: a stale handle whose slot a new object
+took, a released handle, a live handle with its slot or serial altered, another
+kind's live handle, or another Host's handle. It passes each to every handle
+position of that kind, generated at compile time from the Host's declarations
+and listed in the [host API reference](host-api.md#handle-positions), with every
+other argument valid, so recorded traces replay unchanged and no run depends on
+which misuse events it drew. The handle law requires each call to be refused
+with `InvalidHandle` and the Host's census, its live residents' checkpoints,
+its live experiments' status and the other Host to be unchanged, checked
+against the simulator's own record of which handles it created and retired. After each event executable laws check agreement with
 the oracle, admission (including the realization each constructor selects),
 resource failures, release (a released resident leaves no allocation behind in
 the run's debug allocator), the fence, certification, fallback counters,
@@ -213,21 +213,27 @@ the registry tests and the Host tests (`test/v2/host.zig` and
 | --- | --- | --- |
 | A handle names a live object of its type that this Host issued, or the call is refused with `InvalidHandle` and changes no object | `Registry.resolve`: one bounds check, one load, one compare, in every build | registry tests for stale, released twice, forged slot, forged serial, slot only, zero, all ones, cross-type and another registry's handle, and slot reuse under a new serial; the simulator's handle law; `check-kernel`'s raw-export misuse within one instance and across two |
 | A serial is issued once and never past 2^48 | `serials.issue` | serial tests for order and exhaustion; the kernel raises each instance's counter to a floor scattered from its identity, so instances with distinct identities issue disjoint serials unless their ranges meet (probability below 2n/2^47 after n issues), and instances with the same identity share serials |
-| A call made while another call on the same Host runs, including `destroy` and every call made while `destroy` discards, is refused with `Busy` | `Registry.enter`; `destroy` enters and leaves the registry closed | registry tests; the Host refusing re-entry from a switch owner, a verifier and a resident's allocator, `destroy` inside a call, and calls from allocators while `destroy` discards (`test/v2`) |
+| A call made while another call on the same Host runs, including `destroy` and every call made while `destroy` discards, is refused with `Busy` | `Registry.enter`; `destroy` stays entered until it frees the Host | registry tests; the Host refusing re-entry from a switch owner, a verifier and a resident's allocator, `destroy` inside a call, and calls from allocators while `destroy` discards (`test/v2`) |
 | A zero capacity refuses creation of that kind with `RegistryFull` and every handle of it with `InvalidHandle` | `Registry.create` and `Registry.resolve` over an empty table | registry and Host zero-capacity tests |
 | A creation that fails leaves no object and no slot taken | `Registry.create` reserves, constructs, then commits | out-of-memory creation and initialization cleanup tests; `RegistryFull` at capacity |
 | A consuming operation retires its object only when it succeeds | `Registry.consume` and `Lease.retire` | close of an unfinished resident leaves it live (registry, Host and kernel tests); a failed transfer leaves the resident live (publication tests) |
 | Close releases only a terminal resident, abandon only a fenced one | `Resident.close` and `Resident.abandonFenced`, each wrapped once by the Host | the direct test and the simulator's `slot` law; `check-kernel` |
 | A receipt transfers only the live state that issued it, once | `names(ticket, kind, state)` | the direct test "a receipt ticket transfers only the live state that issued it, once"; publication tests |
-| No contract position holds a pointer, slice or allocator outside the allowance below | `src/boundary/values.zig`, at compile time | the walk over both public roots; negative controls for a returned `*const` counter, `[]const` digests and `Allocator`, a lent `?*` counter and an undeclared decoded slice; the compile-fail control `test/compile_fail/receipt_identity.zig` |
+| No contract position holds a pointer, slice, allocator or lent type outside the allowance below | `src/boundary/values.zig`, at compile time | the walk over both public roots; negative controls for a returned `*const` counter, `[]const` digests and `Allocator`, a lent `?*` counter, an undeclared decoded slice, results of operations whose receiver is `*const Host` or `?*Host`, a lent type returned, passed to a Host-less function and held in a field, a Host pointer as a later parameter, and a callback given an allocator or a mutable slice; the compile-fail control `test/compile_fail/receipt_identity.zig` |
+| `kosmos_recovery` declares exactly the ordinary names, and its validation is one function | `requireSurface` in `src/boundary/functions.zig`; `HostOf` and `Compiler` instantiate the checked compiler | the checked root fails to compile on any difference; the recovery consumer validates a checked artifact through `Host.validateRuntime`, `validateRuntimeAgainst` and `Compiler.validate` |
+| The host API reference names every public declaration and handle position | `src/host_api.zig` generates `docs/host-api.md` | `check-host-api` |
 
 The value walk visits every declaration of `root.zig` and `recovery_root.zig`,
 the whole public surface, with the fields, method signatures and lent callbacks
 of every type it reaches, and refuses a generic function, an opaque value, a bare
-function type and an atomic anywhere. `*Host` is the one pointer. Lent positions
-(arguments, the arguments of `Capsule.Verifier` and `Capsule.SwitchOwner`, and
-declared value types) admit const slices of data, `[]u8` buffers and allocators.
-Results of operations that take `*Host` admit only `[]u8`. Results of functions
+function type and an atomic anywhere. A function whose first parameter is
+`*Host`, `*const Host` or `?*Host` is a Host operation. `*Host` is accepted only
+as that receiver and as the result of a function that takes no Host. Arguments
+and declared value types admit const slices of data, `[]u8` buffers and
+allocators. `Capsule.Verifier` and `Capsule.SwitchOwner` are accepted only as
+declarations and as direct parameters of Host operations. Their callbacks'
+parameters flow from Kosmos to the host and admit only const slices. Results of
+Host operations admit only `[]u8`. Results of functions
 that take no Host admit `[]u8` and, as whole trees allocated with the allocator
 the caller passes, the decoded types the policy names: `Capsule.Envelope`,
 `Capsule.Command`, `Compiler.Source`, `Compiler.SourceReferences` and the Horos
@@ -290,15 +296,14 @@ to read. A handle that carries its caller's raw artifact into the closure,
 restored the same way, failed the earlier public-signature rule in
 `check-direct` and the label law: on pinned seed 1 through recovery source
 export, and at sweep seed 7000000 through its wrapper form
-(`carried-label-wrapper.ksim`); the current type rule reports such a field as an
-exposure of `artifact.Admitted`.
+(`carried-label-wrapper.ksim`); the value walk refuses such a field.
 
 That handle still exposed its core. At `b704eac` a host could write a label
 through `RuntimeArtifact.core`, build a handle around any core, share a raw core
 through `Prepared.share`, and reach the core through a session's driver and the
-source export results; the current type rule reports eight such exposures
-there, and the three compile-fail controls above compile there as written
-against that API. Restored in a scratch worktree of `b704eac`, the simulator's
+source export results. The type rule of that time reported eight such
+exposures there, and three compile-fail controls, deleted in 9.4.0 with the
+pointer-based surface, compiled there as written against that API. Restored in a scratch worktree of `b704eac`, the simulator's
 forged interpreter admits a copy of the rewritten interpreter and writes the
 pinned identity into its core, and the label law compares every artifact's
 labels with the bytes its executable runs. It caught every forged run before
@@ -319,8 +324,7 @@ with a transaction open; since then every such switch is refused with
 law at `7632de2` and replay clean.
 
 The handle law was calibrated the same way. With `Registry.resolve` restored to
-accept any occupied slot whatever its serial, in a scratch copy of this round's
-head, the registry tests refuse it in three tests, and the simulator's first
+accept any occupied slot whatever its serial, in a scratch copy of `f87197e`, the registry tests refuse it in three tests, and the simulator's first
 affected pinned run reports the handle law ("a handle that names no live object
 was accepted"); the next affected run stops at a safety panic in `resolve`. With
 `resolve` intact the same runs are lawful.

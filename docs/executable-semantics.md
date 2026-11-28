@@ -11,10 +11,10 @@ qualification, the lockstep oracle and certification. The immutable, hash-pinned
 Kosmos `62279bce8e916e7fe613fe4575b3bc12e530596f` archive remains a separate
 qualification and benchmark reference.
 
-The resident pump continues every admitted outer operation after restore:
-initialization, advance, observation, projection and finish. Its result is
-`suspended`, an owned service `event`, or `closed`; callers release it with
-`deinit`. Observation and projection preserve the guest revision. Resident reply
+The resident pump (`Host.pump`) continues every admitted outer operation after
+restore: initialization, advance, observation, projection and finish. Its result
+is `suspended`, `cut`, `observation`, `projection` or `closed`, a value that owns
+no memory. Observation and projection preserve the guest revision. Resident reply
 admission retains the actual published request identity and effect contract
 under its exclusive mutation gate, including bounded submission. The driver
 derives and retains the current binding from the actual request, checks every
@@ -37,20 +37,21 @@ including restoration before the first initialization cut.
 | `direct/` | The qualified core pin, direct guest transitions, the lockstep oracle and segment certification |
 | Enclosing host | Runtime approval, external grants, delivery disposition, durable publication, disclosure and distributed custody |
 
-Admission is not runtime approval. `RuntimeArtifact` checks the content address,
-canonical envelope, base inventory and recovery map shapes.
-`RuntimeCompiler.validate` separately checks the exact source, specialization
-derivation, lowering evidence and recovery helper images. The execution owner
-must approve that artifact and the work in which it will execute. Artifact bytes,
-hashes and capsule provenance fields confer no external authority.
+Admission is not runtime approval. `Host.admitRuntime` checks the content address,
+canonical envelope, base inventory and recovery map shapes. `Host.validateRuntime`
+and `Compiler.validate` separately check the exact source, specialization
+derivation, lowering evidence and recovery helper images; both call the
+`validate` of the module's compiler. The execution owner must approve that
+artifact and the work in which it will execute. Artifact bytes, hashes and
+capsule provenance fields confer no external authority.
 
-The implementation retains `Prepared.Guest` after admitting an application image and
-inspects its admitted program before selecting an evaluator; hosts reach this through
-`Host.prepareGuest`. `Prepared.initWithGuest`
-shares that owner with the packaged evaluator; `Prepared.initWithGuestAndRuntime`
-shares it with an explicitly selected admitted artifact. Both acquire their own
-leases and preserve guest-specific runtime identity checks. The original guest,
-runtime and preparation handles may be released independently of live sessions.
+`Host.prepare` admits an application image and inspects its admitted program
+before selecting an evaluator. `Host.prepareGuest(prepared, allocator, image)`
+admits another image under the runtime artifact that `prepared` holds, and
+`Host.prepareWithRuntime` under a `RuntimeArtifact` handle; both select the
+`core` realization. Every preparation, resident and experiment holds its own
+references, so the handles a host releases do not affect live objects made from
+them.
 
 Compiler policy `kosmos.source-lower/2` reconstructs generic and helper source
 from the bound implementation. A specialized artifact carries its residual
@@ -162,14 +163,14 @@ contracts.
 
 ## Direct realization
 
-`Prepared.realization` selects `core`, `direct` or `lockstep`;
-`Prepared.initRealization` sets it explicitly with the builtin core.
-`Prepared.init` and `Prepared.initWithGuest` use `default_realization`, which is
-`direct`. `Prepared.initWithRuntime` and `Prepared.initWithGuestAndRuntime` select
-the `core` realization for every artifact, including the packaged one. The
-retained artifact is the core used for lockstep and fallback. `Resident`, the
-fresh `invocation.invokeSelected` path and `invocation.invokePrepared`, which runs
-one fresh invocation on a preparation the host keeps, follow that selection.
+A preparation's realization is `core`, `direct` or `lockstep`.
+`Host.prepare(allocator, image, realization)` selects it with the builtin core;
+`kosmos.default_realization` is `direct`. `Host.prepareWithRuntime` and
+`Host.prepareGuest` select `core` for every artifact, including the packaged
+one, and `Host.derive(prepared, realization)` makes a preparation with another
+selection. `Host.preparedRealization` reads it. The retained artifact is the
+core used for lockstep and fallback. Residents and `kosmos.invoke(scratch,
+output, command, realization)` follow the selection. The internal
 `session.Session` is always the semantic core. The `kernel-realization` build
 option selects the realization of the ABI 4 kernel and the native fixture peer;
 ABI 4 exports and formats do not change.
@@ -184,7 +185,7 @@ content, program, helpers and encoded length from its bytes; it stores them in
 the reference-counted core beside the executable prepared from those bytes, and
 nothing writes them afterwards. The core, the closure's `artifact.Admitted` and
 the internal `trusted.View` that reads a core are unreachable from the public
-API. The internal `RuntimeArtifact` is `semantic/trusted.zig`'s `Artifact`, a handle
+API. Inside Kosmos an artifact is `semantic/trusted.zig`'s `Artifact`, a handle
 whose one field is an optional pointer to an opaque type: a host can copy a handle or build a null one, but cannot
 name the core, read or write a label, or point a handle at anything but a core
 that admission produced. `init` admits encoded bytes against their digest,
@@ -198,20 +199,16 @@ releasing that copy after the original is released is undefined, as for any
 other copied owner. The Host keeps its runtime artifacts in its registry, so a
 host holding a public `RuntimeArtifact` handle cannot make such a copy.
 `trusted.Retained` has the same one field. Every implementation function
-that acts on an artifact takes the handle, and hosts reach each through a Host
-operation on a `RuntimeArtifact` handle: `Prepared.initWithRuntime` and
-`initWithGuestAndRuntime`, `Session.startSelected`, `RuntimeCompiler` and
-`kosmos_recovery.RuntimeCompiler` (derivation, validation, ancestry, the
-approved root and source export), `RuntimeExperiment.Experiment.init` and
-`restore`, `RuntimeCapsule` restore, rehydration and outer-capsule inspection,
-and `Resident.realize` and `restoreCapsuleSelected`. `Prepared.runtime` and a
-running session's `driver.selected` are handles, and the driver derives its
-artifact identity, bridge program identity and hooks from its handle at each
-use rather than keeping copies. Sharing a running session's preparation is the
-internal `session.share`, which takes the session's guest core and handle.
-Source export returns `RuntimeCompiler.ExportedSource`, whose retained and
-derived artifacts are `trusted.Retained`, an opaque reference with no public
-declarations. A closure function that needs an `artifact.Admitted` receives one
+that acts on an artifact takes the internal handle. Hosts reach artifacts only
+through Host operations on a `kosmos.RuntimeArtifact` registry handle
+(`prepareWithRuntime`, `copyRuntime`, `encodeRuntime`, `runtimeManifest`,
+`approvedRootIdentity`, `validateRuntime`, `validateRuntimeAgainst`,
+`deriveRecord`, `startExperiment`, `restoreExperiment` and `realize`) or by
+passing artifact bytes to `Compiler.validate` and `Compiler.exportSource`,
+which admit their own copy. A preparation's runtime and a running session's
+`driver.selected` are internal handles, and the driver derives its artifact
+identity, bridge program identity and hooks from its handle at each use rather
+than keeping copies. A closure function that needs an `artifact.Admitted` receives one
 rebuilt from the handle's core, never a caller's value, so qualification checks
 the core a handle executes when an execution is constructed (see below) and
 ancestry is judged by executed identities.
@@ -245,29 +242,13 @@ owner its `begin` was called on, and `commit` and `rollback` take no owner: a
 transaction settles only on its issuer. The simulator's
 `transact` event opens a transaction on the subject and the oracle, attempts the
 switch, and commits or rolls back both under the transaction law.
-`check-direct` walks every public declaration reachable from `root.zig` and
-`recovery_root.zig`: the type of each declaration, field, function parameter
-and return, through pointers, optionals, arrays, error unions and function
-types, into every Kosmos struct, union, enum and opaque type it reaches. It
-fails when any of them is `artifact.Core`, `artifact.Admitted` or
-`trusted.View`, and when a reachable function has an unresolved generic
-signature that is not one of eight reviewed entries: `invocation.advance`,
-`finish`, `finishObserved` and `finishPublication`, which drive it as a
-session; `Author.literal`, which encodes a value; and the outer session's
-`Store.collectWith`, `Frames.apply` and `Frames.rebaseFrame`, whose generic
-parameter is a visitor or map. Every reviewed entry must stay public, generic
-and reachable. A fixture places a sealed type in every one of those forms and
-the rule must report each. The rule also requires the handle and
-`trusted.Retained` to hold only a pointer to an opaque type, and the guest core,
-which a guest handle's public field points to, to declare only `admitted`: its
-count is retained and released only inside `interpreter_v2/prepared.zig`, so a
-host releases a guest core only by releasing a handle.
-Three compile-fail controls in `check-direct` require the forgeries a host could
-write before to be rejected by the compiler: writing a label through a handle's
-core, writing a running session's driver hooks through its core, and sharing a
-preparation from a raw core through `Prepared.share`.
+The public roots reach none of these internal types; the boundary walk of the
+[ownership boundary](#ownership-boundary) decides that from the declarations,
+and its test also requires that the walk visits none of `artifact.Core`,
+`artifact.Admitted`, `trusted.Artifact`, `trusted.View` or the internal
+sessions, residents and preparations.
 A
-direct or lockstep realization starts or restores only for a `Prepared` whose
+direct or lockstep realization starts or restores only for a preparation whose
 runtime artifact has exactly that identity. Every other interpreter artifact,
 including specialized, instrumented and recovery-derived artifacts and every
 interpreter that Protean rewrites, runs only on the semantic core. Selecting
@@ -280,7 +261,7 @@ applies it before it allocates or consumes capsule custody. The direct session
 constructor also takes the `Prepared`, not the bare guest, and performs the same
 check, so `Lockstep`, the kernel, the benchmarks and the direct session's
 internal callers cannot skip it. A capsule carries the core's execution, so
-`Resident.restoreCapsule` and `restoreCapsuleSelected` always resume on the core:
+`Host.restoreCapsule` always resumes on the core:
 an unqualified `direct` or `lockstep` selection is refused with
 `RealizationUnqualified` and the capsule's custody stays unconsumed, and a
 qualified one resumes on the core, as the direct realization's own capsule
@@ -374,7 +355,7 @@ other counter is.
 A resident has one fence. A lockstep divergence or a certification mismatch sets
 it, and from then on every operation, including those that would fall back to
 the core, is refused with `RealizationDiverged` or `CertificationFenced`
-respectively. `abandonFenced` is the only operation that releases a fenced
+respectively. `Host.abandon` is the only operation that releases a fenced
 resident; the host then resumes the guest on the core from its last certified
 cut or another checkpoint it holds.
 
@@ -394,31 +375,59 @@ policy.
 ## Ownership boundary
 
 The host contract is every public declaration of `root.zig` and
-`recovery_root.zig`; Kosmos has no other public surface. Only values and handles
-cross it. The one pointer is `*Host`. `Host.create` makes it, and
-`Host.destroy` enters the registry like every other operation: a `destroy` made
-from a callback or an allocator inside another call is refused with `Busy`, and
-while `destroy` discards the live objects it leaves the registry closed, so every
-call their callbacks or allocators make is refused with `Busy`. Preparations,
-residents, runtime artifacts and experiments live in the Host's registry and cross
-as `Prepared`, `Resident`, `RuntimeArtifact` and `Experiment` handles: a 16-bit
-slot and a 48-bit serial that is never issued twice. A capacity may be zero; that
-kind then refuses creation with `RegistryFull` and every handle with
+`recovery_root.zig`; Kosmos has no other public surface. The generated
+[host API reference](host-api.md) names every declaration with its exact type
+and errors, and `check-host-api` fails when it differs from the declarations.
+Only values and handles cross. The one pointer is `*Host`: `Host.create` returns
+it, and every Host operation takes it as its first parameter.
+
+Preparations, residents, runtime artifacts and experiments live in the Host's
+registry and cross as `Prepared`, `Resident`, `RuntimeArtifact` and `Experiment`
+handles: a 16-bit slot and a 48-bit serial that a process issues once.
+`Host.Capacities` fixes each table; `experiment` defaults to 0. A capacity may be
+zero; that kind then refuses creation with `RegistryFull` and every handle with
 `InvalidHandle`.
 
-Arguments are lent for the one call: slices of data and `[]u8` buffers the caller
-owns, the caller's allocators, and `Capsule.Verifier` and `Capsule.SwitchOwner`,
-which run only inside the call that takes them. A Host operation's result holds no
-pointer, slice or allocator except `[]u8` allocated with the caller's allocator.
-Functions that take no Host (`Capsule.read`, `Compiler.compile` and `exportSource`,
-`Views.retentionQuery`, `Analysis.example`, `invoke` and the schema functions)
-reach no Kosmos object; besides bytes they may return a decoded tree allocated
-entirely with the allocator the caller passes, which should be an arena. A
-checkpoint or capsule receipt is caller-owned bytes and a ticket naming the state
-that issued it, and a transfer succeeds only for the live state the ticket names,
-once. The ticket does not bind the bytes, which stay the caller's. `check-direct`
-refuses at compile time any pointer, slice or allocator outside this allowance
-(see [verification](verification.md)).
+Every allocator passed to a Host operation must stay valid until `Host.destroy`
+returns. Objects made from other objects (`derive`, `retainRuntime`,
+`copyRuntime`, `prepareGuest`, `prepareWithRuntime`, `start`, `restore`,
+`restoreCapsule`, `startExperiment` and `restoreExperiment`) may share memory
+that their source allocated through its own allocator, so releasing the object an
+allocator came with does not end that allocator's obligation. Each `[]u8` in a
+result is allocated with the allocator passed to that call and is released once
+by the caller with it; the exceptions are `Publication.checkpoint`, whose state
+the resident's allocator allocates, and the segment `pumpExperiment` returns,
+which the experiment's allocator allocates. `Manifest.text` owns every string of
+a manifest.
+
+Other arguments are lent for the one call: slices of data and `[]u8` buffers the
+caller owns, and `Capsule.Verifier` and `Capsule.SwitchOwner`, which a Host
+operation takes directly and runs only inside that call. Their callbacks receive
+values whose slices point into Kosmos memory and are valid only until the
+callback returns: `Verifier.claim` receives two references and a `Capsule.Record`,
+and `SwitchOwner.publish` receives a binding and the source and target bytes. A
+host copies what it keeps.
+
+A Host operation's result holds no pointer, slice or allocator except `[]u8`.
+Functions that take no Host (`Capsule.read` and `readCommand`, the `Compiler`
+functions, the `Views` and `Analysis` builders, `Transformation.consumer`,
+`invoke` and the schema functions) reach no Kosmos object; besides bytes they may
+return a decoded tree (`Capsule.Envelope`, `Capsule.Command`, `Compiler.Source`,
+`Compiler.SourceReferences` or a Horos module) allocated entirely with the
+allocator the caller passes. Pass an arena: the tree has no deinit, and a failed
+call leaves its partial allocations in that allocator. A checkpoint or capsule
+receipt is caller-owned bytes and a ticket naming the state that issued it, and a
+transfer succeeds only for the live state the ticket names, once. The ticket does
+not bind the bytes, which stay the caller's.
+
+`check-direct` decides this boundary from types at compile time (see
+[verification](verification.md)). A function is a Host operation when its first
+parameter is `*Host`, `*const Host` or `?*Host`; `*Host` is accepted nowhere
+else except as the result of a function that takes no Host (`Host.create`). Lent types are accepted only as direct
+parameters of Host operations. Callback parameters travel from Kosmos to the
+host and may hold only constant slices, never an allocator, a mutable slice or a
+pointer. Host results may hold only `[]u8`, and only the listed decoded trees may
+hold other slices.
 
 Every call resolves its handle in every build, with one bounds check, one load
 and one compare. A stale, released, forged, cross-type or foreign handle is
@@ -428,12 +437,25 @@ refused with `Busy`; a full table refuses with `RegistryFull`. A failed creation
 takes no slot, and a consuming operation retires its object only when it
 succeeds.
 
+`Host.destroy` ends the Host's lifetime. It enters the registry like every other
+operation, so a `destroy` made from a callback or an allocator inside another
+call returns `Busy` and destroys nothing. While `destroy` discards the live
+objects the registry stays entered, so every call their callbacks or allocators
+make returns `Busy`. Using a Host after `destroy` returns is a host contract
+violation, like using any value after its `deinit`; Kosmos does not detect it.
+
+Some results are narrower than the operations behind them. `prepareGuest` and
+`prepareWithRuntime` select the `core` realization. `statistics` returns zeros
+until `observeStatistics` starts counting, and the counters end with the
+resident, so read them before a retiring operation. `pump` returns `cut` with the
+cut's status, guest work and trace; `observation` and `projection` report a
+completed outer operation without its payload. `restoreExperiment` takes the
+bytes `checkpointExperiment` returned.
+
 What remains the host's contract: one thread at a time per Host; no use of a Host
-after `destroy` returns; an allocator passed to create an object outlives that
-object and the receipts and segments it issues, which it allocates; each
-caller-owned result is released once, with the allocator that allocated it. A
-handle is not a secret: a guessed value equal to a live handle of the right type
-acts on that object.
+after `destroy` returns; the allocator rule above; each caller-owned result
+released once, with the allocator that allocated it. A handle is not a secret: a
+guessed value equal to a live handle of the right type acts on that object.
 
 ## Driving forms and cut counters
 
@@ -469,7 +491,7 @@ drive both in one form. The driving-mode matrix pins both forms' counters.
 
 ## Two checkpoint levels
 
-`Resident.beginAdvance` selects one guest command; `Resident.pump` bounds base
+`Host.beginAdvance` selects one guest command; `Host.pump` bounds base
 work. A suspended pump is not a guest outcome. Only the actual published service
 continuation exposes a guest cut. Recovery anchors retained during an unfinished
 operation are validated but are not reported as its completed guest result.
@@ -485,7 +507,7 @@ The capsule regression transfers every bounded finish cut for completed, failed
 and cancelled guests under both generic and specialized realizations, retiring
 the source owner before each exact-custody restore.
 
-`RuntimeCapsule.Kind.guest_cut` carries canonical guest state and permits checked
+`Capsule.Kind.guest_cut` carries canonical guest state and permits checked
 hydration into an independently approved realization. `outer_execution` carries
 the exact base checkpoint, initialization input while initialization is unfinished,
 selected command, command disposition and realization identity. It restores only
@@ -526,23 +548,22 @@ that request; checking active/unknown delivery belongs to the enclosing owner.
 
 ## Semantic source and checked construction
 
-`RuntimeCompiler.exportSource` reconstructs and checks an ordinary
-`kosmos.source-lower/2` root or a `kosmos.source-relation/1` descendant.
-`RuntimeCompiler.exportBuiltinSource` checks an ordinary root. Both return
-`RuntimeCompiler.ExportedSource`. Its source bundle retains the approved root,
+`Compiler.exportSource(arena, runtime_bytes, digest)` admits its own copy of
+the artifact, then reconstructs and checks an ordinary `kosmos.source-lower/2`
+root or a `kosmos.source-relation/1` descendant. It returns `Compiler.Source`,
+the whole source bundle as a value in the arena: the approved root, the emitter,
 the selected module, guest scope, recovery interfaces and four helper images.
-An ordinary root's direct lowering proof is `value.evidence.recovery`. A
-descendant also carries its checked relation steps and final lowering proof in
-`value.construction`.
+An ordinary root's direct lowering proof is `evidence.recovery`. A descendant
+also carries its checked relation steps and final lowering proof in
+`construction` and its lineage in `lineage`.
 
-For a `kosmos.source-lower/3` root, the optional `kosmos_recovery` build
-module exposes `RuntimeCompiler.exportRecoverySource`. Its
-`ExportedRecoverySource` holds the selected module and the complete transport
-proof in `value.evidence.recovery`. The rule identifies structural fallback or
+In the optional `kosmos_recovery` module, `Compiler.exportSource` exports a
+`kosmos.source-lower/3` root, and its `Compiler.Source` holds the selected module
+and the complete transport proof in `evidence.recovery`. The rule identifies structural fallback or
 scalar field reuse. For scalar field reuse, the witnesses describe the
 field-to-move substitutions and the
 correspondence maps their result through final coalescing. Both source bundle
-types expose the checked specialization in `value.evidence.derivation` when
+types expose the checked specialization in `evidence.derivation` when
 one was used. The benchmark records Horos's lowering decision as
 `producer_outcome` alongside the rule from the checked proof.
 
@@ -571,10 +592,8 @@ executables used by the driver. For a separately owned ancestor,
 executables. Source export admits its own copy under the same 1 GiB limit so
 the exported artifact can outlive the input.
 
-The `work` field of `RuntimeCompiler.ValidationPolicy` bounds validation of
-`kosmos.source-relation/1` lineage. Source roots use the limits of their
-compiler policy. The checked module exposes its root limits as
-`RuntimeCompiler.recovery_limits`.
+A fixed work limit bounds validation of `kosmos.source-relation/1` lineage.
+Source roots use the limits of their compiler policy. Neither limit is public.
 
 The checked compiler gives Horos specialization a 1 GiB live allocation
 budget. Horos releases its construction scratch before validating the
@@ -597,10 +616,10 @@ The selected source is ordinary editable Horos data. Horos
 `source.slice.extract` admits the complete module, extracts a selected
 function's dependency closure and can require an effect-free slice.
 
-`RuntimeCompiler.derive` and `deriveRecord` accept an ordinary
+`Host.deriveRecord(ancestor, output, guest_image, proposal, options)` accepts an ordinary
 `kosmos.source-lower/2` root or a previously derived `kosmos.source-relation/1`
-descendant of that root. They package a proposed module and finite relation
-steps as an admitted candidate. `validateAgainst` separately checks it against
+descendant of that root. It packages a proposed module and finite relation
+steps as an admitted candidate. `Host.validateRuntimeAgainst` separately checks it against
 the owner-selected ancestor. Derived artifacts use the `kosmos.semantic-artifact/3`
 envelope and the `kosmos.source-relation/1` policy. Historical `/2` artifacts
 retain their original decoding and verification rules. The enclosing owner
@@ -621,14 +640,16 @@ This avoids copying an already decoded source module for every ordinary relation
 step. Decoding and independent relation validation retain their existing work
 budgets, canonical-delta checks and complete source comparisons.
 
-`RuntimeTransformation.scalar` and `.layout` construct ordinary Horos producer
-programs. Their inputs contain source records and selected objectives; their
+The internal `transformation.scalar` and `transformation.layout` construct
+ordinary Horos producer programs; they are not public. Their inputs contain source records and selected objectives; their
 outputs contain candidate source and relation records. Native compilation and
 validation consume those outputs without choosing replacement code. Producer
 execution, candidate admission, validation and retained-state realization are
 separate operations.
 
-`RuntimeExperiment` runs an unapproved candidate without live guest custody.
+An `Experiment` (`Host.startExperiment`, `restoreExperiment`, `beginExperiment`,
+`pumpExperiment`, `experimentSegment`, `checkpointExperiment`, `experimentStatus`,
+`releaseExperiment`) runs an unapproved candidate without live guest custody.
 Its bounded pumps retain initialization, execution, observation and projection
 progress. The enclosing owner must independently execute its approved reference,
 admit and compare complete guest state, observation and work, and publish only
@@ -637,7 +658,7 @@ realization switch. Real guest cancellation remains the reference owner's duty.
 
 ## Views and isolated interpretations
 
-Guest views default to metadata. `RuntimeViews.captureDetailed` accepts explicit
+Guest views default to metadata (`Host.inspect`). `Host.inspectDetailed` accepts explicit
 node, field and blob-range disclosure, reports value coverage, and includes the
 schema information needed to interpret authorized values. Borrowed PST3 decoding
 avoids copying an entire payload merely to inspect metadata; returned projections
@@ -652,7 +673,8 @@ scopes, bounded blob slices and outer-capsule snapshot requests are rejected.
 The default path carries no snapshot and makes no full-payload copy. Disclosing
 this state supplies analysis data; it grants no restore, execution or custody right.
 
-`RuntimeAnalysis.interpretation` builds an ordinary pure driver with an explicit
+`Analysis.interpretation(arena, guest_image, snapshot)` builds an ordinary pure
+driver with an explicit
 sequence of assumed replies, request history, guest-work allowance and stopping
 disposition. It can start from admitted arguments or an admitted snapshot.
 Unavailable replies remain unavailable; partial execution returns state for a
@@ -660,16 +682,16 @@ later hypothetical continuation. Generated source may instead compose disclosed
 pure functions into its own interpretation. Neither source admission nor an
 analysis result grants guest acquisition, settlement or custody.
 
-The legacy `hypotheticalReply` helper stops before applying a reply when its
+The internal `hypotheticalReply` helper stops before applying a reply when its
 guest-work allowance is exhausted. The multi-reply interpretation applies supplied
 replies at pending requests without consuming guest work, including a retained
 request with zero allowance; further guest steps still require remaining allowance.
 
 ## Consumer-aware program construction
 
-`RuntimeTransformation.consumer` authors a pure Horos program whose
-`ConsumerInput` contains an immutable source module and selected consumer site.
-It emits the existing `RecordProposal`: a candidate plus one finite
+`Transformation.consumer(arena)` authors a pure Horos program whose
+`Transformation.ConsumerInput` contains an immutable source module and selected consumer site.
+It emits `Compiler.RecordProposal`: a candidate plus one finite
 `inline_call` step per distinct producer/consumer call ID. Shared call records
 still execute at each dynamic use. Horos's independent source relation checks
 the actual records, fresh bindings, strict argument evaluation and complete successor.
@@ -706,8 +728,8 @@ neither constant physical memory nor persistent sharing.
 
 ## Evidence and physical limits
 
-[`RuntimeAnalysis.replay`](diagnostic-replay.md) adds a distinct request-checked
-operation. It checks exact effect/payload bytes before response admission,
+The internal [request-checked replay](diagnostic-replay.md) adds a distinct
+operation; it is reachable through the in-repository example, not the public module. It checks exact effect/payload bytes before response admission,
 preserves yielded starts, and selects observation/snapshot capture at construction.
 Its runnable example composes existing views, isolated experiments and publication
 retry without adding live dispatch or runtime approval authority.
