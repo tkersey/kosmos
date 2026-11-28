@@ -1,7 +1,7 @@
 //! Runtime attachment identity survives restoration independently of handler IDs.
 const std = @import("std");
 const d = @import("horos").data;
-const k = @import("../../src/semantic/session.zig");
+const k = @import("hosted.zig");
 const ir = d.activation;
 const p = d.program;
 const a = std.testing.allocator;

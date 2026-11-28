@@ -1,8 +1,8 @@
 //! The baseline generator is fixed to Horos 4.0.0 / Kosmos 7.0.0.
 const std = @import("std");
 const horos = @import("horos");
-const kosmos = @import("../../src/semantic/session.zig");
-const implementation = @import("../../src/runtime_sources.zig");
+const kosmos = @import("hosted.zig");
+const public = @import("../../src/root.zig");
 const a = std.testing.allocator;
 
 fn digest(bytes: []const u8) [32]u8 {
@@ -222,7 +222,7 @@ test "large bytes in parked multi-shot template survive transfer and repeated ac
     }
     try resident.transferCheckpoint(receipt);
     var restored = try kosmos.Resident.restore(a, &prepared, receipt.bytes());
-    var statistics: implementation.runtime_types.Statistics = .{};
+    var statistics: kosmos.Statistics = .{};
     try restored.setStatistics(&statistics);
     var result = try restored.drive(a, .resume_yield, .{});
     defer result.deinit();
@@ -251,7 +251,7 @@ fn checkPredecessorCheckpoint(
     try std.testing.expect(yielded.record == .yielded);
     const checkpoint = try resident.takeCheckpoint(a);
     defer a.free(checkpoint);
-    try std.testing.expectError(error.InvalidState, resident.drive(a, .none, .{}));
+    try std.testing.expectError(error.InvalidHandle, resident.drive(a, .none, .{}));
     try std.testing.expectEqual(length, checkpoint.len);
     var expected_hash: [32]u8 = undefined;
     _ = try std.fmt.hexToBytes(&expected_hash, hash);
@@ -283,18 +283,13 @@ fn checkLargeInvocations(
         .instance = .{ .state = checkpoint },
         .control = .resume_yield,
     };
-    {
-        var typed = try kosmos.invocation.invoke(a, input);
-        defer typed.deinit();
-        try std.testing.expectEqualSlices(u8, argument, typed.record.completed);
-    }
     const encoded = try horos.data.invocation.encodeOwned(
         horos.data.invocation.Input,
         a,
         input,
     );
     defer a.free(encoded);
-    const output = try kosmos.invocation.invokeBytes(a, encoded);
+    const output = try public.invoke(a, a, encoded, public.default_realization);
     defer a.free(output);
     var decoded = try horos.data.invocation.decode(
         horos.data.invocation.Outcome,
