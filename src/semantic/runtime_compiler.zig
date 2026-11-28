@@ -21,6 +21,7 @@ pub const SourceHelper = legacy.SourceHelper;
 pub const PureEntry = legacy.PureEntry;
 pub const SourceEntries = legacy.SourceEntries;
 pub const SourceBundle = legacy.SourceBundle;
+pub const Source = @import("exported_source.zig").Source;
 pub const sourceModule = legacy.sourceModule;
 pub const compile = legacy.compile;
 pub const context = legacy.context;
@@ -109,6 +110,10 @@ pub fn validateWithPolicy(
 pub fn exportSource(a: std.mem.Allocator, admitted: *const trusted.Artifact) !ExportedSource {
     const executed = (try trusted.view(admitted)).borrow();
     return exported(try legacy.exportSource(a, &executed));
+}
+
+pub fn source(arena: std.mem.Allocator, admitted: *const trusted.Artifact) !Source {
+    return .{ .lowering = (try exportSource(arena, admitted)).value };
 }
 
 pub fn exportBuiltinSource(

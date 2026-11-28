@@ -37,15 +37,18 @@ pub fn validate(a: std.mem.Allocator, admitted: *const trusted.Artifact) !void {
     return validateWithPolicy(a, admitted, .{});
 }
 
+fn recovers(admitted: *const trusted.Artifact) trusted.Error!bool {
+    const policy = (try trusted.view(admitted)).bundle().manifest.compiler.policy;
+    return std.mem.eql(u8, policy, recovery_policy);
+}
+
 pub fn validateWithPolicy(
     a: std.mem.Allocator,
     admitted: *const trusted.Artifact,
     policy: ValidationPolicy,
 ) !void {
-    const view = try trusted.view(admitted);
-    if (!std.mem.eql(u8, view.bundle().manifest.compiler.policy, recovery_policy))
-        return ordinary.validateWithPolicy(a, admitted, policy);
-    return backend.validate(a, view);
+    if (!try recovers(admitted)) return ordinary.validateWithPolicy(a, admitted, policy);
+    return backend.validate(a, try trusted.view(admitted));
 }
 
 pub fn validateAgainst(
@@ -53,10 +56,9 @@ pub fn validateAgainst(
     candidate: *const trusted.Artifact,
     ancestor: *const trusted.Artifact,
 ) !void {
+    if (!try recovers(candidate)) return ordinary.validateAgainst(a, candidate, ancestor);
     const view = try trusted.view(candidate);
     const parent = try trusted.view(ancestor);
-    if (!std.mem.eql(u8, view.bundle().manifest.compiler.policy, recovery_policy))
-        return ordinary.validateAgainst(a, candidate, ancestor);
     if (!std.mem.eql(u8, &view.identity(), &parent.identity())) return error.InvalidAncestor;
     if (!view.same(parent)) {
         if (view.encodedLength() != parent.encodedLength()) return error.InvalidAncestor;
@@ -97,6 +99,12 @@ pub const exportBuiltinSource = ordinary.exportBuiltinSource;
 pub const RecoverySourceBundle = export_source.RecoverySourceBundle;
 pub const ExportedRecoverySource = export_source.ExportedRecoverySource;
 pub const exportRecoverySource = export_source.exportRecoverySource;
+pub const Source = ordinary.Source;
+
+pub fn source(arena: std.mem.Allocator, admitted: *const trusted.Artifact) !Source {
+    if (!try recovers(admitted)) return ordinary.source(arena, admitted);
+    return .{ .transport = (try exportRecoverySource(arena, admitted)).value };
+}
 pub const sourceModule = legacy.sourceModule;
 pub const context = legacy.context;
 pub const contextWithHooks = legacy.contextWithHooks;

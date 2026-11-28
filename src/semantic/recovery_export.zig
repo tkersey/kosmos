@@ -12,30 +12,7 @@ const opt = current.source.recovery_optimization;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 
-pub const RecoverySourceBundle = struct {
-    realization: artifact.Digest,
-    image: artifact.Digest,
-    emitter: artifact.Digest,
-    guest: ?artifact.Digest,
-    requirements: artifact.Requirements,
-    bridge: old.data.program.Effect,
-    generic: legacy.SourceModule,
-    selected: legacy.SourceModule,
-    helpers: [4]legacy.SourceHelper,
-    generic_entries: legacy.SourceEntries,
-    selected_entries: legacy.SourceEntries,
-    generic_roles: [9]legacy.SourceRole,
-    selected_roles: []const legacy.SourceRole,
-    generic_pure_entries: [6]legacy.PureEntry,
-    parameters: []const old.source.RecoveryBinding,
-    anchors: []const artifact.Anchor,
-    branch_returns: []const u64,
-    template_entries: []const u64,
-    evidence: struct {
-        recovery: opt.Evidence,
-        derivation: ?legacy.Derivation,
-    },
-};
+pub const RecoverySourceBundle = @import("exported_source.zig").Transport;
 
 pub const ExportedRecoverySource = struct {
     arena: Arena,
@@ -87,7 +64,7 @@ pub fn exportRecoverySource(
         inputs.roots,
         validated.parameters,
         parts.derivation,
-        validated.proof.evidence,
+        parts.recovery,
         &export_work,
     ) catch |err| {
         if (err == error.OutOfMemory and cap.exhausted) return error.Capacity;
@@ -110,7 +87,7 @@ fn sourceBundle(
     roots: roles.Roots,
     bindings: []const current.source.RecoveryBinding,
     derivation_bytes: ?[]const u8,
-    recovery: opt.Evidence,
+    transport: []const u8,
     work: *u64,
 ) !RecoverySourceBundle {
     const derivation: ?legacy.Derivation = if (derivation_bytes) |bytes|
@@ -159,8 +136,8 @@ fn sourceBundle(
         .branch_returns = bundle.branch_returns,
         .template_entries = bundle.template_entries,
         .evidence = .{
+            .transport = try storage.dupe(u8, transport),
             .derivation = derivation,
-            .recovery = recovery,
         },
     };
 }

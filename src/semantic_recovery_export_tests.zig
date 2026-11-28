@@ -70,7 +70,7 @@ fn checkRecoveryExport(candidate: *const trusted.Artifact) !trusted.Artifact {
             (try trusted.kept(&exported.retained)).bundle().evidence,
         ));
     }
-    const proof = exported.value.evidence.recovery;
+    const proof = exported.transport.evidence;
     try std.testing.expect(!@import("horos_recovery").data.record.overlaps(
         @TypeOf(proof),
         proof,
