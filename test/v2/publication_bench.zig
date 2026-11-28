@@ -114,7 +114,7 @@ fn measureMembership(a: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !voi
     const image = try program(a, false);
     defer a.free(image);
     for (0..21) |sample| {
-        const capacities: Host.Capacities = .{ .prepared = 2, .resident = 0, .runtime = 1 };
+        const capacities: Host.Capacities = .{ .prepared = 2, .resident = 1, .runtime = 1 };
         const host = try Host.create(a, capacities);
         defer host.destroy() catch |err| std.debug.panic("{s}", .{@errorName(err)});
         const start = now(io);
@@ -123,6 +123,8 @@ fn measureMembership(a: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !voi
         const runtime = try host.retainRuntime(first);
         try host.releasePrepared(first);
         var times: [2]i96 = undefined;
+        var original: ?[]u8 = null;
+        defer if (original) |bytes| a.free(bytes);
         for (0..2) |slot| {
             const variant = (slot + sample) % 2;
             const begin = now(io);
@@ -133,10 +135,21 @@ fn measureMembership(a: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !voi
                 break :composed direct;
             };
             times[variant] = begin.durationTo(now(io)).nanoseconds;
+            const resident = try host.start(prepared, a, &.{0});
+            if (try host.residentRealization(resident) != .direct) return error.RealizationChanged;
+            const checkpoint = try host.takeCheckpoint(resident, a);
+            if (original) |bytes| {
+                defer a.free(checkpoint);
+                if (!std.mem.eql(u8, bytes, checkpoint)) return error.CheckpointChanged;
+            } else original = checkpoint;
             try host.releasePrepared(prepared);
         }
+        const schema = try measureSchemas(a, io);
         try std.json.Stringify.value(.{
             .sample = sample,
+            .detailed_schema_ns = schema.direct_ns,
+            .outer_state_schema_ns = schema.composed_ns,
+            .detailed_schema_bytes = schema.bytes,
             .first_prepare_ns = first_ns,
             .repeat_prepare_ns = times[0],
             .held_runtime_prepare_and_derive_ns = times[1],
@@ -144,6 +157,32 @@ fn measureMembership(a: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !voi
         try out.writeByte('\n');
     }
     try out.flush();
+}
+
+fn measureSchemas(a: std.mem.Allocator, io: std.Io) !struct {
+    direct_ns: i96,
+    composed_ns: i96,
+    bytes: usize,
+} {
+    const start = now(io);
+    const direct = try kosmos.Views.detailedSchema(a);
+    defer a.free(direct);
+    const split = now(io);
+    const outer = try kosmos.Capsule.outerViewSchema(a);
+    defer a.free(outer);
+    var decoded = try data.schema.decode(a, outer);
+    defer decoded.deinit();
+    const descriptor = decoded.descriptor;
+    const state = descriptor.types[descriptor.root].product[2];
+    const composed = try data.schema.encodeOwned(a, descriptor.types, state);
+    defer a.free(composed);
+    const end = now(io);
+    if (!std.mem.eql(u8, direct, composed)) return error.SchemaChanged;
+    return .{
+        .direct_ns = start.durationTo(split).nanoseconds,
+        .composed_ns = split.durationTo(end).nanoseconds,
+        .bytes = direct.len,
+    };
 }
 
 fn measureSample(

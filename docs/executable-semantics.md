@@ -57,15 +57,12 @@ The stable contract of Kosmos 9.4.0 is the Host's operations, the functions that
 take no Host, the value types they take and return, and the error sets they
 declare; the [host API reference](host-api.md) is generated from them. Each
 operation realizes one transition or observation of this semantics on one object.
-An operation is in the contract when no composition of other operations yields it
-(*core*), or when every composition that yields it is measurably slower
-(*performance-core*; the composition and the measured gap are named below). One
-stable member is a composite kept by exception, named below with its reason.
-Measurements are medians of 21 interleaved runs on macOS (ReleaseFast unless
-noted) with the W6 capture (a 2,174-byte initial state; a 276,698-byte packaged
-core; an 878 MB specialized core); every composition was first checked to produce
-the same bytes or identity. `kosmos.Diagnostics` and `kosmos.Programs` are outside
-the contract and may change in any 9.x release.
+The membership rule keeps an operation while every recorded composition yielding
+the same behavior is measurably slower. The table records the conditions under
+which returned values, custody and realization agree, including any extra
+handles or allocation a composition requires. For other operations the
+composition entry is empty. `kosmos.Diagnostics` and `kosmos.Programs` are
+outside the stable contract and may change in any 9.x release.
 
 **Errors.** Both public modules translate engine failures to the same 14-name
 `kosmos.Error`. Registry lookup and release retain their structural errors. Every
@@ -95,52 +92,24 @@ error name for comparison.
 **Host.** `Host.create(allocator, capacities)` makes an empty registry with one
 table per object kind; `destroy` discards every live object and ends the Host.
 
-**Runtime artifact** (`RuntimeArtifact`), an admitted interpreter artifact. Core:
-`admitRuntime(allocator, bytes, digest)` admits bytes against their content
-address; `encodeRuntime` returns the canonical bytes, `runtimeManifest` the
-manifest and `runtimeImage` the lowered program image that `Manifest.image`
-names, the only route to the block and function map that outer capsules and outer
-views refer to; `validateRuntime` and `validateRuntimeAgainst` check an artifact,
-alone or against an owner-selected ancestor; `deriveRecord` packages a proposed
-module and relation steps as a candidate artifact; `releaseRuntime` ends the
-handle. Performance-core:
+**Runtime artifact.** `admitRuntime(allocator, bytes, digest)` admits the canonical
+bytes against their content address. `encodeRuntime` returns those bytes,
+`artifactIdentity` their digest, and `approvedRootIdentity` the lineage root or the artifact's own digest.
+`runtimeManifest` returns the manifest. `runtimeImage` returns the lowered program
+image named by `Manifest.image`, including the block and function map for outer
+capsules and views. `validateRuntime` and `validateRuntimeAgainst` check an artifact
+alone or against an owner-selected ancestor. `deriveRecord` packages a proposed
+module and relation steps as a candidate artifact. `copyRuntime` retains a new
+handle and `releaseRuntime` releases one.
 
-- `artifactIdentity(rt)` = SHA-256 of `encodeRuntime(rt)` (84 ns against 11.6 ms
-  per 100 calls).
-- `copyRuntime(rt)` = `admitRuntime(encodeRuntime(rt), artifactIdentity(rt))`
-  (42 ns against 11.8 ms for the packaged core and 658 ms for the specialized one).
-- `approvedRootIdentity(rt)` = `lineage.root` of `runtimeManifest(rt)`, or
-  `artifactIdentity(rt)` when the manifest has no lineage (1.25 against 48.7 µs per
-  1,000 calls for the packaged core; 1.21 against 47.6 µs for an artifact
-  `deriveRecord` made from it).
-
-**Preparation** (`Prepared`), a guest image admitted under an artifact with a
-selected realization. Core: `prepare(allocator, image, realization)` uses the
-builtin core and selects `core` or `direct`; `prepareWithRuntime(allocator, image,
-runtime)` uses an admitted artifact and selects `core`; `derive(prepared,
-realization)` selects another realization for the same guest and artifact, and for
-an artifact other than the builtin core no other operation yields a `direct`
-preparation (for the builtin core, `prepare(image, realization)` yields it, at
-29.2 ms against 42 ns); `inspectDetailed` and `inspectOuter` view a checkpoint or
-an outer capsule with explicit disclosure, and `Views.detailedSchema` and
-`Capsule.outerViewSchema` describe their bytes; `releasePrepared` ends the handle.
-Performance-core:
-
-- `retainRuntime(prepared)` = `copyRuntime(rt)` for a preparation made by
-  `prepareWithRuntime(image, rt)`, and `admitRuntime(Compiler.compile(null, .{}))`
-  for one made by `prepare`, whose builtin core `Compiler.compile` reproduces
-  (125 ns against 231.8 ms).
-- `hooksEnabled(prepared)` = the `hooks` of `runtimeManifest(retainRuntime(prepared))`
-  (0.92 against 52.2 µs per 1,000 calls).
-- `inspect(prepared, output, state, scope, nodes)` = bytes 20 to `len - 9` of
-  `inspectDetailed` with node disclosure. Its gap holds in 2 of 4 cases, in
-  ReleaseSafe: 1.6 % (13.00 against 13.21 µs) and 1.8 % (22.62 against 23.04 µs).
-  The other two ReleaseSafe cases and all four ReleaseFast cases (0.4 to 1.7 %)
-  are within run-to-run spread.
-- `Views.schema()` = the metadata sub-schema of `Views.detailedSchema()`: decode it,
-  take field 1 (`metadata`) of the root product, and encode the schemas from that
-  root, which canonicalization makes byte-identical (3.42 against 150.8 µs; 54
-  bytes).
+**Preparation.** `prepare(allocator, image, realization)` selects the builtin
+runtime. `prepareWithRuntime(allocator, image, runtime)` selects an admitted runtime
+and the core realization. `derive(prepared, realization)` selects a realization for
+the same guest and artifact. `retainRuntime` returns a handle to the preparation's
+artifact, and `hooksEnabled` reads its hooks. `inspect`, `inspectDetailed` and
+`inspectOuter` view a checkpoint or an outer capsule with caller-selected
+disclosure. `Views.schema`, `Views.detailedSchema` and `Capsule.outerViewSchema`
+describe their encodings. `releasePrepared` releases the handle.
 
 **Resident** (`Resident`), a live guest execution that holds the guest's state.
 It is created by `start(prepared, allocator, arguments)`, `restore(prepared,
@@ -152,17 +121,11 @@ forms](#driving-forms-and-cut-counters)); and `realize` and `resolveRealization`
 [nonadvancing switch](#nonadvancing-switches). Its observations are
 `checkpoint`, `runtimeBinding`, `runtimeObservation`, `residentRealization`,
 `residentRuntime` and `publishCapsule`, which publishes a capsule and its receipt
-without retiring. All of them are core.
+without retiring.
 
 `residentRuntime(resident)` returns a new handle to the artifact the resident
-runs: the core's selected artifact, or for a direct resident the preparation's
-artifact, which the switch decisions of `realize` and `resolveRealization` replace
-only on `committed`. It does not move a direct resident onto the core. The digest
-is also in `runtimeBinding(resident).artifact`, but reading it moves a direct
-resident onto the core, and the composition `runtimeBinding` plus `copyRuntime` of
-a handle the host holds costs 3.05 ms against 0.50 µs on a fresh direct resident
-and leaves the resident on the core. A host that instead records each switch
-decision decides again what Kosmos decided.
+runs. A committed switch replaces this artifact. Reading it preserves the
+resident's realization.
 
 Kosmos never ends a resident's custody on its own. Each operation commits or
 rolls back and leaves the resident live until the host explicitly retires it.
@@ -178,15 +141,8 @@ rolls back and leaves the resident live until the host explicitly retires it.
   `publish`, `beginAdvance`, `pump` and committed `realize` advances the generation,
   and afterwards `releaseResident` refuses with `InvalidState`, because then only
   the resident holds the state. It decides at `names(ticket, kind, state)`, the
-  transfer's site. Performance-core: `takeCheckpoint` and discarding the bytes
-  (292 ns against 7.3 µs on direct and 1.6 µs against 9.0 ms on the core for the W6
-  initial state); for a resident restored inside an outer operation, where
-  `takeCheckpoint` fails with `GuestCutUnavailable`, `publishCapsule(.outer_execution)`
-  and `transferCapsule` (2.1 µs against 23.1 ms for a 2.5 MB capsule, and it needs a
-  provenance value).
+  transfer's site.
 - `takeCheckpoint(output)` hands over the current state and retires.
-  Performance-core: `publish(.none, quantum 0, .receipt)` and `transferCheckpoint`
-  (15.0 against 24.0 µs at a pending request on the direct realization).
 
 - `discardResident` gives up one resident and `destroy` gives up all live
   residents. Both release the guest state without allocation, including an
@@ -204,9 +160,9 @@ refuses with `UnauthorizedCapsule`.
 custody ([semantic source](#semantic-source-and-checked-construction)):
 `startExperiment`, `restoreExperiment`, `beginExperiment`, `pumpExperiment`,
 `experimentSegment`, `checkpointExperiment`, `experimentStatus` and
-`releaseExperiment`, all core.
+`releaseExperiment`.
 
-**Compiler and analysis**, functions that take no Host, all core.
+**Compiler and analysis.** These functions take no Host.
 `Compiler.compile` builds an artifact; `Compiler.exportSource` admits its own copy
 of artifact bytes and returns its approved root digest and a `Compiler.Source`: `.lowering` for a
 `kosmos.source-lower/2` root or a `kosmos.source-relation/1` descendant,
@@ -215,6 +171,34 @@ the source digest and reference index used by IndexedDocument/1. The ordinary
 compiler binds `Compiler.horos_package` at build time. `Compiler.Policy` defaults to Kosmos's budgets (work 8,000,000, 128 keys
 per function, depth 1,024), so a partial policy keeps the rest of them.
 `Analysis.interpretation` builds a pure hypothetical interpreter for a guest image.
+
+**Composition evidence.** The W6 measurements used 21 interleaved macOS runs,
+a 2,174-byte initial state and a 276,698-byte packaged runtime. The setup
+measurements used 15 ReleaseSafe runs. Times are medians for the operation
+and its composition, in that order.
+
+| Operation | Composition and equivalence check | Measured cost |
+|---|---|---|
+| `artifactIdentity` | SHA-256 of `encodeRuntime`, same digest | 84 ns vs 11.6 ms per 100 calls |
+| `copyRuntime` | Encode and re-admit with the digest, same artifact | 42 ns vs 11.8 ms packaged or 658 ms specialized (878 MB) |
+| `approvedRootIdentity` | Read `runtimeManifest.lineage.root`, falling back to the artifact identity, same digest for both lineages | 1.25 vs 48.7 µs per 1,000 calls for the packaged root, 1.21 vs 47.6 µs for its derived child |
+| `prepare` | Compile the builtin, admit it, then `prepareWithRuntime` and select the realization with `derive`. The builtin digest and guest are the same. A caller already holding the builtin can omit compilation and admission. | 16.9 ms for first preparation vs 231.8 ms for compile and admission alone. With a held builtin, preparing took 13.5 µs plus 42 ns for `derive`. A reused Host now retains the same builtin. |
+| `derive` | Prepare the same image and realization for a builtin runtime. For a custom core, retain the runtime and prepare the same image under it. | 42 ns vs 16.9 ms for first builtin preparation or 13.5 µs for preparation with a held runtime |
+| `retainRuntime` | Copy a still-held runtime handle, or compile and admit the packaged builtin, verified by digest | 125 ns vs 231.8 ms for compile and admission. Copying an already-held handle takes 42 ns and requires keeping that handle live. |
+| `hooksEnabled` | Read the hooks in the manifest of the retained runtime, same boolean | 0.92 vs 52.2 µs per 1,000 calls |
+| `inspect` | Bytes 20 through `len - 9` (exclusive) of `inspectDetailed` with node disclosure, same encoded view | ReleaseSafe 13.00 vs 13.21 µs and 22.62 vs 23.04 µs. Two other ReleaseSafe cases and all four ReleaseFast cases fall within run-to-run spread. |
+| `Views.schema` | Decode `Views.detailedSchema` and encode field 1 of its root product, same 54 bytes | 3.42 vs 150.8 µs |
+| `Views.detailedSchema` | Decode `Capsule.outerViewSchema` and encode field 2 of its root product, same 422 bytes | 130.2 vs 282.4 µs, 21 ReleaseSafe samples |
+| `residentRuntime` | Read `runtimeBinding` and copy a held handle with the returned digest. Reading the binding moves a direct resident to core, so the composition preserves the realization only on core. | 0.50 µs vs 3.05 ms measured on fresh direct residents |
+| `releaseResident` | At the creation ticket, take a checkpoint and free the bytes. Inside a restored outer operation, publish an outer capsule and transfer it. Both routes retire the resident. | Direct 292 ns vs 7.3 µs, core 1.6 µs vs 9.0 ms. Outer operation 2.1 µs vs 23.1 ms for a 2.5 MB capsule and host-supplied provenance. |
+| `takeCheckpoint` | Publish a zero-quantum receipt and transfer it, same checkpoint at a pending request | 15.0 vs 24.0 µs, direct |
+| `discardResident` | Taking and freeing a checkpoint can retire a guest-cut candidate but allocates and can fail. Destroying a private Host also releases a fenced or uncertain candidate. | Taking a checkpoint cost 7.3 µs direct or 9.0 ms core. Destroying the private Host cost 213 µs after its 16.9 ms first preparation. Discard itself uses the allocation-free retirement path. |
+
+`zig build bench-publication -Doptimize=safe -- membership` writes 21 samples
+to `zig-out/publication.jsonl`. Each sample times first and repeated builtin
+preparation, the held-runtime composition for the same direct guest, and both
+routes to the detailed schema. It checks the realized evaluator, initial
+checkpoint bytes and complete schema encodings.
 
 **Composite kept by exception.** `Instrumentation.Hooks.enabled(hooks)` =
 `hooks.control or hooks.storage`. `Hooks` is declared in
