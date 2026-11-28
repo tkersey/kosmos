@@ -57,20 +57,22 @@ The stable contract of Kosmos 9.4.0 is the Host's operations, the functions that
 take no Host, the value types they take and return, and the error sets they
 declare; the [host API reference](host-api.md) is generated from them. Each
 operation realizes one transition or observation of this semantics on one object.
-The membership rule keeps an operation while every recorded composition yielding
-the same behavior is measurably slower. The table records the conditions under
-which returned values, custody and realization agree, including any extra
-handles or allocation a composition requires. For other operations the
-composition entry is empty. `kosmos.Diagnostics` and `kosmos.Programs` are
-outside the stable contract and may change in any 9.x release.
+Keep an operation when it saves measured work in a supported case or its
+replacement requires extra handles, allocation or a different realization.
+The table gives the conditions for each recorded composition.
+`kosmos.Diagnostics` and `kosmos.Programs` are outside the stable contract and
+may change in any 9.x release.
 
 **Errors.** Both public modules translate engine failures to the same 14-name
 `kosmos.Error`. Registry lookup and release retain their structural errors. Every
-stable error set is a subset of this vocabulary. The ordinary backend must
-classify each internal error at compile time. The checked backend maps an unknown
-member of its open error set to `Failure`. `Diagnostics.refusal()` reads the
-last refusal on the calling thread as static diagnostic text. Persist the stable
-error name for comparison.
+stable error set is a subset of this vocabulary. Ordinary translation requires
+a finite error set and classifies each member at compile time. The checked
+backend maps an unknown
+member of its open error set to `Failure`. `Diagnostics.refusal()` returns a
+`[:0]const u8` naming the last recorded refusal on the calling thread, or an
+empty string before the first. The next recorded refusal updates the selection.
+Each returned string has static lifetime. Persist the stable error name for
+comparison.
 
 | Stable error | Meaning |
 |---|---|
@@ -78,13 +80,13 @@ error name for comparison.
 | `Busy` | The Host is already serving an operation |
 | `RegistryFull` | The destination table has no free slot |
 | `OutOfMemory` | Allocation failed |
-| `Capacity` | Caller storage is too small, including trace publication |
+| `Capacity` | The caller's output or trace buffer is too small |
 | `Limit` | A work, size, arithmetic or handle-issuance bound was reached |
 | `InvalidState` | The operation requires another state, binding or realization |
 | `PublicationUncertain` | Resolve the switch or discard the resident |
 | `GuestCutUnavailable` | Use a capsule to preserve the outer computation |
 | `UnauthorizedCapsule` | The host verifier refused the capsule |
-| `InvalidInput` | Input decoding, admission, evidence or reconstruction failed |
+| `InvalidInput` | The supplied input, reply binding or evidence failed validation |
 | `InvalidDisclosure` | The requested disclosure is invalid |
 | `Unsupported` | The build does not support the supplied form or relation |
 | `Failure` | The engine or certification failed, including an internal slot lookup |
@@ -172,27 +174,30 @@ compiler binds `Compiler.horos_package` at build time. `Compiler.Policy` default
 per function, depth 1,024), so a partial policy keeps the rest of them.
 `Analysis.interpretation` builds a pure hypothetical interpreter for a guest image.
 
-**Composition evidence.** The W6 measurements used 21 interleaved macOS runs,
-a 2,174-byte initial state and a 276,698-byte packaged runtime. The setup
-measurements used 15 ReleaseSafe runs. Times are medians for the operation
-and its composition, in that order.
+**Composition evidence.** The W6 lookup, inspection, `Views.schema` and checkpoint
+comparisons used 21 interleaved macOS samples after two warm-ups, with a
+2,174-byte initial state and a 276,698-byte packaged runtime. Host operations
+in those comparisons reused a Host. Costs are medians. Cold preparation includes
+the Host's first builtin admission. Warm preparation reuses it. Builtin
+recompilation timings use `kosmos.Compiler.compile(a, null, .{})`. In
+`kosmos_recovery` the same call uses the default `.scalar_field_reuse = false`.
 
 | Operation | Composition and equivalence check | Measured cost |
 |---|---|---|
 | `artifactIdentity` | SHA-256 of `encodeRuntime`, same digest | 84 ns vs 11.6 ms per 100 calls |
 | `copyRuntime` | Encode and re-admit with the digest, same artifact | 42 ns vs 11.8 ms packaged or 658 ms specialized (878 MB) |
 | `approvedRootIdentity` | Read `runtimeManifest.lineage.root`, falling back to the artifact identity, same digest for both lineages | 1.25 vs 48.7 µs per 1,000 calls for the packaged root, 1.21 vs 47.6 µs for its derived child |
-| `prepare` | Compile the builtin, admit it, then `prepareWithRuntime` and select the realization with `derive`. The builtin digest and guest are the same. A caller already holding the builtin can omit compilation and admission. | 16.9 ms for first preparation vs 231.8 ms for compile and admission alone. With a held builtin, preparing took 13.5 µs plus 42 ns for `derive`. A reused Host now retains the same builtin. |
-| `derive` | Prepare the same image and realization for a builtin runtime. For a custom core, retain the runtime and prepare the same image under it. | 42 ns vs 16.9 ms for first builtin preparation or 13.5 µs for preparation with a held runtime |
-| `retainRuntime` | Copy a still-held runtime handle, or compile and admit the packaged builtin, verified by digest | 125 ns vs 231.8 ms for compile and admission. Copying an already-held handle takes 42 ns and requires keeping that handle live. |
+| `prepare` | With a held builtin, call `prepareWithRuntime`, select the realization with `derive` and release the intermediate preparation. Compiling and admitting the builtin supplies the handle when needed. | Across 21 ReleaseSafe samples, direct preparation took 16.880 ms cold on a fresh Host. On the same Host, warm preparation took 5.625 µs vs 6.000 µs for the held-builtin composition. A second run had equal warm medians of 6.500 µs. |
+| `derive` | For the builtin, prepare the same image and realization. For a custom runtime and a requested `core` realization, retain the runtime, call `prepareWithRuntime` with the same image and release the runtime handle. | Deriving builtin direct took 42 ns on a reused Host (15 ReleaseSafe samples). Cold and warm preparation are measured above. The custom-core composition was untimed. |
+| `retainRuntime` | Copy a held handle to the same artifact. For a builtin preparation, compile and admit the packaged runtime, verified by digest. | On a reused Host in ReleaseFast, retaining took 125 ns vs 231.8 ms for ordinary compile and admission. Copying a held handle took 42 ns. |
 | `hooksEnabled` | Read the hooks in the manifest of the retained runtime, same boolean | 0.92 vs 52.2 µs per 1,000 calls |
 | `inspect` | Bytes 20 through `len - 9` (exclusive) of `inspectDetailed` with node disclosure, same encoded view | ReleaseSafe 13.00 vs 13.21 µs and 22.62 vs 23.04 µs. Two other ReleaseSafe cases and all four ReleaseFast cases fall within run-to-run spread. |
 | `Views.schema` | Decode `Views.detailedSchema` and encode field 1 of its root product, same 54 bytes | 3.42 vs 150.8 µs |
-| `Views.detailedSchema` | Decode `Capsule.outerViewSchema` and encode field 2 of its root product, same 422 bytes | 130.2 vs 282.4 µs, 21 ReleaseSafe samples |
+| `Views.detailedSchema` | Decode `Capsule.outerViewSchema` and encode field 2 of its root product, same 422 bytes | 157.542 vs 312.083 µs, 21 ReleaseSafe samples |
 | `residentRuntime` | Read `runtimeBinding` and copy a held handle with the returned digest. Reading the binding moves a direct resident to core, so the composition preserves the realization only on core. | 0.50 µs vs 3.05 ms measured on fresh direct residents |
 | `releaseResident` | At the creation ticket, take a checkpoint and free the bytes. Inside a restored outer operation, publish an outer capsule and transfer it. Both routes retire the resident. | Direct 292 ns vs 7.3 µs, core 1.6 µs vs 9.0 ms. Outer operation 2.1 µs vs 23.1 ms for a 2.5 MB capsule and host-supplied provenance. |
 | `takeCheckpoint` | Publish a zero-quantum receipt and transfer it, same checkpoint at a pending request | 15.0 vs 24.0 µs, direct |
-| `discardResident` | Taking and freeing a checkpoint can retire a guest-cut candidate but allocates and can fail. Destroying a private Host also releases a fenced or uncertain candidate. | Taking a checkpoint cost 7.3 µs direct or 9.0 ms core. Destroying the private Host cost 213 µs after its 16.9 ms first preparation. Discard itself uses the allocation-free retirement path. |
+| `discardResident` | Taking and freeing a checkpoint can retire a guest-cut candidate but allocates and can fail. Destroying a private Host also releases a fenced or uncertain candidate. | Taking a checkpoint cost 7.3 µs direct or 9.0 ms core. Destroying the private Host cost 213 µs after its 16.9 ms first preparation. Discard itself was untimed. |
 
 `zig build bench-publication -Doptimize=safe -- membership` writes 21 samples
 to `zig-out/publication.jsonl`. Each sample times first and repeated builtin
@@ -208,8 +213,8 @@ checkpoint bytes and complete schema encodings.
 realization's qualification pin.
 
 Outside the contract, `kosmos.Diagnostics` holds the registry census, statistics
-counters, the full realization enum with `lockstep`, a `prepare`, a `derive` and a
-`realization` read that accept it. `kosmos.Programs` holds Horos
+counters, refusal text, and `prepare`, `derive` and `realization` for the
+full realization enum with `lockstep`. `kosmos.Programs` holds Horos
 programs Kosmos ships as a library: the view retention and divergence queries, the
 analysis of its example guest (`exampleGuestAnalysis`).
 
@@ -335,8 +340,8 @@ retained artifact is the core used for lockstep and fallback. Residents follow
 the selection; `Host.residentRealization` reports a lockstep resident as
 `direct` until it falls back, and `kosmos.Diagnostics.realization` reports
 `lockstep`. The internal `session.Session` is always the semantic core. The
-`kernel-realization` build option selects the realization of the ABI 4 kernel and
-the native fixture peer; ABI 4 exports and formats do not change.
+`kernel-realization` build option selects the realization of the ABI 5 kernel and
+the native fixture peer.
 
 The direct engine is a native port of exactly one semantic-core artifact and is
 qualified by lockstep against that artifact alone. `direct/qualification.zig`
@@ -390,11 +395,9 @@ core. No admission decision reads a handle again. The engines are internal: no
 contract value reaches `Execution`, the direct session or `Lockstep`, so their
 transactions and the direct engine's callbacks are not host operations.
 
-An open transaction pins its execution's realization. `coreSession` is the one
-operation that replaces an execution's engine (the direct fallback, or a
-lockstep moving to its reference session); it derives from the engine's own
-journals whether a transaction is open and, if one is, refuses with
-`InvalidState` and leaves the engine and the transaction as they were. An
+An open transaction pins its execution's realization. `Execution.stageCore`
+checks the engine's journals and refuses a fallback with `InvalidState` while
+a transaction is open. Only a committed core access installs the fallback. An
 execution's transaction settled after its execution changed realization is
 refused and leaves the engine unchanged. Every engine transaction records the
 owner its `begin` was called on, and `commit` and `rollback` take no owner: a
@@ -406,13 +409,12 @@ The public roots reach none of these internal types; the boundary walk of the
 and its test also requires that the walk visits none of `artifact.Core`,
 `artifact.Admitted`, `trusted.Artifact`, `trusted.View` or the internal
 sessions, residents and preparations.
-A
-direct or lockstep realization starts or restores only for a preparation whose
+A direct or lockstep realization starts or restores only for a preparation whose
 runtime artifact has exactly that identity. Every other interpreter artifact,
 including specialized, instrumented and recovery-derived artifacts and every
-interpreter that Protean rewrites, runs only on the semantic core. Selecting
-`direct` or `lockstep` for one fails with `RealizationUnqualified` before the
-start or restore allocates or takes any guest step.
+interpreter that Protean rewrites, runs only on the semantic core. A Host start
+or restore with an unqualified `direct` or `lockstep` selection returns
+`InvalidState` before taking a guest step.
 
 `Execution.admit` is that admission. `Execution.start`, `Execution.restore` and
 `Execution.resumeCapsule` apply it first, and every `Resident` constructor
@@ -420,11 +422,9 @@ applies it before it allocates or consumes capsule custody. The direct session
 constructor also takes the `Prepared`, not the bare guest, and performs the same
 check, so `Lockstep`, the kernel, the benchmarks and the direct session's
 internal callers cannot skip it. A capsule carries the core's execution, so
-`Host.restoreCapsule` always resumes on the core:
-an unqualified `direct` or `lockstep` selection is refused with
-`RealizationUnqualified` and the capsule's custody stays unconsumed, and a
-qualified one resumes on the core, as the direct realization's own capsule
-operations fall back to it.
+`Host.restoreCapsule` resumes a qualified preparation on the core. An
+unqualified `direct` or `lockstep` selection returns `InvalidState` and leaves
+capsule custody unconsumed.
 
 Changing the packaged core changes its identity, and the direct engine is then
 unqualified for it. The artifact's manifest binds the digest of the semantic
@@ -460,11 +460,11 @@ physical state only and never appears in a checkpoint. Checkpoints project
 encoded values with the session's admitted schema facts and never re-derive them
 from the schema catalog.
 
-The direct realization has no outer execution. `beginAdvance`, `pump`, capsules,
-`runtimeBinding`, `runtimeObservation` and `realize` first fall
-back to the core at the current guest cut: the core is restored from the direct
-realization's canonical checkpoint and the resident continues on the core. An
-unfenced lockstep resident drops its direct candidate. The guest state, expected
+The direct realization has no outer execution. A successful `beginAdvance`,
+`pump`, `publishCapsule`, `runtimeBinding` or `runtimeObservation` moves the
+resident to the core restored from its canonical checkpoint. A successful
+lockstep fallback keeps its reference session. A refused operation preserves the
+realization, and a switch installs its target on commitment. The guest state, expected
 reply, generation and existing checkpoint receipts are unchanged by the fallback.
 The restored core takes the guest work and guest revision of the direct
 realization's last cut, which the direct session settles exactly where the core
@@ -473,20 +473,20 @@ as a core resident with the same history does; only the outer revision, which
 counts the core's own exchanges, starts again at the restore.
 
 Neither realization publishes some cuts, such as the cancellation cut of an
-in-flight owned disposal (`InvalidScope`). A lockstep resident at such a cut
-falls back by dropping its candidate, as at any other cut.
+in-flight owned disposal. A lockstep resident can use its core reference at
+such a cut.
 
 This is a known difference between the realizations. A direct resident reaches
 such a cut only through a publication without a checkpoint, and its fallback
 cannot project the cut. Every core-only operation (`runtimeBinding`,
 `runtimeObservation`, `realize`, `beginAdvance`, `pump` and
-`publishCapsule`) is then refused with `UnprojectableCut`, and the resident stays
+`publishCapsule`) then returns `InvalidState` through the Host, and the resident stays
 on the direct realization with its cut unchanged, so later publications continue
 it as before. A core resident at the same cut still reports its binding
 and observation and drives in two phases; neither realization can
 publish a capsule of that cut. The difference is unreachable for a host that
 publishes every cut with a checkpoint, because that publication is refused and
-rolled back before the resident reaches the cut, and for the ABI 4 kernel, which
+rolled back before the resident reaches the cut, and for the ABI 5 kernel, which
 has no core-only operation. Closing it needs either a projection per publication
 without a checkpoint or a retained earlier cut, and each conflicts with a
 qualified law (no projection without a checkpoint; bounded cuts reclaim dead
@@ -538,7 +538,7 @@ root of both public modules: `kosmos` and, built over the checked compiler,
 `kosmos_recovery`, whose differences the
 [host API reference](host-api.md#kosmos_recovery) lists. The package also exports its shared Horos modules,
 `horos` and `horos_data`.
-Kosmos 9.4.x binds Horos 8.1.0 by hash. Kosmos 9.x may change the pin when
+Kosmos 9.4.x binds Horos 8.1.0 by hash. Kosmos 9.x changes the pin only when
 the [Horos declarations reachable from stable positions](host-api.md#horos-declarations-in-stable-positions) stay unchanged.
 The reference names every declaration with its exact type, field
 defaults and errors, and `check-host-api` fails when it differs from the
@@ -607,7 +607,7 @@ parameters travel from Kosmos to the host for the duration of the call: they may
 hold values, `[]const u8` and constant slices of types the contract names, and
 never an allocator, a mutable slice, a pointer or a slice of an unnamed Kosmos
 type. Results of functions that take no Host may also be the listed decoded
-trees, walked by their fields. The walk visits the declarations (methods,
+trees or the static text returned by `Diagnostics.refusal`. The walk visits the declarations (methods,
 constants and nested types) of every type the contract names, of the lent types
 and of the decoded trees, and the fields of every type it reaches; its test
 requires every Kosmos type it reaches without a name to have no declarations, so
@@ -619,8 +619,7 @@ and one compare. A stale, released, forged, cross-type or foreign handle is
 refused with `InvalidHandle` and changes no object; a call made while another
 call on the same Host runs, such as one from a callback or an allocator, is
 refused with `Busy`; a full table refuses with `RegistryFull`. A failed creation
-takes no slot, and a consuming operation retires its object only when it
-succeeds.
+takes no slot or serial. A consuming operation retires its object on success.
 
 `Host.destroy` ends the Host's lifetime. It enters the registry like every other
 operation, so a `destroy` made from a callback or an allocator inside another
@@ -662,6 +661,8 @@ publication into service advance commands:
   terminal cut is republished. At a terminal cut, `beginAdvance(.none, 0)`
   followed by `pump` re-runs the source observer. The cut carries its fresh trace
   and zero guest work. The guest revision and checkpoint bytes stay unchanged.
+  Successful submission and pumping advance the generation and invalidate the
+  preceding receipt.
   Other controls and positive quanta refuse with `InvalidState` at a terminal cut.
 
 The generation counts the resident's own mutations and the outer revision counts
@@ -791,7 +792,7 @@ The checked compiler gives Horos specialization a 1 GiB live allocation
 budget. Horos releases its construction scratch before validating the
 derivation and releases its checker scratch before admitting the residual.
 Kosmos independently validates the resulting specialization before returning
-the artifact. Exhausting the producer budget returns `Capacity`.
+the artifact. `Compiler.compile` reports `Limit` when this budget is exhausted.
 
 The producer's work is bounded too. Horos `specializeWithWork` charges source
 admission, partial evaluation, the specialization identity and producer-side
@@ -799,8 +800,8 @@ validation to one caller allowance, including the record comparisons in the
 derivation envelope and in each proof. Kosmos sets that allowance to three
 source-work limits, one for each mandatory pass: admission, derivation and
 self-validation. The passes draw on the shared allowance in order, so no single
-pass is capped at one limit. Exhausting it returns `RelationLimit` or
-`SpecializationLimit` without an output. Kosmos then validates the result
+pass is capped at one limit. Exhausting it returns `Limit` from
+`Compiler.compile`. Kosmos then validates the result
 under its own source-work limit, and compilation fails if that check exceeds
 the limit.
 
@@ -952,7 +953,7 @@ Changing a fingerprint without rebuilding cannot pass the byte comparison.
 semantic runtime, plus differential comparisons with the immutable native oracle;
 `check-semantic-driver` covers artifact admission, recovery, capsule custody and
 resident switching. `check-publication` retains the historical public byte,
-large-state and allocator-failure obligations. `check-kernel` compares ABI 4 native
+large-state and allocator-failure obligations. `check-kernel` compares ABI 5 native
 and WASM boundaries and includes native-specialized to generic-WASM continuation.
 
 The shipped WASM default and qualification harness allow 128 MiB of working

@@ -1,4 +1,4 @@
-# Kosmos kernel ABI 4 and byte embedding
+# Kosmos kernel ABI 5 and byte embedding
 
 `src/kernel.zig` compiles one import-free wasm32 module from the stable
 evaluator. It defines unshared memory with a declared maximum (256 MiB by default)
@@ -12,11 +12,14 @@ The only non-function export is memory. All pointers/statuses below use wasm i32
 (pointers interpreted unsigned); identities, handles, lengths and quanta use i64
 (interpreted unsigned). Every function returning status uses 0 success, 1 physical
 capacity, 2 rejection. Capacity status publishes PKO3 `needs_capacity`; rejection
-publishes only a bounded diagnostic name and zero output length.
+publishes an error name and zero output length. For a rejection from the Host
+or evaluator, `world_error_ptr` and `world_error_len` expose the stable error.
+`world_refusal_ptr` and `world_refusal_len` expose the non-contractual reason
+when supplied.
 
 | Export | Parameters | Result |
 | --- | --- | --- |
-| world_abi_version | none | i32 = 4 |
+| world_abi_version | none | i32 = 5 |
 | world_initialize | instance:i64 | status |
 | world_set_limits | instance, input_limit, working_limit, output_limit:i64 | status |
 | world_prepare_input | instance, length:i64 | status |
@@ -26,6 +29,8 @@ publishes only a bounded diagnostic name and zero output length.
 | world_output_len | none | i64 |
 | world_error_ptr | none | i32 |
 | world_error_len | none | i64 |
+| world_refusal_ptr | none | i32 |
+| world_refusal_len | none | i64 |
 | world_handle | none | i64 |
 | world_working_live | none | i64 |
 | world_working_peak | none | i64 |
@@ -79,10 +84,8 @@ input. `world_handle` returns the handle that the last status-returning export
 issued, read as an unsigned 64-bit value, and 0 when that export created no
 object. Every status-returning export (`world_initialize`, `world_set_limits`,
 `world_prepare_input`, `world_invoke` and the Host operations) resets it on entry
-and on every rejection, including one refused before it entered; the accessor
-exports (`world_abi_version`, `world_input_ptr`, `world_input_capacity`,
-`world_output_ptr`, `world_output_len`, `world_error_ptr`, `world_error_len`,
-`world_handle`, `world_working_live` and `world_working_peak`) leave it unchanged. A full table rejects with `RegistryFull`. A resident retains its
+and on every rejection, including one refused before it entered. Accessors
+preserve it. A full table rejects with `RegistryFull`. A resident retains its
 preparation after `world_release_prepared`. Handles do not enter Program, State
 or application values and are not global uniqueness or distributed ownership
 claims.
@@ -113,18 +116,14 @@ checkpointable and portable. WASM retains ordinary execution with the same work
 accounting and logical boundaries.
 Checkpoint publishes PST3. Take_checkpoint publishes it and retires the resident,
 only after successful output allocation. Close releases only a terminal resident
-and rejects an unfinished one with `UnfinishedSession`. Discard releases a live resident in any state, even after lockstep
-divergence. It allocates no output and executes no guest cleanup. To recover,
+and rejects an unfinished one with `InvalidState`. Discard releases a live
+resident in any state, even after lockstep divergence. It allocates no output and executes no guest cleanup. To recover,
 the host restores a checkpoint it holds. Wrong instance, malformed controls and
 reentry reject without advancing State.
 
-ABI 4 differs from ABI 3 in these observable ways: `world_prepared_handle` and
-`world_session_handle` became `world_handle`; `world_checkpoint` lost its
-transfer flag to `world_take_checkpoint`; close requires terminal control and
-`world_discard` gives up a resident in any state; the `PreparedAlreadyPresent` and
-`SessionAlreadyPresent` rejections no longer occur because an instance holds many
-objects; handles are slot-and-serial values seeded per instance instead of 1, 2,
-3 and so on; and a rejected handle consumes the staged input.
+ABI 4 replaced the singleton handles with `world_handle` and the checkpoint
+transfer flag with `world_take_checkpoint`. ABI 5 replaces `world_abandon`
+with `world_discard` and adds the two refusal accessors.
 
 ## Capacity and publication
 
@@ -132,7 +131,7 @@ Initial input/working/output budgets are 64 KiB / 128 MiB / 64 KiB. The initial
 working backing is 1 MiB. A coalescing allocator reuses freed storage and grows
 within the module's declared maximum. Live-byte budgets are separate from reserved
 linear memory, allocator metadata, the fixed registry tables and the emergency
-capacity and diagnostic buffers. Working includes the builtin runtime admitted
+capacity envelope. Working includes the builtin runtime admitted
 by the first successful preparation, guest preparations, execution storage and
 temporary analysis and transaction work. After all handles retire, the builtin
 remains charged to the working budget for the life of the instance. Failed
@@ -143,8 +142,7 @@ peak bytes.
 Limits may be raised explicitly. Working may not shrink below its current live
 allocation. Capacity reports distinguish the failed budget from memory.grow
 failure, with exact final-output demand or observed lower bounds as appropriate.
-Internal decoder limits remain separate physical limits and may report unknown
-required working capacity. They are not authored value bounds.
+An invocation exceeding the decoder’s byte limit rejects with `Limit`.
 
 Fresh and resident output allocation use separate working/output allocators.
 Resident encoding allocates the final output inside its transaction; capacity
@@ -165,24 +163,25 @@ computing it from an untrusted incoming kernel would not establish authenticity.
 The wrapper's prepared/session tokens belong to the actual Kernel object through
 a private WeakMap; copied, released and cross-instance tokens reject.
 `checkpoint(token, { transfer: true })` calls take_checkpoint and `discard(token)`
-calls `world_discard`. Returned bytes are detached copies. Shared mutable input buffers and forged Uint8Array
-brands reject. Invocation codecs retain the schema-directed value rules, including
+calls `world_discard`. `Kernel.refusal()` reads the diagnostic text.
+Returned bytes are detached copies. Shared mutable input buffers and forged
+Uint8Array brands reject. Invocation codecs retain the schema-directed value rules, including
 zero-size cardinality, bounds and UTF-8. Environmental tool semantics and checkpoint
 persistence remain the caller's responsibility.
 
 ## Build and verification
 
-`zig build build-kernel` builds the generic ABI 4 kernel without constructing
+`zig build build-kernel` builds the generic ABI 5 kernel without constructing
 Horos's authoring compiler. The kernel executes with the default direct
 realization; `-Dkernel-realization=core` selects the semantic core and
 `-Dkernel-realization=lockstep` builds the diagnostic qualification oracle.
 The ordinary kernel prepares with `Host.prepare`. Only a lockstep kernel calls
 `Diagnostics.prepare`. The direct and
 lockstep realizations require the builtin core to be the artifact the direct
-engine is pinned to and otherwise reject with `RealizationUnqualified`.
-Exports, formats, statuses and rejection diagnostics are the same for every
-realization; physical working-memory demand, and so a `needs_capacity` report, depends on it. `zig build build-runtime check-package` builds the
-ordinary standalone JS package and exercises its extracted public API and CLI.
+engine is pinned to and otherwise reject with `InvalidState`.
+All realizations use the same exports, formats and statuses. Their physical
+working-memory requirements can differ. `zig build build-runtime check-package`
+builds the ordinary standalone JS package and exercises its extracted public API and CLI.
 These commands do not publish a release or create a qualified-v1 bundle.
 
 `build-profile.json` selects the kernel optimization mode, recorded as `mode` in the

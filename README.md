@@ -18,7 +18,7 @@ supplied transcripts as offline ordinary programs and composes scoped views with
 finite runtime comparisons; its program builder is internal.
 
 Kosmos `9.4.0` requires exact Zig `0.17.1`; source builds use published Horos 8.1.0.
-It consumes BPI3 programs and PST3 states through ABI 4. See the
+It consumes BPI3 programs and PST3 states through ABI 5. See the
 [ABI contract](docs/kernel-abi.md) and [verification boundaries](docs/verification.md).
 Current source/package identities are selected by the consuming lock; published
 release bytes remain unchanged.
@@ -49,7 +49,7 @@ checkpoint and envelope families reject.
 one kernel instance holds many preparations and residents. Resident checkpoints
 are explicit; `checkpoint(session, { transfer: true })` exports and releases only
 after successful output publication. `close` requires terminal control, and
-`discard` gives up a resident in any state, including a pending switch.
+`discard` gives up a resident in any state.
 Drive cancellation and cleanup to completion when the guest must execute them. Use `setLimits` to
 select input, working and output budgets.
 
@@ -134,8 +134,9 @@ local import name.
 app.root_module.addImport("kosmos", dependency.module("kosmos_recovery"));
 ```
 
-Both modules expose the same stable options. Select `kosmos` to compile ordinary
-artifacts or `kosmos_recovery` for checked lowering. The recovery module reads
+Both modules compile ordinary artifacts by default. Set
+`.scalar_field_reuse = true` in `kosmos_recovery.Compiler.Options` for checked
+lowering. The recovery module reads
 the artifact's compiler policy to select the validator and source exporter.
 `Compiler.exportSource` returns the approved root digest and `source.transport`
 for a `kosmos.source-lower/3` artifact or `source.lowering` for ordinary artifacts.

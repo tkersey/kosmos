@@ -24,7 +24,7 @@ The native roots preserve the evaluator and language contracts:
   resident allocator, and insufficient output capacity preserves retry state.
 - `check-registry`: the registry and serial tests, the Host tests
   (`test/v2/host.zig` and `test/v2/publication.zig`) and the example host
-  (`examples/host.zig`) in Debug, ReleaseSafe and ReleaseFast.
+  (`examples/host.zig`) in Debug, ReleaseSafe, ReleaseFast and ReleaseSmall.
 - `check-zig17`: native subprocess checks of actual activation-view borrow
   invalidation, including expected assertion failures and leak-free valid paths.
 
@@ -57,8 +57,8 @@ both:
   certification, while the same preparation still runs on the core; one admitted
   guest shared with the packaged evaluator publishing identical transcripts and
   receipts on the core, direct and lockstep realizations, and the same guest
-  shared with a rewritten interpreter refused by every direct and lockstep
-  entrance with `RealizationUnqualified`; that a stored
+  shared with a rewritten interpreter refused by the internal direct and lockstep
+  constructors with `RealizationUnqualified`; that a stored
   identity label beside the executed core cannot qualify it, nor validate a
   derivation against another root; and
   equality of the pin with the builtin artifact's admitted identity and the
@@ -115,10 +115,8 @@ and the captured PAREDROS W6 empty check (its PST3, at its first cut and each
 of its three requests answered with the captured ERS3 replies). Cuts are
 collected on the core. The same runs compare a reply at quantum zero
 followed by cancellation at 256, a start followed by `publish(.none, 0)`, and a
-restored cut of every outcome kind followed by `publish(.none, 0)`; terminal
-cuts compare the three publishing realizations, because `beginAdvance` refuses
-a terminal session that publication republishes. A step at quantum 64 followed
-by `publish(.none, 0)` from the multi-shot and handler cuts witnesses the
+restored cut of every outcome kind followed by zero-quantum re-observation.
+A step at quantum 64 followed by `publish(.none, 0)` from the multi-shot and handler cuts witnesses the
 last-cut guest work that only the published form keeps. Further witnesses transfer a
 direct receipt and resume it on the direct realization before and after a
 forced core fallback, with an unchanged transcript, and inject every allocation
@@ -130,7 +128,7 @@ resident's with the same history, and a lockstep resident must publish and
 leave, through core-only operations, the cancellation cut of an in-flight owned
 disposal that neither engine publishes, exactly as a core resident does, reached
 from its restored predecessor and from the start without receipts. At that cut a
-direct resident must refuse every core-only operation with `UnprojectableCut` and
+direct resident must refuse every internal core-only operation with `UnprojectableCut` and
 then finish exactly as the core resident, which serves its binding, observation,
 artifact bytes and two-phase driving.
 
@@ -208,20 +206,20 @@ The host contract is the `Host` and the values it takes and returns, stated once
 in [executable semantics](executable-semantics.md#ownership-boundary). Each of
 its laws has one deciding site, and each site has its own checks; `check-registry` runs
 the registry and serial tests, the Host tests (`test/v2/host.zig` and
-`test/v2/publication.zig`) and the example host in Debug, ReleaseSafe and ReleaseFast:
+`test/v2/publication.zig`) and the example host in Debug, ReleaseSafe, ReleaseFast and ReleaseSmall:
 
 | Law | Deciding site | Checks |
 | --- | --- | --- |
 | A handle names a live object of its type that this Host issued, or the call is refused with `InvalidHandle` and changes no object | `Registry.resolve`: one bounds check, one load, one compare, in every build | registry tests for stale, released twice, forged slot, forged serial, slot only, zero, all ones, cross-type and another registry's handle, and slot reuse under a new serial; the simulator's handle law; `check-kernel`'s raw-export misuse within one instance and across two |
-| A serial is issued once and never past 2^48 | `serials.issue` | serial tests for order and exhaustion; the kernel raises each instance's counter to a floor scattered from its identity, so instances with distinct identities issue disjoint serials unless their ranges meet (probability below 2n/2^47 after n issues), and instances with the same identity share serials |
+| Each counter issues strictly increasing serials below 2^48 | `serials.reserve` and `Reservation.issue` | serial tests for order and exhaustion; the kernel raises each instance's counter to a floor scattered from its identity, so instances with distinct identities issue disjoint serials unless their ranges meet (probability below 2n/2^47 after n issues), and instances with the same identity share serials |
 | A call made while another call on the same Host runs, including `destroy` and every call made while `destroy` discards, is refused with `Busy` | `Registry.enter`; `destroy` stays entered until it frees the Host | registry tests; the Host refusing re-entry from a switch owner, a verifier and a resident's allocator, `destroy` inside a call, and calls from allocators while `destroy` discards (`test/v2`) |
 | A zero capacity refuses creation of that kind with `RegistryFull` and every handle of it with `InvalidHandle` | `Registry.create` and `Registry.resolve` over an empty table | registry and Host zero-capacity tests |
-| A creation that fails leaves no object and no slot taken | `Registry.create` reserves, constructs, then commits | out-of-memory creation and initialization cleanup tests; `RegistryFull` at capacity |
+| A failed creation spends no serial and takes no slot | `Registry.register` cancels the reservation on failure and issues on success | failed construction with one serial left, allocation failure and `RegistryFull` at capacity |
 | A consuming operation retires its object only when it succeeds | `Registry.consume` and `Lease.retire` | close of an unfinished resident leaves it live (registry, Host and kernel tests); a failed transfer leaves the resident live (publication tests) |
 | Close requires a terminal resident. Discard releases any live resident without allocation | `Resident.close` and `Resident.discard`, used by the Host and kernel | Host tests for an advanced candidate after allocation failure and an uncertain switch, fenced direct and lockstep tests, simulator `slot` law and `check-kernel` |
 | A receipt transfers only the live state that issued it, once; `releaseResident` is the transfer whose receipt is the creation ticket (the issuer at generation 0, no outer revision, no kind), so it retires only a resident that has committed nothing since its creation | `names(ticket, kind, state)`; `Resident.release` is `transfer(null, null)` and decides nothing itself | the direct test "a receipt ticket transfers only the live state that issued it, once"; publication tests; the Host test "a host releases a resident that has committed nothing since the host created it" |
 | The resident's runtime is the one its realization runs: the core's selected artifact, or the preparation's artifact for a direct resident | `Execution.runtime`, which `retainPrepared` and `Host.residentRuntime` both read | the Host test "a host reads the runtime a resident runs without moving it onto the core" (a direct resident stays direct; an uncertain switch refuses with `PublicationUncertain`); the example host, which observes the previous artifact after a rejected switch and the target after a committed one |
-| A preparation takes one preparation slot in every realization, so an ABI 4 kernel holds 16 in each | the private `prepareSelected` constructor shared by Host and Diagnostics; the kernel selects the public entry point for its realization | the Host test "a diagnostic preparation holds one preparation slot in every realization"; `check-kernel` fills 16 preparations and is refused the 17th |
+| A preparation takes one preparation slot in every realization, so an ABI 5 kernel holds 16 in each | the private `prepareSelected` constructor shared by Host and Diagnostics; the kernel selects the public entry point for its realization | the Host test "a diagnostic preparation holds one preparation slot in every realization"; `check-kernel` fills 16 preparations and is refused the 17th |
 | `kosmos.default_realization` is the engine's default | `default_realization` in `src/boundary/host.zig`, which names `runtime_types.default_realization` | the semantic test "the stable default realization is the engine's default realization" |
 | Stable errors belong to the same 14-name vocabulary in both modules | The registry distinguishes lookup errors from engine refusals. The finite classifier rejects unlisted names, and the checked backend classifies its open error set at runtime | `check-host-api` checks every stable signature, `check-direct` includes the unclassified-error compile-fail control, and `check-registry` distinguishes the two origins of `InvalidHandle` |
 | No contract position holds a pointer, slice, allocator or lent type outside the allowance below | `src/boundary/values.zig`, at compile time, with the policy `values.contract` | the walk over the root and the checked surface, which also requires every Kosmos type it reaches without a public name to have no declarations (`values.native` names Kosmos's source directories and top-level files, shared with the reference generator); negative controls for a returned `*const` counter, `[]const` digests and `Allocator`, a lent `?*` counter, an undeclared decoded slice, results of operations whose receiver is `*const Host` or `?*Host`, a lent type returned, passed to a Host-less function, held in a field and in an array parameter, a Host pointer as a later parameter, a callback given an allocator, a mutable slice, a slice of an unnamed type or a pointer as its first parameter, a lent type's field holding a `*const Host` or a pointer to Kosmos state, and a method of a lent type and of a decoded tree returning a pointer; the compile-fail control `test/compile_fail/receipt_identity.zig` |
