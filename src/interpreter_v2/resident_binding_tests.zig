@@ -304,7 +304,7 @@ test "every resident output route restores the cached binding after late publica
                 .{},
             )),
             2 => try std.testing.expectError(
-                error.Capacity,
+                error.OutputBufferTooSmall,
                 resident.driveInto(.{ .reply = reply }, .{}, &empty),
             ),
             else => unreachable,

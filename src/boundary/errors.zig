@@ -18,6 +18,8 @@ pub const Error = error{
     Failure,
 };
 
+pub const Handle = error{ InvalidHandle, Busy };
+
 const Class = struct { result: Error, reasons: type };
 const classes = [_]Class{
     .{ .result = error.InvalidInput, .reasons = error{
@@ -44,6 +46,7 @@ const classes = [_]Class{
         InvalidConstructorContext,
         InvalidContextCompression,
         InvalidContification,
+        InvalidControl,
         InvalidCorrespondence,
         InvalidDeadArguments,
         InvalidDeadComputation,
@@ -73,7 +76,9 @@ const classes = [_]Class{
         InvalidRectangularTiling,
         InvalidReference,
         InvalidRelation,
+        InvalidRequest,
         InvalidRestriction,
+        InvalidResult,
         InvalidSchema,
         InvalidScope,
         InvalidSequenceFusion,
@@ -106,6 +111,7 @@ const classes = [_]Class{
     } },
     .{ .result = error.Limit, .reasons = error{
         CallPatternLimit,
+        Capacity,
         CapacityExceeded,
         CommonTailLimit,
         ConstructorContextLimit,
@@ -123,6 +129,7 @@ const classes = [_]Class{
         PlacementWorkLimit,
         ReaderFusionLimit,
         RelationLimit,
+        ScalarFieldLimit,
         SemanticWorkLimit,
         SequenceFusionLimit,
         SlotPackingLimit,
@@ -134,15 +141,15 @@ const classes = [_]Class{
         ValueWorkLimit,
         WorkLimit,
     } },
-    .{ .result = error.Capacity, .reasons = error{ Capacity, TracePublicationBlocked } },
+    .{ .result = error.Capacity, .reasons = error{
+        OutputBufferTooSmall,
+        TracePublicationBlocked,
+    } },
     .{ .result = error.Failure, .reasons = error{
         CertificationFenced,
         CertificationMismatch,
-        InvalidControl,
         InvalidHandle,
         InvalidOutcome,
-        InvalidRequest,
-        InvalidResult,
         InvalidScalar,
         InvalidSelection,
         InvalidServiceEvent,
@@ -154,7 +161,6 @@ const classes = [_]Class{
         StaleIterator,
         StaleSegment,
         UninitializedSlot,
-        UnprojectableCut,
     } },
     .{ .result = error.GuestCutUnavailable, .reasons = error{GuestCutUnavailable} },
     .{ .result = error.InvalidDisclosure, .reasons = error{InvalidDisclosure} },
@@ -165,6 +171,7 @@ const classes = [_]Class{
         RealizationUnqualified,
         StaleRuntimeBinding,
         UnfinishedSession,
+        UnprojectableCut,
     } },
     .{ .result = error.OutOfMemory, .reasons = error{OutOfMemory} },
     .{ .result = error.PublicationUncertain, .reasons = error{PublicationUncertain} },
@@ -208,7 +215,8 @@ fn classify(comptime name: []const u8) Error {
     }
 }
 
-fn dynamic(err: anyerror) Error {
+pub fn checked(err: anyerror) Error {
+    last = err;
     inline for (classes) |class| {
         inline for (@typeInfo(class.reasons).error_set.error_names.?) |entry| {
             if (err == @field(anyerror, entry)) return class.result;
@@ -228,9 +236,16 @@ pub fn stable(result: anytype) Result(@TypeOf(result)) {
     if (@typeInfo(@TypeOf(result)) != .error_union) return result;
     return result catch |err| {
         last = err;
-        if (@typeInfo(@TypeOf(err)).error_set.error_names == null) return dynamic(err);
+        if (@typeInfo(@TypeOf(err)).error_set.error_names == null)
+            @compileError("ordinary translation requires a finite error set");
         switch (err) {
             inline else => |known| return comptime classify(@errorName(known)),
         }
     };
+}
+
+test "internal capacity is a limit" {
+    const exhausted: error{Capacity}!void = error.Capacity;
+    try std.testing.expectError(error.Limit, stable(exhausted));
+    try std.testing.expectEqual(error.Limit, checked(error.Capacity));
 }

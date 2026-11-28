@@ -241,7 +241,7 @@ fn rejectedOutput(
         unexpected.deinit();
         return error.ExpectedPublicationFailure;
     } else |err| {
-        if (err != error.Capacity) return err;
+        if (err != error.OutputBufferTooSmall) return err;
     }
     recording.failed_attempts += 1;
     try example.require(!std.mem.allEqual(u8, &trace, 0xa5));

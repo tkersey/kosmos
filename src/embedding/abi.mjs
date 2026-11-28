@@ -1,4 +1,4 @@
-export const KERNEL_ABI_VERSION = 4;
+export const KERNEL_ABI_VERSION = 5;
 export const KERNEL_EXPORTS = Object.freeze([
   ["world_abi_version", [], ["i32"]],
   ["world_initialize", ["i64"], ["i32"]],
@@ -10,6 +10,8 @@ export const KERNEL_EXPORTS = Object.freeze([
   ["world_output_len", [], ["i64"]],
   ["world_error_ptr", [], ["i32"]],
   ["world_error_len", [], ["i64"]],
+  ["world_refusal_ptr", [], ["i32"]],
+  ["world_refusal_len", [], ["i64"]],
   ["world_handle", [], ["i64"]],
   ["world_working_live", [], ["i64"]],
   ["world_working_peak", [], ["i64"]],

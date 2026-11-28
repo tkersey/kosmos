@@ -25,6 +25,7 @@ pub const Error = certification.Error || serials.Error || Refusal || error{
     StaleSegment,
     UnfinishedSession,
     TracePublicationBlocked,
+    OutputBufferTooSmall,
 };
 pub const Publish = struct {
     quantum: ?u64 = null,
@@ -302,7 +303,10 @@ pub const Resident = struct {
                 @TypeOf(observation),
                 buffer,
                 observation,
-            ) catch return error.TracePublicationBlocked;
+            ) catch |err| return switch (err) {
+                error.Capacity => error.TracePublicationBlocked,
+                else => err,
+            };
         };
         const published = try encodePublication(destination, session.allocator, finished.outcome);
         if (destination != .record) finished.outcome.deinit();
@@ -366,12 +370,15 @@ pub const Resident = struct {
                         allocator,
                         outcome.record,
                     ) },
-                    .buffer => |buffer| .{ .buffer = try protocol.encode(
+                    .buffer => |buffer| .{ .buffer = protocol.encode(
                         protocol.Outcome,
                         scratch,
                         outcome.record,
                         buffer,
-                    ) },
+                    ) catch |err| return switch (err) {
+                        error.Capacity => error.OutputBufferTooSmall,
+                        else => err,
+                    } },
                     else => unreachable,
                 };
             },

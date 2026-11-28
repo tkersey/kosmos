@@ -32,7 +32,12 @@ pub const Capsule = struct {
     pub const Provenance = capsules.Provenance;
     pub const Binding = capsules.Binding;
     pub const Verifier = capsules.Verifier;
-    pub const ClaimError = capsules.ClaimError;
+    pub const ClaimError = error{UnauthorizedCapsule};
+
+    comptime {
+        const Claim = fn (*anyopaque, Reference, Record, Reference) ClaimError!void;
+        if (@FieldType(Verifier, "claim") != *const Claim) @compileError("invalid verifier claim");
+    }
     pub const SwitchOwner = capsules.SwitchOwner;
     pub const SwitchDecision = capsules.SwitchDecision;
     pub const Envelope = capsules.Envelope;
@@ -150,6 +155,16 @@ pub fn isChecked(comptime backend: type) bool {
     return backend == recovery;
 }
 
+pub fn compilerCall(comptime backend: type, comptime op: []const u8, args: anytype) errors.Result(
+    @typeInfo(@TypeOf(@field(backend, op))).@"fn".return_type.?,
+) {
+    const result = @call(.auto, @field(backend, op), args);
+    const Set = @typeInfo(@TypeOf(result)).error_union.error_set;
+    if (comptime isChecked(backend) and @typeInfo(Set).error_set.error_names == null)
+        return result catch |err| return errors.checked(err);
+    return errors.stable(result);
+}
+
 pub fn Compiler(comptime backend: type) type {
     return struct {
         pub const checker_identity = legacy.checker_identity;
@@ -195,7 +210,7 @@ pub fn Compiler(comptime backend: type) type {
             };
             if (comptime isChecked(backend))
                 selected.scalar_field_reuse = options.scalar_field_reuse;
-            return errors.stable(backend.compile(output, selected));
+            return compilerCall(backend, "compile", .{ output, selected });
         }
         pub fn sourceReferences(
             arena: Allocator,
@@ -211,7 +226,7 @@ pub fn Compiler(comptime backend: type) type {
             var admitted = try errors.stable(trusted.Artifact.init(arena, runtime, identity));
             return .{
                 .approved_root = try errors.stable(admitted.approvedRoot()),
-                .source = try errors.stable(backend.source(arena, &admitted)),
+                .source = try compilerCall(backend, "source", .{ arena, &admitted }),
             };
         }
     };

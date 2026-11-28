@@ -278,7 +278,7 @@ fn HostOf(comptime compiler: type) type {
             defer held.leave();
             return held.create(trusted.Artifact, trusted.Artifact.clone, .{held.object});
         }
-        pub fn releaseRuntime(self: *Self, runtime: RuntimeArtifact) registry.Lookup!void {
+        pub fn releaseRuntime(self: *Self, runtime: RuntimeArtifact) errors.Handle!void {
             return self.objects().consume(trusted.Artifact, runtime, trusted.Artifact.discard, .{});
         }
         pub fn artifactIdentity(self: *Self, runtime: RuntimeArtifact) errors.Error!Digest {
@@ -317,7 +317,7 @@ fn HostOf(comptime compiler: type) type {
         ) errors.Error!void {
             const held = try self.objects().lease(trusted.Artifact, runtime);
             defer held.leave();
-            return held.run(compiler.validate(scratch, held.object));
+            return functions.compilerCall(compiler, "validate", .{ scratch, held.object });
         }
         pub fn validateRuntimeAgainst(
             self: *Self,
@@ -329,7 +329,8 @@ fn HostOf(comptime compiler: type) type {
             const held = try table.lease(trusted.Artifact, candidate);
             defer held.leave();
             const parent = try table.resolve(trusted.Artifact, ancestor);
-            return held.run(compiler.validateAgainst(scratch, held.object, parent));
+            const args = .{ scratch, held.object, parent };
+            return functions.compilerCall(compiler, "validateAgainst", args);
         }
         pub fn deriveRecord(
             self: *Self,
@@ -380,7 +381,7 @@ fn HostOf(comptime compiler: type) type {
         ) errors.Error!Prepared {
             return self.deriveSelected(prepared, selection(selected));
         }
-        pub fn releasePrepared(self: *Self, prepared: Prepared) registry.Lookup!void {
+        pub fn releasePrepared(self: *Self, prepared: Prepared) errors.Handle!void {
             const discard = session.Prepared.discard;
             return self.objects().consume(session.Prepared, prepared, discard, .{});
         }
@@ -734,10 +735,10 @@ fn HostOf(comptime compiler: type) type {
         pub fn experimentStatus(
             self: *Self,
             experiment: Experiment,
-        ) registry.Lookup!ExperimentStatus {
+        ) errors.Handle!ExperimentStatus {
             return self.objects().call(Trial, experiment, Trial.status, .{});
         }
-        pub fn releaseExperiment(self: *Self, experiment: Experiment) registry.Lookup!void {
+        pub fn releaseExperiment(self: *Self, experiment: Experiment) errors.Handle!void {
             return self.objects().consume(Trial, experiment, Trial.discard, .{});
         }
 
@@ -797,7 +798,7 @@ fn DiagnosticsOf(comptime Host: type) type {
             defer held.leave();
             return held.run(held.object.resident.setStatistics(&held.object.counters));
         }
-        pub fn statistics(host: *Host, resident: Resident) registry.Lookup!Statistics {
+        pub fn statistics(host: *Host, resident: Resident) errors.Handle!Statistics {
             return host.objects().call(Running, resident, Running.statistics, .{});
         }
     };

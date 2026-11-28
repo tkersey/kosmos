@@ -96,6 +96,26 @@ fn checkVerifierWork(bundle: artifact.Bundle, proof: compiler.RecoveryDerivation
     try std.testing.expectEqual(0, work);
 }
 
+fn checkHostEvidenceLimit(bundle: artifact.Bundle) !void {
+    const limits = compiler.recovery_limits;
+    const count = @max(limits.evidence_bytes, limits.structural_evidence_bytes) + 1;
+    const payload = try a.alloc(u8, count);
+    defer a.free(payload);
+    @memset(payload, 0);
+    const evidence = try records.encode(a, @as([]const u8, payload));
+    defer a.free(evidence);
+    var oversized = bundle;
+    oversized.evidence = evidence;
+    const bytes = try artifact.encode(a, oversized);
+    defer a.free(bytes);
+    const api = @import("boundary/host.zig").Surface(compiler);
+    const host = try api.Host.create(a, .{ .prepared = 0, .resident = 0, .runtime = 1 });
+    defer host.destroy() catch |err| std.debug.panic("{s}", .{@errorName(err)});
+    const handle = try host.admitRuntime(a, bytes, artifact.digest(bytes));
+    try std.testing.expectError(error.Limit, host.validateRuntime(handle, a));
+    try std.testing.expectEqualStrings("ScalarFieldLimit", api.Diagnostics.refusal());
+}
+
 fn checkEvidenceLimits(bundle: artifact.Bundle) !void {
     const limits = compiler.recovery_limits;
     var exact: u64 = bundle.evidence.len;
@@ -168,6 +188,7 @@ test "specialized scalar recovery binds the guest compiler package and residual 
         bundle.manifest.compiler.horos_package,
     );
     try checkEvidenceLimits(bundle);
+    try checkHostEvidenceLimit(bundle);
     try checkIdentity(bundle);
     try checkContext(bundle);
 }

@@ -120,6 +120,9 @@ export class Kernel {
     this.#call("world_discard", { instance: this.#identity, resident: entry.handle });
     entry.live = false;
   }
+  refusal() {
+    return UTF8.decode(wasmRange(this.#guest.memory, this.#guest.world_refusal_ptr(), this.#guest.world_refusal_len(), "refusal"));
+  }
   usage() {
     return Object.freeze({ workingLive: this.#guest.world_working_live(), workingPeak: this.#guest.world_working_peak(), memoryBytes: this.#guest.memory.buffer.byteLength });
   }

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
 
-pub const version: u32 = 4;
+pub const version: u32 = 5;
 
 pub const Fixed = struct { name: []const u8, Signature: type };
 
@@ -16,6 +16,8 @@ pub const fixed = [_]Fixed{
     .{ .name = "world_output_len", .Signature = fn () callconv(.c) u64 },
     .{ .name = "world_error_ptr", .Signature = fn () callconv(.c) u32 },
     .{ .name = "world_error_len", .Signature = fn () callconv(.c) u64 },
+    .{ .name = "world_refusal_ptr", .Signature = fn () callconv(.c) u32 },
+    .{ .name = "world_refusal_len", .Signature = fn () callconv(.c) u64 },
     .{ .name = "world_handle", .Signature = fn () callconv(.c) u64 },
     .{ .name = "world_working_live", .Signature = fn () callconv(.c) u64 },
     .{ .name = "world_working_peak", .Signature = fn () callconv(.c) u64 },

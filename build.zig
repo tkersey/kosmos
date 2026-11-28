@@ -1157,6 +1157,11 @@ const sealed_controls = [_]SealedControl{
         .expected = "Checkpoint.issuer -> receipt_identity.Identity (pointer)",
     },
     .{
+        .name = "open-error",
+        .root = "test/compile_fail/open_error.zig",
+        .expected = "ordinary translation requires a finite error set",
+    },
+    .{
         .name = "unclassified-error",
         .root = "test/compile_fail/unclassified_error.zig",
         .expected = "unclassified internal error: UnclassifiedEngineError",
@@ -1465,7 +1470,7 @@ fn configurePackages(b: *std.Build, kernel: Kernel, runtime_profile: RuntimeProf
         .prefix,
         "kernel-profile.json",
     );
-    b.step("build-kernel", "Build the generic ABI 4 kernel")
+    b.step("build-kernel", "Build the generic ABI 5 kernel")
         .dependOn(&b.addInstallFileWithDir(
         kernel.current_kernel.getEmittedBin(),
         .prefix,
@@ -1646,11 +1651,11 @@ fn configureForeignChecks(
     current_check.addFileArg2(fixtures.fixture.getEmittedBin(), .{ .make_absolute = true });
     current_check.step.dependOn(&fixtures.current_fixtures.step);
     current_check.has_side_effects = true;
-    current_check.expectStdOutMatch("ABI 4 native/Node canonical agreement");
+    current_check.expectStdOutMatch("ABI 5 native/Node canonical agreement");
     current_check.step.dependOn(signatures);
     b.step(
         "check-kernel",
-        "Check ABI 4 and current native/Node transfer",
+        "Check ABI 5 and current native/Node transfer",
     ).dependOn(&current_check.step);
 
     return .{ .current_package_check = current_package_check, .current_check = current_check };
@@ -1754,7 +1759,7 @@ fn configureLockstep(b: *std.Build, inputs: LockstepInputs) void {
     agreement.addFileArg2(kernel.current_kernel.getEmittedBin(), .{});
     agreement.addFileArg2(fixture.getEmittedBin(), .{ .make_absolute = true });
     agreement.has_side_effects = true;
-    agreement.expectStdOutMatch("ABI 4 native/Node canonical agreement");
+    agreement.expectStdOutMatch("ABI 5 native/Node canonical agreement");
     const portable = b.step(
         "check-lockstep-portable",
         "Run source and native/WASM agreement with every realization in lockstep",

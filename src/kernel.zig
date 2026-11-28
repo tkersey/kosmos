@@ -3,6 +3,7 @@ const std = @import("std");
 const data = @import("horos_data");
 const protocol = data.invocation;
 const kosmos = @import("root.zig");
+const errors = @import("boundary/errors.zig");
 const serials = @import("boundary/serials.zig");
 const invocation = @import("interpreter_v2/invocation.zig");
 const Arena = @import("interpreter_v2/arena.zig").Arena;
@@ -22,8 +23,8 @@ const capacities: Host.Capacities = .{ .prepared = 16, .resident = 64, .runtime 
 // obtain physical pages through Workspace.grow under the same allocation budget.
 var initial_working: [@min(options.working_capacity, 1 << 20)]u8 align(16) = undefined;
 var envelope: [256]u8 = undefined;
-var diagnostic: [256]u8 = undefined;
-var diagnostic_length: usize = 0;
+var rejection: []const u8 = "";
+var refusal: []const u8 = "";
 var workspace: Arena = undefined;
 var heap: Pages = .{};
 var input_budget: Budget = undefined;
@@ -55,10 +56,16 @@ pub fn kosmos_output_len() callconv(.c) u64 {
     return output.len;
 }
 pub fn kosmos_error_ptr() callconv(.c) u32 {
-    return @intCast(@intFromPtr(&diagnostic));
+    return if (rejection.len == 0) 0 else @intCast(@intFromPtr(rejection.ptr));
 }
 pub fn kosmos_error_len() callconv(.c) u64 {
-    return diagnostic_length;
+    return rejection.len;
+}
+pub fn kosmos_refusal_ptr() callconv(.c) u32 {
+    return if (refusal.len == 0) 0 else @intCast(@intFromPtr(refusal.ptr));
+}
+pub fn kosmos_refusal_len() callconv(.c) u64 {
+    return refusal.len;
 }
 pub fn kosmos_handle() callconv(.c) u64 {
     return issued;
@@ -71,6 +78,7 @@ pub fn kosmos_working_peak() callconv(.c) u64 {
 }
 
 pub fn kosmos_initialize(identity: u64) callconv(.c) u32 {
+    refusal = "";
     if (instance != 0 or identity == 0) return reject("InvalidInstance");
     heap.cursor = @intFromPtr(&__heap_base);
     workspace = Arena.init(&initial_working);
@@ -94,10 +102,11 @@ fn clearOutput() void {
     if (owned_output) |bytes| output_budget.allocator().free(bytes);
     owned_output = null;
     output = &.{};
-    diagnostic_length = 0;
+    rejection = "";
     issued = 0;
 }
 fn enter(identity: u64) bool {
+    refusal = "";
     if (busy) {
         _ = reject("Busy");
         return false;
@@ -154,7 +163,7 @@ pub fn kosmos_prepare_input(identity: u64, length: u64) callconv(.c) u32 {
     if (length > input.len) {
         input_budget.allocator().free(input);
         input = &.{};
-        input = input_budget.allocator().alloc(u8, @intCast(length)) catch |err| return failed(err);
+        input = input_budget.allocator().alloc(u8, @intCast(length)) catch return capacity();
     }
     input_ready = @intCast(length);
     return 0;
@@ -162,33 +171,29 @@ pub fn kosmos_prepare_input(identity: u64, length: u64) callconv(.c) u32 {
 pub fn kosmos_invoke(identity: u64, length: u64) callconv(.c) u32 {
     if (!enter(identity)) return 2;
     defer busy = false;
-    const bytes = takeInput(length) catch |err| return failed(err);
-    return publish(invocation.invokeBytesSelected(
+    const bytes = takeInput(length) catch |err| return reject(@errorName(err));
+    return publish(errors.stable(invocation.invokeBytesSelected(
         working_budget.allocator(),
         output_budget.allocator(),
         bytes,
         realization,
-    ) catch |err| return failed(err));
+    )) catch |err| return refused(err));
 }
 
 fn dispatch(comptime operation: []const u8, values: anytype) u32 {
     if (!enter(values[0])) return 2;
     defer busy = false;
     const bytes: []const u8 = if (comptime wire.stages(operation))
-        takeInput(values[values.len - 1]) catch |err| return failed(err)
+        takeInput(values[values.len - 1]) catch |err| return reject(@errorName(err))
     else
         &.{};
-    const arguments = wire.arguments(operation, host, values, bytes, .{
+    const arguments = errors.stable(wire.arguments(operation, host, values, bytes, .{
         .objects = working_budget.allocator(),
         .results = output_budget.allocator(),
         .realization = realization,
-    }) catch |err| return failed(err);
+    })) catch |err| return refused(err);
     const call = @field(wire.Operations, operation);
-    return deliver(@call(.auto, call, arguments) catch |err| {
-        const failure: anyerror = err;
-        if (failure == error.Capacity or failure == error.OutOfMemory) return failed(failure);
-        return reject(kosmos.Diagnostics.refusal());
-    });
+    return deliver(@call(.auto, call, arguments) catch |err| return refused(err));
 }
 fn deliver(result: anytype) u32 {
     const Result = @TypeOf(result);
@@ -232,13 +237,18 @@ fn Export(comptime operation: []const u8) type {
 fn reject(message: []const u8) u32 {
     output = &.{};
     issued = 0;
-    diagnostic_length = @min(message.len, diagnostic.len);
-    @memcpy(diagnostic[0..diagnostic_length], message[0..diagnostic_length]);
+    rejection = message;
     return 2;
 }
-fn failed(err: anyerror) u32 {
-    if (err != error.OutOfMemory and err != error.Capacity) return reject(@errorName(err));
-    const capacity: protocol.Capacity = if (heap.failed) .{
+fn refused(err: kosmos.Error) u32 {
+    refusal = kosmos.Diagnostics.refusal();
+    return switch (err) {
+        error.OutOfMemory, error.Capacity => capacity(),
+        else => reject(@errorName(err)),
+    };
+}
+fn capacity() u32 {
+    const required: protocol.Capacity = if (heap.failed) .{
         .arena = .memory,
         .memory_pages = .{ .bytes = heap.required_pages, .provenance = .lower_bound },
     } else if (input_budget.failed) .{
@@ -259,7 +269,7 @@ fn failed(err: anyerror) u32 {
     output = protocol.encode(
         protocol.Outcome,
         allocator.allocator(),
-        .{ .needs_capacity = capacity },
+        .{ .needs_capacity = required },
         &envelope,
     ) catch return reject("CapacityEnvelopeUnavailable");
     return 1;

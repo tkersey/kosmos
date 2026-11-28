@@ -81,6 +81,14 @@ test "one receipt publication binds exact pending bytes and transfer performs no
     try std.testing.expectError(error.InvalidHandle, kosmos.Diagnostics.statistics(host, resident));
     const restored = try fixture.restore(receipt.state);
     try std.testing.expectError(error.InvalidState, host.transferCheckpoint(restored, receipt));
+    const foreign = try data.invocation.encodeOwned(data.invocation.Result, a, .{
+        .request_identity = @splat(0),
+        .value = &.{},
+    });
+    defer a.free(foreign);
+    const rejected = fixture.publish(restored, .{ .reply = foreign }, null);
+    try std.testing.expectError(error.InvalidInput, rejected);
+    try std.testing.expectEqualStrings("InvalidResult", kosmos.Diagnostics.refusal());
     const reply = try data.invocation.encodeOwned(data.invocation.Result, a, .{
         .request_identity = request.value.request_identity,
         .value = &.{},

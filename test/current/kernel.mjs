@@ -207,8 +207,10 @@ for (const control of ["toString", "constructor", "__proto__", "hasOwnProperty",
   assert.throws(() => encodeInput({ image: program, initialArgs: new Uint8Array(), control }), TypeError);
 }
 assert.equal(controlCoercions, 0, "control admission must not invoke caller coercion hooks");
-assert.throws(() => k.close(s), error => error.details?.diagnostic === "UnfinishedSession");
+assert.throws(() => k.close(s), error => error.details?.diagnostic === "InvalidState");
+assert.equal(k.refusal(), "UnfinishedSession");
 const pending = decodeOutcome(k.drive(s, { checkpoint: true }));
+assert.equal(k.refusal(), "");
 const response = await leaf(pending.request);
 k.setLimits({ ...limits, output: 0 });
 assert.throws(() => k.drive(s, { control: "reply", value: response, checkpoint: true }), error => error.code === "WORLD_CAPACITY" && error.details.arena === "output");
@@ -233,7 +235,11 @@ assert.equal(k.usage().workingLive, idleWorking);
 // reserved memory. The explicit allocator must reuse out-of-order frees.
 const reusable = await kernel(), reusableImage = image("install");
 const obsolete = reusableImage.slice(); obsolete[7] = 50;
-assert.throws(() => reusable.prepare(obsolete), error => error.details?.diagnostic === "InvalidFamily");
+assert.throws(() => reusable.prepare(obsolete), error => error.details?.diagnostic === "InvalidInput");
+assert.equal(reusable.refusal(), "InvalidFamily");
+assert.throws(() => reusable.invoke(reusableImage),
+  error => error.details?.diagnostic === "InvalidInput");
+assert.equal(reusable.refusal(), "InvalidFamily");
 const reusablePrepared = reusable.prepare(reusableImage);
 const discarded = reusable.start(reusablePrepared);
 reusable.discard(discarded);
@@ -323,7 +329,10 @@ assert.equal(reusable.usage().workingLive, idleWorking);
   const taken = out(e);
   refused(e, e.world_checkpoint(11n, sessions[0]));
   refused(e, e.world_take_checkpoint(11n, sessions[0]));
-  refused(e, e.world_close(11n, sessions[1]), "UnfinishedSession");
+  refused(e, e.world_close(11n, sessions[1]), "InvalidState");
+  assert.equal(new TextDecoder().decode(wasmRange(e.memory, e.world_refusal_ptr(), e.world_refusal_len(), "refusal")), "UnfinishedSession");
+  refused(e, e.world_close(12n, sessions[1]), "InvalidInstance");
+  assert.equal(e.world_refusal_len(), 0n);
   assert.equal(e.world_discard(11n, sessions[1]), 0);
   refused(e, e.world_discard(11n, sessions[1]));
   const moved = created(other, other.world_restore(12n, foreign, stage(other, 12n, taken)));
@@ -353,4 +362,4 @@ assert.equal(raw.world_invoke(999n, 1n), 2);
 assert.equal(raw.world_close(999n, 1n), 2);
 assert.equal(raw.world_prepare_input(999n, 1n << 32n), 2);
 assert.equal(raw.world_set_limits(999n, 1n, 1n << 32n, 1n), 2);
-console.log(JSON.stringify({ check: "ABI 4 native/Node canonical agreement", kernelSha256: expectedSha256, boundaries, transfers, terminal, node: process.version }));
+console.log(JSON.stringify({ check: "ABI 5 native/Node canonical agreement", kernelSha256: expectedSha256, boundaries, transfers, terminal, node: process.version }));

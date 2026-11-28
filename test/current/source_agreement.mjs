@@ -86,13 +86,13 @@ async function compare(mode, input) {
     session = undefined;
   }
   catch (error) {
+    const reason = host.refusal();
     const native = await nativeResult;
     if (session) host.checkpoint(session, { transfer: true });
     assert.notEqual(native.status, 0);
-    const diagnostic = error.details?.diagnostic;
-    assert.ok(diagnostic, "expected a semantic rejection, not physical capacity");
-    assert.ok(native.stderr.toString().includes(diagnostic), native.stderr.toString());
-    throw new Error(diagnostic, { cause: error });
+    assert.equal(error.code, "WORLD_KERNEL_REJECTED");
+    assert.ok(reason && native.stderr.toString().includes(reason), native.stderr.toString());
+    throw error;
   }
   const native = await nativeResult;
   assert.equal(native.status, 0, native.stderr.toString());
@@ -385,7 +385,7 @@ const cleanup = JSON.parse(await readFile(new URL("./cleanup-expectations.json",
     assert.deepEqual(newRequest.resumeSchema, oldRequest.resumeSchema);
     if (duringCleanup) {
       assert.notDeepEqual(newRequest.requestIdentity, oldRequest.requestIdentity);
-      await assert.rejects(compare("run", { image, state: rebound.state, result: obtained }), /InvalidResult/);
+      await assert.rejects(compare("run", { image, state: rebound.state, result: obtained }), error => error.details?.diagnostic === "InvalidInput");
     } else assert.deepEqual(rebound.bytes, step.bytes);
     const repeated = await compare("run", { image, state: rebound.state, cancel: "later" });
     assert.deepEqual(repeated.bytes, rebound.bytes);
@@ -408,7 +408,7 @@ const cleanup = JSON.parse(await readFile(new URL("./cleanup-expectations.json",
       if (cancel && trace.length === 1) {
         const obtained = await encodeResult(step.request, new Uint8Array());
         step = await compare("run", { image, state: step.state, cancel: "stop" });
-        await assert.rejects(compare("run", { image, state: step.state, result: obtained }), /InvalidResult/);
+        await assert.rejects(compare("run", { image, state: step.state, result: obtained }), error => error.details?.diagnostic === "InvalidInput");
         const repeated = await compare("run", { image, state: step.state, cancel: "later" });
         assert.deepEqual(repeated.bytes, step.bytes);
         step = repeated;
