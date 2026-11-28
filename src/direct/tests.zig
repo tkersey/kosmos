@@ -1091,6 +1091,16 @@ test "a capsule entrance admits the selected realization before it consumes cust
     defer qualified.deinit();
     const qualified_cut = try transferredCut(&qualified, input);
     defer qualified_cut.deinit();
+    const serials = @import("../boundary/serials.zig");
+    const saved = serials.simulation.exhaustAfter(1);
+    defer serials.simulation.restore(saved);
+    var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, Resident.restoreCapsule(
+        exhausted.allocator(),
+        &qualified,
+        qualified_cut.bytes(),
+        custody.verifier(),
+    ));
     try expectCapsuleResumedOnCore(&qualified, qualified_cut);
 }
 
@@ -1183,7 +1193,6 @@ const DrivingControl = enum {
 const Run = enum { core, two_phase_single, two_phase_bulk, direct, lockstep };
 const all_runs = [_]Run{ .core, .two_phase_single, .two_phase_bulk, .direct, .lockstep };
 const bulk_runs = [_]Run{ .core, .two_phase_bulk, .direct, .lockstep };
-const published_runs = [_]Run{ .core, .direct, .lockstep };
 const driving_quanta = [_]u64{ 0, 1, 256 };
 const base_single = 1;
 const base_bulk = 65536;
@@ -1909,10 +1918,9 @@ fn expectRepublished(
     defer preparations.deinit();
     for (cuts.items.items) |*cut| {
         const steps = [_]Step{.{ .control = .none, .quantum = 0 }};
-        const runs: []const Run = if (cut.terminal()) &published_runs else &all_runs;
         const origin: Origin = .{ .state = cut.state };
         const case: Case = .{ .label = label };
-        var reference = try expectAgreement(case, &preparations, origin, &steps, runs);
+        var reference = try expectAgreement(case, &preparations, origin, &steps, &all_runs);
         defer reference.deinit();
         try std.testing.expectEqual(1, reference.accepted);
         seen.insert(cut.kind);
@@ -2322,6 +2330,79 @@ fn rejectSwitch(
     _: []const u8,
 ) capsules.SwitchDecision {
     return .rejected;
+}
+
+test "core-only refusals preserve a terminal resident's realization and checkpoint" {
+    const image = try workloads.image(a, .scalar);
+    defer a.free(image);
+    for (direct_realizations) |selected| {
+        var prepared = try core.Prepared.initRealization(a, image, selected);
+        defer prepared.deinit();
+        var resident = try Resident.start(a, &prepared, &workloads.integerBytes(37));
+        defer resident.discard();
+        a.free(try resident.driveEncoded(a, .none, .{}));
+        const before = try resident.checkpoint(a);
+        defer a.free(before);
+        try std.testing.expectError(error.InvalidState, resident.beginAdvance(.none, 1));
+        try std.testing.expectEqual(selected, try resident.realization());
+        try std.testing.expectError(error.NoOperation, resident.pump(1));
+        var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, resident.runtimeObservation(
+            exhausted.allocator(),
+        ));
+        try std.testing.expectEqual(selected, try resident.realization());
+        const after = try resident.checkpoint(a);
+        defer a.free(after);
+        try std.testing.expectEqualSlices(u8, before, after);
+        try resident.beginAdvance(.none, 0);
+        try std.testing.expectEqual(.core, try resident.realization());
+    }
+}
+
+test "a switch replaces the source realization only on commitment" {
+    const Owner = struct {
+        fn decide(
+            context: *anyopaque,
+            _: capsules.Binding,
+            _: []const u8,
+            _: []const u8,
+        ) capsules.SwitchDecision {
+            const decision: *const capsules.SwitchDecision = @ptrCast(@alignCast(context));
+            return decision.*;
+        }
+    };
+    const image = try workloads.image(a, .scalar);
+    defer a.free(image);
+    const input = &workloads.integerBytes(37);
+    for (direct_realizations) |selected| {
+        var prepared = try core.Prepared.initRealization(a, image, selected);
+        defer prepared.deinit();
+        var twin = try Resident.start(a, &prepared, input);
+        defer twin.discard();
+        const expected = try twin.runtimeBinding();
+        var resident = try Resident.start(a, &prepared, input);
+        defer resident.discard();
+        var decision: capsules.SwitchDecision = .uncertain;
+        const owner: capsules.SwitchOwner = .{ .context = &decision, .publish = Owner.decide };
+        var stale = expected;
+        stale.generation += 1;
+        try std.testing.expectError(error.StaleRuntimeBinding, resident.realize(
+            stale,
+            &prepared.runtime,
+            provenance,
+            owner,
+        ));
+        try std.testing.expectEqual(selected, try resident.realization());
+        const pending = try resident.realize(expected, &prepared.runtime, provenance, owner);
+        try std.testing.expectEqual(.uncertain, pending);
+        decision = .rejected;
+        try std.testing.expectEqual(.rejected, try resident.resolveRealization(owner));
+        try std.testing.expectEqual(selected, try resident.realization());
+        decision = .committed;
+        const installed = try resident.realize(expected, &prepared.runtime, provenance, owner);
+        try std.testing.expectEqual(.committed, installed);
+        try std.testing.expectEqual(.core, try resident.realization());
+    }
 }
 
 fn expectCoreOnlyRefused(resident: *Resident, target: *const trusted.Artifact) !void {

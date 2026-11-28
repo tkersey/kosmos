@@ -144,6 +144,9 @@ const SwitchStorage = struct {
     generation: u64,
     fn deinit(self: *SwitchStorage) void {
         self.candidate.deinit();
+        self.release();
+    }
+    fn release(self: *SwitchStorage) void {
         self.allocator.free(self.source);
         self.allocator.free(self.target);
         self.allocator.destroy(self);
@@ -222,11 +225,12 @@ pub const Resident = struct {
         input: anytype,
     ) !Resident {
         _ = try Execution.admit(prepared);
-        const issuer = try serials.issue();
+        const issuer = try serials.reserve();
+        errdefer issuer.cancel();
         const session = try entrance(allocator, prepared, input);
         // No fallible work follows successful custody consumption.
         var result: Resident = .{};
-        result.owner().* = .{ .session = session, .issuer = issuer };
+        result.owner().* = .{ .session = session, .issuer = issuer.issue() };
         result.live = true;
         return result;
     }
@@ -459,8 +463,8 @@ pub const Resident = struct {
         defer self.leave();
         return state.session.checkpoint(output);
     }
-    fn binding(state: *State) !capsules.Binding {
-        const driver = &(try state.session.coreSession()).driver;
+    fn binding(session: *runtime.Session, generation: u64) !capsules.Binding {
+        const driver = &session.driver;
         const selected = try drivers.runtime(driver);
         return .{
             .artifact = .{
@@ -469,7 +473,7 @@ pub const Resident = struct {
             },
             .guest_revision = driver.guest_revision,
             .outer_revision = driver.revision,
-            .generation = state.generation,
+            .generation = generation,
         };
     }
     pub fn realization(self: *Resident) Refusal!@import("execution.zig").Realization {
@@ -485,17 +489,27 @@ pub const Resident = struct {
     pub fn runtimeBinding(self: *Resident) !capsules.Binding {
         const state = try self.enter();
         defer self.leave();
-        return binding(state);
+        var access = try state.session.stageCore();
+        errdefer access.cancel();
+        const result = try binding(access.session(), state.generation);
+        access.commit();
+        return result;
     }
     pub fn runtimeBytes(self: *Resident, a: std.mem.Allocator) ![]u8 {
         const state = try self.enter();
         defer self.leave();
-        return (try drivers.runtime(&(try state.session.coreSession()).driver)).encode(a);
+        var access = try state.session.stageCore();
+        errdefer access.cancel();
+        const bytes = try (try drivers.runtime(&access.session().driver)).encode(a);
+        access.commit();
+        return bytes;
     }
     pub fn runtimeObservation(self: *Resident, a: std.mem.Allocator) !RuntimeObservation {
         const state = try self.enter();
         defer self.leave();
-        const session = try state.session.coreSession();
+        var access = try state.session.stageCore();
+        errdefer access.cancel();
+        const session = access.session();
         const uncached = session.driver.operation == null and session.view == null and
             if (session.driver.last_cut) |cut|
                 cut.status != .active and cut.status != .unwinding
@@ -509,17 +523,20 @@ pub const Resident = struct {
         _ = try session.observe();
         const observation: @import("../semantic/observe.zig").Observation =
             if (session.view) |view| view.event.value.observation else .progressed;
+        const bound = try binding(session, state.generation);
+        const work = session.driver.last_cut.?.guest_work;
         const bytes = try @import("../semantic/projection.zig").encode(
             @TypeOf(observation),
             a,
             observation,
         );
         if (transaction) |*active| active.commit();
+        access.commit();
         return .{
             .allocator = a,
             .observation = bytes,
-            .guest_work = session.driver.last_cut.?.guest_work,
-            .binding = try binding(state),
+            .guest_work = work,
+            .binding = bound,
         };
     }
     pub fn realize(
@@ -531,10 +548,13 @@ pub const Resident = struct {
     ) !capsules.SwitchDecision {
         const state = try self.enter();
         defer self.leave();
-        if (!std.meta.eql(expected, try binding(state))) return error.StaleRuntimeBinding;
+        var access = try state.session.stageCore();
+        defer access.cancel();
+        const current = access.session();
+        if (!std.meta.eql(expected, try binding(current, state.generation)))
+            return error.StaleRuntimeBinding;
         const generation = try std.math.add(u64, state.generation, 1);
         const a = state.session.allocator;
-        const current = try state.session.coreSession();
         var candidate = try runtime.Session.fromDriver(
             try capsules.rehydrate(a, &current.driver, target),
         );
@@ -579,16 +599,17 @@ pub const Resident = struct {
                 pending.deinit();
             },
             .committed => {
-                // Swapping leaves the old session in pending for disposal.
-                // The stable identity survives; every old receipt is stale.
-                if (state.session.currentCore()) |current| {
-                    std.mem.swap(runtime.Session, current, &pending.candidate);
-                    current.setStatistics(pending.candidate.statistics);
-                    current.transitions = pending.candidate.transitions;
-                    state.generation = pending.generation;
-                }
+                pending.candidate.setStatistics(state.session.statistics());
+                pending.candidate.transitions = state.session.transitions();
+                const allocator = state.session.allocator;
+                state.session.deinit();
+                state.session = .{
+                    .allocator = allocator,
+                    .realized = .{ .core = pending.candidate },
+                };
+                state.generation = pending.generation;
                 state.switching = null;
-                pending.deinit();
+                pending.release();
             },
         }
         return decision;
@@ -603,7 +624,9 @@ pub const Resident = struct {
         const state = try self.enter();
         defer self.leave();
         const generation = std.math.add(u64, state.generation, 1) catch return error.InvalidState;
-        const session = try state.session.coreSession();
+        var access = try state.session.stageCore();
+        errdefer access.cancel();
+        const session = access.session();
         if (control == .reply) try establishExpected(state);
         var transaction = try session.begin();
         errdefer transaction.rollback();
@@ -612,6 +635,7 @@ pub const Resident = struct {
         };
         try session.submitAdvance(control, guest_quantum, state.expected);
         transaction.commit();
+        access.commit();
         state.expected = null;
         state.generation = generation;
     }
@@ -619,11 +643,14 @@ pub const Resident = struct {
         const state = try self.enter();
         defer self.leave();
         const generation = std.math.add(u64, state.generation, 1) catch return error.InvalidState;
-        const session = try state.session.coreSession();
+        var access = try state.session.stageCore();
+        errdefer access.cancel();
+        const session = access.session();
         var transaction = try session.begin();
         errdefer transaction.rollback();
         const result = try session.pump(base_quantum);
         transaction.commit();
+        access.commit();
         state.generation = generation;
         return result;
     }
@@ -635,8 +662,10 @@ pub const Resident = struct {
     ) !CapsuleReceipt {
         const state = try self.enter();
         defer self.leave();
-        const driver = &(try state.session.coreSession()).driver;
-        const bytes = try capsules.publish(output, driver, kind, provenance);
+        var access = try state.session.stageCore();
+        errdefer access.cancel();
+        const bytes = try capsules.publish(output, &access.session().driver, kind, provenance);
+        access.commit();
         return .{ .allocator = output, .capsule = bytes, .ticket = issued(state, kind) };
     }
     pub fn transferCapsule(

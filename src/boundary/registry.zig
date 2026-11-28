@@ -127,14 +127,6 @@ pub fn Registry(comptime owned: []const type) type {
         const Self = @This();
         pub const Capacities = [owned.len]usize;
 
-        fn Reservation(comptime Object: type) type {
-            return struct {
-                slot: u16,
-                serial: u64,
-                const Owned = Object;
-            };
-        }
-
         fn position(comptime Object: type) usize {
             inline for (owned, 0..) |Listed, index| {
                 if (Listed == Object) return index;
@@ -184,37 +176,6 @@ pub fn Registry(comptime owned: []const type) type {
             return self.table(Object).lookup(handle);
         }
 
-        fn reserve(self: *Self, comptime Object: type) errors.Error!Reservation(Object) {
-            assert(self.busy);
-            const owner = self.table(Object);
-            if (owner.vacant_count == 0) return errors.record(error.RegistryFull);
-            const serial = try errors.stable(serials.issue());
-            owner.vacant_count -= 1;
-            const slot = owner.vacant[owner.vacant_count];
-            assert(owner.serials[slot] == 0);
-            return .{ .slot = slot, .serial = serial };
-        }
-        fn commit(
-            self: *Self,
-            comptime Object: type,
-            reservation: Reservation(Object),
-            object: Object,
-        ) Handle(Object) {
-            assert(self.busy);
-            const owner = self.table(Object);
-            assert(owner.serials[reservation.slot] == 0);
-            owner.objects[reservation.slot] = object;
-            owner.serials[reservation.slot] = reservation.serial;
-            return .compose(reservation.slot, reservation.serial);
-        }
-        fn cancel(self: *Self, comptime Object: type, reservation: Reservation(Object)) void {
-            assert(self.busy);
-            const owner = self.table(Object);
-            assert(owner.serials[reservation.slot] == 0);
-            assert(owner.vacant_count < owner.vacant.len);
-            owner.vacant[owner.vacant_count] = reservation.slot;
-            owner.vacant_count += 1;
-        }
         fn vacate(self: *Self, comptime Object: type, handle: Handle(Object)) void {
             assert(self.busy);
             const owner = self.table(Object);
@@ -283,10 +244,19 @@ pub fn Registry(comptime owned: []const type) type {
             comptime construct: anytype,
             arguments: anytype,
         ) errors.Error!Handle(Object) {
-            const reservation = try self.reserve(Object);
-            errdefer self.cancel(Object, reservation);
+            assert(self.busy);
+            const owner = self.table(Object);
+            if (owner.vacant_count == 0) return errors.record(error.RegistryFull);
+            const reservation = try errors.stable(serials.reserve());
+            errdefer reservation.cancel();
             const object = try guard.run(@call(.auto, construct, arguments));
-            return self.commit(Object, reservation, object);
+            owner.vacant_count -= 1;
+            const slot = owner.vacant[owner.vacant_count];
+            assert(owner.serials[slot] == 0);
+            const serial = reservation.issue();
+            owner.objects[slot] = object;
+            owner.serials[slot] = serial;
+            return .compose(slot, serial);
         }
         pub fn call(
             self: *Self,
@@ -544,6 +514,8 @@ test "a registry refuses creation once serials are exhausted" {
     const image = try prepareImage(&registry, testing.allocator, "ab");
     const saved = serials.simulation.exhaustAfter(1);
     defer serials.simulation.restore(saved);
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, prepareImage(&registry, failing.allocator(), "c"));
     const last = try prepareImage(&registry, testing.allocator, "c");
     try testing.expectEqual(serial_limit - 1, last.serial());
     const exhausted = startCounter(&registry, testing.allocator, image);

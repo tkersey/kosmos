@@ -1288,7 +1288,7 @@ fn configureRegistry(
         "check-registry",
         "Check the host registry and the Host in every native mode",
     );
-    for ([_]std.lang.Optimize{ .Debug, .ReleaseSafe, .ReleaseFast }) |mode| {
+    for (std.enums.values(std.lang.Optimize)) |mode| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("src/boundary/registry.zig"),
             .target = host,

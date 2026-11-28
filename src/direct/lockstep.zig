@@ -114,7 +114,7 @@ pub const Lockstep = struct {
         self.* = undefined;
     }
 
-    pub fn intoReference(self: *Lockstep) Error!core.Session {
+    pub fn intoReference(self: *Lockstep) core.Session {
         self.candidate.deinit();
         const reference = self.reference;
         self.* = undefined;

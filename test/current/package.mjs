@@ -39,7 +39,7 @@ try {
   // Test an insufficient budget explicitly; optimization can make this fixture
   // fit the default budget without changing the capacity-failure contract.
   const unchanged = input.slice();
-  kernel.setLimits({ input: 65536, working: 1, output: 65536 });
+  kernel.setLimits({ input: 65536, working: kernel.usage().workingLive, output: 65536 });
   assert.throws(() => kernel.invoke(input), error => error.code === "WORLD_CAPACITY" && error.details.arena === "working");
   assert.deepEqual(input, unchanged);
   kernel.setLimits({ input: 65536, working: 128 << 20, output: 65536 });

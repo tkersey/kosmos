@@ -221,24 +221,54 @@ pub const Execution = struct {
         };
     }
 
-    pub fn coreSession(self: *Execution) Error!*core.Session {
+    pub const CoreAccess = struct {
+        owner: *Execution,
+        projection: ?core.Session,
+
+        pub fn session(self: *CoreAccess) *core.Session {
+            return switch (self.owner.engine()) {
+                .core => |current| current,
+                .lockstep => |pair| &pair.reference,
+                .direct => &self.projection.?,
+            };
+        }
+
+        pub fn cancel(self: *CoreAccess) void {
+            if (self.projection) |*projected| projected.deinit();
+            self.* = undefined;
+        }
+
+        pub fn commit(self: *CoreAccess) void {
+            const owner = self.owner;
+            switch (owner.engine()) {
+                .core => {},
+                .lockstep => |pair| {
+                    owner.realized = .{ .core = pair.intoReference() };
+                    owner.allocator.destroy(pair);
+                },
+                .direct => |direct_session| {
+                    direct_session.deinit();
+                    owner.realized = .{ .core = self.projection.? };
+                },
+            }
+            self.* = undefined;
+        }
+    };
+
+    pub fn stageCore(self: *Execution) Error!CoreAccess {
         const selected = self.engine();
-        if (selected != .core) try self.switchToCore(selected);
-        return &self.realized.core;
+        if (selected != .core and transacting(selected)) return error.InvalidState;
+        if (selected == .lockstep) try selected.lockstep.usable();
+        return .{
+            .owner = self,
+            .projection = if (selected == .direct) try self.projectCore(selected.direct) else null,
+        };
     }
 
-    fn switchToCore(self: *Execution, selected: Engine) Error!void {
-        if (transacting(selected)) return error.InvalidState;
-        switch (selected) {
-            .core => unreachable,
-            .lockstep => |pair| {
-                try pair.usable();
-                const reference = try pair.intoReference();
-                self.allocator.destroy(pair);
-                self.realized = .{ .core = reference };
-            },
-            .direct => |session| try self.fallBack(session),
-        }
+    pub fn coreSession(self: *Execution) Error!*core.Session {
+        var access = try self.stageCore();
+        access.commit();
+        return &self.realized.core;
     }
 
     fn transacting(selected: Engine) bool {
@@ -250,7 +280,7 @@ pub const Execution = struct {
         };
     }
 
-    fn fallBack(self: *Execution, session: *direct.Session) Error!void {
+    fn projectCore(self: *Execution, session: *direct.Session) Error!core.Session {
         const prepared = self.fallback orelse return error.RealizationUnsupported;
         const saved = session.checkpoint(self.allocator) catch |refused|
             return unprojectable(refused);
@@ -260,8 +290,7 @@ pub const Execution = struct {
         reference.transitions = session.transitions;
         reference.driver.guest_revision = session.cut.guest_revision;
         if (reference.driver.last_cut) |*cut| cut.guest_work = session.cut.guest_work;
-        session.deinit();
-        self.realized = .{ .core = reference };
+        return reference;
     }
 
     fn unprojectable(refused: Error) Error {
