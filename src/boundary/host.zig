@@ -263,6 +263,13 @@ pub fn HostOf(comptime compiler: type) type {
         ) !Manifest {
             return self.objects().call(trusted.Artifact, runtime, readManifest, .{output});
         }
+        pub fn runtimeImage(
+            self: *Self,
+            runtime: RuntimeArtifact,
+            output: std.mem.Allocator,
+        ) ![]u8 {
+            return self.objects().call(trusted.Artifact, runtime, readImage, .{output});
+        }
         pub fn approvedRootIdentity(self: *Self, runtime: RuntimeArtifact) !Digest {
             const approved = compiler.approvedRootIdentity;
             return self.objects().call(trusted.Artifact, runtime, approved, .{});
@@ -769,6 +776,12 @@ fn readHooks(prepared: *const session.Prepared) trusted.Error!bool {
 }
 fn readIdentity(prepared: *const session.Prepared) trusted.Error!Digest {
     return prepared.runtime.identity();
+}
+fn readImage(
+    runtime: *const trusted.Artifact,
+    output: std.mem.Allocator,
+) (trusted.Error || std.mem.Allocator.Error)![]u8 {
+    return output.dupe(u8, (try runtime.bundle()).image);
 }
 fn readManifest(
     runtime: *const trusted.Artifact,

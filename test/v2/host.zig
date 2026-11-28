@@ -358,6 +358,10 @@ test "a host serves runtime, view, capsule and experiment values" {
     defer a.free(manifest.text);
     try std.testing.expect(manifest.lineage == null);
     try std.testing.expect(encoded.len > manifest.code_bytes + manifest.evidence_bytes);
+    const image = try host.runtimeImage(copy, a);
+    defer a.free(image);
+    try std.testing.expectEqual(manifest.code_bytes, image.len);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, image) != null);
     try std.testing.expect(manifest.requirements.base.len > 0);
     try std.testing.expect(manifest.policy.len > 0 and manifest.horos_package.len > 0);
     const owned = manifest.horos_package.len + manifest.zig.len + manifest.policy.len +

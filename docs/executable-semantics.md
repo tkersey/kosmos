@@ -201,7 +201,7 @@ host holding a public `RuntimeArtifact` handle cannot make such a copy.
 `trusted.Retained` has the same one field. Every implementation function
 that acts on an artifact takes the internal handle. Hosts reach artifacts only
 through Host operations on a `kosmos.RuntimeArtifact` registry handle
-(`prepareWithRuntime`, `copyRuntime`, `encodeRuntime`, `runtimeManifest`,
+(`prepareWithRuntime`, `copyRuntime`, `encodeRuntime`, `runtimeManifest`, `runtimeImage`,
 `approvedRootIdentity`, `validateRuntime`, `validateRuntimeAgainst`,
 `deriveRecord`, `startExperiment`, `restoreExperiment` and `realize`) or by
 passing artifact bytes to `Compiler.validate` and `Compiler.exportSource`,
