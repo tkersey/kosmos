@@ -1145,11 +1145,18 @@ fn configureDirect(
 }
 
 const SealedControl = struct { name: []const u8, root: []const u8, expected: []const u8 };
-const sealed_controls = [_]SealedControl{.{
-    .name = "receipt-identity",
-    .root = "test/compile_fail/receipt_identity.zig",
-    .expected = "Checkpoint.issuer -> receipt_identity.Identity (pointer)",
-}};
+const sealed_controls = [_]SealedControl{
+    .{
+        .name = "receipt-identity",
+        .root = "test/compile_fail/receipt_identity.zig",
+        .expected = "Checkpoint.issuer -> receipt_identity.Identity (pointer)",
+    },
+    .{
+        .name = "unclassified-error",
+        .root = "test/compile_fail/unclassified_error.zig",
+        .expected = "unclassified internal error: UnclassifiedEngineError",
+    },
+};
 
 fn configureSealedControls(
     b: *std.Build,
@@ -1159,6 +1166,11 @@ fn configureSealedControls(
 ) void {
     const values = b.createModule(.{
         .root_source_file = b.path("src/boundary/values.zig"),
+        .target = host_modules.target,
+        .optimize = host_modules.host_mode,
+    });
+    const errors = b.createModule(.{
+        .root_source_file = b.path("src/boundary/errors.zig"),
         .target = host_modules.target,
         .optimize = host_modules.host_mode,
     });
@@ -1172,6 +1184,7 @@ fn configureSealedControls(
                 .imports = &.{
                     .{ .name = "kosmos", .module = publication.host_kosmos },
                     .{ .name = "values", .module = values },
+                    .{ .name = "errors", .module = errors },
                 },
             }),
         });

@@ -30,11 +30,13 @@ pub const Policy = struct {
     lent: []const type,
     decoded: []const type = &.{},
     named: []const type = &.{},
+    static_text: ?*const fn () [:0]const u8 = null,
 };
 
 pub fn contract(comptime Root: type) Policy {
     return .{
         .host = Root.Host,
+        .static_text = Root.Diagnostics.refusal,
         .lent = &.{ Root.Capsule.Verifier, Root.Capsule.SwitchOwner },
         .decoded = &.{
             Root.Capsule.Envelope,
@@ -199,7 +201,12 @@ fn declarations(comptime T: type, comptime path: []const u8, comptime policy: Po
                     .parameters = .borrowed,
                     .result = .owned,
                     .first = firstParameter(Value),
-                } else .{ .parameters = .lent, .result = .decoded, .first = null };
+                } else .{
+                    .parameters = .lent,
+                    .result = if (Value == fn () [:0]const u8 and
+                        policy.static_text == &value) .lent else .decoded,
+                    .first = null,
+                };
                 found.pending = found.pending ++ signature(Value, at, T, flow);
             }
         } else if (!comptime literal(Value)) {
@@ -315,6 +322,7 @@ pub fn walk(comptime Contract: type, comptime declared: Policy) Walk {
         .lent = declared.lent,
         .decoded = declared.decoded,
         .named = declared.named ++ comptime named(Contract),
+        .static_text = declared.static_text,
     };
     const root = declarations(Contract, @typeName(Contract), policy);
     comptime var pending: []const Pending = root.pending;

@@ -67,18 +67,30 @@ core; an 878 MB specialized core); every composition was first checked to produc
 the same bytes or identity. `kosmos.Diagnostics` and `kosmos.Programs` are outside
 the contract and may change in any 9.x release.
 
-**Errors.** Every stable operation returns a declared set from `kosmos.Errors`:
-exactly the errors its implementation's types admit, composed from named sets
-(`Handle`, `Registration`, `Custody`, `Decoding`, `Program`, `Runtime`, `Bridge`,
-`Machine`, `Service`, `Recovery`, `Outcome`, `Realization`, `Disclosure`,
-`Reconstruction`, `Source`, `Specialization`, `Relation`). An internal error that
-an operation's set does not name fails to compile. `RealizationDiverged` is in
-`Custody` because a stable operation applied to a resident prepared through
-`kosmos.Diagnostics.prepare` with `lockstep` returns it; `CertificationFenced` is in
-no stable set, because no Host or Diagnostics operation certifies a resident. In
-`kosmos_recovery`, `validateRuntime`, `validateRuntimeAgainst`, `deriveRecord`,
-`Compiler.compile` and `Compiler.exportSource` return `anyerror`, the set the checked
-compiler's backend infers.
+**Errors.** Both public modules translate engine failures to the same 14-name
+`kosmos.Error`. Registry lookup and release retain their structural errors. Every
+stable error set is a subset of this vocabulary. The ordinary backend must
+classify each internal error at compile time. The checked backend maps an unknown
+member of its open error set to `Failure`. `Diagnostics.refusal()` reads the
+last refusal on the calling thread as static diagnostic text. Persist the stable
+error name for comparison.
+
+| Stable error | Meaning |
+|---|---|
+| `InvalidHandle` | The registry refused the supplied handle |
+| `Busy` | The Host is already serving an operation |
+| `RegistryFull` | The destination table has no free slot |
+| `OutOfMemory` | Allocation failed |
+| `Capacity` | Caller storage is too small, including trace publication |
+| `Limit` | A work, size, arithmetic or handle-issuance bound was reached |
+| `InvalidState` | The operation requires another state, binding or realization |
+| `PublicationUncertain` | Resolve the switch or discard the resident |
+| `GuestCutUnavailable` | Use a capsule to preserve the outer computation |
+| `UnauthorizedCapsule` | The host verifier refused the capsule |
+| `InvalidInput` | Input decoding, admission, evidence or reconstruction failed |
+| `InvalidDisclosure` | The requested disclosure is invalid |
+| `Unsupported` | The build does not support the supplied form or relation |
+| `Failure` | The engine or certification failed, including an internal slot lookup |
 
 **Host.** `Host.create(allocator, capacities)` makes an empty registry with one
 table per object kind; `destroy` discards every live object and ends the Host.

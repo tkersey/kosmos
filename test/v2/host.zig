@@ -21,6 +21,7 @@ test "host handles refuse stale, forged, cross-type and foreign use" {
     const copy = first;
     const punned: kosmos.Prepared = @fromBackingInt(@backingInt(first));
     try std.testing.expectError(error.InvalidHandle, host.releasePrepared(punned));
+    try std.testing.expectEqualStrings("InvalidHandle", Diagnostics.refusal());
     const crossed: kosmos.Resident = @fromBackingInt(@backingInt(fixture.prepared));
     try std.testing.expectError(error.InvalidHandle, host.checkpoint(crossed, a));
     for ([_]u64{ 1 << 20, 1 << 63, 0xffff, std.math.maxInt(u64) }) |bits| {
@@ -59,7 +60,8 @@ test "a host releases a preparation while its residents keep running" {
     var yielded = try fixture.publish(resident, .none, null);
     defer yielded.deinit();
     try std.testing.expect(yielded.outcome.value == .yielded);
-    try std.testing.expectError(error.UnfinishedSession, host.close(resident));
+    try std.testing.expectError(error.InvalidState, host.close(resident));
+    try std.testing.expectEqualStrings("UnfinishedSession", Diagnostics.refusal());
     try std.testing.expectError(error.InvalidState, Diagnostics.abandon(host, resident));
     try std.testing.expectEqual(1, (try Diagnostics.census(host)).resident);
     var completed = try fixture.publish(resident, .resume_yield, null);
@@ -109,6 +111,7 @@ test "a host refuses a full table and a failed creation leaves no object" {
     var residents: [fixtures.capacities.resident]kosmos.Resident = undefined;
     for (&residents) |*resident| resident.* = try fixture.start();
     try std.testing.expectError(error.RegistryFull, fixture.start());
+    try std.testing.expectEqualStrings("RegistryFull", Diagnostics.refusal());
     a.free(try host.takeCheckpoint(residents[0], a));
     const live = (try Diagnostics.census(host)).resident;
     for (0..std.math.maxInt(usize)) |fail_index| {

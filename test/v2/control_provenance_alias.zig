@@ -660,10 +660,7 @@ fn rejectRetainedOuterSubstitution(c: anytype) !void {
         };
         try std.testing.expectEqual(@as(usize, 1), changed);
         const wire = try d.state_image.serialize(c.alloc, mutated, .{ .allocate = c.alloc }, null);
-        try std.testing.expectError(
-            error.InvalidOwnership,
-            k.Resident.restore(a, &c.prepared, wire.bytes.?),
-        );
+        try k.expectOwnershipRefusal(k.Resident.restore(a, &c.prepared, wire.bytes.?));
     }
 }
 
@@ -684,10 +681,7 @@ fn rejectFreshDelimiterAlias(c: anytype) !void {
     };
     try std.testing.expectEqual(@as(usize, 1), changed);
     const wire = try d.state_image.serialize(c.alloc, mutated, .{ .allocate = c.alloc }, null);
-    try std.testing.expectError(
-        error.InvalidOwnership,
-        k.Resident.restore(a, &c.prepared, wire.bytes.?),
-    );
+    try k.expectOwnershipRefusal(k.Resident.restore(a, &c.prepared, wire.bytes.?));
 }
 
 fn rejectPendingReturnAlias(c: anytype) !void {
@@ -709,10 +703,7 @@ fn rejectPendingReturnAlias(c: anytype) !void {
     };
     try std.testing.expectEqual(@as(usize, 1), changed);
     const wire = try d.state_image.serialize(c.alloc, mutated, .{ .allocate = c.alloc }, null);
-    try std.testing.expectError(
-        error.InvalidOwnership,
-        k.Resident.restore(a, &c.prepared, wire.bytes.?),
-    );
+    try k.expectOwnershipRefusal(k.Resident.restore(a, &c.prepared, wire.bytes.?));
 }
 
 fn expectPendingReturnCompletion(c: anytype) !void {

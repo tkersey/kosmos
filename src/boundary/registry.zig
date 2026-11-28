@@ -2,11 +2,10 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const errors = @import("errors.zig");
 const serials = @import("serials.zig");
 
 pub const Lookup = error{ InvalidHandle, Busy };
-pub const Registration = serials.Error || error{RegistryFull};
-pub const Error = Lookup || Registration;
 
 const serial_bits = serials.bits;
 const slot_bits = 64 - serial_bits;
@@ -86,9 +85,10 @@ fn Table(comptime Object: type) type {
         }
         fn lookup(self: *Self, handle: Handle(Object)) Lookup!*Object {
             const slot = handle.slot();
-            if (slot >= self.serials.len) return error.InvalidHandle;
+            if (slot >= self.serials.len) return errors.record(error.InvalidHandle);
             const serial = handle.serial();
-            if (serial == 0 or self.serials[slot] != serial) return error.InvalidHandle;
+            if (serial == 0 or self.serials[slot] != serial)
+                return errors.record(error.InvalidHandle);
             return &self.objects[slot];
         }
     };
@@ -171,7 +171,7 @@ pub fn Registry(comptime owned: []const type) type {
         }
 
         pub fn enter(self: *Self) error{Busy}!void {
-            if (self.busy) return error.Busy;
+            if (self.busy) return errors.record(error.Busy);
             self.busy = true;
         }
         pub fn leave(self: *Self) void {
@@ -184,11 +184,11 @@ pub fn Registry(comptime owned: []const type) type {
             return self.table(Object).lookup(handle);
         }
 
-        fn reserve(self: *Self, comptime Object: type) Registration!Reservation(Object) {
+        fn reserve(self: *Self, comptime Object: type) errors.Error!Reservation(Object) {
             assert(self.busy);
             const owner = self.table(Object);
-            if (owner.vacant_count == 0) return error.RegistryFull;
-            const serial = try serials.issue();
+            if (owner.vacant_count == 0) return errors.record(error.RegistryFull);
+            const serial = try errors.stable(serials.issue());
             owner.vacant_count -= 1;
             const slot = owner.vacant[owner.vacant_count];
             assert(owner.serials[slot] == 0);
@@ -236,6 +236,17 @@ pub fn Registry(comptime owned: []const type) type {
                 pub fn leave(held: @This()) void {
                     held.registry.leave();
                 }
+                pub fn run(held: @This(), result: anytype) errors.Result(@TypeOf(result)) {
+                    return held.registry.run(result);
+                }
+                pub fn create(
+                    held: @This(),
+                    comptime Target: type,
+                    comptime construct: anytype,
+                    arguments: anytype,
+                ) errors.Error!Handle(Target) {
+                    return held.registry.register(held, Target, construct, arguments);
+                }
                 pub fn retire(held: @This()) void {
                     held.registry.vacate(Object, held.handle);
                 }
@@ -258,10 +269,23 @@ pub fn Registry(comptime owned: []const type) type {
             comptime Object: type,
             comptime construct: anytype,
             arguments: anytype,
-        ) Created(Object, @TypeOf(construct)) {
+        ) errors.Error!Handle(Object) {
+            return self.register(self, Object, construct, arguments);
+        }
+        fn run(self: *Self, result: anytype) errors.Result(@TypeOf(result)) {
+            assert(self.busy);
+            return errors.stable(result);
+        }
+        fn register(
+            self: *Self,
+            guard: anytype,
+            comptime Object: type,
+            comptime construct: anytype,
+            arguments: anytype,
+        ) errors.Error!Handle(Object) {
             const reservation = try self.reserve(Object);
             errdefer self.cancel(Object, reservation);
-            const object = try @call(.auto, construct, arguments);
+            const object = try guard.run(@call(.auto, construct, arguments));
             return self.commit(Object, reservation, object);
         }
         pub fn call(
@@ -273,7 +297,7 @@ pub fn Registry(comptime owned: []const type) type {
         ) Called(@TypeOf(method)) {
             const held = try self.lease(Object, handle);
             defer held.leave();
-            return @call(.auto, method, .{held.object} ++ arguments);
+            return held.run(@call(.auto, method, .{held.object} ++ arguments));
         }
         pub fn consume(
             self: *Self,
@@ -284,7 +308,7 @@ pub fn Registry(comptime owned: []const type) type {
         ) Called(@TypeOf(method)) {
             const held = try self.lease(Object, handle);
             defer held.leave();
-            const result = try settled(@call(.auto, method, .{held.object} ++ arguments));
+            const result = try settled(held.run(@call(.auto, method, .{held.object} ++ arguments)));
             held.retire();
             return result;
         }
@@ -302,18 +326,10 @@ fn Settled(comptime Result: type) type {
     };
 }
 
-fn Created(comptime Object: type, comptime Construct: type) type {
-    const Returned = @typeInfo(Construct).@"fn".return_type.?;
-    return switch (@typeInfo(Returned)) {
-        .error_union => |info| (Registration || info.error_set)!Handle(Object),
-        else => Registration!Handle(Object),
-    };
-}
-
 pub fn Called(comptime Method: type) type {
     const Returned = @typeInfo(Method).@"fn".return_type.?;
     return switch (@typeInfo(Returned)) {
-        .error_union => |info| (Lookup || info.error_set)!info.payload,
+        .error_union => |info| errors.Error!info.payload,
         else => Lookup!Returned,
     };
 }
@@ -379,6 +395,21 @@ fn startCounter(
     const held = try registry.lease(Image, image);
     defer held.leave();
     return registry.create(Counter, Counter.start, .{ allocator, held.object });
+}
+
+test "the registry distinguishes a missing engine slot from its own invalid handle" {
+    const Engine = struct {
+        fn drive(_: *Counter) error{InvalidHandle}!void {
+            return error.InvalidHandle;
+        }
+    };
+    var registry: Toy = try .init(testing.allocator, .{ 1, 1 });
+    defer release(&registry);
+    const image = try prepareImage(&registry, testing.allocator, "a");
+    const counter = try startCounter(&registry, testing.allocator, image);
+    try testing.expectError(error.Failure, registry.call(Counter, counter, Engine.drive, .{}));
+    const invalid = registry.call(Counter, @fromBackingInt(0), Engine.drive, .{});
+    try testing.expectError(error.InvalidHandle, invalid);
 }
 
 fn expectRefused(registry: *Toy, counter: Handle(Counter)) !void {
@@ -497,11 +528,11 @@ test "a registry refuses a full table and cancels a failed creation" {
     try testing.expectEqual(0, registry.live(Counter));
     const counter = try startCounter(&registry, testing.allocator, image);
     try testing.expectError(
-        error.UnfinishedSession,
+        error.InvalidState,
         registry.consume(Counter, counter, Counter.finish, .{}),
     );
     try testing.expectEqual(1, registry.live(Counter));
-    try testing.expectError(error.Overflow, registry.call(Counter, counter, Counter.step, .{
+    try testing.expectError(error.Limit, registry.call(Counter, counter, Counter.step, .{
         std.math.maxInt(u64),
     }));
     try testing.expectEqual(3, try registry.call(Counter, counter, Counter.step, .{1}));
@@ -516,12 +547,12 @@ test "a registry refuses creation once serials are exhausted" {
     const last = try prepareImage(&registry, testing.allocator, "c");
     try testing.expectEqual(serial_limit - 1, last.serial());
     const exhausted = startCounter(&registry, testing.allocator, image);
-    try testing.expectError(error.HandleExhausted, exhausted);
+    try testing.expectError(error.Limit, exhausted);
     try testing.expectEqual(0, registry.live(Counter));
     try testing.expectEqual(1, try registry.call(Image, last, Image.length, .{}));
     try registry.consume(Image, last, Image.discard, .{});
     try testing.expectError(
-        error.HandleExhausted,
+        error.Limit,
         prepareImage(&registry, testing.allocator, "d"),
     );
     try testing.expectEqual(1, registry.live(Image));
@@ -552,9 +583,9 @@ const Teardown = struct {
         fn read(self: *Echo) u8 {
             return self.tag;
         }
-        fn release(self: *Echo) error{Busy}!void {
-            _ = self;
-            return registry.?.deinit(testing.allocator);
+        fn release(self: *Echo) void {
+            const nested = registry.?.deinit(testing.allocator);
+            observed[self.tag] = if (nested) null else |err| err;
         }
     };
     const Echoes = Registry(&.{Echo});
@@ -578,8 +609,9 @@ test "a registry refuses release inside an operation and every call while it rel
     defer Teardown.registry = null;
     const first = try Teardown.add(&echoes, 0);
     Teardown.other = try Teardown.add(&echoes, 1);
-    const inside = echoes.call(Teardown.Echo, first, Teardown.Echo.release, .{});
-    try testing.expectError(error.Busy, inside);
+    try echoes.call(Teardown.Echo, first, Teardown.Echo.release, .{});
+    try testing.expectEqual(error.Busy, Teardown.observed[0].?);
+    Teardown.observed[0] = null;
     try testing.expectEqual(2, echoes.live(Teardown.Echo));
     try testing.expectEqual(0, try echoes.call(Teardown.Echo, first, Teardown.Echo.read, .{}));
     try echoes.deinit(testing.allocator);

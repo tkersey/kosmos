@@ -10,6 +10,11 @@ const capacities: Host.Capacities = .{ .prepared = 2, .resident = 16, .runtime =
 pub const Statistics = kosmos.Diagnostics.Statistics;
 pub const Drive = struct { quantum: ?u64 = null, checkpoint: bool = false };
 
+pub fn expectOwnershipRefusal(result: kosmos.Error!Resident) !void {
+    try std.testing.expectError(error.InvalidInput, result);
+    try std.testing.expectEqualStrings("InvalidOwnership", kosmos.Diagnostics.refusal());
+}
+
 pub const Prepared = struct {
     host: *Host,
     handle: kosmos.Prepared,

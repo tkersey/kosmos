@@ -179,7 +179,11 @@ fn dispatch(comptime operation: []const u8, values: anytype) u32 {
         .realization = realization,
     }) catch |err| return failed(err);
     const call = @field(wire.Operations, operation);
-    return deliver(@call(.auto, call, arguments) catch |err| return failed(err));
+    return deliver(@call(.auto, call, arguments) catch |err| {
+        const failure: anyerror = err;
+        if (failure == error.Capacity or failure == error.OutOfMemory) return failed(failure);
+        return reject(kosmos.Diagnostics.refusal());
+    });
 }
 fn deliver(result: anytype) u32 {
     const Result = @TypeOf(result);

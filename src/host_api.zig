@@ -90,6 +90,22 @@ const reached_header =
 const Ordinary = Reference(kosmos, &.{});
 const Checked = Reference(checked, Ordinary.named);
 
+comptime {
+    for (.{ Ordinary, Checked }) |Surface| {
+        for (Surface.ordered()) |entry| {
+            if (partOf(entry.path) != 0) continue;
+            const member = @typeInfo(@TypeOf(@field(entry.owner, entry.name)));
+            if (member != .@"fn") continue;
+            const returned = @typeInfo(member.@"fn".return_type.?);
+            if (returned != .error_union) continue;
+            const Set = returned.error_union.error_set;
+            if ((Set || kosmos.Error) != kosmos.Error)
+                @compileError(entry.path ++ " returns errors outside kosmos.Error: " ++
+                    @typeName(Set));
+        }
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writer(init.io, &buffer);

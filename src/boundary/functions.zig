@@ -38,14 +38,14 @@ pub const Capsule = struct {
     pub const Command = service.Command;
     pub const OuterView = capsules.OuterView;
 
-    pub fn read(arena: Allocator, bytes: []const u8) errors.CapsuleDecoding!Envelope {
-        return (try capsules.read(arena, bytes)).value;
+    pub fn read(arena: Allocator, bytes: []const u8) errors.Error!Envelope {
+        return (try errors.stable(capsules.read(arena, bytes))).value;
     }
-    pub fn readCommand(arena: Allocator, bytes: []const u8) errors.Decoding!Command {
-        return (try capsules.readCommand(arena, bytes)).value;
+    pub fn readCommand(arena: Allocator, bytes: []const u8) errors.Error!Command {
+        return (try errors.stable(capsules.readCommand(arena, bytes))).value;
     }
-    pub fn outerViewSchema(output: Allocator) errors.Schema![]u8 {
-        return capsules.outerViewSchemaBytes(output);
+    pub fn outerViewSchema(output: Allocator) errors.Error![]u8 {
+        return errors.stable(capsules.outerViewSchemaBytes(output));
     }
 };
 
@@ -74,11 +74,11 @@ pub const Views = struct {
         disclosure: Digest,
     };
 
-    pub fn schema(output: Allocator) errors.Schema![]u8 {
-        return views.schemaBytes(output);
+    pub fn schema(output: Allocator) errors.Error![]u8 {
+        return errors.stable(views.schemaBytes(output));
     }
-    pub fn detailedSchema(output: Allocator) errors.Schema![]u8 {
-        return views.detailedSchemaBytes(output);
+    pub fn detailedSchema(output: Allocator) errors.Error![]u8 {
+        return errors.stable(views.detailedSchemaBytes(output));
     }
 };
 
@@ -92,10 +92,11 @@ pub const Analysis = struct {
         arena: Allocator,
         guest: []const u8,
         snapshot: ?Views.Snapshot,
-    ) errors.Interpretation!source.ast.Module {
-        var program = try preparation.Prepared.init(arena, guest);
+    ) errors.Error!source.ast.Module {
+        var program = try errors.stable(preparation.Prepared.init(arena, guest));
         var builder = source.Builder.init(arena);
-        return analysis.interpretation(&builder, try program.admitted(), snapshot);
+        const admitted = try errors.stable(program.admitted());
+        return errors.stable(analysis.interpretation(&builder, admitted, snapshot));
     }
 };
 
@@ -136,10 +137,6 @@ pub const Policy = Defaulted(source.specialize.Policy, (legacy.Options{
 
 pub fn Compiler(comptime backend: type) type {
     return struct {
-        const ordinary = backend == @import("../semantic/runtime_compiler.zig");
-        const Compilation = if (ordinary) errors.Compilation else anyerror;
-        const Export = if (ordinary) errors.Export else anyerror;
-
         pub const checker_identity = legacy.checker_identity;
         pub const Policy = functions.Policy;
         pub const Options = Public(backend.Options);
@@ -163,20 +160,23 @@ pub fn Compiler(comptime backend: type) type {
         pub const Role = artifact.Role;
         pub const Parameter = artifact.Parameter;
 
-        pub fn compile(output: Allocator, guest: ?[]const u8, options: Options) Compilation![]u8 {
-            var program = if (guest) |image| try preparation.Prepared.init(output, image) else null;
+        pub fn compile(output: Allocator, guest: ?[]const u8, options: Options) errors.Error![]u8 {
+            var program = if (guest) |image|
+                try errors.stable(preparation.Prepared.init(output, image))
+            else
+                null;
             defer if (program) |*value| value.deinit();
             var selected = internal(backend.Options, options);
-            selected.guest = if (program) |*value| try value.admitted() else null;
-            return backend.compile(output, selected);
+            selected.guest = if (program) |*value| try errors.stable(value.admitted()) else null;
+            return errors.stable(backend.compile(output, selected));
         }
         pub fn exportSource(
             arena: Allocator,
             runtime: []const u8,
             identity: Digest,
-        ) Export!Source {
-            var admitted = try trusted.Artifact.init(arena, runtime, identity);
-            return backend.source(arena, &admitted);
+        ) errors.Error!Source {
+            var admitted = try errors.stable(trusted.Artifact.init(arena, runtime, identity));
+            return errors.stable(backend.source(arena, &admitted));
         }
     };
 }

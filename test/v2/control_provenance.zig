@@ -203,10 +203,7 @@ test "checkpoint restore qualifies runtime bindings against capture provenance" 
     try std.testing.expectEqual(@as(usize, 1), changed);
     const wire = try d.state_image.serialize(a, modified, .{ .allocate = a }, null);
     defer a.free(wire.bytes.?);
-    try std.testing.expectError(
-        error.InvalidOwnership,
-        k.Resident.restore(a, &prepared, wire.bytes.?),
-    );
+    try k.expectOwnershipRefusal(k.Resident.restore(a, &prepared, wire.bytes.?));
 }
 
 fn effectFreeHelperFixture(allocator: std.mem.Allocator) !d.activation.Program {
