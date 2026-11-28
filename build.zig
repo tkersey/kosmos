@@ -890,8 +890,8 @@ fn configureSessions(
     sessions.addImport("borrow_return_fixtures", borrow_returns);
     sessions.addImport("authoring_client", authoring_client);
     const filters: []const []const u8 = if (options.session_group) |group| switch (group) {
-        .behavior => &.{"stable_source.test.behavior: "},
-        .ownership => &.{"stable_source.test.ownership: "},
+        .behavior => &.{"stable_source_tests.test.behavior: "},
+        .ownership => &.{"stable_source_tests.test.ownership: "},
         .regressions => &.{"source_regressions."},
     } else &.{};
     const stable_test = b.addTest(.{ .root_module = sessions, .filters = filters });

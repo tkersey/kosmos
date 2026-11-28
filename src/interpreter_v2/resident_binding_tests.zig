@@ -1,6 +1,6 @@
 //! Public production runtime retains exact reply contracts under exclusive ownership.
-const runtime = @import("../../src/semantic/session.zig");
-const implementation = @import("../../src/runtime_sources.zig");
+const runtime = @import("../semantic/session.zig");
+const implementation = @import("../runtime_sources.zig");
 // Independent response rejection and lifecycle checks for Resident-owned facts.
 const std = @import("std");
 const horos = @import("horos");

@@ -1,5 +1,5 @@
 test {
-    _ = @import("test/v2/resident_binding.zig");
+    _ = @import("src/interpreter_v2/resident_binding_tests.zig");
     _ = @import("test/v2/native_decode.zig");
     _ = @import("test/v2/control_provenance.zig");
     _ = @import("test/v2/control_provenance_alias.zig");

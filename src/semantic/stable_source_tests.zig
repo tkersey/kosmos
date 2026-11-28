@@ -1,15 +1,12 @@
 const std = @import("std");
 const horos = @import("horos");
 const source = horos.source;
-const kosmos = @import("../../src/semantic/session.zig");
-const implementation = @import("../../src/runtime_sources.zig");
+const kosmos = @import("session.zig");
+const implementation = @import("../runtime_sources.zig");
 const Session = kosmos.Session;
 const testing = std.testing;
 const Resident = kosmos.Resident;
-
-test {
-    _ = @import("source_regressions.zig");
-}
+const allocation = @import("../../test/v2/allocation_testing.zig");
 
 test "behavior: exported mixed library client returns its scoped callable result" {
     const Client = @import("authoring_client").Application;
@@ -1121,7 +1118,7 @@ test "ownership: failed PST3 export retains exactly the same resident instructio
     try testing.expect(try session.run(1) == .progressed);
     const before = try session.checkpoint(testing.allocator);
     defer testing.allocator.free(before);
-    try @import("allocation_testing.zig").check(
+    try allocation.check(
         testing.allocator,
         checkpointFailure,
         .{ &session, before },
@@ -1252,7 +1249,7 @@ test "ownership: failed prepared starts and restores preserve the reusable owner
     var prepared = try kosmos.Prepared.init(testing.allocator, bytes);
     defer prepared.deinit();
     const retained = try prepared.storageBytes();
-    try @import("allocation_testing.zig").check(
+    try allocation.check(
         testing.allocator,
         startPreparedFailure,
         .{&prepared},
@@ -1262,7 +1259,7 @@ test "ownership: failed prepared starts and restores preserve the reusable owner
     try testing.expect(try session.run(null) == .requested);
     const checkpoint = try session.checkpoint(testing.allocator);
     defer testing.allocator.free(checkpoint);
-    try @import("allocation_testing.zig").check(
+    try allocation.check(
         testing.allocator,
         restorePreparedFailure,
         .{ &prepared, checkpoint },
@@ -1499,7 +1496,7 @@ test "ownership: PST3 restore releases every partial owner on allocation failure
     defer testing.allocator.free(image);
     var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
-    try @import("allocation_testing.zig").check(
+    try allocation.check(
         testing.allocator,
         restoreFailure,
         .{ &prepared, checkpoint },
@@ -2000,7 +1997,7 @@ test "ownership: stable source releases partial native owners at every allocatio
     defer testing.allocator.free(image);
     var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
-    try @import("allocation_testing.zig").check(testing.allocator, failingSession, .{&prepared});
+    try allocation.check(testing.allocator, failingSession, .{&prepared});
 }
 
 test "behavior: stable source reenters a live template-cell cycle without sharing branch control" {
@@ -2816,7 +2813,7 @@ test "ownership: argument backing releases every partial Session owner on alloca
     defer prepared.deinit();
     const input = try argumentBytes(4096);
     defer testing.allocator.free(input);
-    try @import("allocation_testing.zig").check(
+    try allocation.check(
         testing.allocator,
         argumentSessionFailure,
         .{ &prepared, input },
@@ -2912,7 +2909,7 @@ test "ownership: argument backing survives collection and reuse then compacts a 
     defer prepared.deinit();
     const input = try argumentBytes(4096);
     defer testing.allocator.free(input);
-    try @import("allocation_testing.zig").check(
+    try allocation.check(
         testing.allocator,
         argumentStoreFailure,
         .{ &prepared, input },
@@ -3064,7 +3061,7 @@ test "ownership: prepared contracts retain encoded bytes without canonicalizatio
     try testing.expect(
         contract_storage <= 1024 + 4 * (contract.payload.len + contract.resume_value.len),
     );
-    try @import("allocation_testing.zig").check(
+    try allocation.check(
         testing.allocator,
         prepareContractFailure,
         .{ image, &prepared.runtime },
@@ -3396,7 +3393,7 @@ test "behavior: retained recursive tail fixture preserves transactional rollback
     defer builder.deinit();
     var compiled = try source.lower(
         testing.allocator,
-        try @import("retained_loop_bench.zig").build(&builder, 3),
+        try @import("../../test/v2/retained_loop_bench.zig").build(&builder, 3),
     );
     defer compiled.deinit();
     const image = try programBytes(compiled.program);
@@ -3553,7 +3550,7 @@ test "behavior: sequence consumption keeps canonical state bounded and preserves
     defer builder.deinit();
     var compiled = try source.lower(
         testing.allocator,
-        try @import("sequence_fixture.zig").build(&builder),
+        try @import("../../test/v2/sequence_fixture.zig").build(&builder),
     );
     defer compiled.deinit();
     const image = try programBytes(compiled.program);
@@ -4174,7 +4171,7 @@ fn expectFreshReplyConsumption(image: []const u8, state: []const u8, identity: [
     defer testing.allocator.free(command);
     const original = try testing.allocator.dupe(u8, command);
     defer testing.allocator.free(original);
-    try @import("allocation_testing.zig").check(testing.allocator, invocationFailure, .{command});
+    try allocation.check(testing.allocator, invocationFailure, .{command});
     try testing.expectEqualSlices(u8, original, command);
     var output = @as([32]u8, @splat(0xa5));
     try testing.expectError(error.Capacity, fresh.invokeInto(
