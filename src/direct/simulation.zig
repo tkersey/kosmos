@@ -1731,13 +1731,13 @@ const Handles = struct {
     fn observe(self: *Handles, allocator: std.mem.Allocator) !Observed {
         var observed: Observed = .{};
         errdefer observed.deinit(allocator);
-        const resident = kindOf(Host.Resident);
-        const holders = [_]?u64{ self.live[resident], self.spare[resident] };
+        const residents_at = kindOf(Host.Resident);
+        const holders = [_]?u64{ self.live[residents_at], self.spare[residents_at] };
         for (holders, &observed.states) |resident, *state| if (resident) |bits| {
             state.* = try self.host.checkpoint(@fromBackingInt(bits), allocator);
         };
-        const experiment = kindOf(Host.Experiment);
-        const trials = [_]?u64{ self.live[experiment], self.spare[experiment] };
+        const trials_at = kindOf(Host.Experiment);
+        const trials = [_]?u64{ self.live[trials_at], self.spare[trials_at] };
         for (trials, &observed.experiments) |trial, *status| if (trial) |bits| {
             status.* = try self.host.experimentStatus(@fromBackingInt(bits));
         };
