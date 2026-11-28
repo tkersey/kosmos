@@ -667,8 +667,10 @@ publication into service advance commands:
 - `RuntimeObservation.guest_work` is the guest work of the last advance command.
   `publish(.none, 0)` submits none and republishes the current cut with its work,
   which is how two-phase driving publishes the cut it pumped to and how a
-  terminal cut is republished. `beginAdvance(.none, 0)` is an advance of zero
-  work, so after it the reported work is zero.
+  terminal cut is republished. At a terminal cut, `beginAdvance(.none, 0)`
+  followed by `pump` re-runs the source observer. The cut carries its fresh trace
+  and zero guest work. The guest revision and checkpoint bytes stay unchanged.
+  Other controls and positive quanta refuse with `InvalidState` at a terminal cut.
 
 The generation counts the resident's own mutations and the outer revision counts
 the core's exchanges; both depend on the form and on pumping. The direct

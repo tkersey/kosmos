@@ -403,7 +403,7 @@ pub const Session = struct {
         quantum: u64,
         expected: ?ExpectedReply,
     ) Error!void {
-        if (self.isTerminal()) return error.InvalidState;
+        if (self.isTerminal() and (command != .none or quantum != 0)) return error.InvalidState;
         if (self.driver.operation != null) return error.OperationInProgress;
         if (command == .reply) {
             if (expected) |binding| try self.driver.replyExpected(

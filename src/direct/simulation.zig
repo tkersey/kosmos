@@ -104,6 +104,7 @@ pub const Event = union(enum(u8)) {
     fault,
     transact: Settle,
     misuse: Misuse,
+    terminal_observation,
 };
 pub const EventKind = std.meta.Tag(Event);
 
@@ -477,6 +478,7 @@ const Simulator = struct {
             .fault => try self.fault(),
             .transact => |closing| try self.transact(closing),
             .misuse => |kind| try self.misuse(kind),
+            .terminal_observation => try self.observeTerminal(),
         }
     }
 
@@ -847,6 +849,27 @@ const Simulator = struct {
             return self.violated(.fallback, "a fallback reported another cut than the core");
     }
 
+    fn observeTerminal(self: *Simulator) !void {
+        if (self.last.kind != .terminal or self.fence != null)
+            return self.violated(.agreement, "terminal observation requires a live terminal cut");
+        const oracle = residents.simulation.execution(&self.oracle.?);
+        const expected = oracle.realized.core.driver.last_cut.?;
+        const resident = &self.subject.?;
+        resident.beginAdvance(.none, 0) catch |err| {
+            if (self.detected(err)) return;
+            if (err == error.UnprojectableCut and !try self.oracleProjects()) return;
+            return self.violatedWith(.agreement, "terminal observation was refused", null, err);
+        };
+        var pumped = try resident.pump(std.math.maxInt(u64));
+        defer pumped.deinit();
+        if (pumped != .event or pumped.event.value != .cut)
+            return self.violated(.agreement, "terminal observation produced no cut");
+        const observed = pumped.event.value.cut;
+        if (observed.guest_work != 0 or observed.status != expected.status or
+            !std.meta.eql(observed.trace, expected.trace))
+            return self.violated(.agreement, "terminal observation changed the guest cut");
+    }
+
     fn oracleProjects(self: *Simulator) !bool {
         const saved = self.oracle.?.checkpoint(self.allocator) catch |err| {
             if (runtime_types.resourceFailure(err)) |resource| return resource;
@@ -1179,7 +1202,13 @@ const Simulator = struct {
     }
 
     fn choose(self: *Simulator) ?Event {
-        if (self.last.kind == .terminal) return null;
+        if (self.last.kind == .terminal) {
+            const previous = self.events.getLast();
+            return if (self.fence == null and previous != .terminal_observation)
+                .terminal_observation
+            else
+                null;
+        }
         const random = self.random;
         if (self.fence != null) return switch (random.uintLessThan(u8, 6)) {
             0, 1 => .{ .publish = self.nextPublish() },
@@ -1901,7 +1930,7 @@ fn encodeEvent(out: *std.ArrayList(u8), allocator: std.mem.Allocator, event: Eve
             try out.append(allocator, @backingInt(selected.realization));
             try putOptional(out, allocator, u16, selected.fraction);
         },
-        .observe, .mark, .fault => {},
+        .observe, .mark, .fault, .terminal_observation => {},
         .certify => |forgery| try out.append(allocator, @backingInt(forgery)),
         .capsule => |selected| try out.append(allocator, @backingInt(selected)),
         .transact => |closing| try out.append(allocator, @backingInt(closing)),
@@ -1965,6 +1994,7 @@ const Reader = struct {
             .fault => .fault,
             .transact => .{ .transact = try self.tag(Settle) },
             .misuse => .{ .misuse = try self.tag(Misuse) },
+            .terminal_observation => .terminal_observation,
         };
     }
 };

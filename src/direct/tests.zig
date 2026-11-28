@@ -984,6 +984,68 @@ const Custody = struct {
     }
 };
 
+fn observedScalar() !core.Prepared {
+    var selected = try rewrittenRuntime();
+    defer selected.deinit();
+    const image = try workloads.image(a, .scalar);
+    defer a.free(image);
+    return core.Prepared.initWithRuntime(a, image, &selected);
+}
+
+test "zero-quantum observation recomputes the terminal trace and preserves guest state" {
+    var prepared = try observedScalar();
+    defer prepared.deinit();
+    var session = try core.Session.start(a, &prepared, &workloads.integerBytes(37));
+    defer session.deinit();
+    try std.testing.expect(try session.run(null) == .completed);
+    const before = session.driver.last_cut.?;
+    try std.testing.expect(before.trace.?.control.?.status == .completed);
+    const revision = session.driver.guest_revision;
+    const state = try session.checkpoint(a);
+    defer a.free(state);
+    session.driver.last_cut.?.trace.?.control.?.status = .active;
+    try session.submitAdvance(.none, 0, null);
+    var pumped = try session.pump(std.math.maxInt(u64));
+    defer pumped.deinit();
+    try std.testing.expect(pumped == .event and pumped.event.value == .cut);
+    const cut = pumped.event.value.cut;
+    try std.testing.expectEqual(@as(u64, 0), cut.guest_work);
+    try std.testing.expectEqual(before.status, cut.status);
+    try std.testing.expectEqualDeep(before.trace, cut.trace);
+    try std.testing.expectEqualDeep(before.trace, session.driver.last_cut.?.trace);
+    try std.testing.expectEqual(revision, session.driver.guest_revision);
+    const after = try session.checkpoint(a);
+    defer a.free(after);
+    try std.testing.expectEqualSlices(u8, state, after);
+}
+
+test "a restored terminal capsule accepts only a zero-quantum observation" {
+    var prepared = try observedScalar();
+    defer prepared.deinit();
+    var original = try Resident.start(a, &prepared, &workloads.integerBytes(37));
+    defer if (original.live) original.discard();
+    var completed = try original.publish(.{ .record = a }, .none, .{});
+    defer completed.deinit();
+    try std.testing.expect(completed.outcome.record.record == .completed);
+    const receipt = try original.publishCapsule(a, .outer_execution, provenance);
+    defer receipt.deinit();
+    try original.transferCapsule(receipt, .outer_execution);
+    var custody: Custody = .{ .capsule = capsules.reference(receipt.capsule) };
+    var restored = try Resident.restoreCapsule(a, &prepared, receipt.capsule, custody.verifier());
+    defer if (restored.live) restored.discard();
+    try restored.beginAdvance(.none, 0);
+    var pumped = try restored.pump(std.math.maxInt(u64));
+    defer pumped.deinit();
+    try std.testing.expect(pumped == .event and pumped.event.value == .cut);
+    const cut = pumped.event.value.cut;
+    try std.testing.expectEqual(@as(u64, 0), cut.guest_work);
+    try std.testing.expectEqual(.completed, cut.status);
+    try std.testing.expectEqualDeep(completed.trace.?.trace, cut.trace.?);
+    try std.testing.expectError(error.InvalidState, restored.beginAdvance(.none, 1));
+    try std.testing.expectError(error.InvalidState, restored.beginAdvance(.resume_yield, 0));
+    try restored.close();
+}
+
 fn transferredCut(prepared: *const core.Prepared, input: []const u8) !CapsuleReceipt {
     var source = try Resident.start(a, prepared, input);
     defer if (source.live) source.discard();

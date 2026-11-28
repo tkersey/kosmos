@@ -185,7 +185,7 @@ the oracle, admission (including the realization each constructor selects),
 resource failures, release (a released resident leaves no allocation behind in
 the run's debug allocator), the fence, certification, fallback counters,
 lockstep statistics, the `ElementOffsets` bound of one list per live container,
-close and discard, handle misuse and compiler ancestry;
+close and discard, handle misuse, terminal zero-quantum re-observation and compiler ancestry;
 each law names its source. The fallback law accepts a direct resident's
 `UnprojectableCut` exactly when the core resident's projection of the same cut
 also refuses, and rejects an observation served at a cut the core cannot
