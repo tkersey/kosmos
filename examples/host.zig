@@ -293,7 +293,7 @@ const Example = struct {
         const arena = self.arena.allocator();
         const exported = try kosmos.Compiler.exportSource(arena, self.encoded, self.identity);
         const proposal: kosmos.Compiler.RecordProposal = .{
-            .selected = exported.lowering.selected.module,
+            .selected = exported.source.lowering.selected.module,
             .steps = &.{},
         };
         const runtime = self.runtime;
@@ -301,7 +301,10 @@ const Example = struct {
         defer a.free(derived);
         const candidate = try host.admitRuntime(a, derived, digestOf(derived));
         try host.validateRuntimeAgainst(candidate, self.runtime, a);
-        try expectEqual(self.identity, try host.approvedRootIdentity(candidate));
+        const successor = try kosmos.Compiler.exportSource(arena, derived, digestOf(derived));
+        try expect(successor.source.lowering.lineage != null);
+        try expectEqual(self.identity, successor.approved_root);
+        try expectEqual(successor.approved_root, try host.approvedRootIdentity(candidate));
         try expectEqual(self.identity, try host.approvedRootIdentity(runtime));
         try self.residentSwitches(candidate, digestOf(derived));
         const rewritten = try host.prepareWithRuntime(a, self.image, candidate);

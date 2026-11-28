@@ -1,6 +1,7 @@
 const std = @import("std");
 const data = @import("horos_data");
 const artifact = @import("artifact.zig");
+const construction = @import("construction.zig");
 const profile = @import("../base/profile.zig");
 
 pub const Error = error{InvalidState};
@@ -64,8 +65,7 @@ pub const View = struct {
     }
 
     pub fn approvedRoot(self: View) artifact.Digest {
-        const ancestry = self.lineage() orelse return self.identity();
-        return ancestry.root;
+        return construction.approvedRootIdentity(&self.borrow());
     }
 
     pub fn program(self: View) *const data.program_image.Admitted {

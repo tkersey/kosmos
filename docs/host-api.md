@@ -158,6 +158,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Compiler.DeriveOptions` | struct | `{ horos_package: []const u8 = "horos-8.1.0-flclaFUyWwCl9i01zOWnYBP9dkda_CL0XC7trjnM4E_O" }` |
 | `kosmos.Compiler.Interfaces` | struct | `{ roles: []const Compiler.SourceRole, entries: Compiler.SourceEntries, helpers: [4]u64, layout: Compiler.Layout, input: enum { program_and_initial, initial } }` |
 | `kosmos.Compiler.Source` | union | `{ lowering: Compiler.Lowering, transport: Compiler.Transport }` |
+| `kosmos.Compiler.ExportedSource` | struct | `{ approved_root: Digest, source: Compiler.Source }` |
 | `kosmos.Compiler.Lowering` | struct | `{ realization: Digest, image: Digest, emitter: Digest, guest: ?Digest, requirements: Requirements, bridge: program.Effect, generic: Compiler.SourceModule, selected: Compiler.SourceModule, helpers: [4]Compiler.SourceHelper, generic_entries: Compiler.SourceEntries, selected_entries: Compiler.SourceEntries, generic_roles: [9]Compiler.SourceRole, selected_roles: []const Compiler.SourceRole, generic_pure_entries: [6]Compiler.PureEntry, parameters: []const source.activation_lower.RecoveryBinding, anchors: []const Compiler.Anchor, branch_returns: []const u64, template_entries: []const u64, evidence: Compiler.Evidence, construction: ?Compiler.Construction = null, lineage: ?Compiler.Lineage = null }` |
 | `kosmos.Compiler.Transport` | struct | `{ realization: Digest, image: Digest, emitter: Digest, guest: ?Digest, requirements: Requirements, bridge: program.Effect, generic: Compiler.SourceModule, selected: Compiler.SourceModule, helpers: [4]Compiler.SourceHelper, generic_entries: Compiler.SourceEntries, selected_entries: Compiler.SourceEntries, generic_roles: [9]Compiler.SourceRole, selected_roles: []const Compiler.SourceRole, generic_pure_entries: [6]Compiler.PureEntry, parameters: []const source.activation_lower.RecoveryBinding, anchors: []const Compiler.Anchor, branch_returns: []const u64, template_entries: []const u64, evidence: struct { transport: []const u8, derivation: ?Compiler.Derivation } }` |
 | `kosmos.Compiler.SourceModule` | struct | `{ module: source.ast.Module, digest: Digest }` |
@@ -174,7 +175,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Compiler.Role` | enum | `{ published_service, committed_service, committed_machine, clone_context, clone_rebase }` |
 | `kosmos.Compiler.Parameter` | struct | `{ ordinal: u64, slot: u64, schema: u64 }` |
 | `kosmos.Compiler.compile` | fn | `fn (Allocator, ?[]const u8, Compiler.Options) Error![]u8` |
-| `kosmos.Compiler.exportSource` | fn | `fn (Allocator, []const u8, Digest) Error!Compiler.Source` |
+| `kosmos.Compiler.exportSource` | fn | `fn (Allocator, []const u8, Digest) Error!Compiler.ExportedSource` |
 
 ## kosmos.Diagnostics: unstable
 

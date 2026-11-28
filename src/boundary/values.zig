@@ -41,6 +41,7 @@ pub fn contract(comptime Root: type) Policy {
         .decoded = &.{
             Root.Capsule.Envelope,
             Root.Capsule.Command,
+            Root.Compiler.ExportedSource,
             Root.Compiler.Source,
             Root.Programs.SourceReferences,
             @FieldType(Root.Compiler.SourceModule, "module"),

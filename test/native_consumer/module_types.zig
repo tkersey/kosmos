@@ -16,7 +16,9 @@ test "checked generic source compiles, validates and exports through ordinary ad
     try host.releaseRuntime(admitted);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const source = (try checked.Compiler.exportSource(arena.allocator(), bytes, digest)).transport;
+    const recovered = try checked.Compiler.exportSource(arena.allocator(), bytes, digest);
+    const source = recovered.source.transport;
+    try std.testing.expectEqual(digest, recovered.approved_root);
     try std.testing.expectEqual(digest, source.realization);
     try std.testing.expect(source.guest == null);
     try std.testing.expect(source.selected.module.functions.len > 0);
@@ -29,5 +31,5 @@ test "checked generic source compiles, validates and exports through ordinary ad
     try host.validateRuntime(lowered, a);
     try host.releaseRuntime(lowered);
     const exported = try checked.Compiler.exportSource(arena.allocator(), ordinary, root);
-    try std.testing.expectEqual(root, exported.lowering.realization);
+    try std.testing.expectEqual(root, exported.source.lowering.realization);
 }

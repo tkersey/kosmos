@@ -144,6 +144,7 @@ pub fn Compiler(comptime backend: type) type {
         pub const DeriveOptions = functions.DeriveOptions;
         pub const Interfaces = construction.Interfaces;
         pub const Source = exported.Source;
+        pub const ExportedSource = exported.ExportedSource;
         pub const Lowering = legacy.SourceBundle;
         pub const Transport = exported.Transport;
         pub const SourceModule = legacy.SourceModule;
@@ -174,9 +175,12 @@ pub fn Compiler(comptime backend: type) type {
             arena: Allocator,
             runtime: []const u8,
             identity: Digest,
-        ) errors.Error!Source {
+        ) errors.Error!ExportedSource {
             var admitted = try errors.stable(trusted.Artifact.init(arena, runtime, identity));
-            return errors.stable(backend.source(arena, &admitted));
+            return .{
+                .approved_root = try errors.stable(admitted.approvedRoot()),
+                .source = try errors.stable(backend.source(arena, &admitted)),
+            };
         }
     };
 }

@@ -567,7 +567,7 @@ test "the compiler, view and analysis functions return values the caller owns" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const exported = try kosmos.Compiler.exportSource(arena.allocator(), bytes, digest);
-    const source = exported.lowering;
+    const source = exported.source.lowering;
     try std.testing.expectEqual(digest, source.realization);
     try std.testing.expect(source.guest == null and source.lineage == null);
     try std.testing.expect(!std.mem.allEqual(u8, &source.emitter, 0));

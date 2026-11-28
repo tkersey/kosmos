@@ -208,7 +208,7 @@ custody ([semantic source](#semantic-source-and-checked-construction)):
 
 **Compiler and analysis**, functions that take no Host, all core.
 `Compiler.compile` builds an artifact; `Compiler.exportSource` admits its own copy
-of artifact bytes and returns `Compiler.Source`: `.lowering` for a
+of artifact bytes and returns its approved root digest and a `Compiler.Source`: `.lowering` for a
 `kosmos.source-lower/2` root or a `kosmos.source-relation/1` descendant,
 `.transport` for a `kosmos.source-lower/3` root. `Compiler.Options` and
 `Compiler.DeriveOptions` default `horos_package` to the package Kosmos was built
@@ -746,8 +746,8 @@ that request; checking active/unknown delivery belongs to the enclosing owner.
 
 `Compiler.exportSource(arena, runtime_bytes, digest)` admits its own copy of
 the artifact, then reconstructs and checks an ordinary `kosmos.source-lower/2`
-root or a `kosmos.source-relation/1` descendant. It returns
-`Compiler.Source.lowering`, the whole source bundle as a value in the arena: the approved root, the emitter,
+root or a `kosmos.source-relation/1` descendant. It returns `Compiler.ExportedSource` with the approved root in `approved_root` and
+the whole source bundle in `source.lowering`. The bundle includes the emitter,
 the selected module, guest scope, recovery interfaces and four helper images.
 An ordinary root's direct lowering proof is `evidence.recovery`. A descendant
 also carries its checked relation steps and final lowering proof in

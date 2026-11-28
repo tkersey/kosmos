@@ -1,6 +1,8 @@
 const artifact = @import("artifact.zig");
 const compiler = @import("compiler.zig");
 
+pub const ExportedSource = struct { approved_root: artifact.Digest, source: Source };
+
 pub const Source = union(enum) {
     lowering: compiler.SourceBundle,
     transport: Transport,
