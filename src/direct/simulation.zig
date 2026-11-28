@@ -6,7 +6,7 @@ const core = @import("../semantic/session.zig");
 const artifact = @import("../semantic/artifact.zig");
 const trusted = @import("../semantic/trusted.zig");
 const Handle = trusted.Artifact;
-const contract = @import("../boundary/host.zig");
+const contract = @import("../root.zig");
 const sites = @import("../boundary/sites.zig");
 const Host = contract.Host;
 const capsules = @import("../semantic/capsule.zig");
@@ -1539,7 +1539,7 @@ pub fn run(allocator: std.mem.Allocator, interpreters: *Interpreters, plan: Plan
     };
 }
 
-const kinds = sites.handles(Host);
+const kinds = sites.handles(contract);
 
 fn kindOf(comptime Object: type) usize {
     inline for (kinds, 0..) |Known, index| if (Known == Object) return index;
@@ -1600,10 +1600,15 @@ const Handles = struct {
         host: *Host,
         live: *[kinds.len]u64,
     ) !void {
-        const order = .{ Host.Prepared, Host.RuntimeArtifact, Host.Resident, Host.Experiment };
+        const order = .{
+            contract.Prepared,
+            contract.RuntimeArtifact,
+            contract.Resident,
+            contract.Experiment,
+        };
         inline for (order) |Object| {
-            if (Object == Host.Experiment and self.state.len == 0)
-                self.state = try host.checkpoint(self.owned(host, Host.Resident), allocator);
+            if (Object == contract.Experiment and self.state.len == 0)
+                self.state = try host.checkpoint(self.owned(host, contract.Resident), allocator);
             live[kindOf(Object)] = @backingInt(try self.create(allocator, host, Object));
         }
     }
@@ -1631,11 +1636,15 @@ const Handles = struct {
         comptime Object: type,
     ) !Object {
         return switch (Object) {
-            Host.Prepared => host.prepare(allocator, self.image, .core),
-            Host.Resident => host.start(self.owned(host, Host.Prepared), allocator, self.arguments),
-            Host.RuntimeArtifact => host.retainRuntime(self.owned(host, Host.Prepared)),
-            Host.Experiment => host.startExperiment(
-                self.owned(host, Host.RuntimeArtifact),
+            contract.Prepared => host.prepare(allocator, self.image, .core),
+            contract.Resident => host.start(
+                self.owned(host, contract.Prepared),
+                allocator,
+                self.arguments,
+            ),
+            contract.RuntimeArtifact => host.retainRuntime(self.owned(host, contract.Prepared)),
+            contract.Experiment => host.startExperiment(
+                self.owned(host, contract.RuntimeArtifact),
                 allocator,
                 self.image,
                 self.state,
@@ -1647,10 +1656,10 @@ const Handles = struct {
     fn consume(self: *Handles, allocator: std.mem.Allocator, handle: anytype) !void {
         const host = self.host;
         switch (@TypeOf(handle)) {
-            Host.Prepared => try host.releasePrepared(handle),
-            Host.Resident => allocator.free(try host.takeCheckpoint(handle, allocator)),
-            Host.RuntimeArtifact => try host.releaseRuntime(handle),
-            Host.Experiment => try host.releaseExperiment(handle),
+            contract.Prepared => try host.releasePrepared(handle),
+            contract.Resident => allocator.free(try host.takeCheckpoint(handle, allocator)),
+            contract.RuntimeArtifact => try host.releaseRuntime(handle),
+            contract.Experiment => try host.releaseExperiment(handle),
             else => @compileError("no misuse fixture consumes " ++ @typeName(@TypeOf(handle))),
         }
     }
@@ -1692,9 +1701,9 @@ const Handles = struct {
         comptime Object: type,
         handle: Object,
     ) anyerror!void {
-        inline for (comptime sites.sites(Host)) |site| {
+        inline for (comptime sites.sites(contract)) |site| {
             if (comptime site.handle != Object) continue;
-            const operation = @field(Host, site.operation);
+            const operation = @field(site.container, site.operation);
             var arguments: std.meta.ArgsTuple(@TypeOf(operation)) = undefined;
             inline for (&arguments, 0..) |*argument, position| {
                 argument.* = if (comptime position == site.position)
@@ -1713,10 +1722,10 @@ const Handles = struct {
             *Host => self.host,
             std.mem.Allocator => allocator,
             []const u8 => self.arguments,
-            Host.Prepared,
-            Host.Resident,
-            Host.RuntimeArtifact,
-            Host.Experiment,
+            contract.Prepared,
+            contract.Resident,
+            contract.RuntimeArtifact,
+            contract.Experiment,
             => self.owned(self.host, T),
             contract.Destination => .{ .encoded = allocator },
             contract.Control, contract.ExperimentControl => .none,
@@ -1731,12 +1740,12 @@ const Handles = struct {
     fn observe(self: *Handles, allocator: std.mem.Allocator) !Observed {
         var observed: Observed = .{};
         errdefer observed.deinit(allocator);
-        const residents_at = kindOf(Host.Resident);
+        const residents_at = kindOf(contract.Resident);
         const holders = [_]?u64{ self.live[residents_at], self.spare[residents_at] };
         for (holders, &observed.states) |resident, *state| if (resident) |bits| {
             state.* = try self.host.checkpoint(@fromBackingInt(bits), allocator);
         };
-        const trials_at = kindOf(Host.Experiment);
+        const trials_at = kindOf(contract.Experiment);
         const trials = [_]?u64{ self.live[trials_at], self.spare[trials_at] };
         for (trials, &observed.experiments) |trial, *status| if (trial) |bits| {
             status.* = try self.host.experimentStatus(@fromBackingInt(bits));
@@ -1749,16 +1758,21 @@ const Handles = struct {
         for (&counts, self.spare) |*total, spare| {
             total.* = @as(usize, 1) + @intFromBool(spare != null);
         }
-        const census = try self.host.census();
-        const expected: Host.Census = .{
-            .prepared = counts[kindOf(Host.Prepared)],
-            .resident = counts[kindOf(Host.Resident)],
-            .runtime = counts[kindOf(Host.RuntimeArtifact)],
-            .experiment = counts[kindOf(Host.Experiment)],
+        const census = try contract.Diagnostics.census(self.host);
+        const expected: contract.Diagnostics.Census = .{
+            .prepared = counts[kindOf(contract.Prepared)],
+            .resident = counts[kindOf(contract.Resident)],
+            .runtime = counts[kindOf(contract.RuntimeArtifact)],
+            .experiment = counts[kindOf(contract.Experiment)],
         };
         if (!std.meta.eql(census, expected)) return false;
-        const alone: Host.Census = .{ .prepared = 1, .resident = 1, .runtime = 1, .experiment = 1 };
-        if (!std.meta.eql(try self.foreign.census(), alone)) return false;
+        const alone: contract.Diagnostics.Census = .{
+            .prepared = 1,
+            .resident = 1,
+            .runtime = 1,
+            .experiment = 1,
+        };
+        if (!std.meta.eql(try contract.Diagnostics.census(self.foreign), alone)) return false;
         var after = try self.observe(allocator);
         defer after.deinit(allocator);
         for (before.states, after.states) |expected_state, observed| {

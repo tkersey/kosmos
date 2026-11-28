@@ -5,25 +5,31 @@ const protocol = @import("horos").data.invocation;
 
 const Host = kosmos.Host;
 const Allocator = std.mem.Allocator;
-const capacities: Host.Capacities = .{ .prepared = 1, .resident = 16, .runtime = 0 };
+const capacities: Host.Capacities = .{ .prepared = 2, .resident = 16, .runtime = 0 };
 
-pub const Statistics = kosmos.Statistics;
+pub const Statistics = kosmos.Diagnostics.Statistics;
+pub const Drive = struct { quantum: ?u64 = null, checkpoint: bool = false };
 
 pub const Prepared = struct {
     host: *Host,
     handle: kosmos.Prepared,
 
     pub fn init(allocator: Allocator, image: []const u8) !Prepared {
-        return initRealization(allocator, image, kosmos.default_realization);
+        return initRealization(allocator, image, .direct);
     }
     pub fn initRealization(
         allocator: Allocator,
         image: []const u8,
-        realization: kosmos.Realization,
+        realization: kosmos.Diagnostics.Realization,
     ) !Prepared {
         const host = try Host.create(allocator, capacities);
         errdefer release(host);
-        return .{ .host = host, .handle = try host.prepare(allocator, image, realization) };
+        const selected: kosmos.Realization = if (realization == .core) .core else .direct;
+        const prepared = try host.prepare(allocator, image, selected);
+        if (realization != .lockstep) return .{ .host = host, .handle = prepared };
+        const derived = kosmos.Diagnostics.derive(host, prepared, realization);
+        try host.releasePrepared(prepared);
+        return .{ .host = host, .handle = try derived };
     }
     pub fn deinit(self: *Prepared) void {
         release(self.host);
@@ -154,7 +160,7 @@ pub const Resident = struct {
         self: *Resident,
         allocator: Allocator,
         control: kosmos.Control,
-        options: kosmos.Drive,
+        options: Drive,
     ) !Outcome {
         const bytes = try self.driveEncoded(allocator, control, options);
         defer allocator.free(bytes);
@@ -164,10 +170,14 @@ pub const Resident = struct {
         self: *Resident,
         allocator: Allocator,
         control: kosmos.Control,
-        options: kosmos.Drive,
+        options: Drive,
     ) ![]u8 {
         defer self.observe();
-        return self.host.drive(self.handle, allocator, control, options);
+        const published = try self.host.publish(self.handle, .{ .encoded = allocator }, control, .{
+            .quantum = options.quantum,
+            .checkpoint = if (options.checkpoint) .inline_state else .none,
+        });
+        return published.outcome.encoded;
     }
     pub fn beginAdvance(self: *Resident, control: kosmos.Control, quantum: u64) !void {
         defer self.observe();
@@ -193,7 +203,7 @@ pub const Resident = struct {
         };
     }
     pub fn setStatistics(self: *Resident, statistics: ?*Statistics) !void {
-        if (statistics != null) try self.host.observeStatistics(self.handle);
+        if (statistics != null) try kosmos.Diagnostics.observeStatistics(self.host, self.handle);
         self.statistics = statistics;
     }
     pub fn takeCheckpoint(self: *Resident, allocator: Allocator) ![]u8 {
@@ -215,6 +225,6 @@ pub const Resident = struct {
 
     fn observe(self: *Resident) void {
         const counters = self.statistics orelse return;
-        counters.* = self.host.statistics(self.handle) catch return;
+        counters.* = kosmos.Diagnostics.statistics(self.host, self.handle) catch return;
     }
 };

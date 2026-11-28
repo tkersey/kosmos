@@ -1010,58 +1010,6 @@ test "behavior: resident progress defers checkpoint publication until explicitly
     try testing.expectEqualDeep(pending.record, polled.record);
 }
 
-test "behavior: a host refuses re-entry from the resident's allocator callbacks" {
-    const contract = @import("../../src/root.zig");
-    const Callback = struct {
-        child: std.mem.Allocator,
-        host: ?*contract.Host = null,
-        resident: contract.Resident = undefined,
-        attempted: bool = false,
-        observed: ?anyerror = null,
-        fn alloc(pointer: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-            const self: *@This() = @ptrCast(@alignCast(pointer));
-            if (self.host != null and !self.attempted) {
-                self.attempted = true;
-                if (self.host.?.checkpoint(self.resident, self.child)) |bytes| {
-                    self.child.free(bytes);
-                    self.observed = error.AcceptedReentrancy;
-                } else |err| self.observed = err;
-            }
-            return self.child.rawAlloc(len, alignment, ra);
-        }
-        fn free(pointer: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
-            const self: *@This() = @ptrCast(@alignCast(pointer));
-            self.child.rawFree(bytes, alignment, ra);
-        }
-    };
-    var builder = source.Builder.init(testing.allocator);
-    defer builder.deinit();
-    var compiled = try source.lower(testing.allocator, try retainedInputExample(&builder));
-    defer compiled.deinit();
-    const image = try programBytes(compiled.program);
-    defer testing.allocator.free(image);
-    const host = try contract.Host.create(testing.allocator, .{
-        .prepared = 1,
-        .resident = 1,
-        .runtime = 1,
-    });
-    defer host.destroy() catch |err| std.debug.panic("{s}", .{@errorName(err)});
-    const prepared = try host.prepare(testing.allocator, image, contract.default_realization);
-    var callback: Callback = .{ .child = testing.allocator };
-    const allocator: std.mem.Allocator = .{ .ptr = &callback, .vtable = &.{
-        .alloc = Callback.alloc,
-        .free = Callback.free,
-        .resize = std.mem.Allocator.noResize,
-        .remap = std.mem.Allocator.noRemap,
-    } };
-    callback.resident = try host.start(prepared, allocator, &.{ 42, 0, 0, 0, 0, 0, 0, 0 });
-    callback.host = host;
-    const encoded = try host.drive(callback.resident, testing.allocator, .none, .{ .quantum = 1 });
-    testing.allocator.free(encoded);
-    try testing.expect(callback.attempted);
-    try testing.expectEqual(error.Busy, callback.observed.?);
-}
-
 fn answerWithValue(subject: *Session, value: []const u8) !void {
     const protocol = horos.data.invocation;
     var pending = try subject.pendingRequest(testing.allocator);

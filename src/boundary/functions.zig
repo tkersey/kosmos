@@ -6,15 +6,14 @@ const views = @import("../semantic/views.zig");
 const view_queries = @import("../semantic/view_queries.zig");
 const examples = @import("../semantic_examples.zig");
 const analysis = @import("../semantic/analysis.zig");
-const transformation = @import("../semantic/transformation.zig");
 const service = @import("../semantic/service.zig");
 const instrumentation = @import("../semantic/instrumentation.zig");
 const artifact = @import("../semantic/artifact.zig");
+const construction = @import("../semantic/construction.zig");
+const legacy = @import("../semantic/compiler.zig");
 const trusted = @import("../semantic/trusted.zig");
 const packaged = @import("../semantic_packaged.zig");
 const preparation = @import("../interpreter_v2/prepared.zig");
-const invocation = @import("../interpreter_v2/invocation.zig");
-const runtime_types = @import("../interpreter_v2/runtime_types.zig");
 
 const Allocator = std.mem.Allocator;
 const Digest = trusted.Artifact.Digest;
@@ -24,6 +23,8 @@ pub const Capsule = struct {
     pub const Kind = capsules.Kind;
     pub const Reference = capsules.Reference;
     pub const Record = capsules.Record;
+    pub const Disposition = capsules.Disposition;
+    pub const Operation = @import("../semantic/driver.zig").Operation;
     pub const Provenance = capsules.Provenance;
     pub const Binding = capsules.Binding;
     pub const Verifier = capsules.Verifier;
@@ -33,9 +34,6 @@ pub const Capsule = struct {
     pub const Command = service.Command;
     pub const OuterView = capsules.OuterView;
 
-    pub fn reference(bytes: []const u8) Reference {
-        return capsules.reference(bytes);
-    }
     pub fn read(arena: Allocator, bytes: []const u8) !Envelope {
         return (try capsules.read(arena, bytes)).value;
     }
@@ -54,10 +52,16 @@ pub const Views = struct {
     pub const BlobRange = views.BlobRange;
     pub const Binding = views.Binding;
     pub const Node = views.Node;
+    pub const Root = views.Root;
+    pub const Edge = views.Edge;
+    pub const TypedValue = views.TypedValue;
+    pub const Structure = views.Structure;
+    pub const Schema = views.Schema;
+    pub const BlobSlice = views.BlobSlice;
     pub const Coverage = views.Coverage;
     pub const GuestView = views.GuestView;
     pub const DetailedView = views.DetailedView;
-    pub const RetentionResult = view_queries.RetentionResult;
+    pub const Snapshot = @import("../semantic/projection.zig").State;
     pub const Scope = struct {
         checkpoint: Digest,
         execution: Digest,
@@ -72,6 +76,37 @@ pub const Views = struct {
     pub fn detailedSchema(output: Allocator) ![]u8 {
         return views.detailedSchemaBytes(output);
     }
+};
+
+pub const Analysis = struct {
+    pub const InterpretationInput = analysis.InterpretationInput;
+    pub const InterpretationOutput = analysis.InterpretationOutput;
+    pub const Stop = analysis.Stop;
+    pub const AssumedRequest = analysis.AssumedRequest;
+
+    pub fn interpretation(
+        arena: Allocator,
+        guest: []const u8,
+        snapshot: ?Views.Snapshot,
+    ) !source.ast.Module {
+        var program = try preparation.Prepared.init(arena, guest);
+        var builder = source.Builder.init(arena);
+        return analysis.interpretation(&builder, try program.admitted(), snapshot);
+    }
+};
+
+pub const Instrumentation = struct {
+    pub const Hooks = instrumentation.Hooks;
+    pub const Trace = instrumentation.Trace;
+    pub const Control = instrumentation.Control;
+    pub const Storage = instrumentation.Storage;
+    pub const Output = instrumentation.Output;
+};
+
+pub const Programs = struct {
+    pub const RetentionResult = view_queries.RetentionResult;
+    pub const SourceReferences = legacy.SourceReferences;
+
     pub fn retentionQuery(arena: Allocator) !source.ast.Module {
         var builder = source.Builder.init(arena);
         return view_queries.retention(&builder);
@@ -80,51 +115,16 @@ pub const Views = struct {
         var builder = source.Builder.init(arena);
         return view_queries.divergence(&builder);
     }
-};
-
-pub const Analysis = struct {
-    pub const InterpretationInput = analysis.InterpretationInput;
-    pub const InterpretationOutput = analysis.InterpretationOutput;
-    pub const State = @FieldType(InterpretationOutput, "state");
-
-    pub fn example(arena: Allocator) !source.ast.Module {
+    pub fn hypotheticalReply(arena: Allocator) !source.ast.Module {
         var builder = source.Builder.init(arena);
         return examples.example(&builder);
     }
-    pub fn interpretation(
-        arena: Allocator,
-        guest: []const u8,
-        snapshot: ?State,
-    ) !source.ast.Module {
-        var program = try preparation.Prepared.init(arena, guest);
-        var builder = source.Builder.init(arena);
-        return analysis.interpretation(&builder, try program.admitted(), snapshot);
+    pub fn sourceReferences(arena: Allocator, module: source.ast.Module) !SourceReferences {
+        return (try legacy.sourceReferences(arena, module)).value;
     }
 };
 
-pub const Transformation = struct {
-    pub const ConsumerInput = transformation.ConsumerInput;
-
-    pub fn consumer(arena: Allocator) !source.ast.Module {
-        var builder = source.Builder.init(arena);
-        return transformation.consumer(&builder);
-    }
-    pub fn indexedLayout(arena: Allocator) !source.ast.Module {
-        var builder = source.Builder.init(arena);
-        const entry = try transformation.indexedLayout(&builder);
-        return builder.module(entry, try builder.scalar(void));
-    }
-};
-
-pub const Instrumentation = struct {
-    pub const Hooks = instrumentation.Hooks;
-    pub const Trace = instrumentation.Trace;
-    pub const Output = instrumentation.Output;
-};
-
-pub fn Compiler(comptime backend: type, comptime exporter: anytype) type {
-    const Returned = @typeInfo(@TypeOf(exporter)).@"fn".return_type.?;
-    const Exported = @typeInfo(Returned).error_union.payload;
+pub fn Compiler(comptime backend: type) type {
     return struct {
         pub const checker_identity = backend.checker_identity;
         pub const Policy = @FieldType(backend.Options, "policy");
@@ -140,11 +140,23 @@ pub fn Compiler(comptime backend: type, comptime exporter: anytype) type {
         };
         pub const RecordProposal = backend.RecordProposal;
         pub const DeriveOptions = backend.DeriveOptions;
+        pub const Interfaces = construction.Interfaces;
+        pub const Source = backend.Source;
+        pub const Lowering = legacy.SourceBundle;
+        pub const Transport = @FieldType(Source, "transport");
         pub const SourceModule = backend.SourceModule;
         pub const SourceHelper = backend.SourceHelper;
-        pub const SourceReferences = backend.SourceReferences;
+        pub const SourceEntries = legacy.SourceEntries;
+        pub const SourceRole = legacy.SourceRole;
+        pub const PureEntry = legacy.PureEntry;
+        pub const Evidence = legacy.Evidence;
+        pub const Derivation = legacy.Derivation;
+        pub const Construction = construction.Evidence;
         pub const Lineage = artifact.Lineage;
-        pub const Source = @FieldType(Exported, "value");
+        pub const Anchor = artifact.Anchor;
+        pub const Layout = artifact.Layout;
+        pub const Role = artifact.Role;
+        pub const Parameter = artifact.Parameter;
 
         const default_policy = (backend.Options{ .horos_package = "" }).policy;
 
@@ -160,70 +172,9 @@ pub fn Compiler(comptime backend: type, comptime exporter: anytype) type {
             }
             return backend.compile(output, selected);
         }
-        pub fn validate(scratch: Allocator, runtime: []const u8, identity: Digest) !void {
-            var admitted = try trusted.Artifact.init(scratch, runtime, identity);
-            defer admitted.deinit();
-            return backend.validate(scratch, &admitted);
-        }
-        pub fn sourceReferences(arena: Allocator, module: source.ast.Module) !SourceReferences {
-            return (try backend.sourceReferences(arena, module)).value;
-        }
         pub fn exportSource(arena: Allocator, runtime: []const u8, identity: Digest) !Source {
             var admitted = try trusted.Artifact.init(arena, runtime, identity);
-            return (try exporter(arena, &admitted)).value;
+            return backend.source(arena, &admitted);
         }
     };
-}
-
-pub fn invoke(
-    scratch: Allocator,
-    output: Allocator,
-    command: []const u8,
-    realization: runtime_types.Realization,
-) ![]u8 {
-    return invocation.invokeBytesSelected(scratch, output, command, realization);
-}
-
-pub fn requireSurface(comptime ordinary: type, comptime checked: type) void {
-    comptime {
-        @setEvalBranchQuota(100_000);
-        sameNames(ordinary, checked);
-        sameNames(ordinary.Host, checked.Host);
-        sameNames(ordinary.Compiler, checked.Compiler);
-        var fields: []const []const u8 = &.{"scalar_field_reuse"};
-        for (std.meta.fieldNames(ordinary.Compiler.Options)) |name| fields = fields ++ .{name};
-        if (!equalNames(fields, std.meta.fieldNames(checked.Compiler.Options)))
-            @compileError("the checked Compiler options differ beyond scalar_field_reuse");
-        for (@typeInfo(ordinary).@"struct".decl_names) |name| {
-            if (std.mem.eql(u8, name, "Host") or std.mem.eql(u8, name, "Compiler")) continue;
-            const Ordinary = @TypeOf(@field(ordinary, name));
-            if (Ordinary != @TypeOf(@field(checked, name)) or
-                (Ordinary == type and @field(ordinary, name) != @field(checked, name)))
-                @compileError("the checked root declares " ++ name ++ " differently");
-        }
-    }
-}
-
-fn sameNames(comptime ordinary: type, comptime checked: type) void {
-    const names = declNames(ordinary);
-    if (!equalNames(names, declNames(checked)))
-        @compileError("the checked surface differs from the ordinary surface in " ++
-            @typeName(ordinary));
-}
-
-fn declNames(comptime T: type) []const []const u8 {
-    return switch (@typeInfo(T)) {
-        inline .@"struct", .@"opaque" => |info| info.decl_names,
-        else => unreachable,
-    };
-}
-
-fn equalNames(comptime left: []const []const u8, comptime right: []const []const u8) bool {
-    if (left.len != right.len) return false;
-    for (left) |name| {
-        for (right) |other| {
-            if (std.mem.eql(u8, name, other)) break;
-        } else return false;
-    }
-    return true;
 }

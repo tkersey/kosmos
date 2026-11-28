@@ -1,23 +1,64 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
 const kosmos = @import("root.zig");
+const checked = @import("recovery_root.zig");
 const handled = @import("boundary/sites.zig");
-
-const Entry = struct { type: type, path: []const u8 };
+const values = @import("boundary/values.zig");
 
 const header =
     \\# Kosmos host API
     \\
-    \\This reference is generated from the public declarations of `src/root.zig` by
-    \\`zig build generate-host-api`; `zig build check-host-api` fails when it differs from them.
-    \\`kosmos_recovery` declares the same names: its `Host` and `Compiler` run the checked
-    \\compiler, and its `Compiler.Options` adds `scalar_field_reuse: bool = false`. The checked
-    \\root refuses to compile when its names differ (`requireSurface` in
-    \\`src/boundary/functions.zig`). The laws behind these declarations are in
-    \\[executable semantics](executable-semantics.md#ownership-boundary).
+    \\This reference is generated from the public declarations of `src/root.zig` and
+    \\`src/recovery_root.zig` by `zig build generate-host-api`; `zig build check-host-api` fails
+    \\when it differs from them. Struct fields show their defaults.
+    \\
+    \\The stable contract of Kosmos 9.4.0 is every declaration under `kosmos` except
+    \\`kosmos.Diagnostics` and `kosmos.Programs`. Those two namespaces are outside the stable
+    \\contract and may change in any 9.x release. The laws behind these declarations are in
+    \\[executable semantics](executable-semantics.md#host-algebra).
+    \\
+;
+
+const table =
     \\
     \\| Declaration | Kind | Type |
     \\|---|---|---|
+    \\
+;
+
+const Part = struct { heading: []const u8, prefix: ?[]const u8 };
+
+const parts = [_]Part{
+    .{ .heading = "## Stable contract\n", .prefix = null },
+    .{ .heading = diagnostics_heading, .prefix = "kosmos.Diagnostics" },
+    .{ .heading = programs_heading, .prefix = "kosmos.Programs" },
+};
+
+const diagnostics_heading =
+    \\
+    \\## kosmos.Diagnostics: unstable
+    \\
+    \\Observations and selections outside the semantic contract: registry census, statistics,
+    \\the lockstep realization and abandonment of a fenced resident.
+    \\
+;
+
+const programs_heading =
+    \\
+    \\## kosmos.Programs: unstable
+    \\
+    \\Horos programs and program indexes that Kosmos ships as a library.
+    \\
+;
+
+const recovery_header =
+    \\
+    \\## kosmos_recovery
+    \\
+    \\The checked module declares every name above. These are the declarations whose types differ;
+    \\`src/boundary/surface.zig` refuses to compile `kosmos_recovery` when any other declaration
+    \\differs, when `Compiler.Options` differs beyond `scalar_field_reuse`, or when an operation
+    \\drops an error of the ordinary module.
     \\
 ;
 
@@ -25,8 +66,9 @@ const sites_header =
     \\
     \\## Handle positions
     \\
-    \\Every Host parameter whose type is a handle, as `operation:parameter` with the Host at 0. Each
-    \\simulated misuse event passes an invalid handle of every kind in every one of these positions
+    \\Every parameter of a Host operation (a function whose first parameter is `*Host`) whose
+    \\type is a handle, as `operation:parameter` with the Host at 0. Each simulated misuse event
+    \\passes an invalid handle of every kind in every one of these positions
     \\(`src/boundary/sites.zig`, `src/direct/simulation.zig`), and each call must be refused with
     \\`InvalidHandle` without changing a live object.
     \\
@@ -39,34 +81,317 @@ const reached_header =
     \\
     \\## Types reached without a public name
     \\
-    \\These Kosmos types appear in the declarations above. A host names them through the
-    \\declaration that reaches them, for example `@FieldType(kosmos.Pump, "cut")`.
+    \\These Kosmos types are reached by the boundary walk of the declarations above and have no
+    \\public name. A host names them through the declaration that reaches them.
     \\
     \\| Type | Kind | Fields |
     \\|---|---|---|
     \\
 ;
 
+const Ordinary = Reference(kosmos);
+const Checked = Reference(checked);
+
 pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writer(init.io, &buffer);
     const writer = &output.interface;
     try writer.writeAll(header);
-    inline for (comptime ordered()) |entry| try writer.writeAll(comptime describe(entry));
+    inline for (parts, 0..) |part, index| {
+        try writer.writeAll(part.heading ++ table);
+        inline for (comptime Ordinary.ordered()) |entry| {
+            if (comptime partOf(entry.path) == index) {
+                try writer.writeAll(comptime Ordinary.describe(entry));
+            }
+        }
+    }
+    try writer.writeAll(recovery_header ++ table);
+    inline for (comptime differences()) |shown| try writer.writeAll(shown);
     try writer.writeAll(sites_header);
-    inline for (comptime handled.handles(kosmos.Host)) |Handle| {
-        try writer.writeAll(comptime row(render(Handle), std.fmt.comptimePrint("{d}", .{
-            handled.count(kosmos.Host, Handle),
+    inline for (comptime handled.handles(kosmos)) |Handle| {
+        try writer.writeAll(comptime row(Ordinary.render(Handle), std.fmt.comptimePrint("{d}", .{
+            handled.count(kosmos, Handle),
         }), positions(Handle)));
     }
     try writer.writeAll(reached_header);
     inline for (comptime reached()) |T| {
-        try writer.writeAll(comptime row(@typeName(T), kind(T), contents(T)));
+        try writer.writeAll(comptime row(@typeName(T), kind(T), Ordinary.contents(T)));
     }
     try writer.flush();
 }
 
-const named = collect("kosmos", kosmos);
+fn partOf(comptime path: []const u8) usize {
+    inline for (parts, 0..) |part, index| {
+        if (part.prefix) |prefix| if (std.mem.startsWith(u8, path, prefix)) return index;
+    }
+    return 0;
+}
+
+fn differences() []const []const u8 {
+    comptime {
+        @setEvalBranchQuota(100_000_000);
+        const ordinary = Ordinary.ordered();
+        var found: []const []const u8 = &.{};
+        for (Checked.ordered()) |entry| {
+            const shown = Checked.describe(entry);
+            for (ordinary) |other| {
+                if (!std.mem.eql(u8, other.path, entry.path)) continue;
+                if (!std.mem.eql(u8, Ordinary.describe(other), shown)) found = found ++ .{shown};
+                break;
+            } else found = found ++ .{shown};
+        }
+        return found;
+    }
+}
+
+fn reached() []const type {
+    comptime {
+        const walk = values.walk(kosmos, values.contract(kosmos));
+        var found: []const type = &.{};
+        for (walk.unnamed) |T| {
+            if (native(T) and !anonymous(T)) found = found ++ &[_]type{T};
+        }
+        return found;
+    }
+}
+
+fn positions(comptime Handle: type) []const u8 {
+    comptime {
+        var text: []const u8 = "";
+        for (handled.sites(kosmos)) |site| {
+            if (site.handle != Handle) continue;
+            const separator = if (text.len == 0) "" else ", ";
+            const owner = if (site.container == kosmos.Host) "" else "Diagnostics.";
+            const shown = .{ owner, site.operation, site.position };
+            const at = std.fmt.comptimePrint("{s}{s}:{d}", shown);
+            text = text ++ separator ++ at;
+        }
+        return text;
+    }
+}
+
+const Entry = struct { type: type, path: []const u8 };
+const Declaration = struct { owner: type, name: []const u8, path: []const u8 };
+const Frame = struct { owner: type, path: []const u8, next: usize };
+const owners_max = 256;
+const declarations_max = 4096;
+
+fn Reference(comptime Root: type) type {
+    return struct {
+        const named = collect("kosmos", Root);
+
+        fn collect(comptime path: []const u8, comptime Owner: type) []const Entry {
+            comptime {
+                @setEvalBranchQuota(1_000_000);
+                var pending: []const Entry = &.{.{ .type = Owner, .path = path }};
+                var found: []const Entry = &.{};
+                for (0..owners_max) |_| {
+                    if (pending.len == 0) return found;
+                    const owner = pending[0];
+                    pending = pending[1..];
+                    for (declNames(owner.type)) |name| {
+                        const value = @field(owner.type, name);
+                        if (@TypeOf(value) != type) continue;
+                        const at: Entry = .{ .type = value, .path = owner.path ++ "." ++ name };
+                        if (native(value) and !reachedFirst(found, value))
+                            pending = pending ++ .{at};
+                        found = found ++ .{at};
+                    }
+                }
+                @compileError("the public surface has more than owners_max namespaces");
+            }
+        }
+
+        fn reachedFirst(comptime found: []const Entry, comptime T: type) bool {
+            for (found) |entry| if (entry.type == T) return true;
+            return false;
+        }
+
+        fn publicName(comptime T: type) ?[]const u8 {
+            comptime {
+                var best: ?[]const u8 = null;
+                for (named) |entry| {
+                    if (entry.type != T) continue;
+                    if (best == null or depth(entry.path) < depth(best.?)) best = entry.path;
+                }
+                return best;
+            }
+        }
+
+        fn render(comptime T: type) []const u8 {
+            comptime {
+                @setEvalBranchQuota(1_000_000);
+                if (T == std.mem.Allocator) return "Allocator";
+                if (publicName(T)) |path| return path["kosmos.".len..];
+                if (anonymous(T)) return structure(T);
+                return switch (@typeInfo(T)) {
+                    .@"struct", .@"union", .@"enum", .@"opaque" => @typeName(T),
+                    else => structure(T),
+                };
+            }
+        }
+
+        fn structure(comptime T: type) []const u8 {
+            comptime {
+                return switch (@typeInfo(T)) {
+                    .pointer => |info| pointer(info) ++ render(info.child),
+                    .optional => |info| "?" ++ render(info.child),
+                    .array => |info| std.fmt.comptimePrint("[{d}]", .{info.len}) ++
+                        render(info.child),
+                    .error_union => |info| errors(info.error_set) ++ "!" ++ render(info.payload),
+                    .error_set => errors(T),
+                    .@"fn" => signature(T),
+                    .@"struct", .@"union", .@"enum" => kind(T) ++ " " ++ contents(T),
+                    else => @typeName(T),
+                };
+            }
+        }
+
+        fn signature(comptime Function: type) []const u8 {
+            comptime {
+                const info = @typeInfo(Function).@"fn";
+                var text: []const u8 = "fn (";
+                for (info.param_types, 0..) |Parameter, index| {
+                    text = text ++ (if (index == 0) "" else ", ") ++ render(Parameter.?);
+                }
+                return text ++ ") " ++ render(info.return_type.?);
+            }
+        }
+
+        fn contents(comptime T: type) []const u8 {
+            comptime {
+                switch (@typeInfo(T)) {
+                    .@"enum" => |info| return "{ " ++ join(info.field_names) ++
+                        (if (info.mode == .nonexhaustive) "_" else "") ++ " }",
+                    .@"union" => |info| return fields(info.field_names, info.field_types, null),
+                    .@"struct" => |info| return fields(
+                        info.field_names,
+                        info.field_types,
+                        info.field_attrs,
+                    ),
+                    .@"opaque" => return "",
+                    else => return structure(T),
+                }
+            }
+        }
+
+        fn fields(
+            comptime names: []const [:0]const u8,
+            comptime types: []const type,
+            comptime attrs: ?[]const std.builtin.Type.Struct.FieldAttributes,
+        ) []const u8 {
+            comptime {
+                if (names.len == 0) return "";
+                var text: []const u8 = "";
+                for (names, types, 0..) |name, Field, index| {
+                    const default = if (attrs) |all| fallback(Field, all[index]) else "";
+                    const separator = if (index == 0) "" else ", ";
+                    text = text ++ separator ++ name ++ ": " ++ render(Field) ++ default;
+                }
+                return "{ " ++ text ++ " }";
+            }
+        }
+
+        fn ordered() []const Declaration {
+            comptime {
+                @setEvalBranchQuota(10_000_000);
+                var stack: []const Frame = &.{.{ .owner = Root, .path = "kosmos", .next = 0 }};
+                var found: []const Declaration = &.{};
+                for (0..declarations_max) |_| {
+                    if (stack.len == 0) return found;
+                    const top = stack[stack.len - 1];
+                    const names = declNames(top.owner);
+                    stack = stack[0 .. stack.len - 1];
+                    if (top.next == names.len) continue;
+                    const name = names[top.next];
+                    const at = top.path ++ "." ++ name;
+                    const rest: Frame = .{
+                        .owner = top.owner,
+                        .path = top.path,
+                        .next = top.next + 1,
+                    };
+                    stack = stack ++ .{rest};
+                    found = found ++ .{Declaration{ .owner = top.owner, .name = name, .path = at }};
+                    const value = @field(top.owner, name);
+                    if (@TypeOf(value) == type and native(value) and primary(value, at))
+                        stack = stack ++ .{Frame{ .owner = value, .path = at, .next = 0 }};
+                }
+                @compileError("the public surface has more than declarations_max declarations");
+            }
+        }
+
+        fn primary(comptime T: type, comptime path: []const u8) bool {
+            return std.mem.eql(u8, publicName(T).?, path);
+        }
+
+        fn describe(comptime entry: Declaration) []const u8 {
+            comptime {
+                const value = @field(entry.owner, entry.name);
+                const Value = @TypeOf(value);
+                if (Value == type) {
+                    const alias = "= " ++ render(value);
+                    const shown = if (primary(value, entry.path)) contents(value) else alias;
+                    return row(entry.path, kind(value), shown);
+                }
+                if (@typeInfo(Value) == .@"fn") return row(entry.path, "fn", render(Value));
+                return row(entry.path, "value", render(Value) ++ " = " ++ literal(value));
+            }
+        }
+    };
+}
+
+fn fallback(
+    comptime Field: type,
+    comptime attrs: std.builtin.Type.Struct.FieldAttributes,
+) []const u8 {
+    comptime {
+        const value = attrs.defaultValue(Field) orelse return "";
+        return " = " ++ literal(value);
+    }
+}
+
+fn literal(comptime value: anytype) []const u8 {
+    comptime {
+        const T = @TypeOf(value);
+        switch (@typeInfo(T)) {
+            .optional => return if (value) |inner| scalar(inner) else "null",
+            .pointer => |info| if (info.size == .slice and info.child != u8) {
+                var text: []const u8 = "";
+                for (value, 0..) |element, index| {
+                    text = text ++ (if (index == 0) "" else ", ") ++ scalar(element);
+                }
+                return "&.{" ++ text ++ "}";
+            },
+            .@"struct" => |info| {
+                var text: []const u8 = "";
+                for (info.field_names) |name| {
+                    const separator = if (text.len == 0) "" else ", ";
+                    text = text ++ separator ++ "." ++ name ++ " = " ++ scalar(@field(value, name));
+                }
+                return if (text.len == 0) ".{}" else ".{ " ++ text ++ " }";
+            },
+            .@"union" => {
+                const tag = @tagName(std.meta.activeTag(value));
+                if (@FieldType(T, tag) == void) return "." ++ tag;
+                return ".{ ." ++ tag ++ " = " ++ scalar(@field(value, tag)) ++ " }";
+            },
+            else => {},
+        }
+        return scalar(value);
+    }
+}
+
+fn scalar(comptime value: anytype) []const u8 {
+    return switch (@typeInfo(@TypeOf(value))) {
+        .@"enum" => "." ++ @tagName(value),
+        .pointer => |info| if (info.size == .slice and info.child == u8 or
+            info.size == .one and @typeInfo(info.child) == .array)
+            "\"" ++ value ++ "\""
+        else
+            std.fmt.comptimePrint("{any}", .{value}),
+        else => std.fmt.comptimePrint("{any}", .{value}),
+    };
+}
 
 fn declNames(comptime T: type) []const []const u8 {
     return switch (@typeInfo(T)) {
@@ -84,7 +409,15 @@ fn container(comptime T: type) bool {
 
 fn native(comptime T: type) bool {
     const name = @typeName(T);
-    const roots = .{ "root.", "boundary.", "semantic.", "interpreter_v2.", "base.", "direct." };
+    const roots = .{
+        "root.",
+        "recovery_root.",
+        "boundary.",
+        "semantic.",
+        "interpreter_v2.",
+        "base.",
+        "direct.",
+    };
     inline for (roots) |at| {
         if (std.mem.startsWith(u8, name, at)) return container(T);
     }
@@ -98,75 +431,8 @@ fn anonymous(comptime T: type) bool {
         std.mem.indexOf(u8, name, "__union_") != null;
 }
 
-const owners_max = 256;
-
-fn collect(comptime path: []const u8, comptime Root: type) []const Entry {
-    comptime {
-        @setEvalBranchQuota(1_000_000);
-        var pending: []const Entry = &.{.{ .type = Root, .path = path }};
-        var found: []const Entry = &.{};
-        for (0..owners_max) |_| {
-            if (pending.len == 0) return found;
-            const owner = pending[0];
-            pending = pending[1..];
-            for (declNames(owner.type)) |name| {
-                const value = @field(owner.type, name);
-                if (@TypeOf(value) != type) continue;
-                const at: Entry = .{ .type = value, .path = owner.path ++ "." ++ name };
-                if (native(value) and !reachedFirst(found, value)) pending = pending ++ .{at};
-                found = found ++ .{at};
-            }
-        }
-        @compileError("the public surface has more than owners_max namespaces");
-    }
-}
-
-fn reachedFirst(comptime found: []const Entry, comptime T: type) bool {
-    for (found) |entry| if (entry.type == T) return true;
-    return false;
-}
-
-fn publicName(comptime T: type) ?[]const u8 {
-    comptime {
-        var best: ?[]const u8 = null;
-        for (named) |entry| {
-            if (entry.type != T) continue;
-            if (best == null or depth(entry.path) < depth(best.?)) best = entry.path;
-        }
-        return best;
-    }
-}
-
 fn depth(comptime path: []const u8) usize {
     return std.mem.count(u8, path, ".");
-}
-
-fn render(comptime T: type) []const u8 {
-    comptime {
-        @setEvalBranchQuota(1_000_000);
-        if (T == std.mem.Allocator) return "Allocator";
-        if (publicName(T)) |path| return path["kosmos.".len..];
-        if (anonymous(T)) return structure(T);
-        return switch (@typeInfo(T)) {
-            .@"struct", .@"union", .@"enum", .@"opaque" => @typeName(T),
-            else => structure(T),
-        };
-    }
-}
-
-fn structure(comptime T: type) []const u8 {
-    comptime {
-        return switch (@typeInfo(T)) {
-            .pointer => |info| pointer(info) ++ render(info.child),
-            .optional => |info| "?" ++ render(info.child),
-            .array => |info| std.fmt.comptimePrint("[{d}]", .{info.len}) ++ render(info.child),
-            .error_union => |info| errors(info.error_set) ++ "!" ++ render(info.payload),
-            .error_set => errors(T),
-            .@"fn" => signature(T),
-            .@"struct", .@"union", .@"enum" => kind(T) ++ " " ++ contents(T),
-            else => @typeName(T),
-        };
-    }
 }
 
 fn pointer(comptime info: std.builtin.Type.Pointer) []const u8 {
@@ -201,35 +467,6 @@ fn join(comptime names: []const []const u8) []const u8 {
     }
 }
 
-fn signature(comptime Function: type) []const u8 {
-    comptime {
-        const info = @typeInfo(Function).@"fn";
-        var text: []const u8 = "fn (";
-        for (info.param_types, 0..) |Parameter, index| {
-            text = text ++ (if (index == 0) "" else ", ") ++ render(Parameter.?);
-        }
-        return text ++ ") " ++ render(info.return_type.?);
-    }
-}
-
-fn contents(comptime T: type) []const u8 {
-    comptime {
-        const info = switch (@typeInfo(T)) {
-            inline .@"struct", .@"union" => |info| info,
-            .@"enum" => |info| return "{ " ++ join(info.field_names) ++
-                (if (info.mode == .nonexhaustive) "_" else "") ++ " }",
-            .@"opaque" => return "",
-            else => return structure(T),
-        };
-        if (info.field_names.len == 0) return "";
-        var text: []const u8 = "";
-        for (info.field_names, info.field_types, 0..) |name, Field, index| {
-            text = text ++ (if (index == 0) "" else ", ") ++ name ++ ": " ++ render(Field);
-        }
-        return "{ " ++ text ++ " }";
-    }
-}
-
 fn kind(comptime T: type) []const u8 {
     return switch (@typeInfo(T)) {
         .@"struct" => |info| if (info.field_names.len == 0) "namespace" else "struct",
@@ -237,128 +474,6 @@ fn kind(comptime T: type) []const u8 {
         .@"enum" => |info| if (info.mode == .nonexhaustive) "handle" else "enum",
         .@"opaque" => "opaque",
         else => "type",
-    };
-}
-
-fn reached() []const type {
-    comptime {
-        @setEvalBranchQuota(10_000_000);
-        var pending: []const type = &.{};
-        for (named) |entry| pending = pending ++ &[_]type{entry.type};
-        for (named) |entry| pending = pending ++ functions(entry.type);
-        pending = pending ++ functions(kosmos);
-        var seen: []const type = &.{};
-        var found: []const type = &.{};
-        while (pending.len != 0) {
-            const T = pending[0];
-            pending = pending[1..];
-            if (contains(seen, T)) continue;
-            seen = seen ++ &[_]type{T};
-            if (native(T) and !anonymous(T) and publicName(T) == null) found = found ++ &[_]type{T};
-            pending = pending ++ children(T);
-        }
-        return found;
-    }
-}
-
-fn functions(comptime T: type) []const type {
-    comptime {
-        var found: []const type = &.{};
-        for (declNames(T)) |name| {
-            const Value = @TypeOf(@field(T, name));
-            if (@typeInfo(Value) == .@"fn") found = found ++ &[_]type{Value};
-        }
-        return found;
-    }
-}
-
-fn children(comptime T: type) []const type {
-    comptime {
-        if (!native(T) and container(T)) return &.{};
-        return switch (@typeInfo(T)) {
-            .pointer => |info| &.{info.child},
-            .optional => |info| &.{info.child},
-            .array => |info| &.{info.child},
-            .error_union => |info| &.{info.payload},
-            .@"fn" => |info| params: {
-                var found: []const type = &.{info.return_type.?};
-                for (info.param_types) |Parameter| found = found ++ &[_]type{Parameter.?};
-                break :params found;
-            },
-            inline .@"struct", .@"union" => |info| info.field_types,
-            else => &.{},
-        };
-    }
-}
-
-fn contains(comptime list: []const type, comptime T: type) bool {
-    for (list) |known| if (known == T) return true;
-    return false;
-}
-
-const Declaration = struct { owner: type, name: []const u8, path: []const u8 };
-const Frame = struct { owner: type, path: []const u8, next: usize };
-const declarations_max = 4096;
-
-fn ordered() []const Declaration {
-    comptime {
-        @setEvalBranchQuota(10_000_000);
-        var stack: []const Frame = &.{.{ .owner = kosmos, .path = "kosmos", .next = 0 }};
-        var found: []const Declaration = &.{};
-        for (0..declarations_max) |_| {
-            if (stack.len == 0) return found;
-            const top = stack[stack.len - 1];
-            const names = declNames(top.owner);
-            stack = stack[0 .. stack.len - 1];
-            if (top.next == names.len) continue;
-            const name = names[top.next];
-            const at = top.path ++ "." ++ name;
-            stack = stack ++ .{Frame{ .owner = top.owner, .path = top.path, .next = top.next + 1 }};
-            found = found ++ .{Declaration{ .owner = top.owner, .name = name, .path = at }};
-            const value = @field(top.owner, name);
-            if (@TypeOf(value) == type and native(value) and primary(value, at))
-                stack = stack ++ .{Frame{ .owner = value, .path = at, .next = 0 }};
-        }
-        @compileError("the public surface has more than declarations_max declarations");
-    }
-}
-
-fn primary(comptime T: type, comptime path: []const u8) bool {
-    return std.mem.eql(u8, publicName(T).?, path);
-}
-
-fn describe(comptime entry: Declaration) []const u8 {
-    comptime {
-        const value = @field(entry.owner, entry.name);
-        const Value = @TypeOf(value);
-        if (Value == type) {
-            const alias = "= " ++ render(value);
-            const shown = if (primary(value, entry.path)) contents(value) else alias;
-            return row(entry.path, kind(value), shown);
-        }
-        if (@typeInfo(Value) == .@"fn") return row(entry.path, "fn", render(Value));
-        return row(entry.path, "value", render(Value) ++ " = " ++ literal(value));
-    }
-}
-
-fn positions(comptime Handle: type) []const u8 {
-    comptime {
-        var text: []const u8 = "";
-        for (handled.sites(kosmos.Host)) |site| {
-            if (site.handle != Handle) continue;
-            const separator = if (text.len == 0) "" else ", ";
-            const at = std.fmt.comptimePrint("{s}:{d}", .{ site.operation, site.position });
-            text = text ++ separator ++ at;
-        }
-        return text;
-    }
-}
-
-fn literal(comptime value: anytype) []const u8 {
-    return switch (@typeInfo(@TypeOf(value))) {
-        .@"enum" => "." ++ @tagName(value),
-        .pointer => "\"" ++ value ++ "\"",
-        else => std.fmt.comptimePrint("{any}", .{value}),
     };
 }
 

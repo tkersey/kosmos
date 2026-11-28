@@ -9,6 +9,7 @@ const Identity = struct {
 
 const Contract = struct {
     pub const Host = kosmos.Host;
+    pub const Reference = kosmos.Capsule.Reference;
     pub const Checkpoint = struct {
         allocator: std.mem.Allocator,
         state: []u8,

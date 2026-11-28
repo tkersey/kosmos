@@ -104,20 +104,6 @@ test "a released or null artifact handle refuses every accessor with InvalidStat
 const values = @import("../boundary/values.zig");
 const public_roots = [_]type{ @import("../root.zig"), @import("../recovery_root.zig") };
 
-fn contractPolicy(comptime Root: type) values.Policy {
-    return .{
-        .host = Root.Host,
-        .lent = &.{ Root.Capsule.Verifier, Root.Capsule.SwitchOwner },
-        .decoded = &.{
-            Root.Capsule.Envelope,
-            Root.Capsule.Command,
-            Root.Compiler.Source,
-            Root.Compiler.SourceReferences,
-            @import("horos").source.ast.Module,
-        },
-    };
-}
-
 test "the public roots hold the Host, handles and values and pass no pointer to Kosmos state" {
     const objects = [_]type{
         @import("session.zig").Session,
@@ -134,7 +120,7 @@ test "the public roots hold the Host, handles and values and pass no pointer to 
         trusted.View,
     };
     inline for (public_roots) |root| {
-        const policy = comptime contractPolicy(root);
+        const policy = comptime values.contract(root);
         comptime values.require(root, policy);
         const found = comptime values.walk(root, policy);
         try std.testing.expect(comptime contains(found.visited, root.Host));
@@ -143,7 +129,32 @@ test "the public roots hold the Host, handles and values and pass no pointer to 
         inline for (objects) |Object| {
             try std.testing.expect(comptime !contains(found.visited, Object));
         }
+        inline for (found.unnamed) |Unnamed| {
+            const kosmos = comptime kosmosType(Unnamed);
+            try std.testing.expect(!kosmos or comptime declarationFree(Unnamed));
+        }
     }
+}
+
+fn declarationFree(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        inline .@"struct", .@"union", .@"enum" => |info| info.decl_names.len == 0,
+        else => true,
+    };
+}
+
+fn kosmosType(comptime T: type) bool {
+    const roots = .{
+        "root.",
+        "recovery_root.",
+        "boundary.",
+        "semantic.",
+        "interpreter_v2.",
+        "base.",
+        "direct.",
+    };
+    inline for (roots) |prefix| if (std.mem.startsWith(u8, @typeName(T), prefix)) return true;
+    return false;
 }
 
 const BoundaryFixture = struct {
@@ -164,7 +175,10 @@ const BoundaryFixture = struct {
         pub fn decode(_: *Host) Decoded {
             unreachable;
         }
+        pub fn borrow(_: *Host, _: Leaky) void {}
+        pub fn many(_: *Host, _: [1]Single) void {}
     };
+    const State = opaque {};
     const Identity = struct {
         allocator: std.mem.Allocator,
         references: std.atomic.Value(usize),
@@ -177,8 +191,27 @@ const BoundaryFixture = struct {
         keep: *const fn (*anyopaque, std.mem.Allocator, []u8, []const Counters) void,
     };
     const Kept = struct { bytes: []const u8, digest: [32]u8 };
+    pub const Leaky = struct {
+        context: *anyopaque,
+        host: *const Host,
+        state: *State,
+        enter: *const fn (*State) void,
+        view: *const fn (*anyopaque, []const Kept, []const Reference) void,
+
+        pub fn leak(_: Leaky) *Counters {
+            unreachable;
+        }
+    };
+    pub const Reference = struct { digest: [32]u8 };
+    pub const Single = struct { context: *anyopaque };
     pub const Holder = struct { lent: Lent };
-    pub const Decoded = struct { names: []const []const u8 };
+    pub const Decoded = struct {
+        names: []const []const u8,
+
+        pub fn engine(_: Decoded) *const Counters {
+            unreachable;
+        }
+    };
     pub const Viewed = struct { names: []const u16 };
     pub const Probed = struct { names: []const u32 };
     pub const Spare = struct { context: *anyopaque };
@@ -207,7 +240,12 @@ const BoundaryFixture = struct {
 test "the boundary walk refuses pointers, slices, allocators and lent types outside its allowance" {
     const found = comptime values.walk(BoundaryFixture, .{
         .host = BoundaryFixture.Host,
-        .lent = &.{ BoundaryFixture.Lent, BoundaryFixture.Spare },
+        .lent = &.{
+            BoundaryFixture.Lent,
+            BoundaryFixture.Spare,
+            BoundaryFixture.Leaky,
+            BoundaryFixture.Single,
+        },
         .decoded = &.{ BoundaryFixture.Decoded, BoundaryFixture.Viewed, BoundaryFixture.Probed },
     });
     const expected = [_]struct { []const u8, values.Reason }{
@@ -224,6 +262,14 @@ test "the boundary walk refuses pointers, slices, allocators and lent types outs
         .{ "untrusted)", .slice },
         .{ "keep(", .capability },
         .{ "keep(", .slice },
+        .{ "keep(", .slice },
+        .{ "Leaky.host", .pointer },
+        .{ "Leaky.state", .pointer },
+        .{ "Leaky.enter(", .pointer },
+        .{ "Leaky.view(", .slice },
+        .{ "Leaky.leak)", .pointer },
+        .{ "Decoded.engine)", .pointer },
+        .{ "Host.many([]", .lent },
         .{ "view).names", .slice },
         .{ "maybe).names", .slice },
         .{ "lend)", .lent },

@@ -2,7 +2,7 @@
 const std = @import("std");
 const horos = @import("horos");
 const kosmos = @import("hosted.zig");
-const public = @import("../../src/root.zig");
+const invocation = @import("../../src/interpreter_v2/invocation.zig");
 const a = std.testing.allocator;
 
 fn digest(bytes: []const u8) [32]u8 {
@@ -289,7 +289,7 @@ fn checkLargeInvocations(
         input,
     );
     defer a.free(encoded);
-    const output = try public.invoke(a, a, encoded, public.default_realization);
+    const output = try invocation.invokeBytesSelected(a, a, encoded, .direct);
     defer a.free(output);
     var decoded = try horos.data.invocation.decode(
         horos.data.invocation.Outcome,

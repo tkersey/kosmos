@@ -126,7 +126,7 @@ fn measureSample(
     result.start_ns = start.durationTo(now(io)).nanoseconds;
     result.start_peak = resident_meter.peak;
     result.start_live = resident_meter.live;
-    try host.observeStatistics(resident);
+    try kosmos.Diagnostics.observeStatistics(host, resident);
     resident_meter.resetObservation();
     const publish_start = now(io);
     const publication = try host.publish(resident, .{
@@ -135,7 +135,8 @@ fn measureSample(
     result.publish_ns = publish_start.durationTo(now(io)).nanoseconds;
     result.publish_peak = resident_meter.peak;
     result.publish_output_peak = output_meter.peak;
-    result.publication_projections = (try host.statistics(resident)).state_projections;
+    const counted = try kosmos.Diagnostics.statistics(host, resident);
+    result.publication_projections = counted.state_projections;
     if (result.publication_projections != 1) return error.DuplicateProjection;
     const receipt = publication.checkpoint.?;
     output_meter.allocator().free(publication.outcome.encoded);
@@ -195,7 +196,7 @@ fn measureRestore(
     result.restore_peak = restore_meter.peak;
     result.restore_live = restore_meter.live;
     const control: kosmos.Control = if (result.external) blk: {
-        const pending = try host.drive(restored, a, .none, .{ .quantum = 0 });
+        const pending = try drive(host, restored, a, .none, 0);
         defer a.free(pending);
         var outcome = try data.invocation.decode(data.invocation.Outcome, a, pending);
         defer outcome.deinit();
@@ -212,7 +213,7 @@ fn measureRestore(
         ) };
     } else .resume_yield;
     defer if (control == .reply) a.free(control.reply);
-    const terminal = try host.drive(restored, a, control, .{});
+    const terminal = try drive(host, restored, a, control, null);
     defer a.free(terminal);
     var outcome = try data.invocation.decode(data.invocation.Outcome, a, terminal);
     defer outcome.deinit();
@@ -220,4 +221,15 @@ fn measureRestore(
         return error.ResultChanged;
     try host.close(restored);
     if (restore_meter.live != 0) return error.LeakedOwner;
+}
+
+fn drive(
+    host: *Host,
+    resident: kosmos.Resident,
+    output: std.mem.Allocator,
+    control: kosmos.Control,
+    quantum: ?u64,
+) ![]u8 {
+    const options: kosmos.Publish = .{ .quantum = quantum };
+    return (try host.publish(resident, .{ .encoded = output }, control, options)).outcome.encoded;
 }

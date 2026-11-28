@@ -47,7 +47,7 @@ pub fn release(host: *Host) void {
 pub const Fixture = struct {
     host: *Host,
     program: []u8,
-    prepared: Host.Prepared,
+    prepared: kosmos.Prepared,
 
     pub fn init(external: bool, realization: kosmos.Realization) !Fixture {
         const host = try Host.create(a, capacities);
@@ -64,15 +64,15 @@ pub const Fixture = struct {
         release(self.host);
         a.free(self.program);
     }
-    pub fn start(self: *Fixture) !Host.Resident {
+    pub fn start(self: *Fixture) !kosmos.Resident {
         return self.host.start(self.prepared, a, &argument);
     }
-    pub fn restore(self: *Fixture, state: []const u8) !Host.Resident {
+    pub fn restore(self: *Fixture, state: []const u8) !kosmos.Resident {
         return self.host.restore(self.prepared, a, state);
     }
     pub fn publish(
         self: *Fixture,
-        resident: Host.Resident,
+        resident: kosmos.Resident,
         control: kosmos.Control,
         quantum: ?u64,
     ) !Published {

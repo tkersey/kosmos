@@ -5,24 +5,63 @@ const kosmos = @import("../root.zig");
 const abi = @import("abi.zig");
 
 const Host = kosmos.Host;
-const handles = [_]type{ Host.Prepared, Host.Resident, Host.RuntimeArtifact };
+const handles = [_]type{ kosmos.Prepared, kosmos.Resident, kosmos.RuntimeArtifact };
 
+pub const Realization = kosmos.Diagnostics.Realization;
+pub const Drive = struct { quantum: ?u64 = null, checkpoint: bool = false };
 pub const Error = error{InvalidControl};
+
+pub const Operations = struct {
+    pub const releasePrepared = Host.releasePrepared;
+    pub const start = Host.start;
+    pub const restore = Host.restore;
+    pub const checkpoint = Host.checkpoint;
+    pub const takeCheckpoint = Host.takeCheckpoint;
+    pub const close = Host.close;
+    pub const abandon = kosmos.Diagnostics.abandon;
+
+    pub fn prepare(
+        host: *Host,
+        allocator: std.mem.Allocator,
+        image: []const u8,
+        realization: Realization,
+    ) !kosmos.Prepared {
+        const selected: kosmos.Realization = if (realization == .core) .core else .direct;
+        const prepared = try host.prepare(allocator, image, selected);
+        if (realization != .lockstep) return prepared;
+        const derived = kosmos.Diagnostics.derive(host, prepared, realization);
+        try host.releasePrepared(prepared);
+        return derived;
+    }
+    pub fn drive(
+        host: *Host,
+        resident: kosmos.Resident,
+        output: std.mem.Allocator,
+        control: kosmos.Control,
+        options: Drive,
+    ) ![]u8 {
+        const published = try host.publish(resident, .{ .encoded = output }, control, .{
+            .quantum = options.quantum,
+            .checkpoint = if (options.checkpoint) .inline_state else .none,
+        });
+        return published.outcome.encoded;
+    }
+};
 
 pub const Supplied = struct {
     objects: std.mem.Allocator,
     results: std.mem.Allocator,
-    realization: kosmos.Realization,
+    realization: Realization,
 };
 
 const Context = struct {
     bytes: []const u8,
     allocator: std.mem.Allocator,
-    realization: kosmos.Realization,
+    realization: Realization,
 };
 
 fn Operation(comptime operation: []const u8) type {
-    return @TypeOf(@field(Host, operation));
+    return @TypeOf(@field(Operations, operation));
 }
 
 fn parameters(comptime operation: []const u8) []const ?type {
@@ -52,7 +91,7 @@ pub fn creates(comptime operation: []const u8) bool {
 }
 
 fn supplied(comptime T: type) bool {
-    return T == std.mem.Allocator or T == kosmos.Realization;
+    return T == std.mem.Allocator or T == Realization;
 }
 
 const Leaf = struct { outer: [:0]const u8, inner: ?[:0]const u8, Payload: type };
@@ -160,7 +199,7 @@ fn decodeScalar(comptime T: type, wire: anytype, comptime at: usize) Error!T {
 
 fn decode(comptime T: type, wire: anytype, comptime at: usize, context: Context) Error!T {
     if (T == std.mem.Allocator) return context.allocator;
-    if (T == kosmos.Realization) return context.realization;
+    if (T == Realization) return context.realization;
     if (T == []const u8) return context.bytes;
     switch (@typeInfo(T)) {
         .@"union" => return select(T, wire[at], context.bytes),
@@ -215,9 +254,9 @@ comptime {
 }
 
 fn handleRole(comptime T: type) []const u8 {
-    if (T == Host.Prepared) return "prepared";
-    if (T == Host.Resident) return "resident";
-    if (T == Host.RuntimeArtifact) return "runtime";
+    if (T == kosmos.Prepared) return "prepared";
+    if (T == kosmos.Resident) return "resident";
+    if (T == kosmos.RuntimeArtifact) return "runtime";
     @compileError("no role for " ++ @typeName(T));
 }
 

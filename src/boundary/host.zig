@@ -15,32 +15,44 @@ const experiments = @import("../semantic/experiment.zig");
 const preparation = @import("../interpreter_v2/prepared.zig");
 const runtime_types = @import("../interpreter_v2/runtime_types.zig");
 const artifact = @import("../semantic/artifact.zig");
+const boundary = @This();
 
 pub const Error = registry.Error;
-pub const Realization = runtime_types.Realization;
-pub const default_realization = runtime_types.default_realization;
-pub const Statistics = runtime_types.Statistics;
+pub const Realization = enum { core, direct };
+pub const default_realization: Realization = .direct;
 pub const Control = protocol.Control;
-pub const Drive = residents.Drive;
 pub const Publish = residents.Publish;
 pub const CheckpointMode = @FieldType(Publish, "checkpoint");
 pub const Ticket = residents.Ticket;
 pub const Digest = trusted.Artifact.Digest;
+pub const Cut = service.Cut;
+pub const Status = @FieldType(Cut, "status");
+pub const Reason = protocol.Reason;
+pub const Observation = @import("../semantic/observe.zig").Observation;
+pub const Requirements = artifact.Requirements;
+pub const Prepared = registry.Handle(session.Prepared);
+pub const Resident = registry.Handle(Running);
+pub const RuntimeArtifact = registry.Handle(trusted.Artifact);
+pub const Experiment = registry.Handle(Trial);
+pub const Capacities = struct {
+    prepared: u16,
+    resident: u16,
+    runtime: u16,
+    experiment: u16 = 0,
+};
+const Census = struct {
+    prepared: usize,
+    resident: usize,
+    runtime: usize,
+    experiment: usize = 0,
+};
 const Hooks = instrumentation.Hooks;
 const TraceOutput = instrumentation.Output;
-const Cut = service.Cut;
 
 pub const Destination = union(enum) { encoded: std.mem.Allocator, buffer: []u8 };
 pub const Published = union(enum) { encoded: []u8, buffer: usize };
 pub const Checkpoint = struct { state: []u8, pending_digest: ?[32]u8, ticket: Ticket };
-pub const CapsuleReceipt = struct {
-    capsule: []u8,
-    ticket: Ticket,
-
-    pub fn kind(self: CapsuleReceipt) ?Capsule.Kind {
-        return self.ticket.kind;
-    }
-};
+pub const CapsuleReceipt = struct { capsule: []u8, ticket: Ticket };
 pub const Publication = struct {
     outcome: Published,
     checkpoint: ?Checkpoint,
@@ -64,8 +76,8 @@ pub const Manifest = struct {
     horos_package: []u8,
     zig: []u8,
     policy: []u8,
-    requirements: Requirements,
-    lineage: ?Lineage,
+    requirements: Manifest.Requirements,
+    lineage: ?Manifest.Lineage,
     text: []u8,
 
     pub const Requirements = struct { base: []u8, admission: []u8, bridge: []u8 };
@@ -87,18 +99,21 @@ pub const ExperimentSegment = struct {
     checkpoint: []u8,
     observation: []u8,
     guest_work: u64,
-    stage: experiments.Stage,
+    stage: ExperimentStatus.Stage,
 };
 pub const ExperimentPump = union(enum) { suspended, complete: ExperimentSegment };
 pub const ExperimentStatus = struct {
-    phase: experiments.Phase,
-    stage: experiments.Stage,
+    phase: Phase,
+    stage: Stage,
     guest_work: u64,
+
+    pub const Phase = experiments.Phase;
+    pub const Stage = experiments.Stage;
 };
 
 const Running = struct {
     resident: residents.Resident,
-    counters: Statistics,
+    counters: runtime_types.Statistics,
 
     fn start(
         allocator: std.mem.Allocator,
@@ -164,28 +179,11 @@ const State = struct {
     objects: Objects,
 };
 
-pub const Host = HostOf(@import("../semantic/runtime_compiler.zig"));
-
 pub fn HostOf(comptime compiler: type) type {
     return opaque {
         const Self = @This();
 
-        pub const Prepared = registry.Handle(session.Prepared);
-        pub const Resident = registry.Handle(Running);
-        pub const RuntimeArtifact = registry.Handle(trusted.Artifact);
-        pub const Experiment = registry.Handle(Trial);
-        pub const Capacities = struct {
-            prepared: u16,
-            resident: u16,
-            runtime: u16,
-            experiment: u16 = 0,
-        };
-        pub const Census = struct {
-            prepared: usize,
-            resident: usize,
-            runtime: usize,
-            experiment: usize = 0,
-        };
+        pub const Capacities = boundary.Capacities;
 
         fn objects(self: *Self) *Objects {
             const owner: *State = @ptrCast(@alignCast(self));
@@ -194,7 +192,7 @@ pub fn HostOf(comptime compiler: type) type {
 
         pub fn create(
             allocator: std.mem.Allocator,
-            capacities: Capacities,
+            capacities: boundary.Capacities,
         ) std.mem.Allocator.Error!*Self {
             const owner = try allocator.create(State);
             errdefer allocator.destroy(owner);
@@ -212,18 +210,6 @@ pub fn HostOf(comptime compiler: type) type {
             try owner.objects.deinit(allocator);
             allocator.destroy(owner);
         }
-        pub fn census(self: *Self) error{Busy}!Census {
-            const table = self.objects();
-            try table.enter();
-            defer table.leave();
-            return .{
-                .prepared = table.live(session.Prepared),
-                .resident = table.live(Running),
-                .runtime = table.live(trusted.Artifact),
-                .experiment = table.live(Trial),
-            };
-        }
-
         pub fn admitRuntime(
             self: *Self,
             allocator: std.mem.Allocator,
@@ -269,10 +255,6 @@ pub fn HostOf(comptime compiler: type) type {
             output: std.mem.Allocator,
         ) ![]u8 {
             return self.objects().call(trusted.Artifact, runtime, readImage, .{output});
-        }
-        pub fn approvedRootIdentity(self: *Self, runtime: RuntimeArtifact) !Digest {
-            const approved = compiler.approvedRootIdentity;
-            return self.objects().call(trusted.Artifact, runtime, approved, .{});
         }
         pub fn validateRuntime(
             self: *Self,
@@ -323,7 +305,7 @@ pub fn HostOf(comptime compiler: type) type {
             return table.create(
                 session.Prepared,
                 session.Prepared.initRealization,
-                .{ allocator, image, realization },
+                .{ allocator, image, selection(realization) },
             );
         }
         pub fn prepareWithRuntime(
@@ -341,39 +323,15 @@ pub fn HostOf(comptime compiler: type) type {
                 .{ allocator, image, held.object },
             );
         }
-        pub fn prepareGuest(
-            self: *Self,
-            prepared: Prepared,
-            allocator: std.mem.Allocator,
-            image: []const u8,
-        ) !Prepared {
-            const table = self.objects();
-            const held = try table.lease(session.Prepared, prepared);
-            defer held.leave();
-            return table.create(
-                session.Prepared,
-                session.Prepared.initWithRuntime,
-                .{ allocator, image, &held.object.runtime },
-            );
-        }
         pub fn derive(self: *Self, prepared: Prepared, selected: Realization) !Prepared {
-            const table = self.objects();
-            const held = try table.lease(session.Prepared, prepared);
-            defer held.leave();
-            return table.create(session.Prepared, deriveFrom, .{ held.object, selected });
+            return Diagnostics.derive(self, prepared, selection(selected));
         }
         pub fn releasePrepared(self: *Self, prepared: Prepared) Error!void {
             const discard = session.Prepared.discard;
             return self.objects().consume(session.Prepared, prepared, discard, .{});
         }
-        pub fn preparedRealization(self: *Self, prepared: Prepared) Error!Realization {
-            return self.objects().call(session.Prepared, prepared, readRealization, .{});
-        }
         pub fn hooksEnabled(self: *Self, prepared: Prepared) !bool {
             return self.objects().call(session.Prepared, prepared, readHooks, .{});
-        }
-        pub fn runtimeIdentity(self: *Self, prepared: Prepared) !Digest {
-            return self.objects().call(session.Prepared, prepared, readIdentity, .{});
         }
         pub fn retainRuntime(self: *Self, prepared: Prepared) !RuntimeArtifact {
             const table = self.objects();
@@ -474,17 +432,6 @@ pub fn HostOf(comptime compiler: type) type {
             return table.create(Running, Running.restoreCapsule, arguments);
         }
 
-        pub fn drive(
-            self: *Self,
-            resident: Resident,
-            output: std.mem.Allocator,
-            control: Control,
-            options: Drive,
-        ) ![]u8 {
-            const held = try self.objects().lease(Running, resident);
-            defer held.leave();
-            return held.object.resident.driveEncoded(output, control, options);
-        }
         pub fn publish(
             self: *Self,
             resident: Resident,
@@ -541,19 +488,15 @@ pub fn HostOf(comptime compiler: type) type {
             return held.object.resident.checkpoint(output);
         }
         pub fn residentRealization(self: *Self, resident: Resident) !Realization {
-            const held = try self.objects().lease(Running, resident);
-            defer held.leave();
-            return held.object.resident.realization();
+            return switch (try Diagnostics.realization(self, resident)) {
+                .core => .core,
+                .direct, .lockstep => .direct,
+            };
         }
         pub fn runtimeBinding(self: *Self, resident: Resident) !Capsule.Binding {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
             return held.object.resident.runtimeBinding();
-        }
-        pub fn runtimeBytes(self: *Self, resident: Resident, output: std.mem.Allocator) ![]u8 {
-            const held = try self.objects().lease(Running, resident);
-            defer held.leave();
-            return held.object.resident.runtimeBytes(output);
         }
         pub fn runtimeObservation(
             self: *Self,
@@ -604,17 +547,6 @@ pub fn HostOf(comptime compiler: type) type {
             defer held.leave();
             return held.object.resident.resolveRealization(publisher);
         }
-        pub fn observeStatistics(self: *Self, resident: Resident) !void {
-            const held = try self.objects().lease(Running, resident);
-            defer held.leave();
-            return held.object.resident.setStatistics(&held.object.counters);
-        }
-        pub fn statistics(self: *Self, resident: Resident) Error!Statistics {
-            const held = try self.objects().lease(Running, resident);
-            defer held.leave();
-            return held.object.counters;
-        }
-
         pub fn takeCheckpoint(self: *Self, resident: Resident, output: std.mem.Allocator) ![]u8 {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
@@ -645,13 +577,6 @@ pub fn HostOf(comptime compiler: type) type {
             try held.object.resident.close();
             held.retire();
         }
-        pub fn abandon(self: *Self, resident: Resident) !void {
-            const held = try self.objects().lease(Running, resident);
-            defer held.leave();
-            try held.object.resident.abandonFenced();
-            held.retire();
-        }
-
         pub fn startExperiment(
             self: *Self,
             runtime: RuntimeArtifact,
@@ -726,6 +651,66 @@ pub fn HostOf(comptime compiler: type) type {
         pub fn releaseExperiment(self: *Self, experiment: Experiment) Error!void {
             return self.objects().consume(Trial, experiment, Trial.discard, .{});
         }
+
+        const Diagnostics = DiagnosticsOf(Self);
+    };
+}
+
+pub fn DiagnosticsOf(comptime Host: type) type {
+    return struct {
+        pub const Realization = runtime_types.Realization;
+        pub const Statistics = runtime_types.Statistics;
+        pub const Census = boundary.Census;
+
+        pub fn census(host: *Host) error{Busy}!boundary.Census {
+            const table = host.objects();
+            try table.enter();
+            defer table.leave();
+            return .{
+                .prepared = table.live(session.Prepared),
+                .resident = table.live(Running),
+                .runtime = table.live(trusted.Artifact),
+                .experiment = table.live(Trial),
+            };
+        }
+        pub fn derive(
+            host: *Host,
+            prepared: Prepared,
+            selected: runtime_types.Realization,
+        ) !Prepared {
+            const table = host.objects();
+            const held = try table.lease(session.Prepared, prepared);
+            defer held.leave();
+            return table.create(session.Prepared, deriveFrom, .{ held.object, selected });
+        }
+        pub fn realization(host: *Host, resident: Resident) !runtime_types.Realization {
+            const held = try host.objects().lease(Running, resident);
+            defer held.leave();
+            return held.object.resident.realization();
+        }
+        pub fn observeStatistics(host: *Host, resident: Resident) !void {
+            const held = try host.objects().lease(Running, resident);
+            defer held.leave();
+            return held.object.resident.setStatistics(&held.object.counters);
+        }
+        pub fn statistics(host: *Host, resident: Resident) Error!runtime_types.Statistics {
+            const held = try host.objects().lease(Running, resident);
+            defer held.leave();
+            return held.object.counters;
+        }
+        pub fn abandon(host: *Host, resident: Resident) !void {
+            const held = try host.objects().lease(Running, resident);
+            defer held.leave();
+            try held.object.resident.abandonFenced();
+            held.retire();
+        }
+    };
+}
+
+fn selection(selected: Realization) runtime_types.Realization {
+    return switch (selected) {
+        .core => .core,
+        .direct => .direct,
     };
 }
 
@@ -762,20 +747,14 @@ fn viewBinding(
 }
 fn deriveFrom(
     source: *const session.Prepared,
-    selected: Realization,
+    selected: runtime_types.Realization,
 ) session.Error!session.Prepared {
     var copy = try source.clone();
     copy.realization = selected;
     return copy;
 }
-fn readRealization(prepared: *const session.Prepared) Realization {
-    return prepared.realization;
-}
 fn readHooks(prepared: *const session.Prepared) trusted.Error!bool {
     return (try prepared.runtime.bundle()).hooks.enabled();
-}
-fn readIdentity(prepared: *const session.Prepared) trusted.Error!Digest {
-    return prepared.runtime.identity();
 }
 fn readImage(
     runtime: *const trusted.Artifact,

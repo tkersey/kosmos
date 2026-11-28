@@ -1556,6 +1556,7 @@ fn configureHostApi(
             },
         }),
     });
+    host_modules.bindRecovery(generator.root_module);
     const generated = b.addRunArtifact(generator).captureStdOut(.{});
     const update = b.addUpdateSourceFiles();
     update.addCopyFileToSource(generated, "docs/host-api.md");

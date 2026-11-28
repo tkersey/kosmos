@@ -1,5 +1,4 @@
 // Copyright (c) 2026 World contributors. MIT license.
-//! ABI 4: one generic import-free guest whose object exports are the Host operations.
 const std = @import("std");
 const data = @import("horos_data");
 const protocol = data.invocation;
@@ -12,11 +11,11 @@ const options = @import("kernel_options");
 const abi = @import("kernel/abi.zig");
 const wire = @import("kernel/wire.zig");
 const Host = kosmos.Host;
-const realization: kosmos.Realization = if (@hasDecl(options, "realization"))
-    std.meta.stringToEnum(kosmos.Realization, options.realization) orelse
+const realization: wire.Realization = if (@hasDecl(options, "realization"))
+    std.meta.stringToEnum(wire.Realization, options.realization) orelse
         @compileError("invalid kernel realization")
 else
-    kosmos.default_realization;
+    @field(wire.Realization, @tagName(kosmos.default_realization));
 const capacities: Host.Capacities = .{ .prepared = 16, .resident = 64, .runtime = 0 };
 
 // The allowance is a logical limit, not an eager reservation. Larger workloads
@@ -179,7 +178,8 @@ fn dispatch(comptime operation: []const u8, values: anytype) u32 {
         .results = output_budget.allocator(),
         .realization = realization,
     }) catch |err| return failed(err);
-    return deliver(@call(.auto, @field(Host, operation), arguments) catch |err| return failed(err));
+    const call = @field(wire.Operations, operation);
+    return deliver(@call(.auto, call, arguments) catch |err| return failed(err));
 }
 fn deliver(result: anytype) u32 {
     const Result = @TypeOf(result);

@@ -14,11 +14,20 @@ test "checked generic source compiles, validates and exports through ordinary ad
     try host.validateRuntime(admitted, a);
     try host.validateRuntimeAgainst(admitted, admitted, a);
     try host.releaseRuntime(admitted);
-    try checked.Compiler.validate(a, bytes, digest);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const source = try checked.Compiler.exportSource(arena.allocator(), bytes, digest);
+    const source = (try checked.Compiler.exportSource(arena.allocator(), bytes, digest)).transport;
     try std.testing.expectEqual(digest, source.realization);
     try std.testing.expect(source.guest == null);
     try std.testing.expect(source.selected.module.functions.len > 0);
+    try std.testing.expect(source.evidence.transport.len > 0);
+    const ordinary = try checked.Compiler.compile(a, null, .{});
+    defer a.free(ordinary);
+    var root: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(ordinary, &root, .{});
+    const lowered = try host.admitRuntime(a, ordinary, root);
+    try host.validateRuntime(lowered, a);
+    try host.releaseRuntime(lowered);
+    const exported = try checked.Compiler.exportSource(arena.allocator(), ordinary, root);
+    try std.testing.expectEqual(root, exported.lowering.realization);
 }

@@ -50,13 +50,14 @@ test "one receipt publication binds exact pending bytes and transfer performs no
     defer fixture.deinit();
     const host = fixture.host;
     const resident = try fixture.start();
-    try host.observeStatistics(resident);
+    try kosmos.Diagnostics.observeStatistics(host, resident);
     const publication = try host.publish(resident, .{ .encoded = a }, .none, .{
         .checkpoint = .receipt,
     });
     defer a.free(publication.outcome.encoded);
-    try std.testing.expectEqual(1, (try host.statistics(resident)).state_projections);
-    try std.testing.expectEqual(1, (try host.statistics(resident)).pending_bindings);
+    const counted = try kosmos.Diagnostics.statistics(host, resident);
+    try std.testing.expectEqual(1, counted.state_projections);
+    try std.testing.expectEqual(1, counted.pending_bindings);
     const encoded = publication.outcome.encoded;
     var outcome = try data.invocation.decode(data.invocation.Outcome, a, encoded);
     defer outcome.deinit();
@@ -77,7 +78,7 @@ test "one receipt publication binds exact pending bytes and transfer performs no
     try std.testing.expectEqualSlices(u8, ordinary, receipt.state);
     try host.transferCheckpoint(resident, receipt);
     try std.testing.expectError(error.InvalidHandle, host.transferCheckpoint(resident, receipt));
-    try std.testing.expectError(error.InvalidHandle, host.statistics(resident));
+    try std.testing.expectError(error.InvalidHandle, kosmos.Diagnostics.statistics(host, resident));
     const restored = try fixture.restore(receipt.state);
     try std.testing.expectError(error.InvalidState, host.transferCheckpoint(restored, receipt));
     const reply = try data.invocation.encodeOwned(data.invocation.Result, a, .{
@@ -92,7 +93,7 @@ test "one receipt publication binds exact pending bytes and transfer performs no
     defer a.free(terminal_bytes);
     try std.testing.expectEqualSlices(u8, terminal_bytes, terminal.receipt().state);
     try host.close(restored);
-    try std.testing.expectEqual(0, (try host.census()).resident);
+    try std.testing.expectEqual(0, (try kosmos.Diagnostics.census(host)).resident);
 }
 
 test "equal content cannot transfer a foreign stale consumed or prior-incarnation receipt" {
@@ -133,7 +134,7 @@ test "equal content cannot transfer a foreign stale consumed or prior-incarnatio
         host.transferCheckpoint(again, fresh.receipt()),
     );
     try host.transferCheckpoint(other, foreign.receipt());
-    try std.testing.expectEqual(1, (try host.census()).resident);
+    try std.testing.expectEqual(1, (try kosmos.Diagnostics.census(host)).resident);
 }
 
 test "buffer failure after receipt construction preserves state and prior receipt" {
@@ -165,15 +166,15 @@ test "polling yielded state without a checkpoint performs no projection" {
     defer fixture.deinit();
     const host = fixture.host;
     const resident = try fixture.start();
-    try host.observeStatistics(resident);
+    try kosmos.Diagnostics.observeStatistics(host, resident);
     const published = try host.publish(resident, .{ .encoded = a }, .none, .{});
     var yielded = try fixtures.Published.read(published);
     defer yielded.deinit();
     try std.testing.expect(yielded.outcome.value == .yielded);
-    try std.testing.expectEqual(0, (try host.statistics(resident)).state_projections);
+    try std.testing.expectEqual(0, (try statistics(host, resident)).state_projections);
     const poll = try host.publish(resident, .{ .encoded = a }, .none, .{ .quantum = 0 });
     defer fixtures.releasePublication(poll);
-    try std.testing.expectEqual(0, (try host.statistics(resident)).state_projections);
+    try std.testing.expectEqual(0, (try statistics(host, resident)).state_projections);
 }
 
 test "moved receipt outlives a temporary publication output allocator" {
@@ -232,4 +233,8 @@ test "receipt publication allocation failure rolls back and allows exact retry" 
         try host.transferCheckpoint(resident, publication.checkpoint.?);
         break;
     } else return error.AllocationSweepExhausted;
+}
+
+fn statistics(host: *kosmos.Host, resident: kosmos.Resident) !kosmos.Diagnostics.Statistics {
+    return kosmos.Diagnostics.statistics(host, resident);
 }
