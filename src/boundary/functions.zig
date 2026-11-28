@@ -11,6 +11,7 @@ const instrumentation = @import("../semantic/instrumentation.zig");
 const artifact = @import("../semantic/artifact.zig");
 const construction = @import("../semantic/construction.zig");
 const legacy = @import("../semantic/compiler.zig");
+const recovery = @import("../semantic/recovery_compiler.zig");
 const trusted = @import("../semantic/trusted.zig");
 const packaged = @import("../semantic_packaged.zig");
 const preparation = @import("../interpreter_v2/prepared.zig");
@@ -139,11 +140,21 @@ const StableOptions = struct {
     policy: Policy = .{},
 };
 
+const RecoveryOptions = struct {
+    hooks: Instrumentation.Hooks = defaults.hooks,
+    policy: Policy = .{},
+    scalar_field_reuse: bool = (recovery.Options{}).scalar_field_reuse,
+};
+
+pub fn isChecked(comptime backend: type) bool {
+    return backend == recovery;
+}
+
 pub fn Compiler(comptime backend: type) type {
     return struct {
         pub const checker_identity = legacy.checker_identity;
         pub const Policy = functions.Policy;
-        pub const Options = StableOptions;
+        pub const Options = if (isChecked(backend)) RecoveryOptions else StableOptions;
         pub const horos_package = packaged.horos_package;
         pub const RecordProposal = functions.RecordProposal;
         pub const SourceReferences = legacy.SourceReferences;
@@ -182,8 +193,8 @@ pub fn Compiler(comptime backend: type) type {
                 },
                 .guest = if (program) |*value| try errors.stable(value.admitted()) else null,
             };
-            if (@hasField(backend.Options, "scalar_field_reuse"))
-                selected.scalar_field_reuse = true;
+            if (comptime isChecked(backend))
+                selected.scalar_field_reuse = options.scalar_field_reuse;
             return errors.stable(backend.compile(output, selected));
         }
         pub fn sourceReferences(
