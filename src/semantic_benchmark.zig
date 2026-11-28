@@ -881,7 +881,7 @@ fn measureOuterRestore(
             _: implementation.capsule.Reference,
             _: implementation.capsule.Record,
             _: implementation.capsule.Reference,
-        ) !void {}
+        ) implementation.capsule.ClaimError!void {}
     };
     var owner: u8 = 0;
     start = now(io);

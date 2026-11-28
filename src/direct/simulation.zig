@@ -306,7 +306,7 @@ const Custody = struct {
         actual: capsules.Reference,
         _: capsules.Record,
         _: capsules.Reference,
-    ) anyerror!void {
+    ) capsules.ClaimError!void {
         const self: *Custody = @ptrCast(@alignCast(context));
         if (self.consumed or !std.meta.eql(self.capsule, actual)) return error.UnauthorizedCapsule;
         self.consumed = true;
@@ -1035,7 +1035,7 @@ const Simulator = struct {
         if (self.fence != null) return;
         const subject = residents.simulation.execution(&self.subject.?);
         const oracle = residents.simulation.execution(&self.oracle.?);
-        const before = try subject.realization();
+        const before = subject.realization();
         var opened = subject.begin() catch return;
         var reference = oracle.begin() catch |err| {
             opened.rollback();
@@ -1050,7 +1050,7 @@ const Simulator = struct {
             null,
             err,
         );
-        if (try subject.realization() != before)
+        if (subject.realization() != before)
             return self.violated(.transaction, "an open transaction lost its realization");
         switch (closing) {
             .commit => {
@@ -1789,7 +1789,7 @@ const Unused = struct {
         _: contract.Capsule.Reference,
         _: contract.Capsule.Record,
         _: contract.Capsule.Reference,
-    ) anyerror!void {
+    ) contract.Capsule.ClaimError!void {
         @panic("a refused handle ran its verifier");
     }
     fn publish(

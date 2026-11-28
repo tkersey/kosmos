@@ -158,7 +158,7 @@ const Probe = struct {
         _: Capsule.Reference,
         _: Capsule.Record,
         _: Capsule.Reference,
-    ) anyerror!void {
+    ) Capsule.ClaimError!void {
         const self: *Probe = @ptrCast(@alignCast(context));
         self.reenter();
     }

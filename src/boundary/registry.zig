@@ -4,7 +4,9 @@ const assert = std.debug.assert;
 
 const serials = @import("serials.zig");
 
-pub const Error = serials.Error || error{ InvalidHandle, Busy, RegistryFull };
+pub const Lookup = error{ InvalidHandle, Busy };
+pub const Registration = serials.Error || error{RegistryFull};
+pub const Error = Lookup || Registration;
 
 const serial_bits = serials.bits;
 const slot_bits = 64 - serial_bits;
@@ -82,7 +84,7 @@ fn Table(comptime Object: type) type {
             assert(self.vacant_count <= self.serials.len);
             return self.serials.len - self.vacant_count;
         }
-        fn lookup(self: *Self, handle: Handle(Object)) Error!*Object {
+        fn lookup(self: *Self, handle: Handle(Object)) Lookup!*Object {
             const slot = handle.slot();
             if (slot >= self.serials.len) return error.InvalidHandle;
             const serial = handle.serial();
@@ -177,12 +179,12 @@ pub fn Registry(comptime owned: []const type) type {
             self.busy = false;
         }
 
-        pub fn resolve(self: *Self, comptime Object: type, handle: Handle(Object)) Error!*Object {
+        pub fn resolve(self: *Self, comptime Object: type, handle: Handle(Object)) Lookup!*Object {
             assert(self.busy);
             return self.table(Object).lookup(handle);
         }
 
-        fn reserve(self: *Self, comptime Object: type) Error!Reservation(Object) {
+        fn reserve(self: *Self, comptime Object: type) Registration!Reservation(Object) {
             assert(self.busy);
             const owner = self.table(Object);
             if (owner.vacant_count == 0) return error.RegistryFull;
@@ -244,7 +246,7 @@ pub fn Registry(comptime owned: []const type) type {
             self: *Self,
             comptime Object: type,
             handle: Handle(Object),
-        ) Error!Lease(Object) {
+        ) Lookup!Lease(Object) {
             try self.enter();
             errdefer self.leave();
             const object = try self.resolve(Object, handle);
@@ -303,16 +305,16 @@ fn Settled(comptime Result: type) type {
 fn Created(comptime Object: type, comptime Construct: type) type {
     const Returned = @typeInfo(Construct).@"fn".return_type.?;
     return switch (@typeInfo(Returned)) {
-        .error_union => |info| (Error || info.error_set)!Handle(Object),
-        else => Error!Handle(Object),
+        .error_union => |info| (Registration || info.error_set)!Handle(Object),
+        else => Registration!Handle(Object),
     };
 }
 
 pub fn Called(comptime Method: type) type {
     const Returned = @typeInfo(Method).@"fn".return_type.?;
     return switch (@typeInfo(Returned)) {
-        .error_union => |info| (Error || info.error_set)!info.payload,
-        else => Error!Returned,
+        .error_union => |info| (Lookup || info.error_set)!info.payload,
+        else => Lookup!Returned,
     };
 }
 

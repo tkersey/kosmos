@@ -348,7 +348,7 @@ fn rewrittenRuntime() !trusted.Artifact {
 fn coreCut(prepared: *const core.Prepared, input: []const u8) ![]u8 {
     var execution = try Execution.start(a, prepared, input);
     defer execution.deinit();
-    try std.testing.expectEqual(.core, try execution.realization());
+    try std.testing.expectEqual(.core, execution.realization());
     _ = try execution.run(3);
     try std.testing.expect(execution.realized.core.trace() != null);
     return execution.checkpoint(a);
@@ -424,13 +424,13 @@ test "the builtin core still runs the direct and lockstep realizations" {
         defer prepared.deinit();
         var execution = try Execution.start(a, &prepared, input);
         defer execution.deinit();
-        try std.testing.expectEqual(selected, try execution.realization());
+        try std.testing.expectEqual(selected, execution.realization());
         _ = try execution.run(3);
         const saved = try execution.checkpoint(a);
         defer a.free(saved);
         var restored = try Execution.restore(a, &prepared, saved);
         defer restored.deinit();
-        try std.testing.expectEqual(selected, try restored.realization());
+        try std.testing.expectEqual(selected, restored.realization());
     }
 }
 
@@ -654,7 +654,6 @@ fn releaseResident(resident: *Resident) void {
     resident.abandonFenced() catch |err| switch (err) {
         error.InvalidState => a.free(resident.takeCheckpoint(a) catch |taken|
             std.debug.panic("{s}", .{@errorName(taken)})),
-        else => std.debug.panic("{s}", .{@errorName(err)}),
     };
 }
 
@@ -983,7 +982,7 @@ const Custody = struct {
         actual: capsules.Reference,
         _: capsules.Record,
         _: capsules.Reference,
-    ) anyerror!void {
+    ) capsules.ClaimError!void {
         const self: *Custody = @ptrCast(@alignCast(context));
         if (self.consumed or !std.meta.eql(self.capsule, actual)) return error.UnauthorizedCapsule;
         self.consumed = true;
@@ -1086,7 +1085,7 @@ test "a diverged lockstep refuses to become a core session" {
     defer execution.deinit();
     try std.testing.expectError(error.RealizationDiverged, execution.run(16));
     try std.testing.expectError(error.RealizationDiverged, execution.coreSession());
-    try std.testing.expectEqual(.lockstep, try execution.realization());
+    try std.testing.expectEqual(.lockstep, execution.realization());
 }
 
 test {
@@ -2397,11 +2396,11 @@ test "a realization never switches under an open transaction on any arm" {
         _ = try execution.run(4);
         var transaction = try execution.begin();
         try std.testing.expectError(error.InvalidState, execution.coreSession());
-        try std.testing.expectEqual(selected, try execution.realization());
+        try std.testing.expectEqual(selected, execution.realization());
         var outlived = transaction;
         if (committed) transaction.commit() else transaction.rollback();
         _ = try execution.coreSession();
-        try std.testing.expectEqual(.core, try execution.realization());
+        try std.testing.expectEqual(.core, execution.realization());
         if (committed) outlived.commit() else outlived.rollback();
         var finishing = try execution.begin();
         _ = try execution.run(null);

@@ -15,11 +15,15 @@ pub const Drive = struct { quantum: ?u64 = null, checkpoint: bool = false };
 const certification = @import("../direct/certification.zig");
 pub const Segment = certification.Segment;
 pub const Certificate = certification.Certificate;
-pub const Error = certification.Error || serials.Error || error{
+pub const Refusal = error{
+    InvalidState,
+    RealizationDiverged,
     CertificationFenced,
+    PublicationUncertain,
+};
+pub const Error = certification.Error || serials.Error || Refusal || error{
     StaleSegment,
     UnfinishedSession,
-    PublicationUncertain,
     TracePublicationBlocked,
 };
 pub const Publish = struct {
@@ -123,7 +127,7 @@ const Fence = enum {
     diverged,
     mismatched,
 
-    fn refusal(self: Fence) Error {
+    fn refusal(self: Fence) Refusal {
         return switch (self) {
             .diverged => error.RealizationDiverged,
             .mismatched => error.CertificationFenced,
@@ -186,14 +190,14 @@ pub const Resident = struct {
         allocator: std.mem.Allocator,
         prepared: *const runtime.Prepared,
         arguments: []const u8,
-    ) Error!Resident {
+    ) !Resident {
         return construct(allocator, prepared, Execution.start, arguments);
     }
     pub fn restore(
         allocator: std.mem.Allocator,
         prepared: *const runtime.Prepared,
         checkpoint_bytes: []const u8,
-    ) Error!Resident {
+    ) !Resident {
         return construct(allocator, prepared, Execution.restore, checkpoint_bytes);
     }
     pub fn restoreCapsule(
@@ -236,7 +240,7 @@ pub const Resident = struct {
         const state: *State = @ptrCast(&self.storage);
         return state;
     }
-    fn enter(self: *Resident) Error!*State {
+    fn enter(self: *Resident) Refusal!*State {
         if (!self.live) return error.InvalidState;
         const state = self.owner();
         if (state.fence) |fence| return fence.refusal();
@@ -260,7 +264,7 @@ pub const Resident = struct {
         destination: Destination,
         control: protocol.Control,
         options: Publish,
-    ) Error!Publication {
+    ) !Publication {
         const state = try self.enter();
         defer self.leave();
         const session = &state.session;
@@ -359,7 +363,7 @@ pub const Resident = struct {
         destination: Destination,
         scratch: std.mem.Allocator,
         outcome: invocation.Outcome,
-    ) Error!Published {
+    ) !Published {
         return switch (destination) {
             .record => .{ .record = outcome },
             .encoded, .buffer => blk: {
@@ -417,7 +421,7 @@ pub const Resident = struct {
         output: std.mem.Allocator,
         control: protocol.Control,
         options: Drive,
-    ) Error!invocation.Outcome {
+    ) !invocation.Outcome {
         return (try self.publish(.{ .record = output }, control, .{
             .quantum = options.quantum,
             .checkpoint = if (options.checkpoint) .inline_state else .none,
@@ -428,7 +432,7 @@ pub const Resident = struct {
         output: std.mem.Allocator,
         control: protocol.Control,
         options: Drive,
-    ) Error![]u8 {
+    ) ![]u8 {
         return (try self.publish(.{ .encoded = output }, control, .{
             .quantum = options.quantum,
             .checkpoint = if (options.checkpoint) .inline_state else .none,
@@ -439,19 +443,19 @@ pub const Resident = struct {
         control: protocol.Control,
         options: Drive,
         output: []u8,
-    ) Error![]const u8 {
+    ) ![]const u8 {
         return (try self.publish(.{ .buffer = output }, control, .{
             .quantum = options.quantum,
             .checkpoint = if (options.checkpoint) .inline_state else .none,
         })).outcome.buffer;
     }
 
-    pub fn checkpoint(self: *Resident, output: std.mem.Allocator) Error![]u8 {
+    pub fn checkpoint(self: *Resident, output: std.mem.Allocator) ![]u8 {
         const state = try self.enter();
         defer self.leave();
         return state.session.checkpoint(output);
     }
-    fn binding(state: *State) Error!capsules.Binding {
+    fn binding(state: *State) !capsules.Binding {
         const driver = &(try state.session.coreSession()).driver;
         const selected = try drivers.runtime(driver);
         return .{
@@ -464,12 +468,12 @@ pub const Resident = struct {
             .generation = state.generation,
         };
     }
-    pub fn realization(self: *Resident) Error!@import("execution.zig").Realization {
+    pub fn realization(self: *Resident) Refusal!@import("execution.zig").Realization {
         const state = try self.enter();
         defer self.leave();
-        return try state.session.realization();
+        return state.session.realization();
     }
-    pub fn runtimeBinding(self: *Resident) Error!capsules.Binding {
+    pub fn runtimeBinding(self: *Resident) !capsules.Binding {
         const state = try self.enter();
         defer self.leave();
         return binding(state);
@@ -546,7 +550,7 @@ pub const Resident = struct {
     pub fn resolveRealization(
         self: *Resident,
         publisher: capsules.SwitchOwner,
-    ) Error!capsules.SwitchDecision {
+    ) error{InvalidState}!capsules.SwitchDecision {
         defer self.leave();
         if (!self.live or self.owner().switching == null) return error.InvalidState;
         return settleSwitch(self.owner(), publisher);
@@ -580,13 +584,13 @@ pub const Resident = struct {
         }
         return decision;
     }
-    fn establishExpected(state: *State) Error!void {
+    fn establishExpected(state: *State) !void {
         if (state.expected != null) return;
         var pending = try state.session.pendingBinding(state.session.allocator, false);
         defer pending.deinit();
         state.expected = runtime.ExpectedReply.fromRequest(pending.request);
     }
-    pub fn beginAdvance(self: *Resident, control: protocol.Control, guest_quantum: u64) Error!void {
+    pub fn beginAdvance(self: *Resident, control: protocol.Control, guest_quantum: u64) !void {
         const state = try self.enter();
         defer self.leave();
         const generation = std.math.add(u64, state.generation, 1) catch return error.InvalidState;
@@ -602,7 +606,7 @@ pub const Resident = struct {
         state.expected = null;
         state.generation = generation;
     }
-    pub fn pump(self: *Resident, base_quantum: u64) Error!runtime.Session.Pump {
+    pub fn pump(self: *Resident, base_quantum: u64) !runtime.Session.Pump {
         const state = try self.enter();
         defer self.leave();
         const generation = std.math.add(u64, state.generation, 1) catch return error.InvalidState;
@@ -630,20 +634,20 @@ pub const Resident = struct {
         self: *Resident,
         receipt: CapsuleReceipt,
         expected_kind: capsules.Kind,
-    ) Error!void {
+    ) Refusal!void {
         return self.transfer(receipt.ticket, expected_kind);
     }
-    pub fn takeCheckpoint(self: *Resident, output: std.mem.Allocator) Error![]u8 {
+    pub fn takeCheckpoint(self: *Resident, output: std.mem.Allocator) ![]u8 {
         const state = try self.enter();
         defer self.leave();
         const bytes = try state.session.checkpoint(output);
         self.retire();
         return bytes;
     }
-    pub fn transferCheckpoint(self: *Resident, receipt: Checkpoint) Error!void {
+    pub fn transferCheckpoint(self: *Resident, receipt: Checkpoint) Refusal!void {
         return self.transfer(receipt.ticket, null);
     }
-    pub fn transfer(self: *Resident, ticket: Ticket, kind: ?capsules.Kind) Error!void {
+    pub fn transfer(self: *Resident, ticket: Ticket, kind: ?capsules.Kind) Refusal!void {
         const state = try self.enter();
         defer self.leave();
         if (!names(ticket, kind, state)) return error.InvalidState;
@@ -670,20 +674,20 @@ pub const Resident = struct {
                 => |unfenced| return unfenced,
             };
     }
-    pub fn abandonFenced(self: *Resident) Error!void {
+    pub fn abandonFenced(self: *Resident) !void {
         if (!self.live or self.owner().fence == null) return error.InvalidState;
         self.retire();
     }
     /// Physical release is permitted only after terminal observation. Unfinished
     /// execution must complete cancellation/cleanup or transfer a checkpoint.
-    pub fn close(self: *Resident) Error!void {
+    pub fn close(self: *Resident) !void {
         const state = try self.enter();
         defer self.leave();
         if (!state.session.isTerminal()) return error.UnfinishedSession;
         self.retire();
     }
 
-    pub fn release(self: *Resident) Error!void {
+    pub fn release(self: *Resident) Refusal!void {
         const state = try self.enter();
         defer self.leave();
         if (state.generation != 0) return error.InvalidState;
@@ -706,7 +710,7 @@ pub const Resident = struct {
     }
 
     /// Counters are caller-owned and must outlive their attachment to this handle.
-    pub fn setStatistics(self: *Resident, statistics: ?*Statistics) Error!void {
+    pub fn setStatistics(self: *Resident, statistics: ?*Statistics) !void {
         const state = try self.enter();
         defer self.leave();
         state.session.setStatistics(statistics);

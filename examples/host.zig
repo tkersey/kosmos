@@ -123,7 +123,7 @@ fn claim(
     _: Capsule.Reference,
     _: Capsule.Record,
     _: Capsule.Reference,
-) anyerror!void {}
+) Capsule.ClaimError!void {}
 
 const Example = struct {
     host: *Host,

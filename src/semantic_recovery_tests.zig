@@ -67,7 +67,7 @@ const Custody = struct {
         ref: capsule.Reference,
         record: capsule.Record,
         dest: capsule.Reference,
-    ) !void {
+    ) capsule.ClaimError!void {
         const self: *Custody = @ptrCast(@alignCast(ptr));
         if (self.consumed or !std.meta.eql(ref, self.expected) or
             !std.meta.eql(dest.digest, self.target) or

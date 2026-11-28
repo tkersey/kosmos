@@ -236,7 +236,7 @@ fn Reference(comptime Root: type, comptime shared: []const Entry) type {
                     .optional => |info| "?" ++ render(info.child),
                     .array => |info| std.fmt.comptimePrint("[{d}]", .{info.len}) ++
                         render(info.child),
-                    .error_union => |info| errors(info.error_set) ++ "!" ++ render(info.payload),
+                    .error_union => |info| render(info.error_set) ++ "!" ++ render(info.payload),
                     .error_set => errors(T),
                     .@"fn" => signature(T),
                     .@"struct", .@"union", .@"enum" => kind(T) ++ " " ++ contents(T),
@@ -458,6 +458,7 @@ fn kind(comptime T: type) []const u8 {
         .@"union" => "union",
         .@"enum" => |info| if (info.mode == .nonexhaustive) "handle" else "enum",
         .@"opaque" => "opaque",
+        .error_set => "error set",
         else => "type",
     };
 }

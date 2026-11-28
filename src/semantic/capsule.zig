@@ -133,9 +133,10 @@ pub fn publish(
 /// authenticate this exact content and current execution scope, and reject an
 /// already consumed import. Neither hash agreement nor a model-supplied name
 /// supplies that authority. It runs after all fallible local preparation.
+pub const ClaimError = error{UnauthorizedCapsule};
 pub const Verifier = struct {
     context: *anyopaque,
-    claim: *const fn (*anyopaque, Reference, Record, Reference) anyerror!void,
+    claim: *const fn (*anyopaque, Reference, Record, Reference) ClaimError!void,
 };
 
 pub const Binding = struct {

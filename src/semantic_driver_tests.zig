@@ -689,7 +689,7 @@ const Custody = struct {
         actual: capsules.Reference,
         record: capsules.Record,
         target: capsules.Reference,
-    ) !void {
+    ) capsules.ClaimError!void {
         const self: *@This() = @ptrCast(@alignCast(context));
         if (self.consumed or !std.meta.eql(self.capsule, actual) or
             !std.meta.eql(self.target, target) or

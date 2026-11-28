@@ -208,7 +208,7 @@ pub const Execution = struct {
         return core.share(&session.driver.guest, &session.driver.selected);
     }
 
-    pub fn realization(self: *Execution) Error!Realization {
+    pub fn realization(self: *Execution) Realization {
         return std.meta.activeTag(self.engine());
     }
 

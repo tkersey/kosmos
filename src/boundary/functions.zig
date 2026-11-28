@@ -17,6 +17,7 @@ const preparation = @import("../interpreter_v2/prepared.zig");
 const exported = @import("../semantic/exported_source.zig");
 const functions = @This();
 
+const errors = @import("errors.zig");
 const Allocator = std.mem.Allocator;
 const Digest = trusted.Artifact.Digest;
 
@@ -30,19 +31,20 @@ pub const Capsule = struct {
     pub const Provenance = capsules.Provenance;
     pub const Binding = capsules.Binding;
     pub const Verifier = capsules.Verifier;
+    pub const ClaimError = capsules.ClaimError;
     pub const SwitchOwner = capsules.SwitchOwner;
     pub const SwitchDecision = capsules.SwitchDecision;
     pub const Envelope = capsules.Envelope;
     pub const Command = service.Command;
     pub const OuterView = capsules.OuterView;
 
-    pub fn read(arena: Allocator, bytes: []const u8) !Envelope {
+    pub fn read(arena: Allocator, bytes: []const u8) errors.CapsuleDecoding!Envelope {
         return (try capsules.read(arena, bytes)).value;
     }
-    pub fn readCommand(arena: Allocator, bytes: []const u8) !Command {
+    pub fn readCommand(arena: Allocator, bytes: []const u8) errors.Decoding!Command {
         return (try capsules.readCommand(arena, bytes)).value;
     }
-    pub fn outerViewSchema(output: Allocator) ![]u8 {
+    pub fn outerViewSchema(output: Allocator) errors.Schema![]u8 {
         return capsules.outerViewSchemaBytes(output);
     }
 };
@@ -72,10 +74,10 @@ pub const Views = struct {
         disclosure: Digest,
     };
 
-    pub fn schema(output: Allocator) ![]u8 {
+    pub fn schema(output: Allocator) errors.Schema![]u8 {
         return views.schemaBytes(output);
     }
-    pub fn detailedSchema(output: Allocator) ![]u8 {
+    pub fn detailedSchema(output: Allocator) errors.Schema![]u8 {
         return views.detailedSchemaBytes(output);
     }
 };
@@ -90,7 +92,7 @@ pub const Analysis = struct {
         arena: Allocator,
         guest: []const u8,
         snapshot: ?Views.Snapshot,
-    ) !source.ast.Module {
+    ) errors.Interpretation!source.ast.Module {
         var program = try preparation.Prepared.init(arena, guest);
         var builder = source.Builder.init(arena);
         return analysis.interpretation(&builder, try program.admitted(), snapshot);
@@ -134,6 +136,10 @@ pub const Policy = Defaulted(source.specialize.Policy, (legacy.Options{
 
 pub fn Compiler(comptime backend: type) type {
     return struct {
+        const ordinary = backend == @import("../semantic/runtime_compiler.zig");
+        const Compilation = if (ordinary) errors.Compilation else anyerror;
+        const Export = if (ordinary) errors.Export else anyerror;
+
         pub const checker_identity = legacy.checker_identity;
         pub const Policy = functions.Policy;
         pub const Options = Public(backend.Options);
@@ -157,14 +163,18 @@ pub fn Compiler(comptime backend: type) type {
         pub const Role = artifact.Role;
         pub const Parameter = artifact.Parameter;
 
-        pub fn compile(output: Allocator, guest: ?[]const u8, options: Options) ![]u8 {
+        pub fn compile(output: Allocator, guest: ?[]const u8, options: Options) Compilation![]u8 {
             var program = if (guest) |image| try preparation.Prepared.init(output, image) else null;
             defer if (program) |*value| value.deinit();
             var selected = internal(backend.Options, options);
             selected.guest = if (program) |*value| try value.admitted() else null;
             return backend.compile(output, selected);
         }
-        pub fn exportSource(arena: Allocator, runtime: []const u8, identity: Digest) !Source {
+        pub fn exportSource(
+            arena: Allocator,
+            runtime: []const u8,
+            identity: Digest,
+        ) Export!Source {
             var admitted = try trusted.Artifact.init(arena, runtime, identity);
             return backend.source(arena, &admitted);
         }
