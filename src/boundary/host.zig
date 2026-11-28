@@ -246,6 +246,10 @@ fn HostOf(comptime compiler: type) type {
         pub fn artifactIdentity(self: *Self, runtime: RuntimeArtifact) errors.Read!Digest {
             return self.objects().call(trusted.Artifact, runtime, trusted.Artifact.identity, .{});
         }
+        pub fn approvedRootIdentity(self: *Self, runtime: RuntimeArtifact) errors.Read!Digest {
+            const approved = trusted.Artifact.approvedRoot;
+            return self.objects().call(trusted.Artifact, runtime, approved, .{});
+        }
         pub fn encodeRuntime(
             self: *Self,
             runtime: RuntimeArtifact,
@@ -507,6 +511,16 @@ fn HostOf(comptime compiler: type) type {
                 .core => .core,
                 .direct, .lockstep => .direct,
             };
+        }
+        pub fn residentRuntime(
+            self: *Self,
+            resident: Resident,
+        ) errors.ResidentRetention!RuntimeArtifact {
+            const table = self.objects();
+            const held = try table.lease(Running, resident);
+            defer held.leave();
+            const retain = residents.Resident.retainRuntime;
+            return uncertified(table.create(trusted.Artifact, retain, .{&held.object.resident}));
         }
         pub fn runtimeBinding(self: *Self, resident: Resident) errors.Drive!Capsule.Binding {
             const held = try self.objects().lease(Running, resident);

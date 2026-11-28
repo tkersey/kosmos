@@ -477,6 +477,11 @@ pub const Resident = struct {
         defer self.leave();
         return state.session.realization();
     }
+    pub fn retainRuntime(self: *Resident) !@import("../semantic/trusted.zig").Artifact {
+        const state = try self.enter();
+        defer self.leave();
+        return (try state.session.runtime()).clone();
+    }
     pub fn runtimeBinding(self: *Resident) !capsules.Binding {
         const state = try self.enter();
         defer self.leave();

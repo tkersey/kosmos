@@ -276,6 +276,32 @@ test "a host derives preparations and runtimes as handles and reads them as valu
     try std.testing.expectEqual(census, try Diagnostics.census(host));
 }
 
+test "a host reads the runtime a resident runs without moving it onto the core" {
+    var fixture: Fixture = try .init(true, .direct);
+    defer fixture.deinit();
+    const host = fixture.host;
+    const resident = try fixture.start();
+    const prepared = try host.retainRuntime(fixture.prepared);
+    const running = try host.residentRuntime(resident);
+    try std.testing.expect(running != prepared);
+    const identity = try host.artifactIdentity(prepared);
+    try std.testing.expectEqual(identity, try host.artifactIdentity(running));
+    try std.testing.expectEqual(.direct, try Diagnostics.realization(host, resident));
+    try host.releaseRuntime(running);
+    var requested = try fixture.publish(resident, .none, null);
+    defer requested.deinit();
+    var probe: Probe = .{ .host = host, .resident = resident, .decision = .uncertain };
+    const binding = try host.runtimeBinding(resident);
+    const decision = try host.realize(resident, binding, prepared, provenance, probe.owner());
+    try std.testing.expectEqual(.uncertain, decision);
+    try std.testing.expectError(error.PublicationUncertain, host.residentRuntime(resident));
+    probe.decision = .committed;
+    try std.testing.expectEqual(.committed, try host.resolveRealization(resident, probe.owner()));
+    const switched = try host.residentRuntime(resident);
+    try std.testing.expectEqual(identity, try host.artifactIdentity(switched));
+    try std.testing.expectError(error.RegistryFull, host.residentRuntime(resident));
+}
+
 test "a diagnostic preparation holds one preparation slot in every realization" {
     const capacities: Host.Capacities = .{ .prepared = 1, .resident = 1, .runtime = 0 };
     const host = try Host.create(a, capacities);

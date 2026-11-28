@@ -156,6 +156,9 @@ const Example = struct {
         try expectEqual(self.identity, digestOf(self.encoded));
         try self.host.releaseResident(try self.host.start(self.prepared, a, &number(40)));
         const resident = try self.host.start(self.prepared, a, &number(40));
+        const running = try self.host.residentRuntime(resident);
+        try expectEqual(self.identity, try self.host.artifactIdentity(running));
+        try self.host.releaseRuntime(running);
         try expectEqual(.direct, try self.host.residentRealization(resident));
         self.requested = try publish(self.host, resident, .none, null);
         self.answer = try reply(self.requested.outcome.value.requested.request, 2);
@@ -298,9 +301,9 @@ const Example = struct {
         defer a.free(derived);
         const candidate = try host.admitRuntime(a, derived, digestOf(derived));
         try host.validateRuntimeAgainst(candidate, self.runtime, a);
-        const manifest = try host.runtimeManifest(candidate, a);
-        defer a.free(manifest.text);
-        try expectEqual(self.identity, manifest.lineage.?.root);
+        try expectEqual(self.identity, try host.approvedRootIdentity(candidate));
+        try expectEqual(self.identity, try host.approvedRootIdentity(runtime));
+        try self.residentSwitches(candidate, digestOf(derived));
         const rewritten = try host.prepareWithRuntime(a, self.image, candidate);
         const trial = try host.start(rewritten, a, &number(40));
         var pending = try publish(host, trial, .none, null);
@@ -316,6 +319,27 @@ const Example = struct {
         const interpretation = try kosmos.Analysis.interpretation(arena, self.image, null);
         var lowered = try horos.program.compile(a, interpretation);
         lowered.deinit();
+    }
+
+    fn residentSwitches(
+        self: *Example,
+        candidate: kosmos.RuntimeArtifact,
+        target: kosmos.Digest,
+    ) !void {
+        const host = self.host;
+        const resident = try host.restore(self.core, a, self.state());
+        for ([_]Capsule.SwitchDecision{ .rejected, .committed }) |decision| {
+            var decided: Owner = .{ .decision = decision };
+            const binding = try host.runtimeBinding(resident);
+            const owner = decided.owner();
+            const switched = try host.realize(resident, binding, candidate, provenance, owner);
+            try expectEqual(decision, switched);
+            const running = try host.residentRuntime(resident);
+            const expected = if (decision == .committed) target else self.identity;
+            try expectEqual(expected, try host.artifactIdentity(running));
+            try host.releaseRuntime(running);
+        }
+        a.free(try host.takeCheckpoint(resident, a));
     }
 
     fn release(self: *Example) !void {

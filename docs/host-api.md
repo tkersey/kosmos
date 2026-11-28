@@ -21,6 +21,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Host.copyRuntime` | fn | `fn (*Host, RuntimeArtifact) Errors.Retention!RuntimeArtifact` |
 | `kosmos.Host.releaseRuntime` | fn | `fn (*Host, RuntimeArtifact) Errors.Handle!void` |
 | `kosmos.Host.artifactIdentity` | fn | `fn (*Host, RuntimeArtifact) Errors.Read!Digest` |
+| `kosmos.Host.approvedRootIdentity` | fn | `fn (*Host, RuntimeArtifact) Errors.Read!Digest` |
 | `kosmos.Host.encodeRuntime` | fn | `fn (*Host, RuntimeArtifact, Allocator) Errors.Encoding![]u8` |
 | `kosmos.Host.runtimeManifest` | fn | `fn (*Host, RuntimeArtifact, Allocator) Errors.Copy!Manifest` |
 | `kosmos.Host.runtimeImage` | fn | `fn (*Host, RuntimeArtifact, Allocator) Errors.Copy![]u8` |
@@ -44,6 +45,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Host.pump` | fn | `fn (*Host, Resident, u64) Errors.Drive!Pump` |
 | `kosmos.Host.checkpoint` | fn | `fn (*Host, Resident, Allocator) Errors.Drive![]u8` |
 | `kosmos.Host.residentRealization` | fn | `fn (*Host, Resident) Errors.Retirement!Realization` |
+| `kosmos.Host.residentRuntime` | fn | `fn (*Host, Resident) Errors.ResidentRetention!RuntimeArtifact` |
 | `kosmos.Host.runtimeBinding` | fn | `fn (*Host, Resident) Errors.Drive!Capsule.Binding` |
 | `kosmos.Host.runtimeObservation` | fn | `fn (*Host, Resident, Allocator) Errors.Drive!RuntimeObservation` |
 | `kosmos.Host.publishCapsule` | fn | `fn (*Host, Resident, Allocator, Capsule.Kind, Capsule.Provenance) Errors.Drive!CapsuleReceipt` |
@@ -276,8 +278,8 @@ passes an invalid handle of every kind in every one of these positions
 | Handle | Positions | Sites |
 |---|---|---|
 | `Prepared` | 11 | `derive:1, releasePrepared:1, hooksEnabled:1, retainRuntime:1, inspect:1, inspectDetailed:1, inspectOuter:1, start:1, restore:1, restoreCapsule:1, Diagnostics.derive:1` |
-| `Resident` | 19 | `publish:1, beginAdvance:1, pump:1, checkpoint:1, residentRealization:1, runtimeBinding:1, runtimeObservation:1, publishCapsule:1, realize:1, resolveRealization:1, takeCheckpoint:1, transferCheckpoint:1, transferCapsule:1, close:1, releaseResident:1, Diagnostics.realization:1, Diagnostics.observeStatistics:1, Diagnostics.statistics:1, Diagnostics.abandon:1` |
-| `RuntimeArtifact` | 14 | `copyRuntime:1, releaseRuntime:1, artifactIdentity:1, encodeRuntime:1, runtimeManifest:1, runtimeImage:1, validateRuntime:1, validateRuntimeAgainst:1, validateRuntimeAgainst:2, deriveRecord:1, prepareWithRuntime:3, realize:3, startExperiment:1, restoreExperiment:1` |
+| `Resident` | 20 | `publish:1, beginAdvance:1, pump:1, checkpoint:1, residentRealization:1, residentRuntime:1, runtimeBinding:1, runtimeObservation:1, publishCapsule:1, realize:1, resolveRealization:1, takeCheckpoint:1, transferCheckpoint:1, transferCapsule:1, close:1, releaseResident:1, Diagnostics.realization:1, Diagnostics.observeStatistics:1, Diagnostics.statistics:1, Diagnostics.abandon:1` |
+| `RuntimeArtifact` | 15 | `copyRuntime:1, releaseRuntime:1, artifactIdentity:1, approvedRootIdentity:1, encodeRuntime:1, runtimeManifest:1, runtimeImage:1, validateRuntime:1, validateRuntimeAgainst:1, validateRuntimeAgainst:2, deriveRecord:1, prepareWithRuntime:3, realize:3, startExperiment:1, restoreExperiment:1` |
 | `Experiment` | 6 | `beginExperiment:1, pumpExperiment:1, experimentSegment:1, checkpointExperiment:1, experimentStatus:1, releaseExperiment:1` |
 
 ## Types reached without a public name

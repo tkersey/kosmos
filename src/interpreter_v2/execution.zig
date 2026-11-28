@@ -194,18 +194,20 @@ pub const Execution = struct {
     }
 
     pub fn retainPrepared(self: *Execution) Error!core.Prepared {
-        return switch (self.realized) {
-            .core => |*session| shared(session),
-            .lockstep => |pair| shared(&pair.reference),
-            .direct => |*session| core.share(
-                &session.prepared,
-                &(self.fallback orelse return error.RealizationUnsupported).runtime,
-            ),
+        const guest = switch (self.realized) {
+            .core => |*session| &session.driver.guest,
+            .lockstep => |pair| &pair.reference.driver.guest,
+            .direct => |*session| &session.prepared,
         };
+        return core.share(guest, try self.runtime());
     }
 
-    fn shared(session: *core.Session) Error!core.Prepared {
-        return core.share(&session.driver.guest, &session.driver.selected);
+    pub fn runtime(self: *Execution) error{RealizationUnsupported}!*const trusted.Artifact {
+        return switch (self.realized) {
+            .core => |*session| &session.driver.selected,
+            .lockstep => |pair| &pair.reference.driver.selected,
+            .direct => &(self.fallback orelse return error.RealizationUnsupported).runtime,
+        };
     }
 
     pub fn realization(self: *Execution) Realization {
