@@ -87,6 +87,19 @@ const reached_header =
     \\
 ;
 
+const horos_header =
+    \\
+    \\## Horos declarations in stable positions
+    \\
+    \\Kosmos 9.4.x binds Horos 8.1.0 by package hash. Consumers import the package's
+    \\shared `horos` and `horos_data` modules. Kosmos 9.x can move the pin when
+    \\these declarations reachable through stable types and signatures stay unchanged.
+    \\
+    \\| Horos type | Kind | Fields |
+    \\|---|---|---|
+    \\
+;
+
 const Ordinary = Reference(kosmos, &.{});
 const Checked = Reference(checked, Ordinary.named);
 
@@ -121,6 +134,10 @@ pub fn main(init: std.process.Init) !void {
     }
     try writer.writeAll(recovery_header ++ table);
     inline for (comptime differences()) |shown| try writer.writeAll(shown);
+    try writer.writeAll(horos_header);
+    inline for (comptime horosTypes()) |T| {
+        try writer.writeAll(comptime row(@typeName(T), kind(T), Ordinary.contents(T)));
+    }
     try writer.writeAll(sites_header);
     inline for (comptime handled.handles(kosmos)) |Handle| {
         try writer.writeAll(comptime row(Ordinary.render(Handle), std.fmt.comptimePrint("{d}", .{
@@ -164,6 +181,20 @@ fn reached() []const type {
         var found: []const type = &.{};
         for (walk.unnamed) |T| {
             if (native(T) and !anonymous(T)) found = found ++ &[_]type{T};
+        }
+        return found;
+    }
+}
+
+fn horosTypes() []const type {
+    comptime {
+        @setEvalBranchQuota(200_000_000);
+        var stable = values.contract(kosmos);
+        stable.omitted = &.{ kosmos.Diagnostics, kosmos.Programs };
+        var found: []const type = &.{};
+        for (values.walk(kosmos, stable).visited) |T| {
+            if (container(T) and !values.native(T) and !anonymous(T) and T != std.mem.Allocator)
+                found = found ++ &[_]type{T};
         }
         return found;
     }

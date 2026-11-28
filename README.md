@@ -115,11 +115,16 @@ captured by Zig and admitted against the selected package hash; the native build
 uses `tar` to unpack that authenticated snapshot for compilation. No interpreter,
 JS/WASM archive or script-generated metadata is a native prerequisite.
 The ordinary `kosmos` module, `check-storage`, and `build-runtime` require only
-the original Horos package. Add the public module to the application's root
-module in the consuming build.
+the pinned Horos package. The public build interface takes `target` and `optimize`
+and exports `kosmos`, `kosmos_recovery`, `horos` and `horos_data`. Take both
+Horos modules from this dependency so every compiler, type and decoder uses the
+same package instance.
 
 ```zig
+const dependency = b.dependency("kosmos", .{ .target = target, .optimize = optimize });
 app.root_module.addImport("kosmos", dependency.module("kosmos"));
+app.root_module.addImport("horos", dependency.module("horos"));
+app.root_module.addImport("horos_data", dependency.module("horos_data"));
 ```
 
 To include the checked recovery compiler, select its sibling under the same

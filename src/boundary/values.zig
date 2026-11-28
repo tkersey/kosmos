@@ -31,6 +31,7 @@ pub const Policy = struct {
     decoded: []const type = &.{},
     named: []const type = &.{},
     static_text: ?*const fn () [:0]const u8 = null,
+    omitted: []const type = &.{},
 };
 
 pub fn contract(comptime Root: type) Policy {
@@ -184,6 +185,7 @@ fn declarations(comptime T: type, comptime path: []const u8, comptime policy: Po
         const Value = @TypeOf(value);
         const at = path ++ "." ++ name;
         if (Value == type) {
+            if (comptime contains(policy.omitted, value)) continue;
             const decoded = comptime contains(policy.decoded, value);
             found.pending = found.pending ++ &[_]Pending{.{
                 .type = value,
@@ -320,6 +322,7 @@ pub fn walk(comptime Contract: type, comptime declared: Policy) Walk {
     @setEvalBranchQuota(quota);
     const policy: Policy = .{
         .host = declared.host,
+        .omitted = declared.omitted,
         .lent = declared.lent,
         .decoded = declared.decoded,
         .named = declared.named ++ comptime named(Contract),

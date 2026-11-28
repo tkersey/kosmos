@@ -16,17 +16,24 @@ pub fn build(b: *std.Build) void {
             "CPU model for -Dhost-target (default: baseline)",
         ),
     });
-    const module = b.createModule(
-        .{
-            .root_source_file = b.path("main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{
-                .name = "kosmos",
-                .module = dependency.module("kosmos"),
-            }},
-        },
-    );
+    const imports: []const std.Build.Module.Import = &.{
+        .{ .name = "kosmos", .module = dependency.module("kosmos") },
+        .{ .name = "horos", .module = dependency.module("horos") },
+        .{ .name = "horos_data", .module = dependency.module("horos_data") },
+    };
+    const module = b.createModule(.{
+        .root_source_file = b.path("main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = imports,
+    });
+    const example = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = dependency.path("examples/host.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = imports,
+    }) });
+    b.getInstallStep().dependOn(&b.addRunArtifact(example).step);
     module.addAnonymousImport("image", .{ .root_source_file = b.option(
         std.Build.LazyPath,
         "image",

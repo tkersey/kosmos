@@ -192,10 +192,10 @@ and the lockstep realization.
 | `kosmos.Diagnostics.refusal` | fn | `fn () []const u8` |
 | `kosmos.Diagnostics.Census` | struct | `{ prepared: usize, resident: usize, runtime: usize, experiment: usize = 0 }` |
 | `kosmos.Diagnostics.census` | fn | `fn (*Host) error{Busy}!Diagnostics.Census` |
-| `kosmos.Diagnostics.prepare` | fn | `fn (*Host, Allocator, []const u8, Diagnostics.Realization) Error!Prepared` |
-| `kosmos.Diagnostics.derive` | fn | `fn (*Host, Prepared, Diagnostics.Realization) Error!Prepared` |
-| `kosmos.Diagnostics.realization` | fn | `fn (*Host, Resident) Error!Diagnostics.Realization` |
-| `kosmos.Diagnostics.observeStatistics` | fn | `fn (*Host, Resident) Error!void` |
+| `kosmos.Diagnostics.prepare` | fn | `fn (*Host, Allocator, []const u8, Diagnostics.Realization) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!Prepared` |
+| `kosmos.Diagnostics.derive` | fn | `fn (*Host, Prepared, Diagnostics.Realization) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!Prepared` |
+| `kosmos.Diagnostics.realization` | fn | `fn (*Host, Resident) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!Diagnostics.Realization` |
+| `kosmos.Diagnostics.observeStatistics` | fn | `fn (*Host, Resident) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!void` |
 | `kosmos.Diagnostics.statistics` | fn | `fn (*Host, Resident) error{Busy, InvalidHandle}!Diagnostics.Statistics` |
 
 ## kosmos.Programs: unstable
@@ -217,6 +217,76 @@ name above. These are the declarations whose types differ.
 
 | Declaration | Kind | Type |
 |---|---|---|
+
+## Horos declarations in stable positions
+
+Kosmos 9.4.x binds Horos 8.1.0 by package hash. Consumers import the package's
+shared `horos` and `horos_data` modules. Kosmos 9.x can move the pin when
+these declarations reachable through stable types and signatures stay unchanged.
+
+| Horos type | Kind | Fields |
+|---|---|---|
+| `invocation.Control` | union | `{ none: void, reply: []const u8, resume_yield: void, cancel: Reason }` |
+| `invocation.Reason` | union | `{ text: []const u8, bytes: []const u8 }` |
+| `process_state.Status` | enum | `{ active, yielded, parked, unwinding, completed, failed, cancelled }` |
+| `process_state.State` | struct | `{ program_identity: Digest, status: Status, roots: graph.Roots, nodes: []const process_state.Node, blobs: []const graph.Blob = &.{} }` |
+| `source.ast.Module` | struct | `{ entry: u64, failure: u64, schemas: []const program.Schema, constants: []const program.Literal, effects: []const program.Effect, handlers: []const program.Handler, region_count: u64, resources: []const program.Resource = &.{}, variables: []const u64, values: []const source.ast.Value, terms: []const source.ast.Term, functions: []const source.ast.Function }` |
+| `graph.Value` | struct | `{ schema: u64, body: union { scalar: [8]u8, blob: graph.BlobRef, reference: graph.NodeRef, owned: graph.OwnedRef } }` |
+| `program.Schema` | union | `{ unit: void, boolean: void, i8: void, i16: void, i32: void, i64: void, u8: void, u16: void, u32: void, u64: void, bytes: void, text: void, product: []const u64, sum: []const u64, seq: u64, vector: struct { element: u64, maximum: u64 }, internal: program.Internal, array: struct { element: u64, length: u64 }, bounded_bytes: u64, bounded_text: u64, enumeration: []const u32 }` |
+| `graph.Roots` | struct | `{ current: ?graph.NodeRef = null, evidence: ?graph.NodeRef = null, detached: []const graph.OwnedRef = &.{}, exit: ?graph.NodeRef = null, pending: ?graph.NodeRef = null }` |
+| `program.Effect` | struct | `{ identity: []const u8, payload: u64, result: u64, use_site_effects: []const u64 = &.{}, bodies: []const u64 = &.{}, control_use: program.Use = .linear, external: bool = true }` |
+| `source.ast.Function` | struct | `{ parameters: []const u64, result: u64, effects: []const u64 = &.{}, regions: []const u64 = &.{}, body: ?u64 = null }` |
+| `source.activation_lower.RecoveryEvidence` | struct | `{ correspondence: coalescing_correspondence.Correspondence }` |
+| `source.specialize.Request` | struct | `{ context: source.specialize.Context, function: u64, arguments: []const source.static_value.Knowledge, policy: source.specialize.Policy = .{ .work = 1000000, .keys_per_function = 32, .depth = 512 } }` |
+| `source.relation_record.Step` | struct | `{ successor: source.ast.Module, rule: source.relation_record.Rule }` |
+| `program.Internal` | union | `{ computation: program.ComputationType, capability: u64, cell: struct { element: u64, region: u64 }, region: u64, resumption: program.ResumptionType, suspension_package: u64, abstract_resource: u64, borrowed: struct { value: u64, region: u64 } }` |
+| `process_state.Node` | struct | `{ record: graph.Node, activation: ?process_state.Activation = null }` |
+| `graph.Blob` | struct | `{ schema: u64, bytes: []const u8 }` |
+| `program.Use` | enum | `{ reusable, affine, linear, multi }` |
+| `source.activation_lower.RecoveryBinding` | struct | `{ source_function: u64, variable: u64, source_schema: u64, function: u64, slot: u64, schema: u64 }` |
+| `coalescing_correspondence.Correspondence` | struct | `{ maps: [10][]const u64, regions: []const coalescing_correspondence.Region, locals: []const coalescing_witness.Local }` |
+| `source.specialize.Context` | struct | `{ core: Digest, guest: Digest, observation: Digest, base_profile: Digest, admission_profile: Digest, compiler_policy: Digest }` |
+| `source.specialize.Policy` | struct | `{ work: u64 = 1000000, keys_per_function: usize = 32, depth: usize = 512 }` |
+| `source.specialize.FunctionProof` | struct | `{ before: u64, after: u64, arguments: []const source.static_value.Knowledge, body: ?usize = null }` |
+| `source.specialize.ValueProof` | struct | `{ before: u64, after: u64, folded: bool = false, children: []const usize = &.{} }` |
+| `source.specialize.TermProof` | struct | `{ before: u64, after: u64, values: []const usize = &.{}, children: []const usize = &.{}, selected: ?usize = null, callee: ?usize = null }` |
+| `source.relation.Step` | struct | `{ successor: source.ast.Module, rule: source.relation.Rule }` |
+| `program.Literal` | struct | `{ schema: u64, bytes: []const u8 }` |
+| `program.Handler` | struct | `{ mode: program.Mode, input: u64, answer: u64, return_function: u64, clauses: []const program.Clause, state: []const u64 = &.{}, effects: []const u64 = &.{} }` |
+| `program.Resource` | struct | `{ representation: u64, introducers: []const u64, eliminators: []const u64 }` |
+| `source.ast.Value` | struct | `{ schema: u64, expression: union { variable: u64, literal: u64, primitive: struct { opcode: program.Opcode, operands: []const u64, immediate: u64 = 0, failures: []const program.InstructionFailure = &.{} }, lambda: u64 } }` |
+| `source.ast.Term` | union | `{ value: u64, bind: struct { variable: u64, value: u64, next: u64 }, conditional: struct { condition: u64, when_true: u64, when_false: u64 }, call: struct { function: u64, arguments: []const u64 }, apply: struct { computation: u64, arguments: []const u64 }, perform: source.ast.Operation, handle: struct { handler: u64, body: u64, arguments: []const u64 = &.{}, state: []const u64 = &.{} }, resume_value: struct { resumption: u64, argument: u64 }, resume_with: struct { resumption: u64, argument: u64, handler: u64, state: []const u64 = &.{} }, resume_computation: struct { resumption: u64, computation: u64 }, protect: struct { body: u64, cleanup: u64, arguments: []const u64 = &.{}, resource: ?u64 = null, loan_region: ?u64 = null }, with_region: struct { region: u64, body: u64, arguments: []const u64 = &.{} }, dispose: u64, fail: u64, yield_then: u64, match_sum: struct { value: u64, cases: []const struct { variable: u64, body: u64 } }, unpack_product: struct { value: u64, variables: []const u64, body: u64 } }` |
+| `source.relation_record.Rule` | union | `{ relocation: source.relation_relocate.Maps, identity: void, scalar: source.relation.Scalar, inline_call: u64, product_layout: []const source.relation.Layout, specialization: []const u8 }` |
+| `graph.BlobRef` | struct | `{ id: u64 }` |
+| `graph.NodeRef` | struct | `{ id: u64 }` |
+| `graph.OwnedRef` | struct | `{ node: graph.NodeRef }` |
+| `program.ComputationType` | struct | `{ parameters: []const u64, result: u64, effects: []const u64 = &.{}, capture_bound: []const u64 = &.{}, use: program.Use = .reusable, regions: []const u64 = &.{} }` |
+| `program.ResumptionType` | struct | `{ effect: u64, input: u64, answer: u64, effects: []const u64 = &.{}, capture_bound: []const u64 = &.{}, handled: []const u64, escaping: []const u64 = &.{}, mode: program.Mode, use: program.Use, owned_regions: []const u64 = &.{}, obligations: bool = false }` |
+| `graph.Node` | union | `{ control: graph.Control, continuation: graph.Continuation, handler: struct { definition: u64, state: []const graph.Value, evidence: ?graph.NodeRef, region: ?graph.NodeRef = null }, attachment: struct { handler: graph.NodeRef, outer: ?graph.NodeRef, return_to: ?graph.NodeRef, phase: enum { active, suspended } = .active, region: ?graph.NodeRef = null }, environment: struct { values: []const graph.Value, tail: ?graph.NodeRef }, aggregate: struct { schema: u64, tag: u64, fields: []const graph.Value }, region: struct { descriptor: u64, outer: ?graph.NodeRef, obligations: []const graph.OwnedRef }, region_scope: struct { source_block: u64, region: graph.NodeRef, return_to: ?graph.NodeRef }, injection: struct { continuation: graph.NodeRef }, protection: struct { source_block: u64, obligation: graph.OwnedRef, return_to: ?graph.NodeRef, evidence: ?graph.NodeRef, region: ?graph.NodeRef, loan: ?graph.NodeRef = null }, cleanup_return: struct { obligation: graph.OwnedRef, parent: ?graph.NodeRef, exit: graph.NodeRef }, disposal_return: struct { schema: u64, parent: ?graph.NodeRef, values: []const graph.Value = &.{} }, unwind: struct { cursor: ?graph.NodeRef, values: []const graph.Value = &.{} }, cell: struct { schema: u64, region: graph.NodeRef, value: ?graph.Value }, one_shot: graph.Capture, multi_template: graph.Capture, branch: struct { template: graph.NodeRef, attachment: graph.NodeRef, regions: []const struct { source: graph.NodeRef, target: graph.NodeRef } }, package: struct { schema: u64, continuation: graph.Value }, computation: struct { constructor: u64, environment: graph.NodeRef }, resource: struct { schema: u64, value: graph.Value }, borrow: struct { schema: u64, resource: graph.NodeRef, region: graph.NodeRef }, obligation: struct { source_block: u64, cleanup: ?graph.Value, resource: ?graph.Value = null, status: union { pending: void, running: graph.NodeRef, completed: void, failed: graph.Value } }, pending: struct { effect: u64, payload: graph.Value, continuation: graph.NodeRef, source_block: u64 }, exit: graph.Exit }` |
+| `source.static_value.Knowledge` | union | `{ dynamic: void, known: program.Literal, product: struct { schema: u64, fields: []const source.static_value.Knowledge } }` |
+| `source.relation.Rule` | union | `{ relocation: source.relation_relocate.Maps, identity: void, scalar: source.relation.Scalar, inline_call: u64, product_layout: []const source.relation.Layout, specialization: source.relation.Specialization }` |
+| `program.Mode` | enum | `{ deep, shallow }` |
+| `source.ast.Operation` | struct | `{ effect: u64, capability: ?u64 = null, payload: u64, bodies: []const u64 = &.{}, use_site_capabilities: []const u64 = &.{} }` |
+| `source.relation_relocate.Maps` | struct | `{ schemas: []const ?u64 = &.{}, constants: []const ?u64 = &.{}, effects: []const ?u64 = &.{}, handlers: []const ?u64 = &.{}, resources: []const ?u64 = &.{}, variables: []const ?u64 = &.{}, values: []const ?u64 = &.{}, terms: []const ?u64 = &.{}, functions: []const ?u64 = &.{}, regions: []const source.relation_relocate.Region = &.{}, region_count: u64 = 0, constructors: []const ?u64 = &.{} }` |
+| `source.relation.Scalar` | struct | `{ value: u64, rule: enum { fold, identity, projection } }` |
+| `graph.Control` | struct | `{ block: u64, parent: ?graph.NodeRef = null, evidence: ?graph.NodeRef = null, region: ?graph.NodeRef = null }` |
+| `graph.Continuation` | struct | `{ source_block: u64, parent: ?graph.NodeRef = null, evidence: ?graph.NodeRef = null, region: ?graph.NodeRef = null }` |
+| `graph.Capture` | struct | `{ schema: u64, capture: ?graph.NodeRef, delimiter: graph.NodeRef, evidence: ?graph.NodeRef, use_site_capabilities: []const graph.Value = &.{} }` |
+| `graph.Exit` | struct | `{ reason: union { normal: graph.Value, failure: graph.Value, cancellation: void, abandoned: void }, cleanup_failures: []const graph.Value = &.{}, cancellation: ?Reason = null, stop: ?graph.NodeRef = null, outer: ?graph.NodeRef = null, discarded: []const graph.Value = &.{} }` |
+| `process_state.Activation` | struct | `{ position: u64, scope: u64, bindings: []const process_state.Binding, owners: []const process_state.Owner }` |
+| `source.relation_relocate.Reference` | struct | `{ kind: source.relation_relocate.Kind, id: u64 }` |
+| `coalescing_correspondence.Region` | struct | `{ original: u64, current: u64 }` |
+| `coalescing_witness.Local` | struct | `{ slots: []const u64, custody: []const u64 }` |
+| `source.relation.Specialization` | struct | `{ request: source.specialize.Request, entry: u64, functions: []const source.specialize.FunctionProof, values: []const source.specialize.ValueProof, terms: []const source.specialize.TermProof }` |
+| `program.Clause` | struct | `{ effect: u64, function: u64, resumption: u64 }` |
+| `source.relation.Layout` | struct | `{ schema: u64, coordinates: []const u64 }` |
+| `source.relation_relocate.Kind` | enum | `{ schema, constant, effect, handler, resource, region, variable, value, term, function }` |
+| `program.Opcode` | enum | `{ constant, move, integer_add, integer_sub, integer_mul, integer_div, equal, less, boolean_not, product, field, variant, variant_tag, variant_payload, sequence, sequence_length, sequence_get, sequence_append, sequence_concat, sequence_pop, computation, cell_new, cell_get, cell_set, clone_resumption, package, unpack, resource_pack, resource_unpack, integer_rem, integer_bit_not, integer_bit_and, integer_bit_or, integer_bit_xor, integer_convert, enum_tag, blob_length, blob_concat, blob_slice, blob_compare, blob_byte, text_scalar, text_integer, sequence_set, sequence_take, blob_from_byte, sequence_pop_last, select }` |
+| `source.relation_relocate.Region` | struct | `{ old: u64, new: u64 }` |
+| `process_state.Binding` | struct | `{ slot: u64, value: graph.Value }` |
+| `process_state.Owner` | struct | `{ scope: u64, slot: u64 }` |
+| `program.InstructionFailure` | struct | `{ kind: program.Fault, value: u64 }` |
+| `program.Fault` | enum | `{ arithmetic_overflow, division_by_zero, capacity_exceeded, invalid_utf8, invalid_index, invalid_variant }` |
 
 ## Handle positions
 

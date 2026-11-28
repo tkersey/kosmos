@@ -346,7 +346,7 @@ fn configureDependencies(b: *std.Build, options: Options) ?Dependencies {
         !std.Io.Dir.path.isAbsolute(supplied_source.cwd_relative))
         @panic("Horos source path must be absolute");
     const source = authenticatedSource(b, supplied_source, options.package.dependencies.horos);
-    const data = b.createModule(.{
+    const data = b.addModule("horos_data", .{
         .root_source_file = source.path(b, "src/data/root.zig"),
         .target = options.target,
         .optimize = options.optimize,
@@ -542,6 +542,7 @@ fn configureHostModules(b: *std.Build, options: Options, dependencies: Dependenc
         options.optimize,
         dependencies.data,
     );
+    b.modules.putNoClobber(b.allocator, "horos", public_horos) catch @panic("OOM");
     dependencies.public_kosmos.addImport("horos", public_horos);
     dependencies.recovery_kosmos.addImport("horos", public_horos);
     const recovery_shares_horos = comptime std.mem.eql(

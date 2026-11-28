@@ -552,8 +552,11 @@ The host contract is every public declaration of `root.zig`, the stable
 [host algebra](#host-algebra) and the two unstable namespaces. `root.zig` is the
 root of both public modules: `kosmos` and, built over the checked compiler,
 `kosmos_recovery`, whose differences the
-[host API reference](host-api.md#kosmos_recovery) lists; Kosmos has no other
-public surface. The reference names every declaration with its exact type, field
+[host API reference](host-api.md#kosmos_recovery) lists. The package also exports its shared Horos modules,
+`horos` and `horos_data`.
+Kosmos 9.4.x binds Horos 8.1.0 by hash. Kosmos 9.x may change the pin when
+the [Horos declarations reachable from stable positions](host-api.md#horos-declarations-in-stable-positions) stay unchanged.
+The reference names every declaration with its exact type, field
 defaults and errors, and `check-host-api` fails when it differs from the
 declarations. Only values and handles cross. The one pointer is `*Host`:
 `Host.create` returns it, and every Host operation takes it as its first
