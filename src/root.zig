@@ -1,9 +1,12 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const boundary = @import("boundary/host.zig");
 const functions = @import("boundary/functions.zig");
-const compiler = @import("semantic/runtime_compiler.zig");
+const surface = boundary.Surface(if (@import("kosmos_selection").checked)
+    @import("semantic/recovery_compiler.zig")
+else
+    @import("semantic/runtime_compiler.zig"));
 pub const package_version = "9.4.0";
-pub const Host = boundary.HostOf(compiler);
+pub const Host = surface.Host;
 pub const Prepared = boundary.Prepared;
 pub const Resident = boundary.Resident;
 pub const RuntimeArtifact = boundary.RuntimeArtifact;
@@ -36,6 +39,6 @@ pub const Capsule = functions.Capsule;
 pub const Views = functions.Views;
 pub const Analysis = functions.Analysis;
 pub const Instrumentation = functions.Instrumentation;
-pub const Compiler = functions.Compiler(compiler);
-pub const Diagnostics = boundary.DiagnosticsOf(Host);
+pub const Compiler = surface.Compiler;
+pub const Diagnostics = surface.Diagnostics;
 pub const Programs = functions.Programs;

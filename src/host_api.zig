@@ -1,16 +1,16 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
 const kosmos = @import("root.zig");
-const checked = @import("recovery_root.zig");
+const checked = @import("boundary/host.zig").Surface(@import("semantic/recovery_compiler.zig"));
 const handled = @import("boundary/sites.zig");
 const values = @import("boundary/values.zig");
 
 const header =
     \\# Kosmos host API
     \\
-    \\This reference is generated from the public declarations of `src/root.zig` and
-    \\`src/recovery_root.zig` by `zig build generate-host-api`; `zig build check-host-api` fails
-    \\when it differs from them. Struct fields show their defaults.
+    \\This reference is generated from the public declarations of `src/root.zig` by
+    \\`zig build generate-host-api`; `zig build check-host-api` fails when it differs from them.
+    \\Struct fields show their defaults.
     \\
     \\The stable contract of Kosmos 9.4.0 is every declaration under `kosmos` except
     \\`kosmos.Diagnostics` and `kosmos.Programs`. Those two namespaces are outside the stable
@@ -55,10 +55,8 @@ const recovery_header =
     \\
     \\## kosmos_recovery
     \\
-    \\The checked module declares every name above. These are the declarations whose types differ;
-    \\`src/boundary/surface.zig` refuses to compile `kosmos_recovery` when any other declaration
-    \\differs, when `Compiler.Options` differs beyond `scalar_field_reuse`, or when an operation
-    \\drops an error of the ordinary module.
+    \\The checked module is `src/root.zig` built over the checked compiler, so it declares every
+    \\name above. These are the declarations whose types differ.
     \\
 ;
 
@@ -89,8 +87,8 @@ const reached_header =
     \\
 ;
 
-const Ordinary = Reference(kosmos);
-const Checked = Reference(checked);
+const Ordinary = Reference(kosmos, &.{});
+const Checked = Reference(checked, Ordinary.named);
 
 pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
@@ -176,9 +174,9 @@ const Frame = struct { owner: type, path: []const u8, next: usize };
 const owners_max = 256;
 const declarations_max = 4096;
 
-fn Reference(comptime Root: type) type {
+fn Reference(comptime Root: type, comptime shared: []const Entry) type {
     return struct {
-        const named = collect("kosmos", Root);
+        const named = collect("kosmos", Root) ++ shared;
 
         fn collect(comptime path: []const u8, comptime Owner: type) []const Entry {
             comptime {
@@ -408,20 +406,7 @@ fn container(comptime T: type) bool {
 }
 
 fn native(comptime T: type) bool {
-    const name = @typeName(T);
-    const roots = .{
-        "root.",
-        "recovery_root.",
-        "boundary.",
-        "semantic.",
-        "interpreter_v2.",
-        "base.",
-        "direct.",
-    };
-    inline for (roots) |at| {
-        if (std.mem.startsWith(u8, name, at)) return container(T);
-    }
-    return false;
+    return values.native(T) and container(T);
 }
 
 fn anonymous(comptime T: type) bool {

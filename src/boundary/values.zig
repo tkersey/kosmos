@@ -1,6 +1,27 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
 
+pub const sources = [_][]const u8{
+    "base",
+    "boundary",
+    "diagnostic_replay",
+    "direct",
+    "embedding",
+    "host_api",
+    "interpreter_v2",
+    "kernel",
+    "node",
+    "root",
+    "runtime_sources",
+    "semantic",
+};
+
+pub fn native(comptime T: type) bool {
+    const name = @typeName(T);
+    inline for (sources) |source| if (std.mem.startsWith(u8, name, source)) return true;
+    return false;
+}
+
 pub const Reason = enum { pointer, slice, capability, lent, state, function, generic };
 pub const Crossing = struct { path: []const u8, pointee: []const u8, reason: Reason };
 
@@ -273,7 +294,7 @@ pub const Walk = struct {
     unnamed: []const type,
 };
 
-fn named(comptime Contract: type) []const type {
+pub fn named(comptime Contract: type) []const type {
     comptime var found: []const type = &.{Contract};
     comptime var at: usize = 0;
     inline while (at < found.len) : (at += 1) {
@@ -293,7 +314,7 @@ pub fn walk(comptime Contract: type, comptime declared: Policy) Walk {
         .host = declared.host,
         .lent = declared.lent,
         .decoded = declared.decoded,
-        .named = comptime named(Contract),
+        .named = declared.named ++ comptime named(Contract),
     };
     const root = declarations(Contract, @typeName(Contract), policy);
     comptime var pending: []const Pending = root.pending;

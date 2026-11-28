@@ -102,7 +102,25 @@ test "a released or null artifact handle refuses every accessor with InvalidStat
 }
 
 const values = @import("../boundary/values.zig");
-const public_roots = [_]type{ @import("../root.zig"), @import("../recovery_root.zig") };
+const ordinary = @import("../root.zig");
+const public_roots = [_]type{
+    ordinary,
+    @import("../boundary/host.zig").Surface(@import("recovery_compiler.zig")),
+};
+
+test "the stable default realization is the engine's default realization" {
+    const engine = @import("../interpreter_v2/runtime_types.zig").default_realization;
+    const stable = @field(ordinary.Diagnostics.Realization, @tagName(ordinary.default_realization));
+    try std.testing.expectEqual(engine, stable);
+}
+
+test "a partial compiler policy keeps the compiler's other budgets" {
+    const compiler = @import("compiler.zig");
+    const budgets = (compiler.Options{ .horos_package = "" }).policy;
+    const partial: ordinary.Compiler.Options = .{ .policy = .{ .depth = budgets.depth } };
+    const selected = @import("../boundary/functions.zig").internal(compiler.Options, partial);
+    try std.testing.expectEqual(budgets, selected.policy);
+}
 
 test "the public roots hold the Host, handles and values and pass no pointer to Kosmos state" {
     const objects = [_]type{
@@ -120,20 +138,28 @@ test "the public roots hold the Host, handles and values and pass no pointer to 
         trusted.View,
     };
     inline for (public_roots) |root| {
-        const policy = comptime values.contract(root);
+        const policy = comptime hosted(root.Host);
         comptime values.require(root, policy);
         const found = comptime values.walk(root, policy);
         try std.testing.expect(comptime contains(found.visited, root.Host));
-        try std.testing.expect(comptime contains(found.visited, root.Checkpoint));
-        try std.testing.expect(comptime contains(found.visited, root.Publication));
+        try std.testing.expect(comptime contains(found.visited, ordinary.Checkpoint));
+        try std.testing.expect(comptime contains(found.visited, ordinary.Publication));
         inline for (objects) |Object| {
             try std.testing.expect(comptime !contains(found.visited, Object));
         }
         inline for (found.unnamed) |Unnamed| {
-            const kosmos = comptime kosmosType(Unnamed);
+            const kosmos = comptime values.native(Unnamed);
             try std.testing.expect(!kosmos or comptime declarationFree(Unnamed));
         }
     }
+}
+
+fn hosted(comptime Host: type) values.Policy {
+    @setEvalBranchQuota(10_000_000);
+    var policy = values.contract(ordinary);
+    policy.host = Host;
+    policy.named = values.named(ordinary);
+    return policy;
 }
 
 fn declarationFree(comptime T: type) bool {
@@ -141,20 +167,6 @@ fn declarationFree(comptime T: type) bool {
         inline .@"struct", .@"union", .@"enum" => |info| info.decl_names.len == 0,
         else => true,
     };
-}
-
-fn kosmosType(comptime T: type) bool {
-    const roots = .{
-        "root.",
-        "recovery_root.",
-        "boundary.",
-        "semantic.",
-        "interpreter_v2.",
-        "base.",
-        "direct.",
-    };
-    inline for (roots) |prefix| if (std.mem.startsWith(u8, @typeName(T), prefix)) return true;
-    return false;
 }
 
 const BoundaryFixture = struct {

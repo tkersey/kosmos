@@ -1,8 +1,8 @@
 # Kosmos host API
 
-This reference is generated from the public declarations of `src/root.zig` and
-`src/recovery_root.zig` by `zig build generate-host-api`; `zig build check-host-api` fails
-when it differs from them. Struct fields show their defaults.
+This reference is generated from the public declarations of `src/root.zig` by
+`zig build generate-host-api`; `zig build check-host-api` fails when it differs from them.
+Struct fields show their defaults.
 
 The stable contract of Kosmos 9.4.0 is every declaration under `kosmos` except
 `kosmos.Diagnostics` and `kosmos.Programs`. Those two namespaces are outside the stable
@@ -147,10 +147,10 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Instrumentation.Output` | struct | `{ source: Digest, realization: Digest, guest: Digest, guest_revision: u64, trace: Instrumentation.Trace }` |
 | `kosmos.Compiler` | namespace |  |
 | `kosmos.Compiler.checker_identity` | value | `*const [24]u8 = "kosmos.source-relation/1"` |
-| `kosmos.Compiler.Policy` | struct | `{ work: u64 = 1000000, keys_per_function: usize = 32, depth: usize = 512 }` |
+| `kosmos.Compiler.Policy` | struct | `{ work: u64 = 8000000, keys_per_function: usize = 128, depth: usize = 1024 }` |
 | `kosmos.Compiler.Options` | struct | `{ horos_package: []const u8 = "horos-8.1.0-flclaFUyWwCl9i01zOWnYBP9dkda_CL0XC7trjnM4E_O", hooks: Instrumentation.Hooks = .{ .control = false, .storage = false }, policy: Compiler.Policy = .{ .work = 8000000, .keys_per_function = 128, .depth = 1024 } }` |
 | `kosmos.Compiler.RecordProposal` | struct | `{ selected: source.ast.Module, steps: []const source.relation_record.Step, interfaces: ?Compiler.Interfaces = null }` |
-| `kosmos.Compiler.DeriveOptions` | struct | `{ horos_package: []const u8 }` |
+| `kosmos.Compiler.DeriveOptions` | struct | `{ horos_package: []const u8 = "horos-8.1.0-flclaFUyWwCl9i01zOWnYBP9dkda_CL0XC7trjnM4E_O" }` |
 | `kosmos.Compiler.Interfaces` | struct | `{ roles: []const Compiler.SourceRole, entries: Compiler.SourceEntries, helpers: [4]u64, layout: Compiler.Layout, input: enum { program_and_initial, initial } }` |
 | `kosmos.Compiler.Source` | union | `{ lowering: Compiler.Lowering, transport: Compiler.Transport }` |
 | `kosmos.Compiler.Lowering` | struct | `{ realization: Digest, image: Digest, emitter: Digest, guest: ?Digest, requirements: Requirements, bridge: program.Effect, generic: Compiler.SourceModule, selected: Compiler.SourceModule, helpers: [4]Compiler.SourceHelper, generic_entries: Compiler.SourceEntries, selected_entries: Compiler.SourceEntries, generic_roles: [9]Compiler.SourceRole, selected_roles: []const Compiler.SourceRole, generic_pure_entries: [6]Compiler.PureEntry, parameters: []const source.activation_lower.RecoveryBinding, anchors: []const Compiler.Anchor, branch_returns: []const u64, template_entries: []const u64, evidence: Compiler.Evidence, construction: ?Compiler.Construction = null, lineage: ?Compiler.Lineage = null }` |
@@ -205,10 +205,8 @@ Horos programs and program indexes that Kosmos ships as a library.
 
 ## kosmos_recovery
 
-The checked module declares every name above. These are the declarations whose types differ;
-`src/boundary/surface.zig` refuses to compile `kosmos_recovery` when any other declaration
-differs, when `Compiler.Options` differs beyond `scalar_field_reuse`, or when an operation
-drops an error of the ordinary module.
+The checked module is `src/root.zig` built over the checked compiler, so it declares every
+name above. These are the declarations whose types differ.
 
 | Declaration | Kind | Type |
 |---|---|---|

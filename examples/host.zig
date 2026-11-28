@@ -293,11 +293,8 @@ const Example = struct {
             .selected = exported.lowering.selected.module,
             .steps = &.{},
         };
-        const options: kosmos.Compiler.DeriveOptions = .{
-            .horos_package = (kosmos.Compiler.Options{}).horos_package,
-        };
         const runtime = self.runtime;
-        const derived = try host.deriveRecord(runtime, a, self.image, proposal, options);
+        const derived = try host.deriveRecord(runtime, a, self.image, proposal, .{});
         defer a.free(derived);
         const candidate = try host.admitRuntime(a, derived, digestOf(derived));
         try host.validateRuntimeAgainst(candidate, self.runtime, a);

@@ -14,6 +14,8 @@ const legacy = @import("../semantic/compiler.zig");
 const trusted = @import("../semantic/trusted.zig");
 const packaged = @import("../semantic_packaged.zig");
 const preparation = @import("../interpreter_v2/prepared.zig");
+const exported = @import("../semantic/exported_source.zig");
+const functions = @This();
 
 const Allocator = std.mem.Allocator;
 const Digest = trusted.Artifact.Digest;
@@ -124,28 +126,25 @@ pub const Programs = struct {
     }
 };
 
+pub const RecordProposal = legacy.RecordProposal;
+pub const DeriveOptions = Public(legacy.DeriveOptions);
+pub const Policy = Defaulted(source.specialize.Policy, (legacy.Options{
+    .horos_package = packaged.horos_package,
+}).policy);
+
 pub fn Compiler(comptime backend: type) type {
     return struct {
-        pub const checker_identity = backend.checker_identity;
-        pub const Policy = @FieldType(backend.Options, "policy");
-        pub const Options = if (@hasField(backend.Options, "scalar_field_reuse")) struct {
-            horos_package: []const u8 = packaged.horos_package,
-            hooks: Instrumentation.Hooks = .{},
-            policy: Policy = default_policy,
-            scalar_field_reuse: bool = false,
-        } else struct {
-            horos_package: []const u8 = packaged.horos_package,
-            hooks: Instrumentation.Hooks = .{},
-            policy: Policy = default_policy,
-        };
-        pub const RecordProposal = backend.RecordProposal;
-        pub const DeriveOptions = backend.DeriveOptions;
+        pub const checker_identity = legacy.checker_identity;
+        pub const Policy = functions.Policy;
+        pub const Options = Public(backend.Options);
+        pub const RecordProposal = functions.RecordProposal;
+        pub const DeriveOptions = functions.DeriveOptions;
         pub const Interfaces = construction.Interfaces;
-        pub const Source = backend.Source;
+        pub const Source = exported.Source;
         pub const Lowering = legacy.SourceBundle;
-        pub const Transport = @FieldType(Source, "transport");
-        pub const SourceModule = backend.SourceModule;
-        pub const SourceHelper = backend.SourceHelper;
+        pub const Transport = exported.Transport;
+        pub const SourceModule = legacy.SourceModule;
+        pub const SourceHelper = legacy.SourceHelper;
         pub const SourceEntries = legacy.SourceEntries;
         pub const SourceRole = legacy.SourceRole;
         pub const PureEntry = legacy.PureEntry;
@@ -158,18 +157,11 @@ pub fn Compiler(comptime backend: type) type {
         pub const Role = artifact.Role;
         pub const Parameter = artifact.Parameter;
 
-        const default_policy = (backend.Options{ .horos_package = "" }).policy;
-
         pub fn compile(output: Allocator, guest: ?[]const u8, options: Options) ![]u8 {
             var program = if (guest) |image| try preparation.Prepared.init(output, image) else null;
             defer if (program) |*value| value.deinit();
-            var selected: backend.Options = .{
-                .horos_package = options.horos_package,
-                .guest = if (program) |*value| try value.admitted() else null,
-            };
-            inline for (comptime std.meta.fieldNames(Options)) |name| {
-                @field(selected, name) = @field(options, name);
-            }
+            var selected = internal(backend.Options, options);
+            selected.guest = if (program) |*value| try value.admitted() else null;
             return backend.compile(output, selected);
         }
         pub fn exportSource(arena: Allocator, runtime: []const u8, identity: Digest) !Source {
@@ -177,4 +169,49 @@ pub fn Compiler(comptime backend: type) type {
             return backend.source(arena, &admitted);
         }
     };
+}
+
+pub fn internal(comptime Internal: type, value: anytype) Internal {
+    var result: Internal = .{ .horos_package = value.horos_package };
+    inline for (comptime std.meta.fieldNames(@TypeOf(value))) |name| {
+        const field = @field(value, name);
+        @field(result, name) = if (@TypeOf(field) == Policy) horos(field) else field;
+    }
+    return result;
+}
+
+fn horos(policy: Policy) source.specialize.Policy {
+    var result: source.specialize.Policy = .{};
+    inline for (comptime std.meta.fieldNames(Policy)) |name| {
+        @field(result, name) = @field(policy, name);
+    }
+    return result;
+}
+
+fn Public(comptime Internal: type) type {
+    const info = @typeInfo(Internal).@"struct";
+    const defaults: Internal = .{ .horos_package = packaged.horos_package };
+    const Attributes = std.builtin.Type.Struct.FieldAttributes;
+    var names: []const [:0]const u8 = &.{};
+    var types: []const type = &.{};
+    var attributes: []const Attributes = &.{};
+    for (info.field_names, info.field_types) |name, Field| {
+        if (std.mem.eql(u8, name, "guest")) continue;
+        const Shown = if (Field == source.specialize.Policy) Policy else Field;
+        const default: Shown = if (Shown == Policy) .{} else @field(defaults, name);
+        names = names ++ .{name};
+        types = types ++ .{Shown};
+        attributes = attributes ++ [_]Attributes{.{ .default_value_ptr = @ptrCast(&default) }};
+    }
+    return @Struct(.auto, null, names, types, attributes);
+}
+
+fn Defaulted(comptime Internal: type, comptime defaults: Internal) type {
+    const info = @typeInfo(Internal).@"struct";
+    var attributes: [info.field_names.len]std.builtin.Type.Struct.FieldAttributes = undefined;
+    for (&attributes, info.field_names, info.field_types) |*attribute, name, Field| {
+        const default: Field = @field(defaults, name);
+        attribute.* = .{ .default_value_ptr = @ptrCast(&default) };
+    }
+    return @Struct(.auto, null, info.field_names, info.field_types, &attributes);
 }

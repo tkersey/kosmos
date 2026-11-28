@@ -179,7 +179,15 @@ const State = struct {
     objects: Objects,
 };
 
-pub fn HostOf(comptime compiler: type) type {
+pub fn Surface(comptime compiler: type) type {
+    return struct {
+        pub const Host = HostOf(compiler);
+        pub const Compiler = functions.Compiler(compiler);
+        pub const Diagnostics = DiagnosticsOf(Host);
+    };
+}
+
+fn HostOf(comptime compiler: type) type {
     return opaque {
         const Self = @This();
 
@@ -282,15 +290,16 @@ pub fn HostOf(comptime compiler: type) type {
             ancestor: RuntimeArtifact,
             output: std.mem.Allocator,
             guest: []const u8,
-            proposal: compiler.RecordProposal,
-            options: compiler.DeriveOptions,
+            proposal: functions.RecordProposal,
+            options: functions.DeriveOptions,
         ) ![]u8 {
             const held = try self.objects().lease(trusted.Artifact, ancestor);
             defer held.leave();
             var program = try preparation.Prepared.init(output, guest);
             defer program.deinit();
             const admitted = try program.admitted();
-            return compiler.deriveRecord(output, held.object, admitted, proposal, options);
+            const selected = functions.internal(compiler.DeriveOptions, options);
+            return compiler.deriveRecord(output, held.object, admitted, proposal, selected);
         }
 
         pub fn prepare(
@@ -662,7 +671,7 @@ pub fn HostOf(comptime compiler: type) type {
     };
 }
 
-pub fn DiagnosticsOf(comptime Host: type) type {
+fn DiagnosticsOf(comptime Host: type) type {
     return struct {
         pub const Realization = runtime_types.Realization;
         pub const Statistics = runtime_types.Statistics;

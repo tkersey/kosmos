@@ -306,6 +306,7 @@ const Dependencies = struct {
     host_data: *std.Build.Module,
     public_kosmos: *std.Build.Module,
     recovery_kosmos: *std.Build.Module,
+    selection: *std.Build.Step.Options,
 };
 
 fn configureRecoveryPrefetch(b: *std.Build, options: Options, deps: Dependencies) void {
@@ -355,18 +356,21 @@ fn configureDependencies(b: *std.Build, options: Options) ?Dependencies {
         .target = options.host,
         .optimize = options.optimize,
     });
+    const selection = compilerSelection(b, false);
     const public_kosmos = b.addModule("kosmos", .{
         .root_source_file = b.path("src/root.zig"),
         .target = options.target,
         .optimize = options.optimize,
         .imports = &.{.{ .name = "horos_data", .module = data }},
     });
+    public_kosmos.addOptions("kosmos_selection", selection);
     const recovery_kosmos = b.addModule("kosmos_recovery", .{
-        .root_source_file = b.path("src/recovery_root.zig"),
+        .root_source_file = b.path("src/root.zig"),
         .target = options.target,
         .optimize = options.optimize,
         .imports = &.{.{ .name = "horos_data", .module = data }},
     });
+    recovery_kosmos.addOptions("kosmos_selection", compilerSelection(b, true));
 
     return .{
         .source = source,
@@ -375,7 +379,14 @@ fn configureDependencies(b: *std.Build, options: Options) ?Dependencies {
         .host_data = host_data,
         .public_kosmos = public_kosmos,
         .recovery_kosmos = recovery_kosmos,
+        .selection = selection,
     };
+}
+
+fn compilerSelection(b: *std.Build, checked: bool) *std.Build.Step.Options {
+    const selection = b.addOptions();
+    selection.addOption(bool, "checked", checked);
+    return selection;
 }
 
 fn recoverySource(
@@ -712,9 +723,10 @@ const Publication = struct {
     horos_data: *std.Build.Module,
     horos: *std.Build.Module,
     packaged_runtime: *std.Build.Module,
+    selection: *std.Build.Step.Options,
 
     fn sources(self: Publication, b: *std.Build, root: []const u8) *std.Build.Module {
-        return b.createModule(.{
+        const module = b.createModule(.{
             .root_source_file = b.path(root),
             .target = self.host_kosmos.resolved_target.?,
             .optimize = self.host_mode,
@@ -724,6 +736,8 @@ const Publication = struct {
                 .{ .name = "packaged_runtime", .module = self.packaged_runtime },
             },
         });
+        module.addOptions("kosmos_selection", self.selection);
+        return module;
     }
 };
 
@@ -749,6 +763,7 @@ fn configurePublication(
     if (host_kosmos != dependencies.public_kosmos) {
         host_kosmos.addImport("packaged_runtime", runtime_modules.packaged_runtime);
         host_kosmos.addImport("horos", host_modules.horos);
+        host_kosmos.addOptions("kosmos_selection", dependencies.selection);
     }
     const publication: Publication = .{
         .host_kosmos = host_kosmos,
@@ -756,6 +771,7 @@ fn configurePublication(
         .horos_data = host_modules.source_data,
         .horos = host_modules.horos,
         .packaged_runtime = runtime_modules.packaged_runtime,
+        .selection = dependencies.selection,
     };
     const publication_bench = b.addExecutable(.{
         .name = "publication-bench",
@@ -1117,6 +1133,7 @@ fn configureDirect(
             },
         }) });
         host_modules.bindRecovery(tests.root_module);
+        tests.root_module.addOptions("kosmos_selection", publication.selection);
         const run = b.addRunArtifact(tests);
         run.setCwd(b.path("."));
         run.has_side_effects = true;
@@ -1273,6 +1290,7 @@ fn configureRegistry(
                 .{ .name = "packaged_runtime", .module = publication.packaged_runtime },
             },
         });
+        kosmos.addOptions("kosmos_selection", publication.selection);
         const host_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("test/v2/native_publication.zig"),
             .target = host,
@@ -1344,6 +1362,7 @@ fn configureWasmModules(
         },
     });
     current_module.addOptions("kernel_options", current_options);
+    current_module.addOptions("kosmos_selection", dependencies.selection);
 
     return .{
         .wasm_target = wasm_target,
@@ -1536,6 +1555,7 @@ fn configureKernelSignatures(
             },
         }),
     });
+    generator.root_module.addOptions("kosmos_selection", publication.selection);
     const generated = b.addRunArtifact(generator).captureStdOut(.{});
     const update = b.addUpdateSourceFiles();
     update.addCopyFileToSource(generated, "src/embedding/abi.mjs");
@@ -1569,6 +1589,7 @@ fn configureHostApi(
         }),
     });
     host_modules.bindRecovery(generator.root_module);
+    generator.root_module.addOptions("kosmos_selection", publication.selection);
     const generated = b.addRunArtifact(generator).captureStdOut(.{});
     const update = b.addUpdateSourceFiles();
     update.addCopyFileToSource(generated, "docs/host-api.md");
