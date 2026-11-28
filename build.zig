@@ -1285,6 +1285,18 @@ fn configureRegistry(
         const host_run = b.addRunArtifact(host_tests);
         host_run.has_side_effects = true;
         registry.dependOn(&host_run.step);
+        const example_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/host.zig"),
+            .target = host,
+            .optimize = mode,
+            .imports = &.{
+                .{ .name = "kosmos", .module = kosmos },
+                .{ .name = "horos", .module = horos },
+            },
+        }) });
+        const example_run = b.addRunArtifact(example_tests);
+        example_run.has_side_effects = true;
+        registry.dependOn(&example_run.step);
     }
     driver.native_checks.dependOn(registry);
 }
