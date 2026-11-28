@@ -5,11 +5,15 @@ import { resolve, extname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chromium, firefox } from "./browser-tools/node_modules/playwright-core/index.mjs";
-import { encodeInput, decodeOutcome, decodeRequest, encodeResult } from "../../src/embedding/index.mjs";
+import { Kernel, encodeInput, decodeOutcome, decodeRequest, encodeResult } from "../../src/embedding/index.mjs";
 const [kernelPath, fixtureTool] = process.argv.slice(2);
 const kernel = await readFile(kernelPath);
 const sha256 = createHash("sha256").update(kernel).digest("hex");
 const image = new Uint8Array(execFileSync(fixtureTool, ["image", "resource"]));
+const meter = await Kernel.create({ bytes: kernel, expectedSha256: sha256 });
+meter.releasePrepared(meter.prepare(image));
+const idleWorking = String(meter.usage().workingLive);
+assert.ok(BigInt(idleWorking) > 0n);
 const root = resolve(import.meta.dirname, "../..");
 const server = createServer(async (request, response) => {
   try {
@@ -54,7 +58,7 @@ try {
       assert.equal(first.result.error, undefined);
       const requested = decodeOutcome(new Uint8Array(first.result.output));
       assert.equal((await decodeRequest(requested.request)).semanticIdentity, "example/resource-acquire");
-      assert.equal(first.result.workingLive, "0");
+      assert.equal(first.result.workingLive, idleWorking);
       await terminate(first.id);
       const reply = await encodeResult(requested.request, Uint8Array.of(41, 0, 0, 0, 0, 0, 0, 0));
       const command = encodeInput({ image, state: new Uint8Array(first.result.state), control: "reply", value: reply });
@@ -70,14 +74,14 @@ try {
         { id: second.id, value: Array.from(await encodeResult(released.request, new Uint8Array())) });
       assert.equal(done.error, undefined);
       assert.deepEqual(decodeOutcome(new Uint8Array(done.output)).value, Uint8Array.of(42, 0, 0, 0, 0, 0, 0, 0));
-      assert.equal(done.workingLive, "0");
+      assert.equal(done.workingLive, idleWorking);
       await terminate(second.id);
       for (const name of ["retainedScope", "retainedScopeGeneral"]) {
         const program = new Uint8Array(execFileSync(fixtureTool, ["image", name]));
         const paused = await start({ op: "start", sha256, image: Array.from(program), transfer: true });
         assert.equal(paused.result.error, undefined);
         assert.equal(decodeOutcome(new Uint8Array(paused.result.output)).kind, "yielded");
-        assert.equal(paused.result.workingLive, "0");
+        assert.equal(paused.result.workingLive, idleWorking);
         await terminate(paused.id);
         const resumed = encodeInput({ image: program,
           state: new Uint8Array(paused.result.state), control: "resume_yield" });
@@ -93,7 +97,7 @@ try {
         const result = decodeOutcome(new Uint8Array(finished.result.output));
         assert.equal(result.kind, "completed");
         assert.deepEqual(result.value, Uint8Array.of(0x61, 4, 0, 0, 0, 0, 0, 0, 99, 0, 0, 0, 0, 0, 0, 0));
-        assert.equal(finished.result.workingLive, "0");
+        assert.equal(finished.result.workingLive, idleWorking);
         await terminate(finished.id);
       }
       const replayProgram = new Uint8Array(execFileSync(fixtureTool, ["image", "diagnostic-replay"]));
@@ -106,14 +110,14 @@ try {
         initialArgs: Array.from(replayInput), quantum: 47, transfer: true });
       assert.equal(interrupted.result.error, undefined);
       assert.equal(decodeOutcome(new Uint8Array(interrupted.result.output)).kind, "progressed");
-      assert.equal(interrupted.result.workingLive, "0");
+      assert.equal(interrupted.result.workingLive, idleWorking);
       await terminate(interrupted.id);
       replayInput.fill(255);
       const continued = await start({ op: "restore", sha256, image: Array.from(replayProgram),
         state: interrupted.result.state, close: true });
       assert.equal(continued.result.error, undefined);
       assert.deepEqual(new Uint8Array(continued.result.output), expectedReplay);
-      assert.equal(continued.result.workingLive, "0");
+      assert.equal(continued.result.workingLive, idleWorking);
       await terminate(continued.id);
       results.push({ engine, version: browser.version(), workersDestroyed: 9,
         retainedScopedComputations: 2, restoredDiagnosticReplays: 1 });

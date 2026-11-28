@@ -569,7 +569,13 @@ handles: a 16-bit slot and a 48-bit serial that a process issues once.
 zero; that kind then refuses creation with `RegistryFull` and every handle with
 `InvalidHandle`.
 
-Allocators have two roles. The allocator of an operation that returns a handle
+The allocator passed to `Host.create` owns the registry and its builtin runtime.
+The first successful `prepare` admits that runtime. Later preparations on the
+same Host share it, even after all handles have been released. The Host drops
+its reference during `destroy`. Each preparation admits its guest image with
+the allocator passed to `prepare`.
+
+The allocator of an operation that returns a handle
 is retained by the object it creates, and objects made from that object (by
 `derive`, `retainRuntime`, `copyRuntime`, `prepareWithRuntime`, `start`,
 `restore`, `restoreCapsule`, `startExperiment` and `restoreExperiment`) may share

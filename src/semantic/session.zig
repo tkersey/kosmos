@@ -532,7 +532,7 @@ pub fn share(guest: *const GuestPrepared, runtime: *const trusted.Artifact) Erro
     return .{ .guest = shared, .realization = .core, .runtime = try runtime.clone() };
 }
 
-fn builtin(a: std.mem.Allocator) Error!trusted.Artifact {
+pub fn builtin(a: std.mem.Allocator) Error!trusted.Artifact {
     const bytes = @import("packaged_runtime").bytes;
     return trusted.Artifact.init(a, bytes, artifact.digest(bytes));
 }

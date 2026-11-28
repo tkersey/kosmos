@@ -331,6 +331,26 @@ test "a host reads the runtime a resident runs without moving it onto the core" 
     try std.testing.expectEqual(0, (try Diagnostics.census(host)).resident);
 }
 
+test "first preparation admits the builtin once with the Host allocator" {
+    var owner = std.testing.FailingAllocator.init(a, .{});
+    const capacities: Host.Capacities = .{ .prepared = 1, .resident = 0, .runtime = 0 };
+    const host = try Host.create(owner.allocator(), capacities);
+    defer fixtures.release(host);
+    const program = try fixtures.image(false);
+    defer a.free(program);
+    const initial = owner.allocated_bytes - owner.freed_bytes;
+    owner.fail_index = owner.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, host.prepare(a, program, .direct));
+    owner.fail_index = std.math.maxInt(usize);
+    var guest = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, host.prepare(guest.allocator(), program, .core));
+    try std.testing.expectEqual(initial, owner.allocated_bytes - owner.freed_bytes);
+    try host.releasePrepared(try host.prepare(a, program, .direct));
+    try std.testing.expect(owner.allocated_bytes - owner.freed_bytes > initial);
+    owner.fail_index = owner.alloc_index;
+    try host.releasePrepared(try Diagnostics.prepare(host, a, program, .lockstep));
+}
+
 test "a diagnostic preparation holds one preparation slot in every realization" {
     const capacities: Host.Capacities = .{ .prepared = 1, .resident = 1, .runtime = 0 };
     const host = try Host.create(a, capacities);

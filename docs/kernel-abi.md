@@ -131,11 +131,14 @@ objects; handles are slot-and-serial values seeded per instance instead of 1, 2,
 Initial input/working/output budgets are 64 KiB / 128 MiB / 64 KiB. The initial
 working backing is 1 MiB. A coalescing allocator reuses freed storage and grows
 within the module's declared maximum. Live-byte budgets are separate from reserved
-linear memory and allocator metadata; fixed emergency capacity/diagnostic buffers
-also remain outside those dynamic budgets. Working includes immutable preparation,
-execution storage and temporary analysis/transaction work; input and final output
-buffers have distinct budgets. The working counters report requested live/peak
-bytes, not RSS or a claim about allocator slack.
+linear memory, allocator metadata, the fixed registry tables and the emergency
+capacity and diagnostic buffers. Working includes the builtin runtime admitted
+by the first successful preparation, guest preparations, execution storage and
+temporary analysis and transaction work. After all handles retire, the builtin
+remains charged to the working budget for the life of the instance. Failed
+first preparation restores the empty working baseline. Input and final output
+buffers have distinct budgets. The working counters measure requested live and
+peak bytes.
 
 Limits may be raised explicitly. Working may not shrink below its current live
 allocation. Capacity reports distinguish the failed budget from memory.grow

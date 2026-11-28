@@ -182,9 +182,47 @@ const Trial = struct {
 const Objects = registry.Registry(&.{ session.Prepared, Running, trusted.Artifact, Trial });
 
 const State = struct {
-    allocator: std.mem.Allocator,
+    registry_allocator: std.mem.Allocator,
+    builtin_allocator: std.mem.Allocator,
     objects: Objects,
+    builtin: ?trusted.Artifact = null,
+
+    fn prepare(
+        self: *State,
+        allocator: std.mem.Allocator,
+        image: []const u8,
+        selected: runtime_types.Realization,
+    ) session.Error!session.Prepared {
+        assert(self.objects.busy);
+        var runtime = self.builtin orelse try session.builtin(self.builtin_allocator);
+        errdefer if (self.builtin == null) runtime.deinit();
+        var prepared = try session.Prepared.initWithRuntime(allocator, image, &runtime);
+        prepared.realization = selected;
+        self.builtin = runtime;
+        return prepared;
+    }
 };
+
+pub fn createHost(
+    comptime Host: type,
+    registry_allocator: std.mem.Allocator,
+    builtin_allocator: std.mem.Allocator,
+    capacities: Capacities,
+) std.mem.Allocator.Error!*Host {
+    const owner = try registry_allocator.create(State);
+    errdefer registry_allocator.destroy(owner);
+    owner.* = .{
+        .registry_allocator = registry_allocator,
+        .builtin_allocator = builtin_allocator,
+        .objects = try .init(registry_allocator, .{
+            capacities.prepared,
+            capacities.resident,
+            capacities.runtime,
+            capacities.experiment,
+        }),
+    };
+    return @ptrCast(owner);
+}
 
 pub fn Surface(comptime compiler: type) type {
     return struct {
@@ -200,29 +238,26 @@ fn HostOf(comptime compiler: type) type {
 
         pub const Capacities = boundary.Capacities;
 
+        fn ownerState(self: *Self) *State {
+            return @ptrCast(@alignCast(self));
+        }
+
         fn objects(self: *Self) *Objects {
-            const owner: *State = @ptrCast(@alignCast(self));
-            return &owner.objects;
+            return &self.ownerState().objects;
         }
 
         pub fn create(
             allocator: std.mem.Allocator,
             capacities: boundary.Capacities,
         ) std.mem.Allocator.Error!*Self {
-            const owner = allocator.create(State) catch |err| return errors.record(err);
-            errdefer allocator.destroy(owner);
-            owner.* = .{ .allocator = allocator, .objects = Objects.init(allocator, .{
-                capacities.prepared,
-                capacities.resident,
-                capacities.runtime,
-                capacities.experiment,
-            }) catch |err| return errors.record(err) };
-            return @ptrCast(owner);
+            return createHost(Self, allocator, allocator, capacities) catch |err|
+                return errors.record(err);
         }
         pub fn destroy(self: *Self) error{Busy}!void {
-            const owner: *State = @ptrCast(@alignCast(self));
-            const allocator = owner.allocator;
+            const owner = self.ownerState();
+            const allocator = owner.registry_allocator;
             try owner.objects.deinit(allocator);
+            if (owner.builtin) |*runtime| runtime.deinit();
             allocator.destroy(owner);
         }
         pub fn admitRuntime(
@@ -715,8 +750,8 @@ fn HostOf(comptime compiler: type) type {
             const table = self.objects();
             try table.enter();
             defer table.leave();
-            const arguments = .{ allocator, image, selected };
-            return table.create(session.Prepared, session.Prepared.initRealization, arguments);
+            const arguments = .{ self.ownerState(), allocator, image, selected };
+            return table.create(session.Prepared, State.prepare, arguments);
         }
         fn deriveSelected(
             self: *Self,

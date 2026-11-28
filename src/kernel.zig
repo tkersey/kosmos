@@ -79,7 +79,12 @@ pub fn kosmos_initialize(identity: u64) callconv(.c) u32 {
     input_budget = .{ .parent = workspace.allocator(), .limit = options.input_capacity };
     working_budget = .{ .parent = workspace.allocator(), .limit = options.working_capacity };
     output_budget = .{ .parent = workspace.allocator(), .limit = options.output_capacity };
-    host = Host.create(workspace.allocator(), capacities) catch return reject("InvalidCapacity");
+    host = @import("boundary/host.zig").createHost(
+        Host,
+        workspace.allocator(),
+        working_budget.allocator(),
+        capacities,
+    ) catch return reject("InvalidCapacity");
     serials.seed(identity);
     instance = identity;
     return 0;

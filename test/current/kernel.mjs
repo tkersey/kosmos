@@ -29,6 +29,30 @@ const image = name => new Uint8Array(execFileSync(fixtureTool, ["image", name], 
 const native = command => new Uint8Array(execFileSync(fixtureTool, ["invoke"], { input: command, maxBuffer: 8 << 20 }));
 const integer = n => { const bytes = new Uint8Array(8); new DataView(bytes.buffer).setBigUint64(0, BigInt(n), true); return bytes; };
 
+async function measureIdleWorking() {
+  const fresh = await kernel();
+  const program = image("install");
+  assert.equal(fresh.usage().workingLive, 0n);
+  fresh.setLimits({ ...limits, working: 1 });
+  assert.throws(() => fresh.prepare(program), err => err.code === "WORLD_CAPACITY" &&
+    err.details.arena === "working" && err.details.amount > 1n);
+  assert.equal(fresh.usage().workingLive, 0n);
+  fresh.setLimits(limits);
+  const prepared = fresh.prepare(program);
+  const { workingPeak, workingLive } = fresh.usage();
+  fresh.releasePrepared(prepared);
+  const idle = fresh.usage().workingLive;
+  assert.ok(workingPeak >= workingLive && workingLive > idle && idle > 0n);
+  assert.throws(() => fresh.setLimits({ ...limits, working: idle - 1n }),
+    err => err.details?.diagnostic === "InvalidCapacity");
+  fresh.setLimits({ ...limits, working: idle });
+  assert.throws(() => fresh.prepare(program), err => err.code === "WORLD_CAPACITY" &&
+    err.details.arena === "working" && err.details.amount > idle);
+  assert.equal(fresh.usage().workingLive, idle);
+  return idle;
+}
+
+const idleWorking = await measureIdleWorking();
 const replayProgram = image("diagnostic-replay");
 for (const scenario of ["matching", "mismatch"]) {
   const initialArgs = new Uint8Array(execFileSync(fixtureTool, ["replay-input", scenario]));
@@ -52,7 +76,7 @@ for (const scenario of ["matching", "mismatch"]) {
   assert.equal(interrupted.kind, "progressed");
   const checkpoint = k.checkpoint(session, { transfer: true });
   assert.deepEqual(checkpoint, interrupted.state);
-  assert.equal(k.usage().workingLive, 0n);
+  assert.equal(k.usage().workingLive, idleWorking);
   const continuation = encodeInput({ image: replayProgram, state: checkpoint });
   assert.deepEqual(native(continuation), expected, `replay ${scenario} native restore`);
   initialArgs.fill(255);
@@ -62,7 +86,7 @@ for (const scenario of ["matching", "mismatch"]) {
   k.releasePrepared(restoredPreparation);
   assert.deepEqual(k.drive(restored), expected, `replay ${scenario} native/WASM result and captured state after fresh restore`);
   k.close(restored);
-  assert.equal(k.usage().workingLive, 0n);
+  assert.equal(k.usage().workingLive, idleWorking);
 }
 
 // A native specialization crosses only the existing canonical guest boundary.
@@ -132,7 +156,7 @@ for (const [name, args] of [["retainedScope", []], ["retainedScopeGeneral", []],
       }
       terminal.push({ name, kind: outcome.kind, value: Buffer.from(outcome.value ?? []).toString("hex") });
       k.close(session);
-      assert.equal(k.usage().workingLive, 0n);
+      assert.equal(k.usage().workingLive, idleWorking);
       assert.throws(() => k.drive(session), { code: "WORLD_HANDLE_INVALID" });
       break;
     }
@@ -147,7 +171,7 @@ for (const [name, args] of [["retainedScope", []], ["retainedScopeGeneral", []],
     if (round === 0 || outcome.kind === "requested") {
       const checkpoint = k.checkpoint(session, { transfer: true });
       assert.deepEqual(checkpoint, state);
-      assert.equal(k.usage().workingLive, 0n);
+      assert.equal(k.usage().workingLive, idleWorking);
       const old = k;
       k = await kernel();
       assert.throws(() => k.drive(session), { code: "WORLD_HANDLE_INVALID" });
@@ -203,7 +227,7 @@ assert.equal(released.state, null);
 const final = decodeOutcome(k.drive(s, { control: "reply", value: await leaf(released.request) }));
 assert.equal(final.kind, "completed");
 k.close(s);
-assert.equal(k.usage().workingLive, 0n);
+assert.equal(k.usage().workingLive, idleWorking);
 
 // Reuse one preparation across terminal Sessions without accumulating live or
 // reserved memory. The explicit allocator must reuse out-of-order frees.
@@ -226,7 +250,7 @@ for (let i = 0; i < 12; i++) {
   } else steady = usage;
 }
 reusable.releasePrepared(reusablePrepared);
-assert.equal(reusable.usage().workingLive, 0n);
+assert.equal(reusable.usage().workingLive, idleWorking);
 
 // This identity seeds the serial floor at 2^47 - 1, so the first handle sets bit 63.
 {
@@ -237,7 +261,7 @@ assert.equal(reusable.usage().workingLive, 0n);
   assert.equal(decodeOutcome(high.drive(session)).kind, "completed");
   high.close(session);
   high.releasePrepared(prepared);
-  assert.equal(high.usage().workingLive, 0n);
+  assert.equal(high.usage().workingLive, idleWorking);
   const raw = new WebAssembly.Instance(module, {}).exports;
   assert.equal(raw.world_initialize(3677624007626059569n), 0);
   assert.equal(raw.world_set_limits(3677624007626059569n, BigInt(limits.input), BigInt(limits.working), BigInt(limits.output)), 0);
@@ -311,7 +335,7 @@ assert.equal(reusable.usage().workingLive, 0n);
   }
   for (const [x, id, p] of [[e, 11n, prepared[1]], [other, 12n, foreign]]) {
     assert.equal(x.world_release_prepared(id, p), 0);
-    assert.equal(x.world_working_live(), 0n);
+    assert.equal(x.world_working_live(), idleWorking);
   }
   const held = Array.from({ length: 16 }, () => created(e, e.world_prepare(11n, stage(e, 11n, program))));
   refused(e, e.world_prepare(11n, stage(e, 11n, program)), "RegistryFull");

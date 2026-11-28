@@ -77,6 +77,10 @@ const Measurements = struct {
 pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writer(init.io, &buffer);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 2 and std.mem.eql(u8, args[1], "membership"))
+        return measureMembership(init.gpa, init.io, &output.interface);
+    if (args.len != 1) return error.InvalidArguments;
     for ([_]bool{ false, true }) |external| {
         const image = try program(init.gpa, external);
         defer init.gpa.free(image);
@@ -104,6 +108,42 @@ pub fn main(init: std.process.Init) !void {
             try output.interface.flush();
         }
     }
+}
+
+fn measureMembership(a: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !void {
+    const image = try program(a, false);
+    defer a.free(image);
+    for (0..21) |sample| {
+        const capacities: Host.Capacities = .{ .prepared = 2, .resident = 0, .runtime = 1 };
+        const host = try Host.create(a, capacities);
+        defer host.destroy() catch |err| std.debug.panic("{s}", .{@errorName(err)});
+        const start = now(io);
+        const first = try host.prepare(a, image, .direct);
+        const first_ns = start.durationTo(now(io)).nanoseconds;
+        const runtime = try host.retainRuntime(first);
+        try host.releasePrepared(first);
+        var times: [2]i96 = undefined;
+        for (0..2) |slot| {
+            const variant = (slot + sample) % 2;
+            const begin = now(io);
+            const prepared = if (variant == 0) try host.prepare(a, image, .direct) else composed: {
+                const core = try host.prepareWithRuntime(a, image, runtime);
+                const direct = try host.derive(core, .direct);
+                try host.releasePrepared(core);
+                break :composed direct;
+            };
+            times[variant] = begin.durationTo(now(io)).nanoseconds;
+            try host.releasePrepared(prepared);
+        }
+        try std.json.Stringify.value(.{
+            .sample = sample,
+            .first_prepare_ns = first_ns,
+            .repeat_prepare_ns = times[0],
+            .held_runtime_prepare_and_derive_ns = times[1],
+        }, .{}, out);
+        try out.writeByte('\n');
+    }
+    try out.flush();
 }
 
 fn measureSample(

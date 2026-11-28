@@ -779,6 +779,7 @@ fn configurePublication(
         .root_module = publication.sources(b, "bench_publication.zig"),
     });
     const run_publication_bench = b.addRunArtifact(publication_bench);
+    run_publication_bench.addPassthruArgs();
     run_publication_bench.has_side_effects = true;
     b.step(
         "bench-publication",
