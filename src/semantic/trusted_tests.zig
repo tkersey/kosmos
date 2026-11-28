@@ -105,7 +105,7 @@ const values = @import("../boundary/values.zig");
 const ordinary = @import("../root.zig");
 const public_roots = [_]type{
     ordinary,
-    @import("../boundary/host.zig").Surface(@import("recovery_compiler.zig")),
+    @import("../boundary/surface.zig").Surface(@import("recovery_compiler.zig")),
 };
 
 test "the stable default realization is the engine's default realization" {

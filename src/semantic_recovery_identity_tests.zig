@@ -108,7 +108,7 @@ fn checkHostEvidenceLimit(bundle: artifact.Bundle) !void {
     oversized.evidence = evidence;
     const bytes = try artifact.encode(a, oversized);
     defer a.free(bytes);
-    const api = @import("boundary/host.zig").Surface(compiler);
+    const api = @import("boundary/surface.zig").Surface(compiler);
     const host = try api.Host.create(a, .{ .prepared = 0, .resident = 0, .runtime = 1 });
     defer host.destroy() catch |err| std.debug.panic("{s}", .{@errorName(err)});
     const handle = try host.admitRuntime(a, bytes, artifact.digest(bytes));

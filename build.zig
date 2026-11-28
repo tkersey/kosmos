@@ -356,7 +356,9 @@ fn configureDependencies(b: *std.Build, options: Options) ?Dependencies {
         .target = options.host,
         .optimize = options.optimize,
     });
-    const selection = compilerSelection(b, false);
+    const reverse = reverseHostImport(b) catch |err|
+        std.debug.panic("host import graph: {t}", .{err});
+    const selection = compilerSelection(b, false, reverse);
     const public_kosmos = b.addModule("kosmos", .{
         .root_source_file = b.path("src/root.zig"),
         .target = options.target,
@@ -370,7 +372,7 @@ fn configureDependencies(b: *std.Build, options: Options) ?Dependencies {
         .optimize = options.optimize,
         .imports = &.{.{ .name = "horos_data", .module = data }},
     });
-    recovery_kosmos.addOptions("kosmos_selection", compilerSelection(b, true));
+    recovery_kosmos.addOptions("kosmos_selection", compilerSelection(b, true, reverse));
 
     return .{
         .source = source,
@@ -383,9 +385,14 @@ fn configureDependencies(b: *std.Build, options: Options) ?Dependencies {
     };
 }
 
-fn compilerSelection(b: *std.Build, checked: bool) *std.Build.Step.Options {
+fn compilerSelection(
+    b: *std.Build,
+    checked: bool,
+    reverse: ?[]const u8,
+) *std.Build.Step.Options {
     const selection = b.addOptions();
     selection.addOption(bool, "checked", checked);
+    if (reverse) |path| selection.addOption([]const u8, "reverse_import", path);
     return selection;
 }
 
@@ -2005,14 +2012,50 @@ fn readSource(b: *std.Build, path: []const u8) ![:0]const u8 {
     return handle.readFileAllocOptions(b.graph.io, source.sub_path, b.allocator, limit, .of(u8), 0);
 }
 
-fn importedPath(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
+fn importLiteral(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
     var buffer: [2]Ast.Node.Index = undefined;
     const arguments = tree.builtinCallParams(&buffer, node) orelse return null;
     if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return null;
     if (arguments.len != 1 or tree.nodeTag(arguments[0]) != .string_literal) return null;
-    const literal = tree.tokenSlice(tree.nodeMainToken(arguments[0]));
+    return tree.tokenSlice(tree.nodeMainToken(arguments[0]));
+}
+
+fn importedPath(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
+    const literal = importLiteral(tree, node) orelse return null;
     const name = literal[1 .. literal.len - 1];
     return if (std.mem.endsWith(u8, name, ".zig")) name else null;
+}
+
+fn reverseHostImport(b: *std.Build) !?[]const u8 {
+    const arena = b.allocator;
+    var paths: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for ([_][]const u8{
+        "src/boundary/host.zig",             "src/boundary/functions.zig",
+        "src/semantic/runtime_compiler.zig", "src/semantic/recovery_compiler.zig",
+    }) |root| try paths.put(arena, root, {});
+    for (0..closure_imports_max) |position| {
+        if (position == paths.count()) return null;
+        const path = paths.keys()[position];
+        const tree = try parsedSource(b, path);
+        const parent = std.fs.path.dirnamePosix(path) orelse ".";
+        for (0..tree.nodes.len) |index| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
+            const literal = importLiteral(&tree, node) orelse continue;
+            const name = try std.zig.string_literal.parseAlloc(arena, literal);
+            if (std.mem.endsWith(u8, name, ".zig")) {
+                const next = try resolveImport(arena, parent, name);
+                if (!std.mem.eql(u8, next, "src/root.zig") and
+                    !std.mem.eql(u8, next, "src/boundary/surface.zig"))
+                {
+                    try paths.put(arena, next, {});
+                    continue;
+                }
+            } else if (!std.mem.eql(u8, name, "root") and !std.mem.eql(u8, name, "kosmos") and
+                !std.mem.eql(u8, name, "kosmos_recovery")) continue;
+            return try std.fmt.allocPrint(arena, "{s} imports {s}", .{ path, name });
+        }
+    }
+    return error.SourceLimit;
 }
 
 fn parsedSource(b: *std.Build, path: []const u8) !Ast {

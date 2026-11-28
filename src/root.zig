@@ -1,7 +1,13 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const boundary = @import("boundary/host.zig");
 const functions = @import("boundary/functions.zig");
-const surface = boundary.Surface(if (@import("kosmos_selection").checked)
+const selection = @import("kosmos_selection");
+comptime {
+    if (@hasDecl(selection, "reverse_import"))
+        @compileError("stable implementation imports the diagnostic facade: " ++
+            selection.reverse_import);
+}
+const surface = @import("boundary/surface.zig").Surface(if (selection.checked)
     @import("semantic/recovery_compiler.zig")
 else
     @import("semantic/runtime_compiler.zig"));

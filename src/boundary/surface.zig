@@ -1,0 +1,53 @@
+// Copyright (c) 2026 World contributors. MIT license.
+const errors = @import("errors.zig");
+const boundary = @import("host.zig");
+const functions = @import("functions.zig");
+const runtime_types = @import("../interpreter_v2/runtime_types.zig");
+const session = @import("../semantic/session.zig");
+const trusted = @import("../semantic/trusted.zig");
+
+pub fn Surface(comptime compiler: type) type {
+    return struct {
+        pub const Host = boundary.HostOf(compiler);
+        pub const Compiler = functions.Compiler(compiler);
+        pub const Diagnostics = DiagnosticsOf(Host);
+    };
+}
+
+fn DiagnosticsOf(comptime Host: type) type {
+    return struct {
+        pub const Realization = runtime_types.Realization;
+        pub const Statistics = runtime_types.Statistics;
+        pub const refusal = errors.refusal;
+        pub const Census = struct {
+            prepared: usize,
+            resident: usize,
+            runtime: usize,
+            experiment: usize = 0,
+        };
+
+        pub fn census(host: *Host) error{Busy}!Census {
+            const table = boundary.Access(Host).objects(host);
+            try table.enter();
+            defer table.leave();
+            return .{
+                .prepared = table.live(session.Prepared),
+                .resident = table.live(boundary.Running),
+                .runtime = table.live(trusted.Artifact),
+                .experiment = table.live(boundary.Trial),
+            };
+        }
+        pub const prepare = boundary.Access(Host).prepare;
+        pub const derive = boundary.Access(Host).derive;
+        pub const realization = boundary.Access(Host).realization;
+        pub fn observeStatistics(host: *Host, resident: boundary.Resident) !void {
+            const held = try boundary.Access(Host).objects(host).lease(boundary.Running, resident);
+            defer held.leave();
+            return held.run(held.object.resident.setStatistics(&held.object.counters));
+        }
+        pub fn statistics(host: *Host, resident: boundary.Resident) errors.Handle!Statistics {
+            const table = boundary.Access(Host).objects(host);
+            return table.call(boundary.Running, resident, boundary.Running.statistics, .{});
+        }
+    };
+}

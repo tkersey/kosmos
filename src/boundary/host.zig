@@ -40,12 +40,6 @@ pub const Capacities = struct {
     runtime: u16,
     experiment: u16 = 0,
 };
-const Census = struct {
-    prepared: usize,
-    resident: usize,
-    runtime: usize,
-    experiment: usize = 0,
-};
 const Hooks = instrumentation.Hooks;
 const TraceOutput = instrumentation.Output;
 
@@ -111,7 +105,7 @@ pub const ExperimentStatus = struct {
     pub const Stage = experiments.Stage;
 };
 
-const Running = struct {
+pub const Running = struct {
     resident: residents.Resident,
     counters: runtime_types.Statistics,
 
@@ -143,7 +137,7 @@ const Running = struct {
         );
         return .{ .resident = resident, .counters = .{} };
     }
-    fn statistics(self: *const Running) runtime_types.Statistics {
+    pub fn statistics(self: *const Running) runtime_types.Statistics {
         return self.counters;
     }
     pub fn discard(self: *Running) void {
@@ -151,7 +145,7 @@ const Running = struct {
     }
 };
 
-const Trial = struct {
+pub const Trial = struct {
     experiment: experiments.Experiment,
 
     fn start(
@@ -224,15 +218,7 @@ pub fn createHost(
     return @ptrCast(owner);
 }
 
-pub fn Surface(comptime compiler: type) type {
-    return struct {
-        pub const Host = HostOf(compiler);
-        pub const Compiler = functions.Compiler(compiler);
-        pub const Diagnostics = DiagnosticsOf(Host);
-    };
-}
-
-fn HostOf(comptime compiler: type) type {
+pub fn HostOf(comptime compiler: type) type {
     return opaque {
         const Self = @This();
 
@@ -772,35 +758,12 @@ fn HostOf(comptime compiler: type) type {
     };
 }
 
-fn DiagnosticsOf(comptime Host: type) type {
+pub fn Access(comptime Host: type) type {
     return struct {
-        pub const Realization = runtime_types.Realization;
-        pub const Statistics = runtime_types.Statistics;
-        pub const refusal = errors.refusal;
-        pub const Census = boundary.Census;
-
-        pub fn census(host: *Host) error{Busy}!boundary.Census {
-            const table = host.objects();
-            try table.enter();
-            defer table.leave();
-            return .{
-                .prepared = table.live(session.Prepared),
-                .resident = table.live(Running),
-                .runtime = table.live(trusted.Artifact),
-                .experiment = table.live(Trial),
-            };
-        }
+        pub const objects = Host.objects;
         pub const prepare = Host.prepareSelected;
         pub const derive = Host.deriveSelected;
         pub const realization = Host.readRealization;
-        pub fn observeStatistics(host: *Host, resident: Resident) !void {
-            const held = try host.objects().lease(Running, resident);
-            defer held.leave();
-            return held.run(held.object.resident.setStatistics(&held.object.counters));
-        }
-        pub fn statistics(host: *Host, resident: Resident) errors.Handle!Statistics {
-            return host.objects().call(Running, resident, Running.statistics, .{});
-        }
     };
 }
 

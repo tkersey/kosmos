@@ -5,6 +5,7 @@ const horos = @import("horos");
 const protocol = @import("horos_data").invocation;
 
 pub fn main(init: std.process.Init) !void {
+    comptime std.debug.assert(protocol.Control == kosmos.Control);
     const host = try kosmos.Host.create(init.gpa, .{ .prepared = 1, .resident = 1, .runtime = 0 });
     defer host.destroy() catch |err| std.debug.panic("{s}", .{@errorName(err)});
     const image = @embedFile("image");

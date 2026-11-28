@@ -1,7 +1,7 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
 const kosmos = @import("root.zig");
-const checked = @import("boundary/host.zig").Surface(@import("semantic/recovery_compiler.zig"));
+const checked = @import("boundary/surface.zig").Surface(@import("semantic/recovery_compiler.zig"));
 const handled = @import("boundary/sites.zig");
 const values = @import("boundary/values.zig");
 
@@ -39,7 +39,7 @@ const diagnostics_heading =
     \\## kosmos.Diagnostics: unstable
     \\
     \\Observations and selections outside the semantic contract: registry census, statistics,
-    \\and the lockstep realization.
+    \\the last refusal reason, and the lockstep realization.
     \\
 ;
 
@@ -92,7 +92,7 @@ const horos_header =
     \\## Horos declarations in stable positions
     \\
     \\Kosmos 9.4.x binds Horos 8.1.0 by package hash. Consumers import the package's
-    \\shared `horos` and `horos_data` modules. Kosmos 9.x can move the pin when
+    \\shared `horos` and `horos_data` modules. Kosmos 9.x moves the pin only when
     \\these declarations reachable through stable types and signatures stay unchanged.
     \\
     \\| Horos type | Kind | Fields |
@@ -100,23 +100,75 @@ const horos_header =
     \\
 ;
 
-const Ordinary = Reference(kosmos, &.{});
-const Checked = Reference(checked, Ordinary.named);
+const Ordinary = Reference(kosmos, &.{}, false);
+const Checked = Reference(checked, Ordinary.named, false);
+const Stable = Reference(kosmos, &.{}, true);
+const StableChecked = Reference(checked, Stable.named, true);
+
+fn stableWalk(comptime Root: type) values.Walk {
+    var policy = values.contract(kosmos);
+    policy.host = Root.Host;
+    policy.named = values.names(kosmos, &.{ kosmos.Diagnostics, kosmos.Programs });
+    policy.omitted = &.{ Root.Diagnostics, kosmos.Programs };
+    return values.walk(Root, policy);
+}
 
 comptime {
-    for (.{ Ordinary, Checked }) |Surface| {
+    @setEvalBranchQuota(200_000_000);
+    var digest = std.hash.Fnv1a_128.init();
+    for (.{ kosmos, checked }, .{ Stable, StableChecked }) |Root, Surface| {
+        const types = stableWalk(Root).visited;
         for (Surface.ordered()) |entry| {
-            if (partOf(entry.path) != 0) continue;
-            const member = @typeInfo(@TypeOf(@field(entry.owner, entry.name)));
-            if (member != .@"fn") continue;
-            const returned = @typeInfo(member.@"fn".return_type.?);
-            if (returned != .error_union) continue;
-            const Set = returned.error_union.error_set;
-            if ((Set || kosmos.Error) != kosmos.Error)
-                @compileError(entry.path ++ " returns errors outside kosmos.Error: " ++
-                    @typeName(Set));
+            digest.update(Surface.describe(entry));
+            const value = @field(entry.owner, entry.name);
+            const T = if (@TypeOf(value) == type) value else @TypeOf(value);
+            bind(&digest, types, T);
+        }
+        for (types) |T| {
+            switch (@typeInfo(T)) {
+                inline .@"struct", .@"union" => |info| {
+                    for (info.field_types) |Field| bind(&digest, types, Field);
+                    if (@hasField(@TypeOf(info), "tag_type")) {
+                        if (info.tag_type) |Tag| bind(&digest, types, Tag);
+                    }
+                },
+                inline .pointer, .optional, .array, .vector => |info| {
+                    bind(&digest, types, info.child);
+                },
+                .error_union => |info| bind(&digest, types, info.payload),
+                else => {},
+            }
+            if (@typeInfo(T) == .error_union) {
+                const Set = @typeInfo(T).error_union.error_set;
+                if ((Set || kosmos.Error) != kosmos.Error)
+                    @compileError("stable signature returns errors outside kosmos.Error: " ++
+                        @typeName(Set));
+            }
+            if (T != std.mem.Allocator and container(T) and !anonymous(T)) {
+                digest.update(@typeName(T));
+                digest.update(Surface.render(T));
+                digest.update(kind(T));
+                digest.update(Surface.contents(T));
+            }
         }
     }
+    const expected: u128 = 0xead285e940a0af5cdcc39db9e357239d;
+    if (digest.final() != expected)
+        @compileError(std.fmt.comptimePrint("stable host API changed: 0x{x}", .{digest.final()}));
+}
+
+fn bind(hash: *std.hash.Fnv1a_128, comptime types: []const type, comptime T: type) void {
+    const Target = if (@typeInfo(T) == .pointer) @typeInfo(T).pointer.child else T;
+    if (@typeInfo(Target) == .@"fn") {
+        const info = @typeInfo(Target).@"fn";
+        for (info.param_types) |param| if (param) |Param| hash.update(typeIndex(types, Param));
+        if (info.return_type) |Result| hash.update(typeIndex(types, Result));
+    } else hash.update(typeIndex(types, T));
+}
+
+fn typeIndex(comptime types: []const type, comptime T: type) []const u8 {
+    const at = std.mem.indexOfScalar(type, types, T) orelse return "[]";
+    return std.fmt.comptimePrint("[{d}]", .{at});
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -153,7 +205,10 @@ pub fn main(init: std.process.Init) !void {
 
 fn partOf(comptime path: []const u8) usize {
     inline for (parts, 0..) |part, index| {
-        if (part.prefix) |prefix| if (std.mem.startsWith(u8, path, prefix)) return index;
+        if (part.prefix) |prefix| {
+            if (std.mem.eql(u8, path, prefix) or std.mem.startsWith(u8, path, prefix ++ "."))
+                return index;
+        }
     }
     return 0;
 }
@@ -189,10 +244,8 @@ fn reached() []const type {
 fn horosTypes() []const type {
     comptime {
         @setEvalBranchQuota(200_000_000);
-        var stable = values.contract(kosmos);
-        stable.omitted = &.{ kosmos.Diagnostics, kosmos.Programs };
         var found: []const type = &.{};
-        for (values.walk(kosmos, stable).visited) |T| {
+        for (stableWalk(kosmos).visited) |T| {
             if (container(T) and !values.native(T) and !anonymous(T) and T != std.mem.Allocator)
                 found = found ++ &[_]type{T};
         }
@@ -221,7 +274,7 @@ const Frame = struct { owner: type, path: []const u8, next: usize };
 const owners_max = 256;
 const declarations_max = 4096;
 
-fn Reference(comptime Root: type, comptime shared: []const Entry) type {
+fn Reference(comptime Root: type, comptime shared: []const Entry, comptime stable: bool) type {
     return struct {
         const named = collect("kosmos", Root) ++ shared;
 
@@ -238,6 +291,7 @@ fn Reference(comptime Root: type, comptime shared: []const Entry) type {
                         const value = @field(owner.type, name);
                         if (@TypeOf(value) != type) continue;
                         const at: Entry = .{ .type = value, .path = owner.path ++ "." ++ name };
+                        if (stable and partOf(at.path) != 0) continue;
                         if (native(value) and !reachedFirst(found, value))
                             pending = pending ++ .{at};
                         found = found ++ .{at};
@@ -279,10 +333,8 @@ fn Reference(comptime Root: type, comptime shared: []const Entry) type {
         fn structure(comptime T: type) []const u8 {
             comptime {
                 return switch (@typeInfo(T)) {
-                    .pointer => |info| pointer(info) ++ render(info.child),
+                    inline .pointer, .array, .vector => |info| derived(T, info.child),
                     .optional => |info| "?" ++ render(info.child),
-                    .array => |info| std.fmt.comptimePrint("[{d}]", .{info.len}) ++
-                        render(info.child),
                     .error_union => |info| render(info.error_set) ++ "!" ++ render(info.payload),
                     .error_set => errors(T),
                     .@"fn" => signature(T),
@@ -292,46 +344,89 @@ fn Reference(comptime Root: type, comptime shared: []const Entry) type {
             }
         }
 
+        fn derived(comptime T: type, comptime Child: type) []const u8 {
+            const name = @typeName(T);
+            const child = @typeName(Child);
+            if (!std.mem.endsWith(u8, name, child)) return name;
+            return name[0 .. name.len - child.len] ++ render(Child);
+        }
+
         fn signature(comptime Function: type) []const u8 {
             comptime {
                 const info = @typeInfo(Function).@"fn";
-                var text: []const u8 = "fn (";
-                for (info.param_types, 0..) |Parameter, index| {
-                    text = text ++ (if (index == 0) "" else ", ") ++ render(Parameter.?);
+                var rest: []const u8 = @typeName(Function);
+                var text: []const u8 = "";
+                for (info.param_types) |parameter| {
+                    const Param = parameter orelse return @typeName(Function);
+                    const raw = @typeName(Param);
+                    const at = std.mem.indexOf(u8, rest, raw) orelse return @typeName(Function);
+                    text = text ++ rest[0..at] ++ render(Param);
+                    rest = rest[at + raw.len ..];
                 }
-                return text ++ ") " ++ render(info.return_type.?);
+                const Result = info.return_type orelse return @typeName(Function);
+                const raw = @typeName(Result);
+                if (!std.mem.endsWith(u8, rest, raw)) return @typeName(Function);
+                return text ++ rest[0 .. rest.len - raw.len] ++ render(Result);
             }
         }
 
         fn contents(comptime T: type) []const u8 {
             comptime {
                 switch (@typeInfo(T)) {
-                    .@"enum" => |info| return "{ " ++ join(info.field_names) ++
-                        (if (info.mode == .nonexhaustive) "_" else "") ++ " }",
-                    .@"union" => |info| return fields(info.field_names, info.field_types, null),
-                    .@"struct" => |info| return fields(
-                        info.field_names,
-                        info.field_types,
-                        info.field_attrs,
-                    ),
+                    .@"enum" => |info| {
+                        var items: []const u8 = "";
+                        for (info.field_names, info.field_values) |name, tag| {
+                            items = items ++ name ++ std.fmt.comptimePrint(" = {d}, ", .{tag});
+                        }
+                        if (info.mode == .nonexhaustive) items = items ++ "_, ";
+                        const end = items.len -| 2;
+                        return "(" ++ render(info.tag_type) ++ ") { " ++ items[0..end] ++ " }";
+                    },
+                    .@"union" => |info| {
+                        const tag = if (info.tag_type) |Tag| clause: {
+                            const Int = @typeInfo(Tag).@"enum".tag_type;
+                            if (implicitTag(T, Tag)) break :clause "enum(" ++ render(Int) ++ ")";
+                            if (generatedTag(Tag)) break :clause @typeName(Tag);
+                            break :clause render(Tag);
+                        } else "";
+                        const clause = if (tag.len == 0) "" else "(" ++ tag ++ ") ";
+                        return clause ++ fields(T, info);
+                    },
+                    .@"struct" => |info| return fields(T, info),
                     .@"opaque" => return "",
                     else => return structure(T),
                 }
             }
         }
 
-        fn fields(
-            comptime names: []const [:0]const u8,
-            comptime types: []const type,
-            comptime attrs: ?[]const std.builtin.Type.Struct.FieldAttributes,
-        ) []const u8 {
+        fn fields(comptime T: type, comptime info: anytype) []const u8 {
             comptime {
-                if (names.len == 0) return "";
+                if (info.field_names.len == 0) return "";
                 var text: []const u8 = "";
-                for (names, types, 0..) |name, Field, index| {
-                    const default = if (attrs) |all| fallback(Field, all[index]) else "";
-                    const separator = if (index == 0) "" else ", ";
-                    text = text ++ separator ++ name ++ ": " ++ render(Field) ++ default;
+                for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+                    const default = if (@hasField(@TypeOf(attrs), "default_value_ptr"))
+                        fallback(Field, attrs)
+                    else
+                        "";
+                    const comptime_field = @hasField(@TypeOf(attrs), "comptime") and
+                        attrs.@"comptime";
+                    const align_field = if (attrs.@"align") |alignment|
+                        std.fmt.comptimePrint(" align({d})", .{alignment})
+                    else
+                        "";
+                    const label = if (@hasField(@TypeOf(info), "is_tuple") and info.is_tuple)
+                        ""
+                    else
+                        name ++ ": ";
+                    const tag = if (@hasField(@TypeOf(info), "tag_type") and
+                        info.tag_type != null and implicitTag(T, info.tag_type.?))
+                    numbered: {
+                        const number = @backingInt(@field(info.tag_type.?, name));
+                        break :numbered std.fmt.comptimePrint(" = {d}", .{number});
+                    } else "";
+                    text = text ++ (if (text.len == 0) "" else ", ") ++
+                        (if (comptime_field) "comptime " else "") ++ label ++ render(Field) ++
+                        align_field ++ default ++ tag;
                 }
                 return "{ " ++ text ++ " }";
             }
@@ -356,6 +451,7 @@ fn Reference(comptime Root: type, comptime shared: []const Entry) type {
                         .next = top.next + 1,
                     };
                     stack = stack ++ .{rest};
+                    if (stable and partOf(at) != 0) continue;
                     found = found ++ .{Declaration{ .owner = top.owner, .name = name, .path = at }};
                     const value = @field(top.owner, name);
                     if (@TypeOf(value) == type and native(value) and primary(value, at))
@@ -378,7 +474,14 @@ fn Reference(comptime Root: type, comptime shared: []const Entry) type {
                     const shown = if (primary(value, entry.path)) contents(value) else alias;
                     return row(entry.path, kind(value), shown);
                 }
-                if (@typeInfo(Value) == .@"fn") return row(entry.path, "fn", render(Value));
+                if (@typeInfo(Value) == .@"fn") {
+                    const pointer = @typeName(@TypeOf(&value));
+                    const attrs = pointer[0 .. pointer.len - @typeName(Value).len];
+                    const shown = render(Value);
+                    if (std.mem.eql(u8, attrs, "*const ")) return row(entry.path, "fn", shown);
+                    const category = "fn (" ++ std.mem.trimEnd(u8, attrs, " ") ++ ")";
+                    return row(entry.path, category, render(Value));
+                }
                 return row(entry.path, "value", render(Value) ++ " = " ++ literal(value));
             }
         }
@@ -458,23 +561,22 @@ fn native(comptime T: type) bool {
 
 fn anonymous(comptime T: type) bool {
     const name = @typeName(T);
-    return std.mem.indexOf(u8, name, "__struct_") != null or
+    return generatedTag(T) or std.mem.indexOf(u8, name, "__struct_") != null or
         std.mem.indexOf(u8, name, "__enum_") != null or
         std.mem.indexOf(u8, name, "__union_") != null;
 }
 
-fn depth(comptime path: []const u8) usize {
-    return std.mem.count(u8, path, ".");
+fn implicitTag(comptime T: type, comptime Tag: type) bool {
+    const name = "@typeInfo(" ++ @typeName(T) ++ ").@\"union\".tag_type.?";
+    return std.mem.eql(u8, @typeName(Tag), name);
 }
 
-fn pointer(comptime info: std.builtin.Type.Pointer) []const u8 {
-    const constant = if (info.attrs.@"const") "const " else "";
-    return switch (info.size) {
-        .one => "*" ++ constant,
-        .slice => "[]" ++ constant,
-        .many => "[*]" ++ constant,
-        .c => "[*c]" ++ constant,
-    };
+fn generatedTag(comptime T: type) bool {
+    return std.mem.startsWith(u8, @typeName(T), "@typeInfo(");
+}
+
+fn depth(comptime path: []const u8) usize {
+    return std.mem.count(u8, path, ".");
 }
 
 fn errors(comptime Set: type) []const u8 {
@@ -501,12 +603,24 @@ fn join(comptime names: []const []const u8) []const u8 {
 
 fn kind(comptime T: type) []const u8 {
     return switch (@typeInfo(T)) {
-        .@"struct" => |info| if (info.field_names.len == 0) "namespace" else "struct",
-        .@"union" => "union",
+        .@"struct" => |info| if (info.field_names.len == 0 and info.layout == .auto and
+            !info.is_tuple) "namespace" else containerKind(info, "struct"),
+        .@"union" => |info| containerKind(info, "union"),
         .@"enum" => |info| if (info.mode == .nonexhaustive) "handle" else "enum",
         .@"opaque" => "opaque",
         .error_set => "error set",
         else => "type",
+    };
+}
+
+fn containerKind(comptime info: anytype, comptime base: []const u8) []const u8 {
+    return switch (info.layout) {
+        .auto => base,
+        .@"extern" => "extern " ++ base,
+        .@"packed" => if (info.backing_integer) |Int|
+            "packed " ++ base ++ "(" ++ @typeName(Int) ++ ")"
+        else
+            "packed " ++ base,
     };
 }
 

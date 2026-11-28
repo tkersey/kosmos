@@ -230,6 +230,10 @@ fn members(
     comptime policy: Policy,
 ) Found {
     var found: Found = if (comptime governed(T, policy)) declarations(T, path, policy) else .{};
+    if (@typeInfo(T) == .@"union") {
+        if (@typeInfo(T).@"union".tag_type) |Tag|
+            found.pending = found.pending ++ next(Tag, path, position).pending;
+    }
     switch (@typeInfo(T)) {
         inline .@"struct", .@"union" => |info| inline for (info.field_names, info.field_types) |
             name,
@@ -305,13 +309,18 @@ pub const Walk = struct {
 };
 
 pub fn named(comptime Contract: type) []const type {
+    return names(Contract, &.{});
+}
+
+pub fn names(comptime Contract: type, comptime omitted: []const type) []const type {
     comptime var found: []const type = &.{Contract};
     comptime var at: usize = 0;
     inline while (at < found.len) : (at += 1) {
         if (at == walk_max) @compileError("the host contract names more than walk_max types");
         inline for (comptime declNames(found[at])) |name| {
             const value = @field(found[at], name);
-            if (@TypeOf(value) == type and !comptime contains(found, value))
+            if (@TypeOf(value) == type and !comptime contains(omitted, value) and
+                !contains(found, value))
                 found = found ++ &[_]type{value};
         }
     }
@@ -325,7 +334,7 @@ pub fn walk(comptime Contract: type, comptime declared: Policy) Walk {
         .omitted = declared.omitted,
         .lent = declared.lent,
         .decoded = declared.decoded,
-        .named = declared.named ++ comptime named(Contract),
+        .named = declared.named ++ comptime names(Contract, declared.omitted),
         .static_text = declared.static_text,
     };
     const root = declarations(Contract, @typeName(Contract), policy);
