@@ -24,12 +24,8 @@ pub const Prepared = struct {
     ) !Prepared {
         const host = try Host.create(allocator, capacities);
         errdefer release(host);
-        const selected: kosmos.Realization = if (realization == .core) .core else .direct;
-        const prepared = try host.prepare(allocator, image, selected);
-        if (realization != .lockstep) return .{ .host = host, .handle = prepared };
-        const derived = kosmos.Diagnostics.derive(host, prepared, realization);
-        try host.releasePrepared(prepared);
-        return .{ .host = host, .handle = try derived };
+        const prepared = try kosmos.Diagnostics.prepare(host, allocator, image, realization);
+        return .{ .host = host, .handle = prepared };
     }
     pub fn deinit(self: *Prepared) void {
         release(self.host);

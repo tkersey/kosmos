@@ -276,6 +276,23 @@ test "a host derives preparations and runtimes as handles and reads them as valu
     try std.testing.expectEqual(census, try Diagnostics.census(host));
 }
 
+test "a diagnostic preparation holds one preparation slot in every realization" {
+    const capacities: Host.Capacities = .{ .prepared = 1, .resident = 1, .runtime = 0 };
+    const host = try Host.create(a, capacities);
+    defer fixtures.release(host);
+    const program = try fixtures.image(false);
+    defer a.free(program);
+    for (std.enums.values(Diagnostics.Realization)) |realization| {
+        const prepared = try Diagnostics.prepare(host, a, program, realization);
+        const refused = Diagnostics.prepare(host, a, program, realization);
+        try std.testing.expectError(error.RegistryFull, refused);
+        const resident = try host.start(prepared, a, &fixtures.argument);
+        try std.testing.expectEqual(realization, try Diagnostics.realization(host, resident));
+        try host.releaseResident(resident);
+        try host.releasePrepared(prepared);
+    }
+}
+
 test "a host counts statistics only after it observes them" {
     var fixture: Fixture = try .init(true, kosmos.default_realization);
     defer fixture.deinit();

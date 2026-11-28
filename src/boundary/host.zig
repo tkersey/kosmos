@@ -19,7 +19,7 @@ const errors = @import("errors.zig");
 const boundary = @This();
 
 pub const Realization = enum { core, direct };
-pub const default_realization: Realization = .direct;
+pub const default_realization = @field(Realization, @tagName(runtime_types.default_realization));
 pub const Control = protocol.Control;
 pub const Publish = residents.Publish;
 pub const CheckpointMode = @FieldType(Publish, "checkpoint");
@@ -311,15 +311,8 @@ fn HostOf(comptime compiler: type) type {
             allocator: std.mem.Allocator,
             image: []const u8,
             realization: Realization,
-        ) !Prepared {
-            const table = self.objects();
-            try table.enter();
-            defer table.leave();
-            return table.create(
-                session.Prepared,
-                session.Prepared.initRealization,
-                .{ allocator, image, selection(realization) },
-            );
+        ) errors.Preparation!Prepared {
+            return Diagnostics.prepare(self, allocator, image, selection(realization));
         }
         pub fn prepareWithRuntime(
             self: *Self,
@@ -713,6 +706,18 @@ fn DiagnosticsOf(comptime Host: type) type {
                 .runtime = table.live(trusted.Artifact),
                 .experiment = table.live(Trial),
             };
+        }
+        pub fn prepare(
+            host: *Host,
+            allocator: std.mem.Allocator,
+            image: []const u8,
+            selected: runtime_types.Realization,
+        ) !Prepared {
+            const table = host.objects();
+            try table.enter();
+            defer table.leave();
+            const arguments = .{ allocator, image, selected };
+            return table.create(session.Prepared, session.Prepared.initRealization, arguments);
         }
         pub fn derive(
             host: *Host,

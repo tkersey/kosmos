@@ -19,20 +19,8 @@ pub const Operations = struct {
     pub const takeCheckpoint = Host.takeCheckpoint;
     pub const close = Host.close;
     pub const abandon = kosmos.Diagnostics.abandon;
+    pub const prepare = kosmos.Diagnostics.prepare;
 
-    pub fn prepare(
-        host: *Host,
-        allocator: std.mem.Allocator,
-        image: []const u8,
-        realization: Realization,
-    ) !kosmos.Prepared {
-        const selected: kosmos.Realization = if (realization == .core) .core else .direct;
-        const prepared = try host.prepare(allocator, image, selected);
-        if (realization != .lockstep) return prepared;
-        const derived = kosmos.Diagnostics.derive(host, prepared, realization);
-        try host.releasePrepared(prepared);
-        return derived;
-    }
     pub fn drive(
         host: *Host,
         resident: kosmos.Resident,

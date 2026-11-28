@@ -309,6 +309,9 @@ assert.equal(reusable.usage().workingLive, 0n);
     assert.equal(x.world_release_prepared(id, p), 0);
     assert.equal(x.world_working_live(), 0n);
   }
+  const held = Array.from({ length: 16 }, () => created(e, e.world_prepare(11n, stage(e, 11n, program))));
+  refused(e, e.world_prepare(11n, stage(e, 11n, program)), "RegistryFull");
+  held.forEach(p => assert.equal(e.world_release_prepared(11n, p), 0));
 }
 
 // Raw ABI bounds and namespace checks are independent of JS handle wrappers.

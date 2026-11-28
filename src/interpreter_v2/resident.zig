@@ -410,6 +410,10 @@ pub const Resident = struct {
         };
     }
 
+    fn created(state: *State) Ticket {
+        return .{ .issuer = state.issuer, .generation = 0, .outer_revision = null, .kind = null };
+    }
+
     fn names(ticket: Ticket, kind: ?capsules.Kind, state: *State) bool {
         const revision = outerRevision(&state.session);
         return ticket.issuer == state.issuer and ticket.generation == state.generation and
@@ -647,10 +651,10 @@ pub const Resident = struct {
     pub fn transferCheckpoint(self: *Resident, receipt: Checkpoint) Refusal!void {
         return self.transfer(receipt.ticket, null);
     }
-    pub fn transfer(self: *Resident, ticket: Ticket, kind: ?capsules.Kind) Refusal!void {
+    pub fn transfer(self: *Resident, ticket: ?Ticket, kind: ?capsules.Kind) Refusal!void {
         const state = try self.enter();
         defer self.leave();
-        if (!names(ticket, kind, state)) return error.InvalidState;
+        if (!names(ticket orelse created(state), kind, state)) return error.InvalidState;
         self.retire();
     }
     pub fn certify(self: *Resident, segment: Segment) Error!Certificate {
@@ -688,10 +692,7 @@ pub const Resident = struct {
     }
 
     pub fn release(self: *Resident) Refusal!void {
-        const state = try self.enter();
-        defer self.leave();
-        if (state.generation != 0) return error.InvalidState;
-        self.retire();
+        return self.transfer(null, null);
     }
 
     pub fn discard(self: *Resident) void {
