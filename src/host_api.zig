@@ -52,7 +52,7 @@ pub fn main(init: std.process.Init) !void {
     var output = std.Io.File.stdout().writer(init.io, &buffer);
     const writer = &output.interface;
     try writer.writeAll(header);
-    try emit(writer, "kosmos", kosmos);
+    inline for (comptime ordered()) |entry| try writer.writeAll(comptime describe(entry));
     try writer.writeAll(sites_header);
     inline for (comptime handled.handles(kosmos.Host)) |Handle| {
         try writer.writeAll(comptime row(render(Handle), std.fmt.comptimePrint("{d}", .{
@@ -84,7 +84,8 @@ fn container(comptime T: type) bool {
 
 fn native(comptime T: type) bool {
     const name = @typeName(T);
-    inline for (.{ "root.", "boundary.", "semantic.", "interpreter_v2.", "base.", "direct." }) |at| {
+    const roots = .{ "root.", "boundary.", "semantic.", "interpreter_v2.", "base.", "direct." };
+    inline for (roots) |at| {
         if (std.mem.startsWith(u8, name, at)) return container(T);
     }
     return false;
@@ -97,19 +98,32 @@ fn anonymous(comptime T: type) bool {
         std.mem.indexOf(u8, name, "__union_") != null;
 }
 
-fn collect(comptime path: []const u8, comptime T: type) []const Entry {
+const owners_max = 256;
+
+fn collect(comptime path: []const u8, comptime Root: type) []const Entry {
     comptime {
         @setEvalBranchQuota(1_000_000);
+        var pending: []const Entry = &.{.{ .type = Root, .path = path }};
         var found: []const Entry = &.{};
-        for (declNames(T)) |name| {
-            const value = @field(T, name);
-            if (@TypeOf(value) != type) continue;
-            const at = path ++ "." ++ name;
-            found = found ++ &[_]Entry{.{ .type = value, .path = at }};
-            if (native(value)) found = found ++ collect(at, value);
+        for (0..owners_max) |_| {
+            if (pending.len == 0) return found;
+            const owner = pending[0];
+            pending = pending[1..];
+            for (declNames(owner.type)) |name| {
+                const value = @field(owner.type, name);
+                if (@TypeOf(value) != type) continue;
+                const at: Entry = .{ .type = value, .path = owner.path ++ "." ++ name };
+                if (native(value) and !reachedFirst(found, value)) pending = pending ++ .{at};
+                found = found ++ .{at};
+            }
         }
-        return found;
+        @compileError("the public surface has more than owners_max namespaces");
     }
+}
+
+fn reachedFirst(comptime found: []const Entry, comptime T: type) bool {
+    for (found) |entry| if (entry.type == T) return true;
+    return false;
 }
 
 fn publicName(comptime T: type) ?[]const u8 {
@@ -282,21 +296,48 @@ fn contains(comptime list: []const type, comptime T: type) bool {
     return false;
 }
 
-fn emit(writer: *std.Io.Writer, comptime path: []const u8, comptime T: type) !void {
-    inline for (comptime declNames(T)) |name| {
-        const value = @field(T, name);
-        const Value = @TypeOf(value);
-        const at = path ++ "." ++ name;
-        if (Value == type) {
-            const primary = comptime std.mem.eql(u8, publicName(value).?, at);
-            const shown = comptime if (primary) contents(value) else "= " ++ render(value);
-            try writer.writeAll(comptime row(at, kind(value), shown));
-            if (comptime primary and native(value)) try emit(writer, at, value);
-        } else if (@typeInfo(Value) == .@"fn") {
-            try writer.writeAll(comptime row(at, "fn", render(Value)));
-        } else {
-            try writer.writeAll(comptime row(at, "value", render(Value) ++ " = " ++ literal(value)));
+const Declaration = struct { owner: type, name: []const u8, path: []const u8 };
+const Frame = struct { owner: type, path: []const u8, next: usize };
+const declarations_max = 4096;
+
+fn ordered() []const Declaration {
+    comptime {
+        @setEvalBranchQuota(10_000_000);
+        var stack: []const Frame = &.{.{ .owner = kosmos, .path = "kosmos", .next = 0 }};
+        var found: []const Declaration = &.{};
+        for (0..declarations_max) |_| {
+            if (stack.len == 0) return found;
+            const top = stack[stack.len - 1];
+            const names = declNames(top.owner);
+            stack = stack[0 .. stack.len - 1];
+            if (top.next == names.len) continue;
+            const name = names[top.next];
+            const at = top.path ++ "." ++ name;
+            stack = stack ++ .{Frame{ .owner = top.owner, .path = top.path, .next = top.next + 1 }};
+            found = found ++ .{Declaration{ .owner = top.owner, .name = name, .path = at }};
+            const value = @field(top.owner, name);
+            if (@TypeOf(value) == type and native(value) and primary(value, at))
+                stack = stack ++ .{Frame{ .owner = value, .path = at, .next = 0 }};
         }
+        @compileError("the public surface has more than declarations_max declarations");
+    }
+}
+
+fn primary(comptime T: type, comptime path: []const u8) bool {
+    return std.mem.eql(u8, publicName(T).?, path);
+}
+
+fn describe(comptime entry: Declaration) []const u8 {
+    comptime {
+        const value = @field(entry.owner, entry.name);
+        const Value = @TypeOf(value);
+        if (Value == type) {
+            const alias = "= " ++ render(value);
+            const shown = if (primary(value, entry.path)) contents(value) else alias;
+            return row(entry.path, kind(value), shown);
+        }
+        if (@typeInfo(Value) == .@"fn") return row(entry.path, "fn", render(Value));
+        return row(entry.path, "value", render(Value) ++ " = " ++ literal(value));
     }
 }
 
@@ -306,7 +347,8 @@ fn positions(comptime Handle: type) []const u8 {
         for (handled.sites(kosmos.Host)) |site| {
             if (site.handle != Handle) continue;
             const separator = if (text.len == 0) "" else ", ";
-            text = text ++ separator ++ std.fmt.comptimePrint("{s}:{d}", .{ site.operation, site.position });
+            const at = std.fmt.comptimePrint("{s}:{d}", .{ site.operation, site.position });
+            text = text ++ separator ++ at;
         }
         return text;
     }

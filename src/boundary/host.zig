@@ -253,7 +253,8 @@ pub fn HostOf(comptime compiler: type) type {
             runtime: RuntimeArtifact,
             output: std.mem.Allocator,
         ) ![]u8 {
-            return self.objects().call(trusted.Artifact, runtime, trusted.Artifact.encode, .{output});
+            const encode = trusted.Artifact.encode;
+            return self.objects().call(trusted.Artifact, runtime, encode, .{output});
         }
         pub fn runtimeManifest(
             self: *Self,
@@ -355,7 +356,8 @@ pub fn HostOf(comptime compiler: type) type {
             return table.create(session.Prepared, deriveFrom, .{ held.object, selected });
         }
         pub fn releasePrepared(self: *Self, prepared: Prepared) Error!void {
-            return self.objects().consume(session.Prepared, prepared, session.Prepared.discard, .{});
+            const discard = session.Prepared.discard;
+            return self.objects().consume(session.Prepared, prepared, discard, .{});
         }
         pub fn preparedRealization(self: *Self, prepared: Prepared) Error!Realization {
             return self.objects().call(session.Prepared, prepared, readRealization, .{});
@@ -417,7 +419,14 @@ pub fn HostOf(comptime compiler: type) type {
             const guest = try held.object.guest.admitted();
             const runtime = &held.object.runtime;
             const identity = disclosure_identity;
-            var view = try capsules.inspectOuter(output, guest, runtime, capsule, disclosure, identity);
+            var view = try capsules.inspectOuter(
+                output,
+                guest,
+                runtime,
+                capsule,
+                disclosure,
+                identity,
+            );
             defer view.deinit();
             return capsules.encodeOuterView(output, view.value);
         }

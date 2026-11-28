@@ -118,7 +118,8 @@ pub const Instrumentation = struct {
 };
 
 pub fn Compiler(comptime backend: type, comptime exporter: anytype) type {
-    const Exported = @typeInfo(@typeInfo(@TypeOf(exporter)).@"fn".return_type.?).error_union.payload;
+    const Returned = @typeInfo(@TypeOf(exporter)).@"fn".return_type.?;
+    const Exported = @typeInfo(Returned).error_union.payload;
     return struct {
         pub const checker_identity = backend.checker_identity;
         pub const Policy = @FieldType(backend.Options, "policy");

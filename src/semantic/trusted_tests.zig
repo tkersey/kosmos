@@ -204,7 +204,7 @@ const BoundaryFixture = struct {
     pub fn second(_: u8, _: *Host) void {}
 };
 
-test "the boundary walk refuses every pointer, slice, allocator and lent type outside its allowance" {
+test "the boundary walk refuses pointers, slices, allocators and lent types outside its allowance" {
     const found = comptime values.walk(BoundaryFixture, .{
         .host = BoundaryFixture.Host,
         .lent = &.{ BoundaryFixture.Lent, BoundaryFixture.Spare },

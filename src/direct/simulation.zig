@@ -1019,7 +1019,7 @@ const Simulator = struct {
         try handles.arrange(self.allocator, kind);
         var before = try handles.observe(self.allocator);
         defer before.deinit(self.allocator);
-        if (handles.apply(self.allocator, kind)) |_| {} else |err| if (err == error.HandleAccepted) {
+        handles.apply(self.allocator, kind) catch |err| if (err == error.HandleAccepted) {
             return self.violated(.handle, "a handle that names no live object was accepted");
         } else return self.violatedWith(
             .handle,
@@ -1588,19 +1588,24 @@ const Handles = struct {
             .live = undefined,
             .alien = undefined,
         };
-        try self.populate(allocator, host, &self.live);
         errdefer allocator.free(self.state);
+        try self.populate(allocator, host, &self.live);
         try self.populate(allocator, foreign, &self.alien);
         return self;
     }
 
-    fn populate(self: *Handles, allocator: std.mem.Allocator, host: *Host, live: *[kinds.len]u64) !void {
-        live[kindOf(Host.Prepared)] = @backingInt(try host.prepare(allocator, self.image, .core));
-        live[kindOf(Host.RuntimeArtifact)] = @backingInt(try self.create(allocator, host, Host.RuntimeArtifact));
-        live[kindOf(Host.Resident)] = @backingInt(try self.create(allocator, host, Host.Resident));
-        if (self.state.len == 0)
-            self.state = try host.checkpoint(self.owned(host, Host.Resident), allocator);
-        live[kindOf(Host.Experiment)] = @backingInt(try self.create(allocator, host, Host.Experiment));
+    fn populate(
+        self: *Handles,
+        allocator: std.mem.Allocator,
+        host: *Host,
+        live: *[kinds.len]u64,
+    ) !void {
+        const order = .{ Host.Prepared, Host.RuntimeArtifact, Host.Resident, Host.Experiment };
+        inline for (order) |Object| {
+            if (Object == Host.Experiment and self.state.len == 0)
+                self.state = try host.checkpoint(self.owned(host, Host.Resident), allocator);
+            live[kindOf(Object)] = @backingInt(try self.create(allocator, host, Object));
+        }
     }
 
     fn deinit(self: *Handles, allocator: std.mem.Allocator) void {
@@ -1653,7 +1658,9 @@ const Handles = struct {
     fn arrange(self: *Handles, allocator: std.mem.Allocator, kind: Misuse) !void {
         if (kind != .stale and kind != .released) return;
         inline for (kinds, 0..) |Object, index| {
-            if (self.spare[index]) |spare| try self.consume(allocator, @as(Object, @fromBackingInt(spare)));
+            if (self.spare[index]) |spare| {
+                try self.consume(allocator, @as(Object, @fromBackingInt(spare)));
+            }
             self.spare[index] = null;
             const consumed = try self.create(allocator, self.host, Object);
             try self.consume(allocator, consumed);
@@ -1706,7 +1713,11 @@ const Handles = struct {
             *Host => self.host,
             std.mem.Allocator => allocator,
             []const u8 => self.arguments,
-            Host.Prepared, Host.Resident, Host.RuntimeArtifact, Host.Experiment => self.owned(self.host, T),
+            Host.Prepared,
+            Host.Resident,
+            Host.RuntimeArtifact,
+            Host.Experiment,
+            => self.owned(self.host, T),
             contract.Destination => .{ .encoded = allocator },
             contract.Control, contract.ExperimentControl => .none,
             contract.Views.Disclosure => .{},
@@ -1720,11 +1731,13 @@ const Handles = struct {
     fn observe(self: *Handles, allocator: std.mem.Allocator) !Observed {
         var observed: Observed = .{};
         errdefer observed.deinit(allocator);
-        const holders = [_]?u64{ self.live[kindOf(Host.Resident)], self.spare[kindOf(Host.Resident)] };
+        const resident = kindOf(Host.Resident);
+        const holders = [_]?u64{ self.live[resident], self.spare[resident] };
         for (holders, &observed.states) |resident, *state| if (resident) |bits| {
             state.* = try self.host.checkpoint(@fromBackingInt(bits), allocator);
         };
-        const trials = [_]?u64{ self.live[kindOf(Host.Experiment)], self.spare[kindOf(Host.Experiment)] };
+        const experiment = kindOf(Host.Experiment);
+        const trials = [_]?u64{ self.live[experiment], self.spare[experiment] };
         for (trials, &observed.experiments) |trial, *status| if (trial) |bits| {
             status.* = try self.host.experimentStatus(@fromBackingInt(bits));
         };
@@ -1733,7 +1746,9 @@ const Handles = struct {
 
     fn agrees(self: *Handles, allocator: std.mem.Allocator, before: Observed) !bool {
         var counts: [kinds.len]usize = undefined;
-        for (&counts, self.spare) |*total, spare| total.* = @as(usize, 1) + @intFromBool(spare != null);
+        for (&counts, self.spare) |*total, spare| {
+            total.* = @as(usize, 1) + @intFromBool(spare != null);
+        }
         const census = try self.host.census();
         const expected: Host.Census = .{
             .prepared = counts[kindOf(Host.Prepared)],

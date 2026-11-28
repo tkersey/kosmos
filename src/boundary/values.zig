@@ -102,7 +102,8 @@ fn signature(
         const P = Parameter.?;
         if (position < flow.skipped) continue;
         if (Owner) |O| if (position == 0 and receiver(O, P)) continue;
-        found = found ++ &[_]Pending{.{ .type = P, .path = path ++ "(", .position = flow.parameters }};
+        const at = path ++ "(";
+        found = found ++ &[_]Pending{.{ .type = P, .path = at, .position = flow.parameters }};
     }
     const Returned = info.return_type.?;
     return found ++ &[_]Pending{.{ .type = Returned, .path = path ++ ")", .position = result }};
@@ -174,7 +175,8 @@ fn members(
             name,
             Field,
         | {
-            found.pending = found.pending ++ next(Field, path ++ "." ++ name, inner(position)).pending;
+            const at = path ++ "." ++ name;
+            found.pending = found.pending ++ next(Field, at, inner(position)).pending;
         },
         else => unreachable,
     }
