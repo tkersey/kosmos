@@ -44,9 +44,12 @@ The rows from `world_prepare` on are the operations listed in `src/kernel/abi.zi
 exported under their snake-case names. `wire.Operations` in `src/kernel/wire.zig`
 binds each name to a function whose first parameter is the `*Host`: the Host's own
 `releasePrepared`, `start`, `restore`, `checkpoint`, `takeCheckpoint` and `close`;
-`kosmos.Diagnostics.abandon`; `drive`, which is `Host.publish` to an encoded outcome
-with the checkpoint inline or omitted; and `prepare`, which is `Host.prepare` with the
-kernel's realization, followed by `kosmos.Diagnostics.derive` for `lockstep`.
+`drive`, which is `Host.publish` to an encoded outcome with the checkpoint inline or
+omitted; and two operations of `kosmos.Diagnostics`, which is outside the stable
+contract of the [host API](host-api.md): `prepare`, which prepares in the kernel's
+realization in one preparation slot, and `abandon`. `world_abandon` and the
+JavaScript `abandon` are therefore outside the stable contract too; they release only
+a resident that the lockstep realization fenced, and only a lockstep kernel fences.
 `src/kernel/wire.zig` derives each one's parameters from the native signature: a handle is i64, a
 Boolean is i32 0 or 1, `?u64` is an i32 presence flag and an i64 that must be 0
 when absent, a struct is its fields in order, a tagged union is an i32 leaf

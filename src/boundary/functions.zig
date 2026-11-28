@@ -119,7 +119,7 @@ pub const Programs = struct {
         var builder = source.Builder.init(arena);
         return view_queries.divergence(&builder);
     }
-    pub fn hypotheticalReply(arena: Allocator) !source.ast.Module {
+    pub fn exampleGuestAnalysis(arena: Allocator) !source.ast.Module {
         var builder = source.Builder.init(arena);
         return examples.example(&builder);
     }

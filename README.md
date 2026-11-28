@@ -49,7 +49,8 @@ checkpoint and envelope families reject.
 one kernel instance holds many preparations and residents. Resident checkpoints
 are explicit; `checkpoint(session, { transfer: true })` exports and releases only
 after successful output publication. `close` requires terminal control, and
-`abandon` releases only a resident that lockstep fenced. Cancellation and cleanup
+`abandon` releases only a resident that lockstep fenced; like the lockstep
+realization, `abandon` is outside the stable contract. Cancellation and cleanup
 are executable operations, not physical handle destruction. Use `setLimits` to
 select input, working and output budgets.
 

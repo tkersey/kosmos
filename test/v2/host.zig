@@ -547,7 +547,7 @@ test "the compiler, view and analysis functions return values the caller owns" {
     try std.testing.expectEqual(source.generic.digest, references.source);
     const query = try kosmos.Programs.retentionQuery(arena.allocator());
     try std.testing.expect(query.functions.len > 0);
-    const example = try kosmos.Programs.hypotheticalReply(arena.allocator());
+    const example = try kosmos.Programs.exampleGuestAnalysis(arena.allocator());
     try std.testing.expect(example.functions.len > 0);
     const schema = try kosmos.Views.schema(a);
     defer a.free(schema);

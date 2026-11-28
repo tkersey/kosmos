@@ -53,48 +53,82 @@ do not affect live objects made from them.
 
 ## Host algebra
 
-The stable contract of Kosmos 9.4.0 is the Host's operations and the value types
-they take and return; the [host API reference](host-api.md) is generated from
-them. Each operation realizes one transition or observation of this semantics on
-one object. An operation is in the contract when no composition of other
-operations yields it, or when every composition that yields it is measurably
-slower (*performance-core*; the composition and the measured gap are named
-below). Measurements are medians of 21 interleaved runs on macOS (ReleaseFast
-unless noted) with the W6 capture (a 2,174-byte initial state; a 276,698-byte
-packaged core; an 878 MB specialized core); every composition was first checked
-to produce the same bytes. `kosmos.Diagnostics` and `kosmos.Programs` are outside
+The stable contract of Kosmos 9.4.0 is the Host's operations, the functions that
+take no Host, the value types they take and return, and the error sets they
+declare; the [host API reference](host-api.md) is generated from them. Each
+operation realizes one transition or observation of this semantics on one object.
+An operation is in the contract when no composition of other operations yields it
+(*core*), or when every composition that yields it is measurably slower
+(*performance-core*; the composition and the measured gap are named below). One
+stable member is a composite kept by exception, named below with its reason.
+Measurements are medians of 21 interleaved runs on macOS (ReleaseFast unless
+noted) with the W6 capture (a 2,174-byte initial state; a 276,698-byte packaged
+core; an 878 MB specialized core); every composition was first checked to produce
+the same bytes or identity. `kosmos.Diagnostics` and `kosmos.Programs` are outside
 the contract and may change in any 9.x release.
+
+**Errors.** Every stable operation returns a declared set from `kosmos.Errors`:
+exactly the errors its implementation's types admit, composed from named sets
+(`Handle`, `Registration`, `Custody`, `Decoding`, `Program`, `Runtime`, `Bridge`,
+`Machine`, `Service`, `Recovery`, `Outcome`, `Realization`, `Disclosure`,
+`Reconstruction`, `Source`, `Specialization`, `Relation`). An internal error that
+an operation's set does not name fails to compile. `RealizationDiverged` is in
+`Custody` because a stable operation applied to a resident prepared through
+`kosmos.Diagnostics.prepare` with `lockstep` returns it; `CertificationFenced` is in
+no stable set, because no Host or Diagnostics operation certifies a resident. In
+`kosmos_recovery`, `validateRuntime`, `validateRuntimeAgainst`, `deriveRecord`,
+`Compiler.compile` and `Compiler.exportSource` return `anyerror`, the set the checked
+compiler's backend infers.
 
 **Host.** `Host.create(allocator, capacities)` makes an empty registry with one
 table per object kind; `destroy` discards every live object and ends the Host.
 
-**Runtime artifact** (`RuntimeArtifact`), an admitted interpreter artifact.
+**Runtime artifact** (`RuntimeArtifact`), an admitted interpreter artifact. Core:
 `admitRuntime(allocator, bytes, digest)` admits bytes against their content
-address. `encodeRuntime` returns the canonical bytes, `runtimeManifest` the
+address; `encodeRuntime` returns the canonical bytes, `runtimeManifest` the
 manifest and `runtimeImage` the lowered program image that `Manifest.image`
-names; the image is the only route to the block and function map that outer
-capsules and outer views refer to. `validateRuntime` and `validateRuntimeAgainst`
-check an artifact, alone or against an owner-selected ancestor. `deriveRecord`
-packages a proposed module and relation steps as a candidate artifact.
-`releaseRuntime` ends the handle. Performance-core: `artifactIdentity(rt)` =
-SHA-256 of `encodeRuntime(rt)` (84 ns against 11.6 ms per 100 calls), and
-`copyRuntime(rt)` = `admitRuntime(encodeRuntime(rt), artifactIdentity(rt))`
-(42 ns against 11.8 ms for the packaged core and 658 ms for the specialized one).
+names, the only route to the block and function map that outer capsules and outer
+views refer to; `validateRuntime` and `validateRuntimeAgainst` check an artifact,
+alone or against an owner-selected ancestor; `deriveRecord` packages a proposed
+module and relation steps as a candidate artifact; `releaseRuntime` ends the
+handle. Performance-core:
+
+- `artifactIdentity(rt)` = SHA-256 of `encodeRuntime(rt)` (84 ns against 11.6 ms
+  per 100 calls).
+- `copyRuntime(rt)` = `admitRuntime(encodeRuntime(rt), artifactIdentity(rt))`
+  (42 ns against 11.8 ms for the packaged core and 658 ms for the specialized one).
+- `approvedRootIdentity(rt)` = `lineage.root` of `runtimeManifest(rt)`, or
+  `artifactIdentity(rt)` when the manifest has no lineage (1.25 against 48.7 µs per
+  1,000 calls for the packaged core; 1.21 against 47.6 µs for an artifact
+  `deriveRecord` made from it).
 
 **Preparation** (`Prepared`), a guest image admitted under an artifact with a
-selected realization. `prepare(allocator, image, realization)` uses the builtin
-core and selects `core` or `direct`; `prepareWithRuntime(allocator, image,
-runtime)` uses an admitted artifact and selects `core`. `retainRuntime(prepared)`
-returns its artifact as a handle; it is the only route from `prepare` to the
-builtin core as a `RuntimeArtifact`. `inspectDetailed` and `inspectOuter` view a
-checkpoint or an outer capsule with explicit disclosure, and `Views.detailedSchema`
-and `Capsule.outerViewSchema` describe their bytes. `releasePrepared` ends the
-handle. Performance-core: `derive(prepared, realization)` = `prepare(image,
-realization)` for the builtin core (42 ns against 29.2 ms); `hooksEnabled(prepared)`
-= the `hooks` of `runtimeManifest(retainRuntime(prepared))` (0.92 against 52.2 µs
-per 1,000 calls); `inspect(prepared, output, state, scope, nodes)` = bytes 20 to
-`len - 9` of `inspectDetailed` with node disclosure (0.4 to 1.8 % slower, distinct
-in ReleaseSafe), with `Views.schema` describing them.
+selected realization. Core: `prepare(allocator, image, realization)` uses the
+builtin core and selects `core` or `direct`; `prepareWithRuntime(allocator, image,
+runtime)` uses an admitted artifact and selects `core`; `derive(prepared,
+realization)` selects another realization for the same guest and artifact, and for
+an artifact other than the builtin core no other operation yields a `direct`
+preparation (for the builtin core, `prepare(image, realization)` yields it, at
+29.2 ms against 42 ns); `inspectDetailed` and `inspectOuter` view a checkpoint or
+an outer capsule with explicit disclosure, and `Views.detailedSchema` and
+`Capsule.outerViewSchema` describe their bytes; `releasePrepared` ends the handle.
+Performance-core:
+
+- `retainRuntime(prepared)` = `copyRuntime(rt)` for a preparation made by
+  `prepareWithRuntime(image, rt)`, and `admitRuntime(Compiler.compile(null, .{}))`
+  for one made by `prepare`, whose builtin core `Compiler.compile` reproduces
+  (125 ns against 231.8 ms).
+- `hooksEnabled(prepared)` = the `hooks` of `runtimeManifest(retainRuntime(prepared))`
+  (0.92 against 52.2 µs per 1,000 calls).
+- `inspect(prepared, output, state, scope, nodes)` = bytes 20 to `len - 9` of
+  `inspectDetailed` with node disclosure. Its gap holds in 2 of 4 cases, in
+  ReleaseSafe: 1.6 % (13.00 against 13.21 µs) and 1.8 % (22.62 against 23.04 µs).
+  The other two ReleaseSafe cases and all four ReleaseFast cases (0.4 to 1.7 %)
+  are within run-to-run spread.
+- `Views.schema()` = the metadata sub-schema of `Views.detailedSchema()`: decode it,
+  take field 1 (`metadata`) of the root product, and encode the schemas from that
+  root, which canonicalization makes byte-identical (3.42 against 150.8 µs; 54
+  bytes).
 
 **Resident** (`Resident`), a live guest execution that holds the guest's state.
 It is created by `start(prepared, allocator, arguments)`, `restore(prepared,
@@ -104,8 +138,19 @@ guest command published with an optional checkpoint receipt and trace;
 `beginAdvance` and `pump`, the same command in two phases ([driving
 forms](#driving-forms-and-cut-counters)); and `realize` and `resolveRealization`, a
 [nonadvancing switch](#nonadvancing-switches). Its observations are
-`checkpoint`, `runtimeBinding`, `runtimeObservation`, `residentRealization` and
-`publishCapsule`, which publishes a capsule and its receipt without retiring.
+`checkpoint`, `runtimeBinding`, `runtimeObservation`, `residentRealization`,
+`residentRuntime` and `publishCapsule`, which publishes a capsule and its receipt
+without retiring. All of them are core.
+
+`residentRuntime(resident)` returns a new handle to the artifact the resident
+runs: the core's selected artifact, or for a direct resident the preparation's
+artifact, which the switch decisions of `realize` and `resolveRealization` replace
+only on `committed`. It does not move a direct resident onto the core. The digest
+is also in `runtimeBinding(resident).artifact`, but reading it moves a direct
+resident onto the core, and the composition `runtimeBinding` plus `copyRuntime` of
+a handle the host holds costs 3.05 ms against 0.50 µs on a fresh direct resident
+and leaves the resident on the core. A host that instead records each switch
+decision decides again what Kosmos decided.
 
 A resident's custody ends only when no guest state is lost to the host:
 
@@ -113,46 +158,64 @@ A resident's custody ends only when no guest state is lost to the host:
 - `transferCheckpoint(receipt)` and `transferCapsule(receipt, kind)` retire a
   resident whose current state the host holds, as the published bytes the
   receipt's ticket names.
+- `releaseResident` is that transfer with the creation ticket: the resident's
+  issuer at generation 0, with no outer revision and no kind. Its receipt is the
+  input the host supplied to `start`, `restore` or `restoreCapsule`, so the ticket
+  names the current state only while the resident has committed nothing. Every
+  `publish`, `beginAdvance`, `pump` and committed `realize` advances the generation,
+  and afterwards `releaseResident` refuses with `InvalidState`, because then only
+  the resident holds the state. It decides at `names(ticket, kind, state)`, the
+  transfer's site. Performance-core: `takeCheckpoint` and discarding the bytes
+  (292 ns against 7.3 µs on direct and 1.6 µs against 9.0 ms on the core for the W6
+  initial state); for a resident restored inside an outer operation, where
+  `takeCheckpoint` fails with `GuestCutUnavailable`, `publishCapsule(.outer_execution)`
+  and `transferCapsule` (2.1 µs against 23.1 ms for a 2.5 MB capsule, and it needs a
+  provenance value).
 - `takeCheckpoint(output)` hands over the current state and retires.
   Performance-core: `publish(.none, quantum 0, .receipt)` and `transferCheckpoint`
   (15.0 against 24.0 µs at a pending request on the direct realization).
-- `releaseResident` retires a resident that has committed no transition since
-  `start`, `restore` or `restoreCapsule` created it, so the host already holds
-  its state: the input it supplied. Every `publish`, `beginAdvance`, `pump` and
-  committed `realize` is a commitment, and afterwards `releaseResident` refuses
-  with `InvalidState`, because then only the resident holds the state.
-  Performance-core: `takeCheckpoint` and discarding the bytes (292 ns against
-  7.3 µs on direct and 1.6 µs against 9.0 ms on the core for the W6 initial state);
-  for a resident restored inside an outer operation, where `takeCheckpoint` fails
-  with `GuestCutUnavailable`, `publishCapsule(.outer_execution)` and
-  `transferCapsule` (2.1 µs against 23.1 ms for a 2.5 MB capsule, and it needs a
-  provenance value).
 
 A fenced resident (see [direct realization](#direct-realization)) refuses all of
 these. Only the lockstep realization and certification fence, and neither is in
 the stable contract, so its release, `kosmos.Diagnostics.abandon`, is not either.
 
 **Capsule**, a value. `Capsule.read` and `Capsule.readCommand` decode a capsule
-and its retained command into the caller's arena.
+and its retained command into the caller's arena. A `Capsule.Reference` is
+`{ .digest = SHA-256(bytes), .bytes = bytes.len }` of the bytes it names.
+`Verifier.claim(context, capsule, record, target)` receives the reference of the
+capsule bytes being restored and the reference of the artifact the restored
+resident will run (`artifactIdentity` and the length of `encodeRuntime`), and
+refuses with `UnauthorizedCapsule`.
 
 **Experiment** (`Experiment`), an unapproved candidate run without live guest
 custody ([semantic source](#semantic-source-and-checked-construction)):
 `startExperiment`, `restoreExperiment`, `beginExperiment`, `pumpExperiment`,
 `experimentSegment`, `checkpointExperiment`, `experimentStatus` and
-`releaseExperiment`.
+`releaseExperiment`, all core.
 
-**Compiler and analysis**, functions that take no Host. `Compiler.compile` builds an
-artifact; `Compiler.exportSource` admits its own copy of artifact bytes and
-returns `Compiler.Source`: `.lowering` for a `kosmos.source-lower/2` root or a
-`kosmos.source-relation/1` descendant, `.transport` for a
-`kosmos.source-lower/3` root. `Analysis.interpretation` builds a pure hypothetical
-interpreter for a guest image.
+**Compiler and analysis**, functions that take no Host, all core.
+`Compiler.compile` builds an artifact; `Compiler.exportSource` admits its own copy
+of artifact bytes and returns `Compiler.Source`: `.lowering` for a
+`kosmos.source-lower/2` root or a `kosmos.source-relation/1` descendant,
+`.transport` for a `kosmos.source-lower/3` root. `Compiler.Options` and
+`Compiler.DeriveOptions` default `horos_package` to the package Kosmos was built
+with, and `Compiler.Policy` defaults to Kosmos's budgets (work 8,000,000, 128 keys
+per function, depth 1,024), so a partial policy keeps the rest of them.
+`Analysis.interpretation` builds a pure hypothetical interpreter for a guest image.
+
+**Composite kept by exception.** `Instrumentation.Hooks.enabled(hooks)` =
+`hooks.control or hooks.storage`. `Hooks` is declared in
+`src/semantic/instrumentation.zig`, a file of the semantic source closure
+(`src/semantic/source_identity.zig`); removing the method changes
+`manifest.source`, and with it the packaged core's identity and the direct
+realization's qualification pin.
 
 Outside the contract, `kosmos.Diagnostics` holds the registry census, statistics
-counters, the full realization enum with `lockstep`, a `derive` and a `realization`
-read that accept it, and `abandon`. `kosmos.Programs` holds Horos programs Kosmos
-ships as a library: the view retention and divergence queries, the
-hypothetical-reply example and the source reference index.
+counters, the full realization enum with `lockstep`, a `prepare`, a `derive` and a
+`realization` read that accept it, and `abandon`. `kosmos.Programs` holds Horos
+programs Kosmos ships as a library: the view retention and divergence queries, the
+analysis of its example guest (`exampleGuestAnalysis`) and the source reference
+index.
 
 Compiler policy `kosmos.source-lower/2` reconstructs generic and helper source
 from the bound implementation. A specialized artifact carries its residual
@@ -265,8 +328,10 @@ contracts.
 ## Direct realization
 
 A preparation's realization is `core` or `direct`, and, outside the stable
-contract, `lockstep`. `Host.prepare(allocator, image, realization)` selects it with
-the builtin core; `kosmos.default_realization` is `direct`.
+contract, `lockstep`. `kosmos.Diagnostics.prepare(host, allocator, image,
+realization)` selects any of them with the builtin core in one preparation slot,
+and `Host.prepare` is that operation for `core` and `direct`;
+`kosmos.default_realization` is the engine's default, `direct`.
 `Host.prepareWithRuntime` selects `core` for every artifact, including the
 packaged one, and `Host.derive(prepared, realization)` makes a preparation with
 another selection; `kosmos.Diagnostics.derive` also selects `lockstep`. The
@@ -473,8 +538,9 @@ policy.
 ## Ownership boundary
 
 The host contract is every public declaration of `root.zig`, the stable
-[host algebra](#host-algebra) and the two unstable namespaces, and of
-`recovery_root.zig`, which declares the same names with the differences the
+[host algebra](#host-algebra) and the two unstable namespaces. `root.zig` is the
+root of both public modules: `kosmos` and, built over the checked compiler,
+`kosmos_recovery`, whose differences the
 [host API reference](host-api.md#kosmos_recovery) lists; Kosmos has no other
 public surface. The reference names every declaration with its exact type, field
 defaults and errors, and `check-host-api` fails when it differs from the
@@ -801,7 +867,7 @@ later hypothetical continuation. Generated source may instead compose disclosed
 pure functions into its own interpretation. Neither source admission nor an
 analysis result grants guest acquisition, settlement or custody.
 
-The internal `hypotheticalReply` helper stops before applying a reply when its
+The internal `analysis.hypotheticalReply` builder stops before applying a reply when its
 guest-work allowance is exhausted. The multi-reply interpretation applies supplied
 replies at pending requests without consuming guest work, including a retained
 request with zero allowance; further guest steps still require remaining allowance.

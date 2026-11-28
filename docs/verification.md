@@ -22,8 +22,9 @@ The native roots preserve the evaluator and language contracts:
   disposed, including across checkpoint restoration and cancellation. Encoded
   publication accepts an exact final-byte output budget; staging uses the
   resident allocator, and insufficient output capacity preserves retry state.
-- `check-registry`: the registry and serial tests in Debug, ReleaseSafe and
-  ReleaseFast.
+- `check-registry`: the registry and serial tests, the Host tests
+  (`test/v2/host.zig` and `test/v2/publication.zig`) and the example host
+  (`examples/host.zig`) in Debug, ReleaseSafe and ReleaseFast.
 - `check-zig17`: native subprocess checks of actual activation-view borrow
   invalidation, including expected assertion failures and leak-free valid paths.
 
@@ -206,8 +207,8 @@ recorded trace replays independently of the generator.
 The host contract is the `Host` and the values it takes and returns, stated once
 in [executable semantics](executable-semantics.md#ownership-boundary). Each of
 its laws has one deciding site, and each site has its own checks; `check-registry` runs
-the registry tests and the Host tests (`test/v2/host.zig` and
-`test/v2/publication.zig`) in Debug, ReleaseSafe and ReleaseFast:
+the registry and serial tests, the Host tests (`test/v2/host.zig` and
+`test/v2/publication.zig`) and the example host in Debug, ReleaseSafe and ReleaseFast:
 
 | Law | Deciding site | Checks |
 | --- | --- | --- |
@@ -217,12 +218,16 @@ the registry tests and the Host tests (`test/v2/host.zig` and
 | A zero capacity refuses creation of that kind with `RegistryFull` and every handle of it with `InvalidHandle` | `Registry.create` and `Registry.resolve` over an empty table | registry and Host zero-capacity tests |
 | A creation that fails leaves no object and no slot taken | `Registry.create` reserves, constructs, then commits | out-of-memory creation and initialization cleanup tests; `RegistryFull` at capacity |
 | A consuming operation retires its object only when it succeeds | `Registry.consume` and `Lease.retire` | close of an unfinished resident leaves it live (registry, Host and kernel tests); a failed transfer leaves the resident live (publication tests) |
-| Close releases only a terminal resident, `releaseResident` only one that has committed nothing since its creation, abandon only a fenced one | `Resident.close`, `Resident.release` and `Resident.abandonFenced`, each wrapped once by the Host | the direct test, the Host test "a host releases a resident that has committed nothing since the host created it" and the simulator's `slot` law; `check-kernel` |
-| A receipt transfers only the live state that issued it, once | `names(ticket, kind, state)` | the direct test "a receipt ticket transfers only the live state that issued it, once"; publication tests |
-| No contract position holds a pointer, slice, allocator or lent type outside the allowance below | `src/boundary/values.zig`, at compile time, with the policy `values.contract` | the walk over both public roots, which also requires every Kosmos type it reaches without a public name to have no declarations; negative controls for a returned `*const` counter, `[]const` digests and `Allocator`, a lent `?*` counter, an undeclared decoded slice, results of operations whose receiver is `*const Host` or `?*Host`, a lent type returned, passed to a Host-less function, held in a field and in an array parameter, a Host pointer as a later parameter, a callback given an allocator, a mutable slice, a slice of an unnamed type or a pointer as its first parameter, a lent type's field holding a `*const Host` or a pointer to Kosmos state, and a method of a lent type and of a decoded tree returning a pointer; the compile-fail control `test/compile_fail/receipt_identity.zig` |
-| `kosmos_recovery` declares the ordinary names with the same types except `Compiler.Options.scalar_field_reuse` and wider error sets, and one function decides which compiler validates and exports an artifact | `src/boundary/surface.zig`; `recovers` in `src/semantic/recovery_compiler.zig` | the checked root fails to compile on any other difference; the recovery consumer validates and exports a checked artifact (`.transport`) and an ordinary one (`.lowering`) through the same module |
-| The host API reference names every public declaration, its field defaults, the recovery declarations that differ and every handle position | `src/host_api.zig` generates `docs/host-api.md` from both roots | `check-host-api` |
-| Every stable operation works through the public module alone | `examples/host.zig`, which imports only `kosmos` and names neither `Diagnostics` nor `Programs` | its test, under `check-registry` in every native mode |
+| Close releases only a terminal resident, abandon only a fenced one | `Resident.close` and `Resident.abandonFenced`, each wrapped once by the Host | the direct test and the simulator's `slot` law; `check-kernel` |
+| A receipt transfers only the live state that issued it, once; `releaseResident` is the transfer whose receipt is the creation ticket (the issuer at generation 0, no outer revision, no kind), so it retires only a resident that has committed nothing since its creation | `names(ticket, kind, state)`; `Resident.release` is `transfer(null, null)` and decides nothing itself | the direct test "a receipt ticket transfers only the live state that issued it, once"; publication tests; the Host test "a host releases a resident that has committed nothing since the host created it" |
+| The resident's runtime is the one its realization runs: the core's selected artifact, or the preparation's artifact for a direct resident | `Execution.runtime`, which `retainPrepared` and `Host.residentRuntime` both read | the Host test "a host reads the runtime a resident runs without moving it onto the core" (a direct resident stays direct; an uncertain switch refuses with `PublicationUncertain`); the example host, which observes the previous artifact after a rejected switch and the target after a committed one |
+| A preparation takes one preparation slot in every realization, so an ABI 4 kernel holds 16 in each | `Diagnostics.prepare`, which `Host.prepare` calls with the narrowed realization and which the kernel binds as `prepare` | the Host test "a diagnostic preparation holds one preparation slot in every realization"; `check-kernel` fills 16 preparations and is refused the 17th |
+| `kosmos.default_realization` is the engine's default | `default_realization` in `src/boundary/host.zig`, which names `runtime_types.default_realization` | the semantic test "the stable default realization is the engine's default realization" |
+| Every stable operation returns a declared error set, so an internal error it does not name fails to compile wherever the operation is called | `src/boundary/errors.zig`, named in each stable signature; one assertion maps the certification fence, which no Host or Diagnostics operation creates | the compiler, in every check that calls the operation (`check-registry`, `check-publication`); `check-host-api` shows each set |
+| No contract position holds a pointer, slice, allocator or lent type outside the allowance below | `src/boundary/values.zig`, at compile time, with the policy `values.contract` | the walk over the root and the checked surface, which also requires every Kosmos type it reaches without a public name to have no declarations (`values.native` names Kosmos's source directories and top-level files, shared with the reference generator); negative controls for a returned `*const` counter, `[]const` digests and `Allocator`, a lent `?*` counter, an undeclared decoded slice, results of operations whose receiver is `*const Host` or `?*Host`, a lent type returned, passed to a Host-less function, held in a field and in an array parameter, a Host pointer as a later parameter, a callback given an allocator, a mutable slice, a slice of an unnamed type or a pointer as its first parameter, a lent type's field holding a `*const Host` or a pointer to Kosmos state, and a method of a lent type and of a decoded tree returning a pointer; the compile-fail control `test/compile_fail/receipt_identity.zig` |
+| `kosmos_recovery` declares the ordinary names, and one function decides which compiler validates and exports an artifact | `src/root.zig` is both modules' root; the build option `kosmos_selection` selects the compiler, and `Compiler.Options` is the backend's options by reflection; `recovers` in `src/semantic/recovery_compiler.zig` | by construction; the recovery consumer validates and exports a checked artifact (`.transport`) and an ordinary one (`.lowering`) through the same module |
+| The host API reference names every public declaration, its field defaults, the checked declarations that differ and every handle position | `src/host_api.zig` generates `docs/host-api.md` from the root and the checked surface | `check-host-api` |
+| Every stable operation works through the public module | `examples/host.zig`, which imports `kosmos` and `horos` and names neither `Diagnostics` nor `Programs`; it calls each stable Host operation, though no check ties its calls to the reference | its test, under `check-registry` in every native mode |
 
 The value walk and the rules it decides are stated once, in
 [ownership boundary](executable-semantics.md#ownership-boundary). Its policy,
@@ -346,8 +351,14 @@ resident in `src/semantic/stable_source_tests.zig` and
 `src/interpreter_v2/resident_binding_tests.zig`, `source_regressions.zig` and the
 Host's publication suite run against the semantic runtime. The internal suites
 assert storage, rollback journals, collection cursors and counters that the Host
-does not expose, so they drive the internal session and resident directly; every
-host-facing test in `test/v2` drives a `kosmos.Host`. Guest-state assertions inspect canonical checkpoints;
+does not expose, so they drive the internal session and resident directly. In
+`test/v2`, `host.zig` and `publication.zig` import only the public `kosmos` module;
+`hosted.zig` and the suites built on it (`control_provenance.zig`,
+`control_provenance_alias.zig`, `implicit_disposal.zig` and `native_decode.zig`) drive
+a `kosmos.Host` through `src/root.zig` and `kosmos.Diagnostics`, and `native_decode.zig`
+also decodes with the internal invocation codec; `source_regressions.zig` drives the
+internal session, `publication_bench.zig` uses the internal allocation budget, and
+`activation_storage_wasm.zig` tests the internal activation slots. Guest-state assertions inspect canonical checkpoints;
 physical storage assertions target storage still used by the current base.
 Retired native cache layouts, frame-handle identities, flow arenas and native
 optimization counters are not requirements of the new evaluator.
