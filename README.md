@@ -57,13 +57,16 @@ Native consumers create a `kosmos.Host` with fixed capacities and call its
 operations with `Prepared`, `Resident`, `RuntimeArtifact` and `Experiment`
 handles; `Capacities.experiment` defaults to 0. Every call resolves its handle,
 so a stale, released, forged or foreign handle is refused with `InvalidHandle`.
-Results are values or bytes in the caller's allocator. Every allocator passed
-to a Host must stay valid until `Host.destroy` returns, and using a Host after
-`destroy` is a contract violation; the
-[ownership boundary](docs/executable-semantics.md#ownership-boundary) states the
-rest, and the generated [host API reference](docs/host-api.md) names every
-operation and value. The public module holds only the Host, its handles and value
-types, and functions that take and return values; nothing else is public.
+Results are values or bytes in the caller's allocator. The allocator of an
+operation that creates an object stays valid until `Host.destroy` returns; any
+other allocator serves only its call; using a Host after `destroy` is a contract
+violation. The [host algebra](docs/executable-semantics.md#host-algebra) states
+what each operation means and the
+[ownership boundary](docs/executable-semantics.md#ownership-boundary) the rest,
+and the generated [host API reference](docs/host-api.md) names every operation
+and value. The stable contract is the Host, its handles and value types, and
+functions that take and return values; `kosmos.Diagnostics` and `kosmos.Programs`
+are public but outside it and may change in any 9.x release.
 Execution admits ordinary bytes through Horos's data module.
 Build-time artifact generation uses Horos authoring and specialization.
 
@@ -73,8 +76,7 @@ caller buffer, whose written length the publication returns.
 Checkpoint mode `.none` streams the pending-state digest without allocating
 checkpoint output; `.inline_state` preserves existing PKO3 state fields;
 `.receipt` returns a separate `Checkpoint`, including terminal states.
-The outcome and receipt are produced before the same commit fence. `host.drive`
-delegates to it.
+The outcome and receipt are produced before the same commit fence.
 
 A publication's `checkpoint` is the receipt. A receipt is caller-owned bytes and a ticket naming the state and
 committed generation that issued it. `host.transferCheckpoint(resident, receipt)`
@@ -82,9 +84,10 @@ transfers only when the ticket names that resident's live state, then retires th
 resident without another serialization, so a transfer happens once. Successful
 drives stale earlier receipts; failed drives preserve them. Ordinary checkpoint
 inspection does not change generation. `takeCheckpoint` remains the
-fresh-snapshot fallback, and `close` remains terminal-only. Receipt bytes are
-allocated with the resident's allocator and released by the caller with it;
-temporary outcome allocators can be released independently. The ticket does not
+fresh-snapshot fallback, `close` remains terminal-only, and `releaseResident`
+releases a resident that has committed nothing since it was created. Receipt
+bytes are allocated with the resident's allocator and released by the caller
+with it; an outcome allocator serves only its publication. The ticket does not
 bind the bytes. A receipt establishes local custody only, not durable
 storage commit or exclusive execution of copied snapshots.
 
@@ -126,15 +129,15 @@ local import name.
 app.root_module.addImport("kosmos", dependency.module("kosmos_recovery"));
 ```
 
-`kosmos_recovery` declares exactly the names of `kosmos` (the checked root does
-not compile otherwise). Its `Host` and `Compiler` are built over the checked
-compiler: `Host.validateRuntime`, `Host.validateRuntimeAgainst` and
-`Compiler.validate` all call the checked compiler's validation, which dispatches
-on the artifact's compiler policy, so they decide every artifact alike.
-`Compiler.Options` adds `scalar_field_reuse`, and `Compiler.exportSource` exports
-`kosmos.source-lower/3` artifacts as the checked source bundle. `Policy`,
-`RecordProposal`, `DeriveOptions`, `SourceReferences` and `sourceReferences` are
-the ordinary ones. Select one of the two modules in a compilation.
+`kosmos_recovery` declares exactly the names of `kosmos` with the same types,
+except that `Compiler.Options` adds `scalar_field_reuse` and some operations
+may return more errors; it does not compile otherwise, and the generated
+reference lists the declarations that differ. Its `Host` and `Compiler` are built
+over the checked compiler, which decides from the artifact's compiler policy, in
+one function, which compiler validates or exports it: `Compiler.exportSource`
+returns `Compiler.Source.transport` for a `kosmos.source-lower/3` artifact and
+`.lowering`, as the ordinary module does, for every other one. Select one of the
+two modules in a compilation.
 The recovery module authenticates the `horos_recovery` pin in `build.zig.zon`.
 For an offline checked build, run `zig build prefetch-recovery -p /path/to/packages`
 from the Kosmos source directory while online. This populates the directory with

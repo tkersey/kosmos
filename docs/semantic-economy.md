@@ -419,7 +419,7 @@ preparation, execution, decoded output, view capture, query, checkpoint and
 restore domains retain separate live/peak requested-byte figures; their peaks
 must not be summed into a fictitious concurrent peak.
 
-Publication timing covers in-memory `RuntimeCapsule` encoding at a guest cut,
+Publication timing covers in-memory capsule encoding at a guest cut,
 excluding durable publication, network dispatch and retry. This executable
 provides no WASM timing; native/WASM correctness and publication failure behavior
 are separate qualification results. Three local repetitions do not establish

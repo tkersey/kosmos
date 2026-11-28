@@ -166,7 +166,7 @@ Graph completeness and value coverage are reported separately: a target absent
 from a partial graph is `unknown_partial`, while complete graph coverage can
 establish `absent_complete`. A disclosed root gives a reachable witness.
 
-Comparison uses independent `RuntimeExperiment` owners, actual guest revisions,
+Comparison uses independent `Experiment` handles, actual guest revisions,
 the same origin checkpoint and canonical semantic control identities. It stops
 when alignment is lost, and compares canonical states separately from observation
 bytes. Reports retain both trace lengths, compared counts, completeness flags

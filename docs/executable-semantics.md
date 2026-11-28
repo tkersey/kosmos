@@ -39,19 +39,120 @@ including restoration before the first initialization cut.
 
 Admission is not runtime approval. `Host.admitRuntime` checks the content address,
 canonical envelope, base inventory and recovery map shapes. `Host.validateRuntime`
-and `Compiler.validate` separately check the exact source, specialization
-derivation, lowering evidence and recovery helper images; both call the
-`validate` of the module's compiler. The execution owner must approve that
-artifact and the work in which it will execute. Artifact bytes, hashes and
-capsule provenance fields confer no external authority.
+and `Host.validateRuntimeAgainst` separately check the exact source, specialization
+derivation, lowering evidence and recovery helper images through the `validate` of
+the module's compiler. The execution owner must approve that artifact and the work
+in which it will execute. Artifact bytes, hashes and capsule provenance fields
+confer no external authority.
 
 `Host.prepare` admits an application image and inspects its admitted program
-before selecting an evaluator. `Host.prepareGuest(prepared, allocator, image)`
-admits another image under the runtime artifact that `prepared` holds, and
-`Host.prepareWithRuntime` under a `RuntimeArtifact` handle; both select the
-`core` realization. Every preparation, resident and experiment holds its own
-references, so the handles a host releases do not affect live objects made from
-them.
+before selecting an evaluator. `Host.prepareWithRuntime` admits an image under a
+`RuntimeArtifact` handle and selects the `core` realization. Every preparation,
+resident and experiment holds its own references, so the handles a host releases
+do not affect live objects made from them.
+
+## Host algebra
+
+The stable contract of Kosmos 9.4.0 is the Host's operations and the value types
+they take and return; the [host API reference](host-api.md) is generated from
+them. Each operation realizes one transition or observation of this semantics on
+one object. An operation is in the contract when no composition of other
+operations yields it, or when every composition that yields it is measurably
+slower (*performance-core*; the composition and the measured gap are named
+below). Measurements are medians of 21 interleaved runs on macOS (ReleaseFast
+unless noted) with the W6 capture (a 2,174-byte initial state; a 276,698-byte
+packaged core; an 878 MB specialized core); every composition was first checked
+to produce the same bytes. `kosmos.Diagnostics` and `kosmos.Programs` are outside
+the contract and may change in any 9.x release.
+
+**Host.** `Host.create(allocator, capacities)` makes an empty registry with one
+table per object kind; `destroy` discards every live object and ends the Host.
+
+**Runtime artifact** (`RuntimeArtifact`), an admitted interpreter artifact.
+`admitRuntime(allocator, bytes, digest)` admits bytes against their content
+address. `encodeRuntime` returns the canonical bytes, `runtimeManifest` the
+manifest and `runtimeImage` the lowered program image that `Manifest.image`
+names; the image is the only route to the block and function map that outer
+capsules and outer views refer to. `validateRuntime` and `validateRuntimeAgainst`
+check an artifact, alone or against an owner-selected ancestor. `deriveRecord`
+packages a proposed module and relation steps as a candidate artifact.
+`releaseRuntime` ends the handle. Performance-core: `artifactIdentity(rt)` =
+SHA-256 of `encodeRuntime(rt)` (84 ns against 11.6 ms per 100 calls), and
+`copyRuntime(rt)` = `admitRuntime(encodeRuntime(rt), artifactIdentity(rt))`
+(42 ns against 11.8 ms for the packaged core and 658 ms for the specialized one).
+
+**Preparation** (`Prepared`), a guest image admitted under an artifact with a
+selected realization. `prepare(allocator, image, realization)` uses the builtin
+core and selects `core` or `direct`; `prepareWithRuntime(allocator, image,
+runtime)` uses an admitted artifact and selects `core`. `retainRuntime(prepared)`
+returns its artifact as a handle; it is the only route from `prepare` to the
+builtin core as a `RuntimeArtifact`. `inspectDetailed` and `inspectOuter` view a
+checkpoint or an outer capsule with explicit disclosure, and `Views.detailedSchema`
+and `Capsule.outerViewSchema` describe their bytes. `releasePrepared` ends the
+handle. Performance-core: `derive(prepared, realization)` = `prepare(image,
+realization)` for the builtin core (42 ns against 29.2 ms); `hooksEnabled(prepared)`
+= the `hooks` of `runtimeManifest(retainRuntime(prepared))` (0.92 against 52.2 µs
+per 1,000 calls); `inspect(prepared, output, state, scope, nodes)` = bytes 20 to
+`len - 9` of `inspectDetailed` with node disclosure (0.4 to 1.8 % slower, distinct
+in ReleaseSafe), with `Views.schema` describing them.
+
+**Resident** (`Resident`), a live guest execution that holds the guest's state.
+It is created by `start(prepared, allocator, arguments)`, `restore(prepared,
+allocator, state)` or `restoreCapsule(prepared, allocator, capsule, verifier)`.
+Its transitions are `publish(resident, destination, control, options)`, one
+guest command published with an optional checkpoint receipt and trace;
+`beginAdvance` and `pump`, the same command in two phases ([driving
+forms](#driving-forms-and-cut-counters)); and `realize` and `resolveRealization`, a
+[nonadvancing switch](#nonadvancing-switches). Its observations are
+`checkpoint`, `runtimeBinding`, `runtimeObservation`, `residentRealization` and
+`publishCapsule`, which publishes a capsule and its receipt without retiring.
+
+A resident's custody ends only when no guest state is lost to the host:
+
+- `close` retires a terminal resident.
+- `transferCheckpoint(receipt)` and `transferCapsule(receipt, kind)` retire a
+  resident whose current state the host holds, as the published bytes the
+  receipt's ticket names.
+- `takeCheckpoint(output)` hands over the current state and retires.
+  Performance-core: `publish(.none, quantum 0, .receipt)` and `transferCheckpoint`
+  (15.0 against 24.0 µs at a pending request on the direct realization).
+- `releaseResident` retires a resident that has committed no transition since
+  `start`, `restore` or `restoreCapsule` created it, so the host already holds
+  its state: the input it supplied. Every `publish`, `beginAdvance`, `pump` and
+  committed `realize` is a commitment, and afterwards `releaseResident` refuses
+  with `InvalidState`, because then only the resident holds the state.
+  Performance-core: `takeCheckpoint` and discarding the bytes (292 ns against
+  7.3 µs on direct and 1.6 µs against 9.0 ms on the core for the W6 initial state);
+  for a resident restored inside an outer operation, where `takeCheckpoint` fails
+  with `GuestCutUnavailable`, `publishCapsule(.outer_execution)` and
+  `transferCapsule` (2.1 µs against 23.1 ms for a 2.5 MB capsule, and it needs a
+  provenance value).
+
+A fenced resident (see [direct realization](#direct-realization)) refuses all of
+these. Only the lockstep realization and certification fence, and neither is in
+the stable contract, so its release, `kosmos.Diagnostics.abandon`, is not either.
+
+**Capsule**, a value. `Capsule.read` and `Capsule.readCommand` decode a capsule
+and its retained command into the caller's arena.
+
+**Experiment** (`Experiment`), an unapproved candidate run without live guest
+custody ([semantic source](#semantic-source-and-checked-construction)):
+`startExperiment`, `restoreExperiment`, `beginExperiment`, `pumpExperiment`,
+`experimentSegment`, `checkpointExperiment`, `experimentStatus` and
+`releaseExperiment`.
+
+**Compiler and analysis**, functions that take no Host. `Compiler.compile` builds an
+artifact; `Compiler.exportSource` admits its own copy of artifact bytes and
+returns `Compiler.Source`: `.lowering` for a `kosmos.source-lower/2` root or a
+`kosmos.source-relation/1` descendant, `.transport` for a
+`kosmos.source-lower/3` root. `Analysis.interpretation` builds a pure hypothetical
+interpreter for a guest image.
+
+Outside the contract, `kosmos.Diagnostics` holds the registry census, statistics
+counters, the full realization enum with `lockstep`, a `derive` and a `realization`
+read that accept it, and `abandon`. `kosmos.Programs` holds Horos programs Kosmos
+ships as a library: the view retention and divergence queries, the
+hypothetical-reply example and the source reference index.
 
 Compiler policy `kosmos.source-lower/2` reconstructs generic and helper source
 from the bound implementation. A specialized artifact carries its residual
@@ -163,17 +264,18 @@ contracts.
 
 ## Direct realization
 
-A preparation's realization is `core`, `direct` or `lockstep`.
-`Host.prepare(allocator, image, realization)` selects it with the builtin core;
-`kosmos.default_realization` is `direct`. `Host.prepareWithRuntime` and
-`Host.prepareGuest` select `core` for every artifact, including the packaged
-one, and `Host.derive(prepared, realization)` makes a preparation with another
-selection. `Host.preparedRealization` reads it. The retained artifact is the
-core used for lockstep and fallback. Residents and `kosmos.invoke(scratch,
-output, command, realization)` follow the selection. The internal
-`session.Session` is always the semantic core. The `kernel-realization` build
-option selects the realization of the ABI 4 kernel and the native fixture peer;
-ABI 4 exports and formats do not change.
+A preparation's realization is `core` or `direct`, and, outside the stable
+contract, `lockstep`. `Host.prepare(allocator, image, realization)` selects it with
+the builtin core; `kosmos.default_realization` is `direct`.
+`Host.prepareWithRuntime` selects `core` for every artifact, including the
+packaged one, and `Host.derive(prepared, realization)` makes a preparation with
+another selection; `kosmos.Diagnostics.derive` also selects `lockstep`. The
+retained artifact is the core used for lockstep and fallback. Residents follow
+the selection; `Host.residentRealization` reports a lockstep resident as
+`direct` until it falls back, and `kosmos.Diagnostics.realization` reports
+`lockstep`. The internal `session.Session` is always the semantic core. The
+`kernel-realization` build option selects the realization of the ABI 4 kernel and
+the native fixture peer; ABI 4 exports and formats do not change.
 
 The direct engine is a native port of exactly one semantic-core artifact and is
 qualified by lockstep against that artifact alone. `direct/qualification.zig`
@@ -200,20 +302,16 @@ other copied owner. The Host keeps its runtime artifacts in its registry, so a
 host holding a public `RuntimeArtifact` handle cannot make such a copy.
 `trusted.Retained` has the same one field. Every implementation function
 that acts on an artifact takes the internal handle. Hosts reach artifacts only
-through Host operations on a `kosmos.RuntimeArtifact` registry handle
-(`prepareWithRuntime`, `copyRuntime`, `encodeRuntime`, `runtimeManifest`, `runtimeImage`,
-`approvedRootIdentity`, `validateRuntime`, `validateRuntimeAgainst`,
-`deriveRecord`, `startExperiment`, `restoreExperiment` and `realize`) or by
-passing artifact bytes to `Compiler.validate` and `Compiler.exportSource`,
-which admit their own copy. A preparation's runtime and a running session's
+through the Host operations whose positions of kind `RuntimeArtifact` the
+[host API reference](host-api.md#handle-positions) lists, or by passing artifact
+bytes to `Compiler.exportSource`, which admits its own copy. A preparation's runtime and a running session's
 `driver.selected` are internal handles, and the driver derives its artifact
 identity, bridge program identity and hooks from its handle at each use rather
 than keeping copies. A closure function that needs an `artifact.Admitted` receives one
 rebuilt from the handle's core, never a caller's value, so qualification checks
 the core a handle executes when an execution is constructed (see below) and
-ancestry is judged by executed identities.
-`approvedRootIdentity` fails only with `InvalidState` for a released or null
-handle. A null runtime handle is unqualified.
+ancestry is judged by executed identities. A null runtime handle is
+unqualified.
 
 Every driver path that reads the runtime artifact goes through
 `driver.runtime`, which returns `InvalidState` for a released or null handle
@@ -302,7 +400,7 @@ encoded values with the session's admitted schema facts and never re-derive them
 from the schema catalog.
 
 The direct realization has no outer execution. `beginAdvance`, `pump`, capsules,
-`runtimeBinding`, `runtimeBytes`, `runtimeObservation` and `realize` first fall
+`runtimeBinding`, `runtimeObservation` and `realize` first fall
 back to the core at the current guest cut: the core is restored from the direct
 realization's canonical checkpoint and the resident continues on the core. An
 unfenced lockstep resident drops its direct candidate. The guest state, expected
@@ -320,11 +418,11 @@ falls back by dropping its candidate, as at any other cut.
 This is a known difference between the realizations. A direct resident reaches
 such a cut only through a publication without a checkpoint, and its fallback
 cannot project the cut. Every core-only operation (`runtimeBinding`,
-`runtimeObservation`, `runtimeBytes`, `realize`, `beginAdvance`, `pump` and
+`runtimeObservation`, `realize`, `beginAdvance`, `pump` and
 `publishCapsule`) is then refused with `UnprojectableCut`, and the resident stays
 on the direct realization with its cut unchanged, so later publications continue
-it as before. A core resident at the same cut still reports its binding,
-observation and artifact bytes and drives in two phases; neither realization can
+it as before. A core resident at the same cut still reports its binding
+and observation and drives in two phases; neither realization can
 publish a capsule of that cut. The difference is unreachable for a host that
 publishes every cut with a checkpoint, because that publication is refused and
 rolled back before the resident reaches the cut, and for the ABI 4 kernel, which
@@ -355,8 +453,8 @@ other counter is.
 A resident has one fence. A lockstep divergence or a certification mismatch sets
 it, and from then on every operation, including those that would fall back to
 the core, is refused with `RealizationDiverged` or `CertificationFenced`
-respectively. `Host.abandon` is the only operation that releases a fenced
-resident; the host then resumes the guest on the core from its last certified
+respectively. `kosmos.Diagnostics.abandon` is the only operation that releases a
+fenced resident; the host then resumes the guest on the core from its last certified
 cut or another checkpoint it holds.
 
 `Resident.certify`, which the Host does not expose, takes only the segment: a start cut, controls with their
@@ -374,12 +472,15 @@ policy.
 
 ## Ownership boundary
 
-The host contract is every public declaration of `root.zig` and
-`recovery_root.zig`; Kosmos has no other public surface. The generated
-[host API reference](host-api.md) names every declaration with its exact type
-and errors, and `check-host-api` fails when it differs from the declarations.
-Only values and handles cross. The one pointer is `*Host`: `Host.create` returns
-it, and every Host operation takes it as its first parameter.
+The host contract is every public declaration of `root.zig`, the stable
+[host algebra](#host-algebra) and the two unstable namespaces, and of
+`recovery_root.zig`, which declares the same names with the differences the
+[host API reference](host-api.md#kosmos_recovery) lists; Kosmos has no other
+public surface. The reference names every declaration with its exact type, field
+defaults and errors, and `check-host-api` fails when it differs from the
+declarations. Only values and handles cross. The one pointer is `*Host`:
+`Host.create` returns it, and every Host operation takes it as its first
+parameter.
 
 Preparations, residents, runtime artifacts and experiments live in the Host's
 registry and cross as `Prepared`, `Resident`, `RuntimeArtifact` and `Experiment`
@@ -388,17 +489,19 @@ handles: a 16-bit slot and a 48-bit serial that a process issues once.
 zero; that kind then refuses creation with `RegistryFull` and every handle with
 `InvalidHandle`.
 
-Every allocator passed to a Host operation must stay valid until `Host.destroy`
-returns. Objects made from other objects (`derive`, `retainRuntime`,
-`copyRuntime`, `prepareGuest`, `prepareWithRuntime`, `start`, `restore`,
-`restoreCapsule`, `startExperiment` and `restoreExperiment`) may share memory
-that their source allocated through its own allocator, so releasing the object an
-allocator came with does not end that allocator's obligation. Each `[]u8` in a
-result is allocated with the allocator passed to that call and is released once
-by the caller with it; the exceptions are `Publication.checkpoint`, whose state
-the resident's allocator allocates, and the segment `pumpExperiment` returns,
-which the experiment's allocator allocates. `Manifest.text` owns every string of
-a manifest.
+Allocators have two roles. The allocator of an operation that returns a handle
+is retained by the object it creates, and objects made from that object (by
+`derive`, `retainRuntime`, `copyRuntime`, `prepareWithRuntime`, `start`,
+`restore`, `restoreCapsule`, `startExperiment` and `restoreExperiment`) may share
+memory it allocated, so it must stay valid until `Host.destroy` returns, even
+after that object is released. Every other allocator parameter (`output`,
+`scratch`, `arena` and `Destination.encoded`) serves only that call: it must stay
+valid until the call returns and the caller has released what it allocated. A
+`[]u8` result is allocated with the call's allocator and released once by the
+caller with it, with three exceptions: `Publication.checkpoint.state` is
+allocated by the resident's retained allocator, the segment `pumpExperiment`
+returns by the experiment's retained allocator, and the eight strings of a
+`Manifest` are views into `Manifest.text`, which alone is released.
 
 Other arguments are lent for the one call: slices of data and `[]u8` buffers the
 caller owns, and `Capsule.Verifier` and `Capsule.SwitchOwner`, which a Host
@@ -408,26 +511,38 @@ callback returns: `Verifier.claim` receives two references and a `Capsule.Record
 and `SwitchOwner.publish` receives a binding and the source and target bytes. A
 host copies what it keeps.
 
-A Host operation's result holds no pointer, slice or allocator except `[]u8`.
-Functions that take no Host (`Capsule.read` and `readCommand`, the `Compiler`
-functions, the `Views` and `Analysis` builders, `Transformation.consumer`,
-`invoke` and the schema functions) reach no Kosmos object; besides bytes they may
-return a decoded tree (`Capsule.Envelope`, `Capsule.Command`, `Compiler.Source`,
-`Compiler.SourceReferences` or a Horos module) allocated entirely with the
-allocator the caller passes. Pass an arena: the tree has no deinit, and a failed
-call leaves its partial allocations in that allocator. A checkpoint or capsule
-receipt is caller-owned bytes and a ticket naming the state that issued it, and a
-transfer succeeds only for the live state the ticket names, once. The ticket does
-not bind the bytes, which stay the caller's.
+Functions that take no Host (`Capsule.read` and `readCommand`, `Compiler.compile`
+and `exportSource`, `Analysis.interpretation`, the `kosmos.Programs` builders and
+the schema functions) reach no Kosmos object; besides bytes they may return a
+decoded tree (`Capsule.Envelope`, `Capsule.Command`, `Compiler.Source`,
+`Programs.SourceReferences` or a Horos module) allocated entirely with the arena
+the caller passes. The tree has no deinit, and a failed call leaves its partial
+allocations in that arena. A checkpoint or capsule receipt is caller-owned bytes
+and a ticket naming the state that issued it, and a transfer succeeds only for
+the live state the ticket names, once. The ticket does not bind the bytes, which
+stay the caller's.
 
-`check-direct` decides this boundary from types at compile time (see
-[verification](verification.md)). A function is a Host operation when its first
-parameter is `*Host`, `*const Host` or `?*Host`; `*Host` is accepted nowhere
-else except as the result of a function that takes no Host (`Host.create`). Lent types are accepted only as direct
-parameters of Host operations. Callback parameters travel from Kosmos to the
-host and may hold only constant slices, never an allocator, a mutable slice or a
-pointer. Host results may hold only `[]u8`, and only the listed decoded trees may
-hold other slices.
+`check-direct` decides this boundary from types at compile time with one walk
+(`src/boundary/values.zig`) over the declarations of both roots, and its
+negative controls are listed in [verification](verification.md). A function is a
+Host operation when its first parameter is `*Host`, `*const Host` or `?*Host`;
+`*Host` is accepted nowhere else except as the result of a function that takes no
+Host. A Host operation's parameters may be values, handles, `[]const` data,
+`[]u8` buffers, allocators and the two lent types; its result may hold only values,
+handles and `[]u8`. A lent type is accepted only as a direct parameter of a Host
+operation, never in an array, a field or a result. Its fields may hold one
+`*anyopaque` context, skipped, and callbacks whose first parameter is that
+context; every other field and callback parameter is walked. Callback
+parameters travel from Kosmos to the host for the duration of the call: they may
+hold values, `[]const u8` and constant slices of types the contract names, and
+never an allocator, a mutable slice, a pointer or a slice of an unnamed Kosmos
+type. Results of functions that take no Host may also be the listed decoded
+trees, walked by their fields. The walk visits the declarations (methods,
+constants and nested types) of every type the contract names, of the lent types
+and of the decoded trees, and the fields of every type it reaches; its test
+requires every Kosmos type it reaches without a name to have no declarations, so
+no Kosmos method escapes the walk, and it visits no engine, session, resident or
+preparation.
 
 Every call resolves its handle in every build, with one bounds check, one load
 and one compare. A stale, released, forged, cross-type or foreign handle is
@@ -444,13 +559,13 @@ objects the registry stays entered, so every call their callbacks or allocators
 make returns `Busy`. Using a Host after `destroy` returns is a host contract
 violation, like using any value after its `deinit`; Kosmos does not detect it.
 
-Some results are narrower than the operations behind them. `prepareGuest` and
-`prepareWithRuntime` select the `core` realization. `statistics` returns zeros
-until `observeStatistics` starts counting, and the counters end with the
-resident, so read them before a retiring operation. `pump` returns `cut` with the
-cut's status, guest work and trace; `observation` and `projection` report a
+Some results are narrower than the operations behind them.
+`prepareWithRuntime` selects the `core` realization. `pump` returns `cut` with
+the cut's status, guest work and trace; `observation` and `projection` report a
 completed outer operation without its payload. `restoreExperiment` takes the
-bytes `checkpointExperiment` returned.
+bytes `checkpointExperiment` returned. `kosmos.Diagnostics.statistics` returns
+zeros until `observeStatistics` starts counting, and the counters end with the
+resident, so read them before a retiring operation.
 
 What remains the host's contract: one thread at a time per Host; no use of a Host
 after `destroy` returns; the allocator rule above; each caller-owned result
@@ -550,21 +665,25 @@ that request; checking active/unknown delivery belongs to the enclosing owner.
 
 `Compiler.exportSource(arena, runtime_bytes, digest)` admits its own copy of
 the artifact, then reconstructs and checks an ordinary `kosmos.source-lower/2`
-root or a `kosmos.source-relation/1` descendant. It returns `Compiler.Source`,
-the whole source bundle as a value in the arena: the approved root, the emitter,
+root or a `kosmos.source-relation/1` descendant. It returns
+`Compiler.Source.lowering`, the whole source bundle as a value in the arena: the approved root, the emitter,
 the selected module, guest scope, recovery interfaces and four helper images.
 An ordinary root's direct lowering proof is `evidence.recovery`. A descendant
 also carries its checked relation steps and final lowering proof in
 `construction` and its lineage in `lineage`.
 
-In the optional `kosmos_recovery` module, `Compiler.exportSource` exports a
-`kosmos.source-lower/3` root, and its `Compiler.Source` holds the selected module
-and the complete transport proof in `evidence.recovery`. The rule identifies structural fallback or
-scalar field reuse. For scalar field reuse, the witnesses describe the
-field-to-move substitutions and the
-correspondence maps their result through final coalescing. Both source bundle
-types expose the checked specialization in `evidence.derivation` when
-one was used. The benchmark records Horos's lowering decision as
+In the optional `kosmos_recovery` module, one function decides from the
+artifact's compiler policy which compiler reads it, for `validateRuntime`,
+`validateRuntimeAgainst` and `exportSource` alike, so export accepts exactly what
+validation accepts. A `kosmos.source-lower/3` root exports as
+`Compiler.Source.transport`: the selected module and every interface the
+`.lowering` bundle has, with the complete transport proof as its canonical bytes in
+`evidence.transport` (Horos recovery's `recovery_optimization.decode` reads them);
+every other artifact exports as `.lowering`, exactly as in the ordinary module.
+The proof's rule identifies structural fallback or scalar field reuse. For scalar
+field reuse, the witnesses describe the field-to-move substitutions and the
+correspondence maps their result through final coalescing. Both arms expose the
+checked specialization in `evidence.derivation` when one was used. The benchmark records Horos's lowering decision as
 `producer_outcome` alongside the rule from the checked proof.
 
 A recovery derivation binds the recovery compiler's identity as its core. That
@@ -658,7 +777,7 @@ realization switch. Real guest cancellation remains the reference owner's duty.
 
 ## Views and isolated interpretations
 
-Guest views default to metadata (`Host.inspect`). `Host.inspectDetailed` accepts explicit
+Guest views default to metadata (`Host.inspect`, described by `Views.schema`). `Host.inspectDetailed` accepts explicit
 node, field and blob-range disclosure, reports value coverage, and includes the
 schema information needed to interpret authorized values. Borrowed PST3 decoding
 avoids copying an entire payload merely to inspect metadata; returned projections
@@ -689,8 +808,8 @@ request with zero allowance; further guest steps still require remaining allowan
 
 ## Consumer-aware program construction
 
-`Transformation.consumer(arena)` authors a pure Horos program whose
-`Transformation.ConsumerInput` contains an immutable source module and selected consumer site.
+The internal `transformation.consumer` authors a pure Horos program whose
+`ConsumerInput` contains an immutable source module and selected consumer site.
 It emits `Compiler.RecordProposal`: a candidate plus one finite
 `inline_call` step per distinct producer/consumer call ID. Shared call records
 still execute at each dynamic use. Horos's independent source relation checks

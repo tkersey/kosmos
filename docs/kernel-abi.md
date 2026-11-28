@@ -40,9 +40,14 @@ publishes only a bounded diagnostic name and zero output length.
 | world_close | instance, resident:i64 | status |
 | world_abandon | instance, resident:i64 | status |
 
-The rows from `world_prepare` on are the `Host` operations listed in
-`src/kernel/abi.zig`, exported under their snake-case names. `src/kernel/wire.zig`
-derives each one's parameters from the native signature: a handle is i64, a
+The rows from `world_prepare` on are the operations listed in `src/kernel/abi.zig`,
+exported under their snake-case names. `wire.Operations` in `src/kernel/wire.zig`
+binds each name to a function whose first parameter is the `*Host`: the Host's own
+`releasePrepared`, `start`, `restore`, `checkpoint`, `takeCheckpoint` and `close`;
+`kosmos.Diagnostics.abandon`; `drive`, which is `Host.publish` to an encoded outcome
+with the checkpoint inline or omitted; and `prepare`, which is `Host.prepare` with the
+kernel's realization, followed by `kosmos.Diagnostics.derive` for `lockstep`.
+`src/kernel/wire.zig` derives each one's parameters from the native signature: a handle is i64, a
 Boolean is i32 0 or 1, `?u64` is an i32 presence flag and an i64 that must be 0
 when absent, a struct is its fields in order, a tagged union is an i32 leaf
 number (for `Control`: 0 `none`, 1 `reply`, 2 `resume_yield`, 3 `cancel_text`,
@@ -51,7 +56,7 @@ its length as the last i64. The kernel supplies the allocator (working for an
 operation that creates an object, output otherwise) and the realization.
 `zig build generate-kernel-abi` writes the same table to
 `src/embedding/abi.mjs`, with each operation's parameter roles and the numbered
-control leaves derived from the Host signatures, from which the JS `Kernel` packs
+control leaves derived from those signatures, from which the JS `Kernel` packs
 every call and control tag; and `build.zig` takes its export list from `abi.zig`;
 `check-kernel` fails when `abi.mjs` differs from the generated table.
 

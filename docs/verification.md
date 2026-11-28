@@ -40,8 +40,8 @@ both:
   fenced mismatch and recovery from the last certified cut; certification bound
   to the resident's own guest and interpreter; fallback to the core at a guest
   cut; a diverged lockstep refusing every resident operation and the core
-  fallback until `Host.abandon`; close releasing only a terminal resident and
-  abandon only a fenced one; linear decoding of encoded collection elements
+  fallback until `kosmos.Diagnostics.abandon`; close releasing only a terminal
+  resident and abandon only a fenced one; linear decoding of encoded collection elements
   and checkpoints that do not re-derive schema facts; a lockstep restore whose
   cut comparison exhausts memory at every allocation; 256 pinned fuzz seeds; 48
   pinned resident simulation seeds and the 21 recorded traces (below); the value
@@ -217,29 +217,21 @@ the registry tests and the Host tests (`test/v2/host.zig` and
 | A zero capacity refuses creation of that kind with `RegistryFull` and every handle of it with `InvalidHandle` | `Registry.create` and `Registry.resolve` over an empty table | registry and Host zero-capacity tests |
 | A creation that fails leaves no object and no slot taken | `Registry.create` reserves, constructs, then commits | out-of-memory creation and initialization cleanup tests; `RegistryFull` at capacity |
 | A consuming operation retires its object only when it succeeds | `Registry.consume` and `Lease.retire` | close of an unfinished resident leaves it live (registry, Host and kernel tests); a failed transfer leaves the resident live (publication tests) |
-| Close releases only a terminal resident, abandon only a fenced one | `Resident.close` and `Resident.abandonFenced`, each wrapped once by the Host | the direct test and the simulator's `slot` law; `check-kernel` |
+| Close releases only a terminal resident, `releaseResident` only one that has committed nothing since its creation, abandon only a fenced one | `Resident.close`, `Resident.release` and `Resident.abandonFenced`, each wrapped once by the Host | the direct test, the Host test "a host releases a resident that has committed nothing since the host created it" and the simulator's `slot` law; `check-kernel` |
 | A receipt transfers only the live state that issued it, once | `names(ticket, kind, state)` | the direct test "a receipt ticket transfers only the live state that issued it, once"; publication tests |
-| No contract position holds a pointer, slice, allocator or lent type outside the allowance below | `src/boundary/values.zig`, at compile time | the walk over both public roots; negative controls for a returned `*const` counter, `[]const` digests and `Allocator`, a lent `?*` counter, an undeclared decoded slice, results of operations whose receiver is `*const Host` or `?*Host`, a lent type returned, passed to a Host-less function and held in a field, a Host pointer as a later parameter, and a callback given an allocator or a mutable slice; the compile-fail control `test/compile_fail/receipt_identity.zig` |
-| `kosmos_recovery` declares exactly the ordinary names, and its validation is one function | `requireSurface` in `src/boundary/functions.zig`; `HostOf` and `Compiler` instantiate the checked compiler | the checked root fails to compile on any difference; the recovery consumer validates a checked artifact through `Host.validateRuntime`, `validateRuntimeAgainst` and `Compiler.validate` |
-| The host API reference names every public declaration and handle position | `src/host_api.zig` generates `docs/host-api.md` | `check-host-api` |
-| Protean uses only this surface | the Zig compiler, building Protean against this revision | Protean compiles and passes its `check-native-laws` on core, direct and lockstep against this revision |
+| No contract position holds a pointer, slice, allocator or lent type outside the allowance below | `src/boundary/values.zig`, at compile time, with the policy `values.contract` | the walk over both public roots, which also requires every Kosmos type it reaches without a public name to have no declarations; negative controls for a returned `*const` counter, `[]const` digests and `Allocator`, a lent `?*` counter, an undeclared decoded slice, results of operations whose receiver is `*const Host` or `?*Host`, a lent type returned, passed to a Host-less function, held in a field and in an array parameter, a Host pointer as a later parameter, a callback given an allocator, a mutable slice, a slice of an unnamed type or a pointer as its first parameter, a lent type's field holding a `*const Host` or a pointer to Kosmos state, and a method of a lent type and of a decoded tree returning a pointer; the compile-fail control `test/compile_fail/receipt_identity.zig` |
+| `kosmos_recovery` declares the ordinary names with the same types except `Compiler.Options.scalar_field_reuse` and wider error sets, and one function decides which compiler validates and exports an artifact | `src/boundary/surface.zig`; `recovers` in `src/semantic/recovery_compiler.zig` | the checked root fails to compile on any other difference; the recovery consumer validates and exports a checked artifact (`.transport`) and an ordinary one (`.lowering`) through the same module |
+| The host API reference names every public declaration, its field defaults, the recovery declarations that differ and every handle position | `src/host_api.zig` generates `docs/host-api.md` from both roots | `check-host-api` |
+| Every stable operation works through the public module alone | `examples/host.zig`, which imports only `kosmos` and names neither `Diagnostics` nor `Programs` | its test, under `check-registry` in every native mode |
 
-The value walk visits every declaration of `root.zig` and `recovery_root.zig`,
-the whole public surface, with the fields, method signatures and lent callbacks
-of every type it reaches, and refuses a generic function, an opaque value, a bare
-function type and an atomic anywhere. A function whose first parameter is
-`*Host`, `*const Host` or `?*Host` is a Host operation. `*Host` is accepted only
-as that receiver and as the result of a function that takes no Host. Arguments
-and declared value types admit const slices of data, `[]u8` buffers and
-allocators. `Capsule.Verifier` and `Capsule.SwitchOwner` are accepted only as
-declarations and as direct parameters of Host operations. Their callbacks'
-parameters flow from Kosmos to the host and admit only const slices. Results of
-Host operations admit only `[]u8`. Results of functions
-that take no Host admit `[]u8` and, as whole trees allocated with the allocator
-the caller passes, the decoded types the policy names: `Capsule.Envelope`,
-`Capsule.Command`, `Compiler.Source`, `Compiler.SourceReferences` and the Horos
-source module. A result never holds an allocator. The walk also requires the
-engines, the guest core, the admitted artifact and its view to be unreachable.
+The value walk and the rules it decides are stated once, in
+[ownership boundary](executable-semantics.md#ownership-boundary). Its policy,
+`values.contract`, names the two lent types and the decoded trees
+(`Capsule.Envelope`, `Capsule.Command`, `Compiler.Source`,
+`Programs.SourceReferences` and the Horos source module). It refuses a generic
+function, an opaque value other than the Host, a bare function type and an atomic
+anywhere, and its test requires the engines, the guest core, the admitted artifact
+and its view to be unreachable.
 It decides types, not provenance: that each `[]u8` result was allocated with the
 caller's allocator holds by how the operations are written and by the
 leak-checking allocator every test uses. Receipt bytes are the caller's and the
@@ -349,9 +341,13 @@ trace.
 
 The semantic suites share setup in `src/semantic/test_support.zig`, which has
 no test declarations. Each suite retains its own cases and expected results.
-Behavioral, lifecycle, custody and restore regressions in `stable_source.zig`,
-`source_regressions.zig` and the public publication suite run against the new
-public semantic runtime. Guest-state assertions inspect canonical checkpoints;
+Behavioral, lifecycle, custody and restore regressions of the internal session and
+resident in `src/semantic/stable_source_tests.zig` and
+`src/interpreter_v2/resident_binding_tests.zig`, `source_regressions.zig` and the
+Host's publication suite run against the semantic runtime. The internal suites
+assert storage, rollback journals, collection cursors and counters that the Host
+does not expose, so they drive the internal session and resident directly; every
+host-facing test in `test/v2` drives a `kosmos.Host`. Guest-state assertions inspect canonical checkpoints;
 physical storage assertions target storage still used by the current base.
 Retired native cache layouts, frame-handle identities, flow arenas and native
 optimization counters are not requirements of the new evaluator.
@@ -1095,7 +1091,7 @@ Both use the source/compiler/content bindings in `src/semantic_packaged.zig`.
 ## Stateful service composition
 
 The Horos paper witness uses the existing generator and protected region/cell
-mechanisms. `stable_source.zig` runs empty, two-request, overflow, cancellation,
+mechanisms. `stable_source_tests.zig` runs empty, two-request, overflow, cancellation,
 swapped-reply and two-instance scenarios both uninterrupted and restored at
 yields. It checks request ids, prior counter values, final counters, finalizer
 multiplicity and that a next command cannot enter before the prior reply. Two
