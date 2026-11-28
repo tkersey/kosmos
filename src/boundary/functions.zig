@@ -109,6 +109,11 @@ pub const Transformation = struct {
         var builder = source.Builder.init(arena);
         return transformation.consumer(&builder);
     }
+    pub fn indexedLayout(arena: Allocator) !source.ast.Module {
+        var builder = source.Builder.init(arena);
+        const entry = try transformation.indexedLayout(&builder);
+        return builder.module(entry, try builder.scalar(void));
+    }
 };
 
 pub const Instrumentation = struct {
