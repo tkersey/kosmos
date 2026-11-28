@@ -164,7 +164,8 @@ a handle the host holds costs 3.05 ms against 0.50 µs on a fresh direct residen
 and leaves the resident on the core. A host that instead records each switch
 decision decides again what Kosmos decided.
 
-A resident's custody ends only when no guest state is lost to the host:
+Kosmos never ends a resident's custody on its own. Each operation commits or
+rolls back and leaves the resident live until the host explicitly retires it.
 
 - `close` retires a terminal resident.
 - `transferCheckpoint(receipt)` and `transferCapsule(receipt, kind)` retire a
@@ -187,9 +188,9 @@ A resident's custody ends only when no guest state is lost to the host:
   Performance-core: `publish(.none, quantum 0, .receipt)` and `transferCheckpoint`
   (15.0 against 24.0 µs at a pending request on the direct realization).
 
-A fenced resident (see [direct realization](#direct-realization)) refuses all of
-these. Only the lockstep realization and certification fence, and neither is in
-the stable contract, so its release, `kosmos.Diagnostics.abandon`, is not either.
+- `discardResident` gives up one resident and `destroy` gives up all live
+  residents. Both release the guest state without allocation, including an
+  uncertain switch or a [fenced resident](#direct-realization).
 
 **Capsule**, a value. `Capsule.read` and `Capsule.readCommand` decode a capsule
 and its retained command into the caller's arena. A `Capsule.Reference` is
@@ -224,7 +225,7 @@ realization's qualification pin.
 
 Outside the contract, `kosmos.Diagnostics` holds the registry census, statistics
 counters, the full realization enum with `lockstep`, a `prepare`, a `derive` and a
-`realization` read that accept it, and `abandon`. `kosmos.Programs` holds Horos
+`realization` read that accept it. `kosmos.Programs` holds Horos
 programs Kosmos ships as a library: the view retention and divergence queries, the
 analysis of its example guest (`exampleGuestAnalysis`) and the source reference
 index.
@@ -528,11 +529,10 @@ store entries whose later sweeps and retirements are counted. Lockstep
 other counter is.
 
 A resident has one fence. A lockstep divergence or a certification mismatch sets
-it, and from then on every operation, including those that would fall back to
-the core, is refused with `RealizationDiverged` or `CertificationFenced`
-respectively. `kosmos.Diagnostics.abandon` is the only operation that releases a
-fenced resident; the host then resumes the guest on the core from its last certified
-cut or another checkpoint it holds.
+it. Ordinary operations, including fallback to the core, then refuse with
+`RealizationDiverged` or `CertificationFenced` internally. The host can call
+`discardResident` and resume the guest on the core from its last certified cut
+or another checkpoint it holds.
 
 `Resident.certify`, which the Host does not expose, takes only the segment: a start cut, controls with their
 quanta including replies, an end cut and optional guest work. It replays the
@@ -733,7 +733,8 @@ work, pending-control disposition and publication authority. It returns:
   source, preserve the guest revision and invalidate prior local receipts.
 - `uncertain`: retain both private states and fence ordinary resident operations.
   `resolveRealization` presents the same bytes to the durable owner; it must
-  resolve or replay the same publication, never start another operation.
+  resolve or replay the same publication. The host can also call
+  `discardResident` and restore whichever capsule its durable store committed.
 
 The expected environmental request identity is preserved because the guest
 checkpoint is unchanged. Kosmos cannot determine whether a host has dispatched

@@ -31,7 +31,7 @@ pub const operations = [_][]const u8{
     "checkpoint",
     "takeCheckpoint",
     "close",
-    "abandon",
+    "discard",
 };
 
 pub fn exportName(comptime operation: []const u8) []const u8 {

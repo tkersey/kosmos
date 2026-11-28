@@ -56,6 +56,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Host.transferCapsule` | fn | `fn (*Host, Resident, CapsuleReceipt, Capsule.Kind) Error!void` |
 | `kosmos.Host.close` | fn | `fn (*Host, Resident) Error!void` |
 | `kosmos.Host.releaseResident` | fn | `fn (*Host, Resident) Error!void` |
+| `kosmos.Host.discardResident` | fn | `fn (*Host, Resident) error{Busy, InvalidHandle}!void` |
 | `kosmos.Host.startExperiment` | fn | `fn (*Host, RuntimeArtifact, Allocator, []const u8, []const u8) Error!Experiment` |
 | `kosmos.Host.restoreExperiment` | fn | `fn (*Host, RuntimeArtifact, Allocator, []const u8, []const u8) Error!Experiment` |
 | `kosmos.Host.beginExperiment` | fn | `fn (*Host, Experiment, ExperimentControl, u64) Error!void` |
@@ -178,7 +179,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 ## kosmos.Diagnostics: unstable
 
 Observations and selections outside the semantic contract: registry census, statistics,
-the lockstep realization and abandonment of a fenced resident.
+and the lockstep realization.
 
 | Declaration | Kind | Type |
 |---|---|---|
@@ -193,7 +194,6 @@ the lockstep realization and abandonment of a fenced resident.
 | `kosmos.Diagnostics.realization` | fn | `fn (*Host, Resident) Error!Diagnostics.Realization` |
 | `kosmos.Diagnostics.observeStatistics` | fn | `fn (*Host, Resident) Error!void` |
 | `kosmos.Diagnostics.statistics` | fn | `fn (*Host, Resident) error{Busy, InvalidHandle}!Diagnostics.Statistics` |
-| `kosmos.Diagnostics.abandon` | fn | `fn (*Host, Resident) Error!void` |
 
 ## kosmos.Programs: unstable
 
@@ -229,7 +229,7 @@ passes an invalid handle of every kind in every one of these positions
 | Handle | Positions | Sites |
 |---|---|---|
 | `Prepared` | 11 | `derive:1, releasePrepared:1, hooksEnabled:1, retainRuntime:1, inspect:1, inspectDetailed:1, inspectOuter:1, start:1, restore:1, restoreCapsule:1, Diagnostics.derive:1` |
-| `Resident` | 20 | `publish:1, beginAdvance:1, pump:1, checkpoint:1, residentRealization:1, residentRuntime:1, runtimeBinding:1, runtimeObservation:1, publishCapsule:1, realize:1, resolveRealization:1, takeCheckpoint:1, transferCheckpoint:1, transferCapsule:1, close:1, releaseResident:1, Diagnostics.realization:1, Diagnostics.observeStatistics:1, Diagnostics.statistics:1, Diagnostics.abandon:1` |
+| `Resident` | 20 | `publish:1, beginAdvance:1, pump:1, checkpoint:1, residentRealization:1, residentRuntime:1, runtimeBinding:1, runtimeObservation:1, publishCapsule:1, realize:1, resolveRealization:1, takeCheckpoint:1, transferCheckpoint:1, transferCapsule:1, close:1, releaseResident:1, discardResident:1, Diagnostics.realization:1, Diagnostics.observeStatistics:1, Diagnostics.statistics:1` |
 | `RuntimeArtifact` | 15 | `copyRuntime:1, releaseRuntime:1, artifactIdentity:1, approvedRootIdentity:1, encodeRuntime:1, runtimeManifest:1, runtimeImage:1, validateRuntime:1, validateRuntimeAgainst:1, validateRuntimeAgainst:2, deriveRecord:1, prepareWithRuntime:3, realize:3, startExperiment:1, restoreExperiment:1` |
 | `Experiment` | 6 | `beginExperiment:1, pumpExperiment:1, experimentSegment:1, checkpointExperiment:1, experimentStatus:1, releaseExperiment:1` |
 

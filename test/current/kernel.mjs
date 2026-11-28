@@ -211,6 +211,9 @@ const reusable = await kernel(), reusableImage = image("install");
 const obsolete = reusableImage.slice(); obsolete[7] = 50;
 assert.throws(() => reusable.prepare(obsolete), error => error.details?.diagnostic === "InvalidFamily");
 const reusablePrepared = reusable.prepare(reusableImage);
+const discarded = reusable.start(reusablePrepared);
+reusable.discard(discarded);
+assert.throws(() => reusable.discard(discarded));
 let steady;
 for (let i = 0; i < 12; i++) {
   const active = reusable.start(reusablePrepared);
@@ -296,10 +299,11 @@ assert.equal(reusable.usage().workingLive, 0n);
   const taken = out(e);
   refused(e, e.world_checkpoint(11n, sessions[0]));
   refused(e, e.world_take_checkpoint(11n, sessions[0]));
-  refused(e, e.world_abandon(11n, sessions[1]), "InvalidState");
   refused(e, e.world_close(11n, sessions[1]), "UnfinishedSession");
+  assert.equal(e.world_discard(11n, sessions[1]), 0);
+  refused(e, e.world_discard(11n, sessions[1]));
   const moved = created(other, other.world_restore(12n, foreign, stage(other, 12n, taken)));
-  for (const [x, id, s] of [[other, 12n, moved], ...sessions.slice(1).map(s => [e, 11n, s])]) {
+  for (const [x, id, s] of [[other, 12n, moved], ...sessions.slice(2).map(s => [e, 11n, s])]) {
     assert.equal(x.world_drive(id, s, 0, 0, 0n, 0, none(x)), 0);
     assert.equal(decodeOutcome(out(x)).kind, "completed");
     assert.equal(x.world_close(id, s), 0);

@@ -62,7 +62,6 @@ test "a host releases a preparation while its residents keep running" {
     try std.testing.expect(yielded.outcome.value == .yielded);
     try std.testing.expectError(error.InvalidState, host.close(resident));
     try std.testing.expectEqualStrings("UnfinishedSession", Diagnostics.refusal());
-    try std.testing.expectError(error.InvalidState, Diagnostics.abandon(host, resident));
     try std.testing.expectEqual(1, (try Diagnostics.census(host)).resident);
     var completed = try fixture.publish(resident, .resume_yield, null);
     defer completed.deinit();
@@ -101,6 +100,25 @@ test "a host releases a resident that has committed nothing since the host creat
     a.free(try host.takeCheckpoint(resumed, a));
     const again = try host.restoreCapsule(fixture.prepared, a, cut.capsule, probe.verifier());
     try host.releaseResident(again);
+    try std.testing.expectEqual(0, (try Diagnostics.census(host)).resident);
+}
+
+test "a host discards an advanced candidate after checkpoint allocation fails" {
+    var fixture: Fixture = try .init(false, .core);
+    defer fixture.deinit();
+    const host = fixture.host;
+    {
+        const candidate = try fixture.start();
+        defer host.discardResident(candidate) catch |err|
+            std.debug.panic("{s}", .{@errorName(err)});
+        var yielded = try fixture.publish(candidate, .none, null);
+        defer yielded.deinit();
+        try std.testing.expectError(error.InvalidState, host.releaseResident(candidate));
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        const retired = host.takeCheckpoint(candidate, failing.allocator());
+        try std.testing.expectError(error.OutOfMemory, retired);
+        try std.testing.expectEqual(1, (try Diagnostics.census(host)).resident);
+    }
     try std.testing.expectEqual(0, (try Diagnostics.census(host)).resident);
 }
 
@@ -303,6 +321,14 @@ test "a host reads the runtime a resident runs without moving it onto the core" 
     const switched = try host.residentRuntime(resident);
     try std.testing.expectEqual(identity, try host.artifactIdentity(switched));
     try std.testing.expectError(error.RegistryFull, host.residentRuntime(resident));
+    probe.decision = .uncertain;
+    const next = try host.runtimeBinding(resident);
+    const uncertain = try host.realize(resident, next, prepared, provenance, probe.owner());
+    try std.testing.expectEqual(.uncertain, uncertain);
+    try host.discardResident(resident);
+    const stale = host.resolveRealization(resident, probe.owner());
+    try std.testing.expectError(error.InvalidHandle, stale);
+    try std.testing.expectEqual(0, (try Diagnostics.census(host)).resident);
 }
 
 test "a diagnostic preparation holds one preparation slot in every realization" {

@@ -168,13 +168,6 @@ pub const simulation = if (@import("builtin").is_test) struct {
         std.debug.assert(resident.live);
         return &resident.owner().session;
     }
-    pub fn discard(resident: *Resident) void {
-        std.debug.assert(resident.live);
-        const state = resident.owner();
-        state.session.deinit();
-        state.expected = null;
-        resident.live = false;
-    }
 } else struct {};
 
 /// Owning, non-copyable by contract. Caller keeps this handle at a stable address
@@ -683,12 +676,6 @@ pub const Resident = struct {
                 => |unfenced| return unfenced,
             };
     }
-    pub fn abandonFenced(self: *Resident) !void {
-        if (!self.live or self.owner().fence == null) return error.InvalidState;
-        self.retire();
-    }
-    /// Physical release is permitted only after terminal observation. Unfinished
-    /// execution must complete cancellation/cleanup or transfer a checkpoint.
     pub fn close(self: *Resident) !void {
         const state = try self.enter();
         defer self.leave();
@@ -787,7 +774,7 @@ test "publication generation cannot wrap and its last receipt remains transferab
     try resident.transferCheckpoint(final.checkpoint.?);
 }
 
-test "a diverged lockstep resident is fenced until it is abandoned" {
+test "a diverged lockstep resident is fenced until it is discarded" {
     const a = std.testing.allocator;
     const workloads = @import("../semantic_workloads.zig");
     const image = try workloads.image(a, .dynamic_loop);
@@ -814,6 +801,6 @@ test "a diverged lockstep resident is fenced until it is abandoned" {
     try std.testing.expectError(diverged, resident.drive(a, cancel, .{}));
     try std.testing.expectError(diverged, resident.takeCheckpoint(a));
     try std.testing.expectEqual(.lockstep, resident.owner().session.realization());
-    try resident.abandonFenced();
+    resident.discard();
     try std.testing.expect(!resident.live);
 }

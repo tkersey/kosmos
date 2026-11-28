@@ -51,13 +51,13 @@ pub const Law = enum {
             .admission => semantics ++ "only the pinned core starts, restores or resumes direct",
             .resource => semantics ++ "a resource failure is that failure and latches nothing",
             .release => tiger ++ "retained state has one owner that releases it once",
-            .fence => semantics ++ "a fenced resident refuses every operation but abandonFenced",
+            .fence => semantics ++ "a fenced resident refuses every operation but discard",
             .certification => semantics ++ "certify replays the resident's own segment and fences",
             .fallback => semantics ++ "a fallback reports the last cut as a core resident does",
             .statistics => semantics ++ "lockstep counts every counter but storage as the core",
             .element_index => semantics ++ "ElementOffsets holds one list per live container",
             .cost => semantics ++ "checkpoints and control never re-derive schema facts",
-            .slot => kernel ++ "close releases only a terminal resident, abandon only a fenced one",
+            .slot => kernel ++ "close requires terminal control and discard releases any resident",
             .ancestry => semantics ++ "ancestry is judged by the artifacts' executed identities",
             .label => semantics ++ "a public entry point reads an artifact through its core",
             .transaction => semantics ++ "an open transaction pins its execution's realization",
@@ -393,8 +393,8 @@ const Simulator = struct {
     }
 
     fn deinit(self: *Simulator) void {
-        retire(&self.subject, self.allocator);
-        retire(&self.oracle, self.allocator);
+        retire(&self.subject);
+        retire(&self.oracle);
         self.dropSegment();
         if (self.stale) |bytes| self.allocator.free(bytes);
         if (self.last.request) |bytes| self.allocator.free(bytes);
@@ -443,8 +443,8 @@ const Simulator = struct {
     }
 
     fn settle(self: *Simulator) !void {
-        retire(&self.subject, self.allocator);
-        retire(&self.oracle, self.allocator);
+        retire(&self.subject);
+        retire(&self.oracle);
     }
 
     fn exercise(self: *Simulator) !void {
@@ -509,7 +509,7 @@ const Simulator = struct {
                 break :refused null;
             };
             if (entered != null) {
-                retire(&entered, self.allocator);
+                retire(&entered);
                 return self.violated(.admission, "an unqualified interpreter entered direct");
             }
             if (self.failing.alloc_index != before)
@@ -531,7 +531,7 @@ const Simulator = struct {
         const before = self.failing.alloc_index;
         var counted: ?Resident = try self.construct(origin);
         const total = self.failing.alloc_index - before;
-        retire(&counted, self.allocator);
+        retire(&counted);
         const offset = @as(u64, total) * fraction >> 16;
         self.failing.fail_index = self.failing.alloc_index + @as(usize, @intCast(offset));
         var exhausted: ?Resident = self.construct(origin) catch |err| failed: {
@@ -545,7 +545,7 @@ const Simulator = struct {
             break :failed null;
         };
         self.failing.fail_index = std.math.maxInt(usize);
-        retire(&exhausted, self.allocator);
+        retire(&exhausted);
     }
 
     fn control(self: *Simulator, arena: std.mem.Allocator, event: Publish) !protocol.Control {
@@ -791,7 +791,7 @@ const Simulator = struct {
         const saved = try self.cut() orelse return;
         defer self.allocator.free(saved);
         try self.releaseSubject();
-        retire(&self.oracle, self.allocator);
+        retire(&self.oracle);
         self.oracle = try Resident.restore(
             self.debug.allocator(),
             &self.oracle_prepared,
@@ -809,16 +809,12 @@ const Simulator = struct {
     }
 
     fn releaseSubject(self: *Simulator) !void {
-        if (self.fence == null) return retire(&self.subject, self.allocator);
+        if (self.fence == null) return retire(&self.subject);
         if (self.subject.?.close()) |_| {
             self.subject = null;
             return self.violated(.slot, "close released a fenced resident");
         } else |_| {}
-        self.subject.?.abandonFenced() catch {
-            retire(&self.subject, self.allocator);
-            return self.violated(.slot, "abandon refused a fenced resident");
-        };
-        self.subject = null;
+        retire(&self.subject);
     }
 
     fn observe(self: *Simulator) !void {
@@ -992,7 +988,7 @@ const Simulator = struct {
                 break :refused null;
             };
             if (entered != null) {
-                retire(&entered, self.allocator);
+                retire(&entered);
                 return self.violated(.admission, "an unqualified capsule resumed direct");
             }
             if (custody.consumed)
@@ -1084,11 +1080,6 @@ const Simulator = struct {
 
     fn finish(self: *Simulator) !void {
         if (self.fence == null and self.last.kind != .terminal) {
-            if (self.subject.?.abandonFenced()) |_| {
-                self.subject = null;
-                return self.violated(.slot, "abandon released an unfenced resident");
-            } else |err| if (err != error.InvalidState)
-                return self.violated(.slot, "abandon refused an unfenced resident otherwise");
             if (self.subject.?.close()) |_| {
                 self.subject = null;
                 return self.violated(.slot, "close released an unfinished resident");
@@ -1103,7 +1094,7 @@ const Simulator = struct {
                 return self.violated(.slot, "close refused a terminal resident");
             self.subject = null;
         }
-        retire(&self.oracle, self.allocator);
+        retire(&self.oracle);
         if (self.debug.detectLeaks() != 0)
             return self.violated(.release, "a released resident left allocations behind");
     }
@@ -1298,49 +1289,9 @@ fn forgeryEvent(random: std.Random) Forgery {
     };
 }
 
-fn retire(slot: *?Resident, allocator: std.mem.Allocator) void {
-    const resident = if (slot.*) |*held| held else return;
-    defer slot.* = null;
-    if (resident.abandonFenced()) |_| return else |_| {}
-    if (resident.takeCheckpoint(allocator)) |bytes| return allocator.free(bytes) else |_| {}
-    if (resident.close()) |_| return else |_| {}
-    if (drainResident(resident, allocator)) |_| return else |_| {}
-    residents.simulation.discard(resident);
-}
-
-fn drainResident(resident: *Resident, allocator: std.mem.Allocator) !void {
-    var selected: protocol.Control = .{ .cancel = .{ .text = "retire" } };
-    var reply: ?[]u8 = null;
-    defer if (reply) |bytes| allocator.free(bytes);
-    for (0..cuts_max) |_| {
-        const encoded = try resident.driveEncoded(allocator, selected, .{});
-        defer allocator.free(encoded);
-        var decoded = try protocol.decode(protocol.Outcome, allocator, encoded);
-        defer decoded.deinit();
-        if (reply) |bytes| allocator.free(bytes);
-        reply = null;
-        selected = switch (decoded.value) {
-            .progressed, .needs_capacity => .none,
-            .yielded => .resume_yield,
-            .requested => |pending| .{ .reply = blk: {
-                reply = try unitReply(allocator, pending.request);
-                break :blk reply.?;
-            } },
-            else => return resident.close(),
-        };
-    }
-    return error.UnboundedSimulation;
-}
-
-fn unitReply(allocator: std.mem.Allocator, request_bytes: []const u8) ![]u8 {
-    var request = try protocol.decode(protocol.Request, allocator, request_bytes);
-    defer request.deinit();
-    const unit = std.mem.eql(u8, request.value.binding.semantic_identity, "fuzz/finalize");
-    const zero: [8]u8 = @splat(0);
-    return protocol.encodeOwned(protocol.Result, allocator, .{
-        .request_identity = request.value.request_identity,
-        .value = if (unit) &.{} else &zero,
-    });
+fn retire(slot: *?Resident) void {
+    if (slot.*) |*resident| resident.discard();
+    slot.* = null;
 }
 
 pub const Relocating = struct {

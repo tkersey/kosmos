@@ -18,7 +18,7 @@ pub const Operations = struct {
     pub const checkpoint = Host.checkpoint;
     pub const takeCheckpoint = Host.takeCheckpoint;
     pub const close = Host.close;
-    pub const abandon = kosmos.Diagnostics.abandon;
+    pub const discard = Host.discardResident;
     pub const prepare = kosmos.Diagnostics.prepare;
 
     pub fn drive(

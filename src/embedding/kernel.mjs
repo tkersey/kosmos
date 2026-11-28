@@ -115,9 +115,9 @@ export class Kernel {
     this.#call("world_close", { instance: this.#identity, resident: entry.handle });
     entry.live = false;
   }
-  abandon(token) {
+  discard(token) {
     const entry = this.#handle(token, "session");
-    this.#call("world_abandon", { instance: this.#identity, resident: entry.handle });
+    this.#call("world_discard", { instance: this.#identity, resident: entry.handle });
     entry.live = false;
   }
   usage() {

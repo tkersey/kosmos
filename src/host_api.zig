@@ -39,7 +39,7 @@ const diagnostics_heading =
     \\## kosmos.Diagnostics: unstable
     \\
     \\Observations and selections outside the semantic contract: registry census, statistics,
-    \\the lockstep realization and abandonment of a fenced resident.
+    \\and the lockstep realization.
     \\
 ;
 

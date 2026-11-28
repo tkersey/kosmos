@@ -198,7 +198,7 @@ test "certification replays a direct segment on the core and fences a mismatch" 
     }));
     try std.testing.expectError(error.CertificationFenced, resident.checkpoint(a));
     try std.testing.expectError(error.CertificationFenced, resident.close());
-    try resident.abandonFenced();
+    resident.discard();
     var fallback = try core.Prepared.initRealization(a, image, .core);
     defer fallback.deinit();
     var resumed = try Resident.restore(a, &fallback, recorded.start);
@@ -650,13 +650,6 @@ fn foreignCut() ![]u8 {
     return session.checkpoint(a);
 }
 
-fn releaseResident(resident: *Resident) void {
-    resident.abandonFenced() catch |err| switch (err) {
-        error.InvalidState => a.free(resident.takeCheckpoint(a) catch |taken|
-            std.debug.panic("{s}", .{@errorName(taken)})),
-    };
-}
-
 test "certification fences a start cut the core refuses to restore" {
     const image = try workloads.image(a, .multi_shot);
     defer a.free(image);
@@ -665,7 +658,7 @@ test "certification fences a start cut the core refuses to restore" {
     var prepared = try core.Prepared.initRealization(a, image, .direct);
     defer prepared.deinit();
     var resident = try Resident.start(a, &prepared, input);
-    defer if (resident.live) releaseResident(&resident);
+    defer if (resident.live) resident.discard();
     var recorded = try recordDirect(&resident, 2);
     defer recorded.deinit();
     const foreign = try foreignCut();
@@ -680,7 +673,7 @@ test "certification fences a start cut the core refuses to restore" {
 
 fn fencedSlot(prepared: *const core.Prepared, input: []const u8) !?Resident {
     var occupied: ?Resident = try Resident.start(a, prepared, input);
-    errdefer releaseResident(&occupied.?);
+    errdefer occupied.?.discard();
     var recorded = try recordDirect(&occupied.?, 2);
     defer recorded.deinit();
     const foreign = try foreignCut();
@@ -693,7 +686,7 @@ fn fencedSlot(prepared: *const core.Prepared, input: []const u8) !?Resident {
     return occupied;
 }
 
-test "close releases only a terminal resident and abandon only a fenced one" {
+test "close requires a terminal resident and discard releases a fenced resident" {
     const image = try workloads.image(a, .multi_shot);
     defer a.free(image);
     const input = try workloads.arguments(a, .multi_shot, 0);
@@ -701,9 +694,10 @@ test "close releases only a terminal resident and abandon only a fenced one" {
     var prepared = try core.Prepared.initRealization(a, image, .lockstep);
     defer prepared.deinit();
     var occupied = try fencedSlot(&prepared, input);
-    defer if (occupied) |*resident| releaseResident(resident);
+    defer if (occupied) |*resident| resident.discard();
     try std.testing.expectError(error.CertificationFenced, occupied.?.close());
-    try occupied.?.abandonFenced();
+    occupied.?.discard();
+    try std.testing.expect(!occupied.?.live);
     occupied = null;
     const scalar = try workloads.image(a, .scalar);
     defer a.free(scalar);
@@ -712,12 +706,10 @@ test "close releases only a terminal resident and abandon only a fenced one" {
     var terminating = try core.Prepared.initRealization(a, scalar, .lockstep);
     defer terminating.deinit();
     occupied = try Resident.start(a, &terminating, arguments);
-    try std.testing.expectError(error.InvalidState, occupied.?.abandonFenced());
     try std.testing.expectError(error.UnfinishedSession, occupied.?.close());
     try std.testing.expect(occupied.?.live);
     var completed = try occupied.?.drive(a, .none, .{});
     completed.deinit();
-    try std.testing.expectError(error.InvalidState, occupied.?.abandonFenced());
     try occupied.?.close();
     occupied = null;
 }
@@ -994,7 +986,7 @@ const Custody = struct {
 
 fn transferredCut(prepared: *const core.Prepared, input: []const u8) !CapsuleReceipt {
     var source = try Resident.start(a, prepared, input);
-    defer if (source.live) releaseResident(&source);
+    defer if (source.live) source.discard();
     a.free(try source.driveEncoded(a, .none, .{ .quantum = 3 }));
     const cut = try source.publishCapsule(a, .guest_cut, provenance);
     errdefer cut.deinit();
@@ -1231,7 +1223,7 @@ fn collectCuts(
     var cuts: Cuts = .{};
     errdefer cuts.deinit();
     var resident = try open(prepared, origin);
-    defer releaseResident(&resident);
+    defer resident.discard();
     var control: protocol.Control = .none;
     var segment: u64 = 0;
     for (0..cuts_max) |_| {
@@ -1548,7 +1540,7 @@ fn observe(
     var transcript: Transcript = .{};
     errdefer transcript.deinit();
     var resident = try open(prepared, origin);
-    defer releaseResident(&resident);
+    defer resident.discard();
     for (steps) |step| {
         if (try perform(run, &resident, step.control, step.quantum, &transcript)) continue;
         const retry = step.retry orelse continue;
@@ -1831,7 +1823,7 @@ fn cancelledCut(prepared: *const core.Prepared, cuts: *const Cuts) !Cut {
     for (cuts.items.items) |*cut| {
         if (cut.terminal()) continue;
         var resident = try Resident.restore(a, prepared, cut.state);
-        defer releaseResident(&resident);
+        defer resident.discard();
         const control: protocol.Control = .{ .cancel = .{ .bytes = &.{9} } };
         var published = try resident.publish(.{ .encoded = a }, control, .{
             .checkpoint = .receipt,
@@ -1937,7 +1929,7 @@ fn receiptTranscript(prepared: *const core.Prepared, input: []const u8) ![]u8 {
     var drive: ReceiptDrive = .{};
     defer drive.deinit();
     var resident = try Resident.start(a, prepared, input);
-    defer if (resident.live) releaseResident(&resident);
+    defer if (resident.live) resident.discard();
     try drive.finish(&resident);
     return drive.transcript.bytes.toOwnedSlice(a);
 }
@@ -1951,7 +1943,7 @@ fn reenter(
     var drive: ReceiptDrive = .{};
     defer drive.deinit();
     var resident = try Resident.start(a, prepared, input);
-    defer if (resident.live) releaseResident(&resident);
+    defer if (resident.live) resident.discard();
     var receipt = try drive.publish(&resident);
     defer receipt.deinit();
     for (1..publications) |_| {
@@ -1965,7 +1957,7 @@ fn reenter(
     }
     try resident.transferCheckpoint(receipt);
     var resumed = try Resident.restore(a, prepared, receipt.bytes());
-    defer if (resumed.live) releaseResident(&resumed);
+    defer if (resumed.live) resumed.discard();
     try std.testing.expectEqual(.direct, try resumed.realization());
     try drive.finish(&resumed);
     return drive.transcript.bytes.toOwnedSlice(a);
@@ -2064,7 +2056,7 @@ fn observationAfter(
     var transcript: Transcript = .{};
     errdefer transcript.deinit();
     var resident = try Resident.restore(a, prepared, cut.state);
-    defer releaseResident(&resident);
+    defer resident.discard();
     for (steps) |step| {
         const options: resident_types.Publish = .{ .quantum = step.quantum };
         var published = try resident.publish(.{ .encoded = a }, step.control, options);
@@ -2142,7 +2134,7 @@ fn refusesPublication(prepared: *const core.Prepared, state: []const u8) !bool {
     defer cancelled.deinit();
     if (resident.checkpoint(a)) |bytes| {
         a.free(bytes);
-        releaseResident(&resident);
+        resident.discard();
         return false;
     } else |_| {
         a.free(try drainToEnd(&resident));
@@ -2351,7 +2343,7 @@ fn resumeReleaseCapsule(prepared: *const core.Prepared) !void {
     var custody: Custody = .{ .capsule = capsules.reference(release_9_3_0.capsule) };
     const capsule = release_9_3_0.capsule;
     var resident = try Resident.restoreCapsule(a, prepared, capsule, custody.verifier());
-    defer if (resident.live) releaseResident(&resident);
+    defer if (resident.live) resident.discard();
     try std.testing.expect(custody.consumed);
     try std.testing.expectEqual(.core, try resident.realization());
     try std.testing.expectEqual(release_9_3_0.cut_work, try pumpToCut(&resident, base_bulk));
@@ -2418,9 +2410,9 @@ test "a receipt ticket transfers only the live state that issued it, once" {
     var prepared = try core.Prepared.initRealization(a, image, .core);
     defer prepared.deinit();
     var resident = try Resident.start(a, &prepared, input);
-    defer if (resident.live) releaseResident(&resident);
+    defer if (resident.live) resident.discard();
     var twin = try Resident.start(a, &prepared, input);
-    defer if (twin.live) releaseResident(&twin);
+    defer if (twin.live) twin.discard();
     a.free(try resident.driveEncoded(a, .none, .{ .quantum = 3 }));
     a.free(try twin.driveEncoded(a, .none, .{ .quantum = 3 }));
     const cut = try resident.publishCapsule(a, .guest_cut, provenance);

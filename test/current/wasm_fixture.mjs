@@ -14,7 +14,7 @@ const signatures = {
   world_start: [['i64','i64','i64'], ['i32']], world_restore: [['i64','i64','i64'], ['i32']],
   world_drive: [['i64','i64','i32','i32','i64','i32','i64'], ['i32']],
   world_checkpoint: [['i64','i64'], ['i32']], world_take_checkpoint: [['i64','i64'], ['i32']],
-  world_close: [['i64','i64'], ['i32']], world_abandon: [['i64','i64'], ['i32']],
+  world_close: [['i64','i64'], ['i32']], world_discard: [['i64','i64'], ['i32']],
 };
 
 const nat=(value)=>{const bytes=[];do{const low=value&127;value=Math.floor(value/128);bytes.push(low|(value?128:0));}while(value);return bytes;};

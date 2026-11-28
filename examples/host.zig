@@ -339,7 +339,7 @@ const Example = struct {
             try expectEqual(expected, try host.artifactIdentity(running));
             try host.releaseRuntime(running);
         }
-        a.free(try host.takeCheckpoint(resident, a));
+        try host.discardResident(resident);
     }
 
     fn release(self: *Example) !void {

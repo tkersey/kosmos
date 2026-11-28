@@ -38,18 +38,15 @@ publishes only a bounded diagnostic name and zero output length.
 | world_checkpoint | instance, resident:i64 | status |
 | world_take_checkpoint | instance, resident:i64 | status |
 | world_close | instance, resident:i64 | status |
-| world_abandon | instance, resident:i64 | status |
+| world_discard | instance, resident:i64 | status |
 
 The rows from `world_prepare` on are the operations listed in `src/kernel/abi.zig`,
 exported under their snake-case names. `wire.Operations` in `src/kernel/wire.zig`
 binds each name to a function whose first parameter is the `*Host`: the Host's own
-`releasePrepared`, `start`, `restore`, `checkpoint`, `takeCheckpoint` and `close`;
-`drive`, which is `Host.publish` to an encoded outcome with the checkpoint inline or
-omitted; and two operations of `kosmos.Diagnostics`, which is outside the stable
-contract of the [host API](host-api.md): `prepare`, which prepares in the kernel's
-realization in one preparation slot, and `abandon`. `world_abandon` and the
-JavaScript `abandon` are therefore outside the stable contract too; they release only
-a resident that the lockstep realization fenced, and only a lockstep kernel fences.
+`releasePrepared`, `start`, `restore`, `checkpoint`, `takeCheckpoint` and `close`.
+`discard` binds to `Host.discardResident`. `drive` calls `Host.publish` with an
+encoded outcome and an optional inline checkpoint. `prepare` prepares in the
+kernel's selected realization in one preparation slot.
 `src/kernel/wire.zig` derives each one's parameters from the native signature: a handle is i64, a
 Boolean is i32 0 or 1, `?u64` is an i32 presence flag and an i64 that must be 0
 when absent, a struct is its fields in order, a tagged union is an i32 leaf
@@ -116,17 +113,15 @@ checkpointable and portable. WASM retains ordinary execution with the same work
 accounting and logical boundaries.
 Checkpoint publishes PST3. Take_checkpoint publishes it and retires the resident,
 only after successful output allocation. Close releases only a terminal resident
-and rejects an unfinished one with `UnfinishedSession`. Once the lockstep
-realization has reported `RealizationDiverged`, every command on that resident
-but abandon rejects; abandon releases only such a fenced resident, without
-publishing State, and rejects any other with `InvalidState`. The host resumes
-from a checkpoint it already holds. Wrong instance, malformed controls and
+and rejects an unfinished one with `UnfinishedSession`. Discard releases a live resident in any state, even after lockstep
+divergence. It allocates no output and executes no guest cleanup. To recover,
+the host restores a checkpoint it holds. Wrong instance, malformed controls and
 reentry reject without advancing State.
 
 ABI 4 differs from ABI 3 in these observable ways: `world_prepared_handle` and
 `world_session_handle` became `world_handle`; `world_checkpoint` lost its
-transfer flag to `world_take_checkpoint`; close no longer abandons a fenced
-resident, which `world_abandon` does; the `PreparedAlreadyPresent` and
+transfer flag to `world_take_checkpoint`; close requires terminal control and
+`world_discard` gives up a resident in any state; the `PreparedAlreadyPresent` and
 `SessionAlreadyPresent` rejections no longer occur because an instance holds many
 objects; handles are slot-and-serial values seeded per instance instead of 1, 2,
 3 and so on; and a rejected handle consumes the staged input.
@@ -166,8 +161,8 @@ computing it from an untrusted incoming kernel would not establish authenticity.
 
 The wrapper's prepared/session tokens belong to the actual Kernel object through
 a private WeakMap; copied, released and cross-instance tokens reject.
-`checkpoint(token, { transfer: true })` calls take_checkpoint and `abandon(token)`
-calls abandon. Returned bytes are detached copies. Shared mutable input buffers and forged Uint8Array
+`checkpoint(token, { transfer: true })` calls take_checkpoint and `discard(token)`
+calls `world_discard`. Returned bytes are detached copies. Shared mutable input buffers and forged Uint8Array
 brands reject. Invocation codecs retain the schema-directed value rules, including
 zero-size cardinality, bounds and UTF-8. Environmental tool semantics and checkpoint
 persistence remain the caller's responsibility.

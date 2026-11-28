@@ -627,6 +627,9 @@ fn HostOf(comptime compiler: type) type {
             try held.run(held.object.resident.release());
             held.retire();
         }
+        pub fn discardResident(self: *Self, resident: Resident) error{ Busy, InvalidHandle }!void {
+            return self.objects().consume(Running, resident, Running.discard, .{});
+        }
         pub fn startExperiment(
             self: *Self,
             runtime: RuntimeArtifact,
@@ -758,12 +761,6 @@ fn DiagnosticsOf(comptime Host: type) type {
         }
         pub fn statistics(host: *Host, resident: Resident) registry.Lookup!Statistics {
             return host.objects().call(Running, resident, Running.statistics, .{});
-        }
-        pub fn abandon(host: *Host, resident: Resident) !void {
-            const held = try host.objects().lease(Running, resident);
-            defer held.leave();
-            try held.run(held.object.resident.abandonFenced());
-            held.retire();
         }
     };
 }

@@ -44,14 +44,13 @@ The same entry point loads directly in a real browser Worker without Node import
 or a bundler. Inputs and returned buffers have explicit ownership; old image,
 checkpoint and envelope families reject.
 
-`prepare`, `start`/`restore`, `drive`, `checkpoint`, `close`, `abandon` and
+`prepare`, `start`/`restore`, `drive`, `checkpoint`, `close`, `discard` and
 `releasePrepared` expose prepared/resident execution through the same evaluator;
 one kernel instance holds many preparations and residents. Resident checkpoints
 are explicit; `checkpoint(session, { transfer: true })` exports and releases only
 after successful output publication. `close` requires terminal control, and
-`abandon` releases only a resident that lockstep fenced; like the lockstep
-realization, `abandon` is outside the stable contract. Cancellation and cleanup
-are executable operations, not physical handle destruction. Use `setLimits` to
+`discard` gives up a resident in any state, including a pending switch.
+Drive cancellation and cleanup to completion when the guest must execute them. Use `setLimits` to
 select input, working and output budgets.
 
 Native consumers create a `kosmos.Host` with fixed capacities and call its

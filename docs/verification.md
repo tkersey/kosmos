@@ -41,8 +41,8 @@ both:
   fenced mismatch and recovery from the last certified cut; certification bound
   to the resident's own guest and interpreter; fallback to the core at a guest
   cut; a diverged lockstep refusing every resident operation and the core
-  fallback until `kosmos.Diagnostics.abandon`; close releasing only a terminal
-  resident and abandon only a fenced one; linear decoding of encoded collection elements
+  fallback until `Host.discardResident`; close releasing only a terminal
+  resident and discard releasing any live resident; linear decoding of encoded collection elements
   and checkpoints that do not re-derive schema facts; a lockstep restore whose
   cut comparison exhausts memory at every allocation; 256 pinned fuzz seeds; 48
   pinned resident simulation seeds and the 21 recorded traces (below); the value
@@ -185,7 +185,7 @@ the oracle, admission (including the realization each constructor selects),
 resource failures, release (a released resident leaves no allocation behind in
 the run's debug allocator), the fence, certification, fallback counters,
 lockstep statistics, the `ElementOffsets` bound of one list per live container,
-close and abandon, handle misuse and compiler ancestry;
+close and discard, handle misuse and compiler ancestry;
 each law names its source. The fallback law accepts a direct resident's
 `UnprojectableCut` exactly when the core resident's projection of the same cut
 also refuses, and rejects an observation served at a cut the core cannot
@@ -218,7 +218,7 @@ the registry and serial tests, the Host tests (`test/v2/host.zig` and
 | A zero capacity refuses creation of that kind with `RegistryFull` and every handle of it with `InvalidHandle` | `Registry.create` and `Registry.resolve` over an empty table | registry and Host zero-capacity tests |
 | A creation that fails leaves no object and no slot taken | `Registry.create` reserves, constructs, then commits | out-of-memory creation and initialization cleanup tests; `RegistryFull` at capacity |
 | A consuming operation retires its object only when it succeeds | `Registry.consume` and `Lease.retire` | close of an unfinished resident leaves it live (registry, Host and kernel tests); a failed transfer leaves the resident live (publication tests) |
-| Close releases only a terminal resident, abandon only a fenced one | `Resident.close` and `Resident.abandonFenced`, each wrapped once by the Host | the direct test and the simulator's `slot` law; `check-kernel` |
+| Close requires a terminal resident. Discard releases any live resident without allocation | `Resident.close` and `Resident.discard`, used by the Host and kernel | Host tests for an advanced candidate after allocation failure and an uncertain switch, fenced direct and lockstep tests, simulator `slot` law and `check-kernel` |
 | A receipt transfers only the live state that issued it, once; `releaseResident` is the transfer whose receipt is the creation ticket (the issuer at generation 0, no outer revision, no kind), so it retires only a resident that has committed nothing since its creation | `names(ticket, kind, state)`; `Resident.release` is `transfer(null, null)` and decides nothing itself | the direct test "a receipt ticket transfers only the live state that issued it, once"; publication tests; the Host test "a host releases a resident that has committed nothing since the host created it" |
 | The resident's runtime is the one its realization runs: the core's selected artifact, or the preparation's artifact for a direct resident | `Execution.runtime`, which `retainPrepared` and `Host.residentRuntime` both read | the Host test "a host reads the runtime a resident runs without moving it onto the core" (a direct resident stays direct; an uncertain switch refuses with `PublicationUncertain`); the example host, which observes the previous artifact after a rejected switch and the target after a committed one |
 | A preparation takes one preparation slot in every realization, so an ABI 4 kernel holds 16 in each | `Diagnostics.prepare`, which `Host.prepare` calls with the narrowed realization and which the kernel binds as `prepare` | the Host test "a diagnostic preparation holds one preparation slot in every realization"; `check-kernel` fills 16 preparations and is refused the 17th |
