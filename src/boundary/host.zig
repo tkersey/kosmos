@@ -302,14 +302,15 @@ fn HostOf(comptime compiler: type) type {
             output: std.mem.Allocator,
             guest: []const u8,
             proposal: functions.RecordProposal,
-            options: functions.DeriveOptions,
         ) errors.Error![]u8 {
             const held = try self.objects().lease(trusted.Artifact, ancestor);
             defer held.leave();
             var program = try held.run(preparation.Prepared.init(output, guest));
             defer program.deinit();
             const admitted = try held.run(program.admitted());
-            const selected = functions.internal(compiler.DeriveOptions, options);
+            const selected: compiler.DeriveOptions = .{
+                .horos_package = functions.Compiler(compiler).horos_package,
+            };
             const result = compiler.deriveRecord(output, held.object, admitted, proposal, selected);
             return held.run(result);
         }
@@ -320,7 +321,7 @@ fn HostOf(comptime compiler: type) type {
             image: []const u8,
             realization: Realization,
         ) errors.Error!Prepared {
-            return Diagnostics.prepare(self, allocator, image, selection(realization));
+            return self.prepareSelected(allocator, image, selection(realization));
         }
         pub fn prepareWithRuntime(
             self: *Self,
@@ -342,7 +343,7 @@ fn HostOf(comptime compiler: type) type {
             prepared: Prepared,
             selected: Realization,
         ) errors.Error!Prepared {
-            return Diagnostics.derive(self, prepared, selection(selected));
+            return self.deriveSelected(prepared, selection(selected));
         }
         pub fn releasePrepared(self: *Self, prepared: Prepared) registry.Lookup!void {
             const discard = session.Prepared.discard;
@@ -512,7 +513,7 @@ fn HostOf(comptime compiler: type) type {
             return held.run(held.object.resident.checkpoint(output));
         }
         pub fn residentRealization(self: *Self, resident: Resident) errors.Error!Realization {
-            return switch (try Diagnostics.realization(self, resident)) {
+            return switch (try self.readRealization(resident)) {
                 .core => .core,
                 .direct, .lockstep => .direct,
             };
@@ -705,7 +706,33 @@ fn HostOf(comptime compiler: type) type {
             return self.objects().consume(Trial, experiment, Trial.discard, .{});
         }
 
-        const Diagnostics = DiagnosticsOf(Self);
+        fn prepareSelected(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            image: []const u8,
+            selected: runtime_types.Realization,
+        ) !Prepared {
+            const table = self.objects();
+            try table.enter();
+            defer table.leave();
+            const arguments = .{ allocator, image, selected };
+            return table.create(session.Prepared, session.Prepared.initRealization, arguments);
+        }
+        fn deriveSelected(
+            self: *Self,
+            prepared: Prepared,
+            selected: runtime_types.Realization,
+        ) !Prepared {
+            const table = self.objects();
+            const held = try table.lease(session.Prepared, prepared);
+            defer held.leave();
+            return held.create(session.Prepared, deriveFrom, .{ held.object, selected });
+        }
+        fn readRealization(self: *Self, resident: Resident) !runtime_types.Realization {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            return held.run(held.object.resident.realization());
+        }
     };
 }
 
@@ -727,33 +754,9 @@ fn DiagnosticsOf(comptime Host: type) type {
                 .experiment = table.live(Trial),
             };
         }
-        pub fn prepare(
-            host: *Host,
-            allocator: std.mem.Allocator,
-            image: []const u8,
-            selected: runtime_types.Realization,
-        ) !Prepared {
-            const table = host.objects();
-            try table.enter();
-            defer table.leave();
-            const arguments = .{ allocator, image, selected };
-            return table.create(session.Prepared, session.Prepared.initRealization, arguments);
-        }
-        pub fn derive(
-            host: *Host,
-            prepared: Prepared,
-            selected: runtime_types.Realization,
-        ) !Prepared {
-            const table = host.objects();
-            const held = try table.lease(session.Prepared, prepared);
-            defer held.leave();
-            return held.create(session.Prepared, deriveFrom, .{ held.object, selected });
-        }
-        pub fn realization(host: *Host, resident: Resident) !runtime_types.Realization {
-            const held = try host.objects().lease(Running, resident);
-            defer held.leave();
-            return held.run(held.object.resident.realization());
-        }
+        pub const prepare = Host.prepareSelected;
+        pub const derive = Host.deriveSelected;
+        pub const realization = Host.readRealization;
         pub fn observeStatistics(host: *Host, resident: Resident) !void {
             const held = try host.objects().lease(Running, resident);
             defer held.leave();

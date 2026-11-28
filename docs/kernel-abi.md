@@ -172,7 +172,9 @@ persistence remain the caller's responsibility.
 `zig build build-kernel` builds the generic ABI 4 kernel without constructing
 Horos's authoring compiler. The kernel executes with the default direct
 realization; `-Dkernel-realization=core` selects the semantic core and
-`-Dkernel-realization=lockstep` the qualification oracle. The direct and
+`-Dkernel-realization=lockstep` builds the diagnostic qualification oracle.
+The ordinary kernel prepares with `Host.prepare`. Only a lockstep kernel calls
+`Diagnostics.prepare`. The direct and
 lockstep realizations require the builtin core to be the artifact the direct
 engine is pinned to and otherwise reject with `RealizationUnqualified`.
 Exports, formats, statuses and rejection diagnostics are the same for every

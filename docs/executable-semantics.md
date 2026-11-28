@@ -210,9 +210,9 @@ custody ([semantic source](#semantic-source-and-checked-construction)):
 `Compiler.compile` builds an artifact; `Compiler.exportSource` admits its own copy
 of artifact bytes and returns its approved root digest and a `Compiler.Source`: `.lowering` for a
 `kosmos.source-lower/2` root or a `kosmos.source-relation/1` descendant,
-`.transport` for a `kosmos.source-lower/3` root. `Compiler.Options` and
-`Compiler.DeriveOptions` default `horos_package` to the package Kosmos was built
-with, and `Compiler.Policy` defaults to Kosmos's budgets (work 8,000,000, 128 keys
+`.transport` for a `kosmos.source-lower/3` root. `Compiler.sourceReferences` returns
+the source digest and reference index used by IndexedDocument/1. The ordinary
+compiler binds `Compiler.horos_package` at build time. `Compiler.Policy` defaults to Kosmos's budgets (work 8,000,000, 128 keys
 per function, depth 1,024), so a partial policy keeps the rest of them.
 `Analysis.interpretation` builds a pure hypothetical interpreter for a guest image.
 
@@ -227,8 +227,7 @@ Outside the contract, `kosmos.Diagnostics` holds the registry census, statistics
 counters, the full realization enum with `lockstep`, a `prepare`, a `derive` and a
 `realization` read that accept it. `kosmos.Programs` holds Horos
 programs Kosmos ships as a library: the view retention and divergence queries, the
-analysis of its example guest (`exampleGuestAnalysis`) and the source reference
-index.
+analysis of its example guest (`exampleGuestAnalysis`).
 
 Compiler policy `kosmos.source-lower/2` reconstructs generic and helper source
 from the bound implementation. A specialized artifact carries its residual
@@ -590,10 +589,10 @@ and `SwitchOwner.publish` receives a binding and the source and target bytes. A
 host copies what it keeps.
 
 Functions that take no Host (`Capsule.read` and `readCommand`, `Compiler.compile`
-and `exportSource`, `Analysis.interpretation`, the `kosmos.Programs` builders and
+and `exportSource`, `Compiler.sourceReferences`, `Analysis.interpretation`, the `kosmos.Programs` builders and
 the schema functions) reach no Kosmos object; besides bytes they may return a
 decoded tree (`Capsule.Envelope`, `Capsule.Command`, `Compiler.Source`,
-`Programs.SourceReferences` or a Horos module) allocated entirely with the arena
+`Compiler.SourceReferences` or a Horos module) allocated entirely with the arena
 the caller passes. The tree has no deinit, and a failed call leaves its partial
 allocations in that arena. A checkpoint or capsule receipt is caller-owned bytes
 and a ticket naming the state that issued it, and a transfer succeeds only for
@@ -816,7 +815,7 @@ The selected source is ordinary editable Horos data. Horos
 `source.slice.extract` admits the complete module, extracts a selected
 function's dependency closure and can require an effect-free slice.
 
-`Host.deriveRecord(ancestor, output, guest_image, proposal, options)` accepts an ordinary
+`Host.deriveRecord(ancestor, output, guest_image, proposal)` accepts an ordinary
 `kosmos.source-lower/2` root or a previously derived `kosmos.source-relation/1`
 descendant of that root. It packages a proposed module and finite relation
 steps as an admitted candidate. `Host.validateRuntimeAgainst` separately checks it against

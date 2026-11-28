@@ -556,7 +556,7 @@ test "a host serves runtime, view, capsule and experiment values" {
 }
 
 test "the compiler, view and analysis functions return values the caller owns" {
-    const bytes = try kosmos.Compiler.compile(a, null, .{ .horos_package = "host-test" });
+    const bytes = try kosmos.Compiler.compile(a, null, .{});
     defer a.free(bytes);
     const digest = digestOf(bytes);
     const host = try Host.create(a, fixtures.capacities);
@@ -572,7 +572,7 @@ test "the compiler, view and analysis functions return values the caller owns" {
     try std.testing.expect(source.guest == null and source.lineage == null);
     try std.testing.expect(!std.mem.allEqual(u8, &source.emitter, 0));
     const module = source.generic.module;
-    const references = try kosmos.Programs.sourceReferences(arena.allocator(), module);
+    const references = try kosmos.Compiler.sourceReferences(arena.allocator(), module);
     try std.testing.expectEqual(source.generic.digest, references.source);
     const query = try kosmos.Programs.retentionQuery(arena.allocator());
     try std.testing.expect(query.functions.len > 0);

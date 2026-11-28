@@ -117,9 +117,10 @@ test "the stable default realization is the engine's default realization" {
 test "a partial compiler policy keeps the compiler's other budgets" {
     const compiler = @import("compiler.zig");
     const budgets = (compiler.Options{ .horos_package = "" }).policy;
-    const partial: ordinary.Compiler.Options = .{ .policy = .{ .depth = budgets.depth } };
-    const selected = @import("../boundary/functions.zig").internal(compiler.Options, partial);
-    try std.testing.expectEqual(budgets, selected.policy);
+    const partial: ordinary.Compiler.Options = .{ .policy = .{ .depth = 7 } };
+    try std.testing.expectEqual(budgets.work, partial.policy.work);
+    try std.testing.expectEqual(budgets.keys_per_function, partial.policy.keys_per_function);
+    try std.testing.expectEqual(7, partial.policy.depth);
 }
 
 test "the public roots hold the Host, handles and values and pass no pointer to Kosmos state" {

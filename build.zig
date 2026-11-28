@@ -1024,6 +1024,9 @@ fn configureRecoveryDriver(
             .{ .name = "kosmos_recovery", .module = b.modules.get("kosmos_recovery").? },
         },
     });
+    public_module.addAnonymousImport("ordinary", .{ .root_source_file = b.path(
+        "src/semantic-core.kar",
+    ) });
     const native = buildsForHost(host.target, ordinary.resolved_target.?);
     const module_types = if (native)
         b.addTest(.{ .name = "kosmos-public-compiler", .root_module = public_module })

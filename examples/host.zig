@@ -296,8 +296,10 @@ const Example = struct {
             .selected = exported.source.lowering.selected.module,
             .steps = &.{},
         };
+        const references = try kosmos.Compiler.sourceReferences(arena, proposal.selected);
+        try expectEqual(exported.source.lowering.selected.digest, references.source);
         const runtime = self.runtime;
-        const derived = try host.deriveRecord(runtime, a, self.image, proposal, .{});
+        const derived = try host.deriveRecord(runtime, a, self.image, proposal);
         defer a.free(derived);
         const candidate = try host.admitRuntime(a, derived, digestOf(derived));
         try host.validateRuntimeAgainst(candidate, self.runtime, a);

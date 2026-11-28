@@ -129,15 +129,12 @@ local import name.
 app.root_module.addImport("kosmos", dependency.module("kosmos_recovery"));
 ```
 
-`kosmos_recovery` declares exactly the names of `kosmos` with the same types,
-except that `Compiler.Options` adds `scalar_field_reuse` and some operations
-may return more errors; it does not compile otherwise, and the generated
-reference lists the declarations that differ. Its `Host` and `Compiler` are built
-over the checked compiler, which decides from the artifact's compiler policy, in
-one function, which compiler validates or exports it: `Compiler.exportSource`
-returns `Compiler.Source.transport` for a `kosmos.source-lower/3` artifact and
-`.lowering`, as the ordinary module does, for every other one. Select one of the
-two modules in a compilation.
+Both modules expose the same stable options. Select `kosmos` to compile ordinary
+artifacts or `kosmos_recovery` for checked lowering. The recovery module reads
+the artifact's compiler policy to select the validator and source exporter.
+`Compiler.exportSource` returns the approved root digest and `source.transport`
+for a `kosmos.source-lower/3` artifact or `source.lowering` for ordinary artifacts.
+Select one of the two Kosmos modules in a compilation.
 The recovery module authenticates the `horos_recovery` pin in `build.zig.zon`.
 For an offline checked build, run `zig build prefetch-recovery -p /path/to/packages`
 from the Kosmos source directory while online. This populates the directory with
@@ -147,17 +144,8 @@ recovery compiler has its own pin. After the first fetch, builds re-authenticate
 the copy in Zig's global package cache against that hash without network access.
 If `-Dhoros-source` supplies the ordinary compiler outside that directory, you
 can supply the checked compiler with `-Dhoros-recovery-source=/absolute/source`.
-The compiler defaults to ordinary lowering and its original package identity.
-Set `scalar_field_reuse` to select checked lowering for one compilation. The
-checked compiler records its authenticated recovery package identity. An explicit
-`horos_package` value supplies the ordinary compiler label on the legacy path.
-
-```zig
-const bytes = try kosmos.Compiler.compile(a, null, .{
-    .scalar_field_reuse = true,
-});
-defer a.free(bytes);
-```
+The compiler binds its authenticated Horos package. The ordinary pin is
+`Compiler.horos_package`.
 
 `check-native` and `check-storage` use shared native build roots. `check-source`
 compares 44 source examples with the independent higher-order oracle and actual

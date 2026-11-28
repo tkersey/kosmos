@@ -19,7 +19,21 @@ pub const Operations = struct {
     pub const takeCheckpoint = Host.takeCheckpoint;
     pub const close = Host.close;
     pub const discard = Host.discardResident;
-    pub const prepare = kosmos.Diagnostics.prepare;
+    pub fn prepare(
+        host: *Host,
+        allocator: std.mem.Allocator,
+        image: []const u8,
+        selected: Realization,
+    ) !kosmos.Prepared {
+        return switch (selected) {
+            .lockstep => kosmos.Diagnostics.prepare(host, allocator, image, .lockstep),
+            inline .core, .direct => |tag| host.prepare(
+                allocator,
+                image,
+                @field(kosmos.Realization, @tagName(tag)),
+            ),
+        };
+    }
 
     pub fn drive(
         host: *Host,

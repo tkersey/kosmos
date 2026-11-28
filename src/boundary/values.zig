@@ -43,7 +43,7 @@ pub fn contract(comptime Root: type) Policy {
             Root.Capsule.Command,
             Root.Compiler.ExportedSource,
             Root.Compiler.Source,
-            Root.Programs.SourceReferences,
+            Root.Compiler.SourceReferences,
             @FieldType(Root.Compiler.SourceModule, "module"),
         },
     };
