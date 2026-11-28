@@ -577,6 +577,12 @@ pub fn HostOf(comptime compiler: type) type {
             try held.object.resident.close();
             held.retire();
         }
+        pub fn releaseResident(self: *Self, resident: Resident) !void {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            try held.object.resident.release();
+            held.retire();
+        }
         pub fn startExperiment(
             self: *Self,
             runtime: RuntimeArtifact,

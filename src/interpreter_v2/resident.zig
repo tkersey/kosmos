@@ -683,6 +683,13 @@ pub const Resident = struct {
         self.retire();
     }
 
+    pub fn release(self: *Resident) Error!void {
+        const state = try self.enter();
+        defer self.leave();
+        if (state.generation != 0) return error.InvalidState;
+        self.retire();
+    }
+
     pub fn discard(self: *Resident) void {
         if (self.live) if (self.owner().switching) |pending| {
             self.owner().switching = null;

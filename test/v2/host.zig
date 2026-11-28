@@ -73,6 +73,35 @@ test "a host releases a preparation while its residents keep running" {
     try std.testing.expectEqual(0, (try Diagnostics.census(host)).resident);
 }
 
+test "a host releases a resident that has committed nothing since the host created it" {
+    var fixture: Fixture = try .init(false, .core);
+    defer fixture.deinit();
+    const host = fixture.host;
+    const started = try fixture.start();
+    try host.releaseResident(started);
+    try std.testing.expectError(error.InvalidHandle, host.releaseResident(started));
+    const resident = try fixture.start();
+    var yielded = try fixture.publish(resident, .none, null);
+    defer yielded.deinit();
+    try std.testing.expectError(error.InvalidState, host.releaseResident(resident));
+    const restored = try fixture.restore(yielded.receipt().state);
+    try host.releaseResident(restored);
+    const cut = try host.publishCapsule(resident, a, .guest_cut, provenance);
+    defer a.free(cut.capsule);
+    try host.transferCapsule(resident, cut, .guest_cut);
+    var probe: Probe = .{ .host = host, .resident = resident };
+    const resumed = try host.restoreCapsule(fixture.prepared, a, cut.capsule, probe.verifier());
+    try host.beginAdvance(resumed, .resume_yield, 0);
+    try std.testing.expectError(error.InvalidState, host.releaseResident(resumed));
+    for (0..64) |_| {
+        if (try host.pump(resumed, 1 << 16) == .cut) break;
+    } else return error.TestCutUnreached;
+    a.free(try host.takeCheckpoint(resumed, a));
+    const again = try host.restoreCapsule(fixture.prepared, a, cut.capsule, probe.verifier());
+    try host.releaseResident(again);
+    try std.testing.expectEqual(0, (try Diagnostics.census(host)).resident);
+}
+
 test "a host refuses a full table and a failed creation leaves no object" {
     var fixture: Fixture = try .init(false, kosmos.default_realization);
     defer fixture.deinit();
@@ -233,7 +262,7 @@ test "a host derives preparations and runtimes as handles and reads them as valu
     const paired = try host.start(lockstep, a, &fixtures.argument);
     try std.testing.expectEqual(.lockstep, try Diagnostics.realization(host, paired));
     try std.testing.expectEqual(.direct, try host.residentRealization(paired));
-    a.free(try host.takeCheckpoint(paired, a));
+    try host.releaseResident(paired);
     const bytes = try host.encodeRuntime(runtime, a);
     defer a.free(bytes);
     const admitted = try host.admitRuntime(a, bytes, identity);
