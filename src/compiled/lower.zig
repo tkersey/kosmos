@@ -180,7 +180,7 @@ fn build(
         @field(b, name) = try .initEmpty(arena, @min(slots_max, kci.inline_slots));
     inline for (.{ "resume_assigned", "resume_read", "taken", "marks" }) |name|
         @field(b, name) = try .initEmpty(arena, slots_max);
-    try b.reserve(refused);
+    try b.reserve(arena, refused);
     defer compiled.work = b.work;
     const blocks = try arena.alloc(kci.Block, program.blocks.len);
     for (program.blocks, blocks, 0..) |block, *lowered, id| {
@@ -199,15 +199,15 @@ fn build(
         lowered.* = try b.entry(function);
     }
     return .{
-        .ops = try arena.dupe(kci.Op, b.ops.items),
+        .ops = b.ops.items,
         .blocks = blocks,
         .functions = functions,
         .edges = try arena.dupe(kci.Edge, b.edges.items),
         .moves = try arena.dupe(kci.Move, b.moves.items),
         .drops = try arena.dupe(kci.Drop, b.drops.items),
-        .operands = try arena.dupe(kci.Operand, b.operands.items),
+        .operands = b.operands.items,
         .indices = try arena.dupe(u32, b.indices.items),
-        .sources = try arena.dupe(*const ir.Instruction, b.sources.items),
+        .sources = b.sources.items,
         .entry = @intCast(program.roots.entry),
         .slots_max = @intCast(slots_max),
         .moves_max = b.moves_max,
@@ -309,20 +309,11 @@ const Builder = struct {
     }
 
     fn deinit(self: *Builder) void {
-        inline for (.{
-            "ops",
-            "edges",
-            "moves",
-            "drops",
-            "operands",
-            "indices",
-            "sources",
-            "cases",
-        }) |name|
+        inline for (.{ "edges", "moves", "drops", "indices", "cases" }) |name|
             @field(self, name).deinit(self.allocator);
     }
 
-    fn reserve(self: *Builder, refused: *?p.Id) Error!void {
+    fn reserve(self: *Builder, arena: std.mem.Allocator, refused: *?p.Id) Error!void {
         var instructions: u32 = 0;
         var operands: u32 = 0;
         var ops_total: u32 = 0;
@@ -338,9 +329,9 @@ const Builder = struct {
             if (block.terminator == .call)
                 operands = try kci.extent(operands, block.terminator.call.arguments.len);
         }
-        try self.ops.ensureTotalCapacityPrecise(self.allocator, ops_total);
-        try self.sources.ensureTotalCapacityPrecise(self.allocator, instructions);
-        try self.operands.ensureTotalCapacity(self.allocator, operands);
+        self.ops = .initBuffer(try arena.alloc(kci.Op, ops_total));
+        self.sources = .initBuffer(try arena.alloc(*const ir.Instruction, instructions));
+        self.operands = .initBuffer(try arena.alloc(kci.Operand, operands));
     }
 
     fn lowerBlock(self: *Builder, id: usize, block: ir.Block) Error!void {
@@ -358,7 +349,7 @@ const Builder = struct {
         if (self.expanded) try self.load(&self.before, self.before_row);
         var terminator = try self.lowerTerminator(block.terminator);
         terminator.block = @intCast(id);
-        try self.ops.append(self.allocator, terminator);
+        self.ops.appendAssumeCapacity(terminator);
     }
 
     fn load(self: *Builder, bits: *Bits, root: sets.Root) Error!void {
@@ -416,7 +407,7 @@ const Builder = struct {
             const slot_id = try self.slot(raw);
             const dies = slot_id == destination or !self.pool.contains(after, slot_id);
             const owned = dies and kci.consumes(code, k) and self.multiplicity[slot_id] == 1;
-            try self.operands.append(self.allocator, .{
+            self.operands.appendAssumeCapacity(.{
                 .slot = slot_id,
                 .schema = self.schema(slot_id),
                 .owned = owned,
@@ -446,8 +437,8 @@ const Builder = struct {
         const drop_start = self.drops.items.len;
         try self.instructionOperands(source, code, after, destination);
         const lowered = self.operands.items[start..];
-        try self.sources.append(self.allocator, source);
-        try self.ops.append(self.allocator, .{
+        self.sources.appendAssumeCapacity(source);
+        self.ops.appendAssumeCapacity(.{
             .code = code,
             .class = kci.classify(
                 self.catalog,
@@ -586,7 +577,7 @@ const Builder = struct {
             const s = try self.slot(raw);
             const take = !self.pool.contains(anchor, raw) and !self.taken.isSet(s);
             if (take) self.taken.set(s);
-            try self.operands.append(self.allocator, .{
+            self.operands.appendAssumeCapacity(.{
                 .slot = s,
                 .schema = self.schema(s),
                 .owned = take,

@@ -7,8 +7,10 @@ const Digest = [32]u8;
 
 const Stream = struct {
     hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
-    pending: [4096]u8 = undefined,
+    pending: [buffer_size]u8 = undefined,
     used: usize = 0,
+
+    const buffer_size = 4096;
 
     fn flush(self: *Stream) void {
         self.hash.update(self.pending[0..self.used]);
@@ -19,6 +21,24 @@ const Stream = struct {
         if (self.used + @sizeOf(T) > self.pending.len) self.flush();
         std.mem.writeInt(T, self.pending[self.used..][0..@sizeOf(T)], n, .little);
         self.used += @sizeOf(T);
+    }
+
+    fn rows(self: *Stream, comptime T: type, values: []const T) void {
+        const Row = Fields(T);
+        comptime std.debug.assert(Row.width > 0 and Row.width <= buffer_size);
+        var rest = values;
+        while (rest.len != 0) {
+            if (self.used + Row.width > self.pending.len) self.flush();
+            const n = @min(rest.len, (self.pending.len - self.used) / Row.width);
+            const end = self.used + n * Row.width;
+            var offset = self.used;
+            for (rest[0..n]) |value| {
+                Row.write(self.pending[offset..][0..Row.width], value);
+                offset += Row.width;
+            }
+            self.used = end;
+            rest = rest[n..];
+        }
     }
 
     fn frame(self: *Stream, bytes: []const u8) void {
@@ -35,15 +55,32 @@ const Stream = struct {
 
 fn Fields(comptime T: type) type {
     return struct {
-        fn write(out: *Stream, value: T) void {
+        const width = switch (@typeInfo(T)) {
+            .int => @sizeOf(T),
+            .bool => 1,
+            .@"enum" => 4,
+            .@"struct" => |s| sum: {
+                var size: usize = 0;
+                for (s.field_types) |Field| size += Fields(Field).width;
+                break :sum size;
+            },
+            else => @compileError("unframed KCI field " ++ @typeName(T)),
+        };
+
+        inline fn write(bytes: *[width]u8, value: T) void {
             switch (@typeInfo(T)) {
-                .int => out.number(T, value),
-                .bool => out.number(u8, @intFromBool(value)),
-                .@"enum" => out.number(u32, @intCast(@backingInt(value))),
-                .@"struct" => |s| inline for (s.field_names) |field| {
-                    Fields(@FieldType(T, field)).write(out, @field(value, field));
+                .int => std.mem.writeInt(T, bytes, value, .little),
+                .bool => bytes[0] = @intFromBool(value),
+                .@"enum" => std.mem.writeInt(u32, bytes, @intCast(@backingInt(value)), .little),
+                .@"struct" => |s| {
+                    comptime var at = 0;
+                    inline for (s.field_names) |name| {
+                        const Field = Fields(@FieldType(T, name));
+                        Field.write(bytes[at..][0..Field.width], @field(value, name));
+                        at += Field.width;
+                    }
                 },
-                else => @compileError("unframed KCI field " ++ @typeName(T)),
+                else => unreachable,
             }
         }
     };
@@ -73,8 +110,8 @@ pub fn image(
             }
         } else if (@typeInfo(@TypeOf(field)) == .pointer) {
             out.number(u64, field.len);
-            for (field) |value| Fields(@TypeOf(value)).write(&out, value);
-        } else Fields(@TypeOf(field)).write(&out, field);
+            out.rows(@typeInfo(@TypeOf(field)).pointer.child, field);
+        } else out.number(@TypeOf(field), field);
     }
     return out.finish();
 }
