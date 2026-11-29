@@ -11,6 +11,7 @@ const yielded = @embedFile("../../test/direct/cleanup-owned-yield-twice.bpi3");
 const deferred = @embedFile("../../test/direct/cleanup-deferred-return.bpi3");
 const deferred_yield = @embedFile("../../test/direct/cleanup-deferred-return-yield.bpi3");
 const prior_failure = @embedFile("../../test/direct/cleanup-deferred-prior-failure.bpi3");
+const local_primary = @embedFile("../../test/direct/cleanup-local-primary.bpi3");
 const old_capture = @embedFile("../../test/direct/cleanup-captured-8.1.0.pst3");
 const resumed = [8]u8{ 42, 0, 0, 0, 0, 0, 0, 0 } ++ .{2} ++
     [8]u8{ 3, 0, 0, 0, 0, 0, 0, 0 } ++ [8]u8{ 7, 0, 0, 0, 0, 0, 0, 0 };
@@ -26,7 +27,9 @@ const Case = struct {
     yields: usize = 0,
     cancel_at: ?usize = null,
     second_at: ?usize = null,
-    expected_reason: []const u8 = "stop",
+    first_reason: protocol.Reason = .{ .text = "stop" },
+    second_reason: protocol.Reason = .{ .text = "second" },
+    expected_reason: protocol.Reason = .{ .text = "stop" },
     cancel_on_capture: bool = false,
     value: []const u8 = &completed,
     requests: usize = 0,
@@ -72,15 +75,15 @@ const Trace = struct {
             .progressed => {
                 if (case.cancel_on_capture and !self.cancelled and self.captures != 0) {
                     self.cancelled = true;
-                    return .{ .cancel = .{ .text = "stop" } };
+                    return .{ .cancel = case.first_reason };
                 }
                 return .none;
             },
             .yielded => {
                 if (cancel_yielded) return .resume_yield;
                 self.yields += 1;
-                if (case.cancel_at == self.yields) return .{ .cancel = .{ .text = "stop" } };
-                if (case.second_at == self.yields) return .{ .cancel = .{ .text = "second" } };
+                if (case.cancel_at == self.yields) return .{ .cancel = case.first_reason };
+                if (case.second_at == self.yields) return .{ .cancel = case.second_reason };
                 return .resume_yield;
             },
             .requested => |event| {
@@ -115,7 +118,7 @@ const Trace = struct {
             },
             .cancelled => |cancel| {
                 try std.testing.expectEqual(.cancelled, case.result);
-                try std.testing.expectEqualStrings(case.expected_reason, cancel.reason.text);
+                try std.testing.expectEqualDeep(case.expected_reason, cancel.reason);
                 try std.testing.expectEqualSlices(u8, &.{0}, cancel.cleanup_failures);
             },
             else => return error.UnexpectedOutcome,
@@ -364,7 +367,7 @@ test "running cleanup transfers its owned result and settles its oracle outcome 
             .result = .cancelled,
             .yields = 2,
             .second_at = 2,
-            .expected_reason = "second",
+            .expected_reason = .{ .text = "second" },
         },
         .{
             .image = deferred_yield,
@@ -372,7 +375,27 @@ test "running cleanup transfers its owned result and settles its oracle outcome 
             .yields = 2,
             .cancel_at = 1,
             .second_at = 2,
-            .expected_reason = "second",
+            .expected_reason = .{ .text = "second" },
+        },
+        .{
+            .image = local_primary,
+            .result = .cancelled,
+            .cancel_at = 1,
+            .first_reason = .{ .text = "inner" },
+            .second_at = 2,
+            .second_reason = .{ .bytes = &.{40} },
+            .yields = 4,
+            .expected_reason = .{ .bytes = &.{40} },
+        },
+        .{
+            .image = local_primary,
+            .result = .cancelled,
+            .cancel_at = 1,
+            .first_reason = .{ .bytes = &.{7} },
+            .second_at = 2,
+            .second_reason = .{ .text = "outer" },
+            .yields = 3,
+            .expected_reason = .{ .text = "outer" },
         },
     };
     var failures: usize = 0;
@@ -388,7 +411,7 @@ test "running cleanup transfers its owned result and settles its oracle outcome 
 
 test "a normal protected return inside a cancelled cleanup receives its local primary" {
     _ = try compareLanes(.{
-        .image = @embedFile("../../test/direct/cleanup-local-primary.bpi3"),
+        .image = local_primary,
         .result = .cancelled,
         .cancel_at = 2,
         .yields = 3,
