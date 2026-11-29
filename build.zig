@@ -51,7 +51,7 @@ pub fn build(b: *std.Build) void {
     const sessions = configureSessions(b, options, dependencies, host_modules, publication);
     const driver = configureDriver(b, host_modules, runtime_modules, baseline);
     configureSemantics(b, storage_checks, host_modules, baseline, sessions, driver);
-    const direct_checks = configureDirect(b, options, host_modules, publication);
+    const direct_checks = configureDirect(b, options, dependencies, host_modules, publication);
     configurePublicTests(b, host_modules, publication, driver);
     configureRegistry(b, options.host, dependencies, publication, driver);
     const wasm_modules = configureWasmModules(
@@ -1295,12 +1295,42 @@ fn configureSemantics(
     driver.native_checks.dependOn(&storage_checks.run_native_tests.step);
 }
 
+fn configureOracle(
+    b: *std.Build,
+    host_modules: HostModules,
+    publication: Publication,
+    comparison: *std.Build.Step.Options,
+) void {
+    const tests = b.addTest(.{ .root_module = publication.sources(b, "test_oracle.zig") });
+    host_modules.bindRecovery(tests.root_module);
+    const run = b.addRunArtifact(tests);
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    b.step("check-oracle", "Check the core against the recorded oracle digests")
+        .dependOn(&run.step);
+    var candidate = publication;
+    candidate.compiler = comparison;
+    const recorder = b.addExecutable(.{
+        .name = "oracle-record",
+        .root_module = candidate.sources(b, "oracle_record.zig"),
+    });
+    host_modules.bindRecovery(recorder.root_module);
+    const record = b.addRunArtifact(recorder);
+    record.setCwd(b.path("."));
+    record.has_side_effects = true;
+    record.addArg("test/oracle/digests.txt");
+    b.step("oracle-record", "Record the core oracle digests from the current sources")
+        .dependOn(&record.step);
+}
+
 fn configureDirect(
     b: *std.Build,
     options: Options,
+    dependencies: Dependencies,
     host_modules: HostModules,
     publication: Publication,
 ) *std.Build.Step {
+    configureOracle(b, host_modules, publication, dependencies.compiler.comparison);
     const check = b.step("check-direct", "Check the direct realization against the semantic core");
     const roots = std.enums.EnumArray(DirectGroup, []const u8).init(.{
         .fixed = "test_direct.zig",
