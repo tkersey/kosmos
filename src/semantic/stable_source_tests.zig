@@ -829,7 +829,7 @@ test "behavior: resident output capacity and checkpoint transfer preserve custod
     });
     defer testing.allocator.free(reply);
     var output = @as([512]u8, @splat(0xa5));
-    try testing.expectError(error.Capacity, resident.driveInto(
+    try testing.expectError(error.OutputBufferTooSmall, resident.driveInto(
         .{ .reply = reply },
         .{ .checkpoint = true },
         output[0..1],
@@ -4114,7 +4114,7 @@ fn expectClonePublicationFailure(
 
 fn expectResidentOutputFailures(resident: *Resident, before: []const u8) !void {
     var tiny = [_]u8{0xa5};
-    try testing.expectError(error.Capacity, resident.driveInto(
+    try testing.expectError(error.OutputBufferTooSmall, resident.driveInto(
         .none,
         .{ .quantum = 1, .checkpoint = true },
         &tiny,
