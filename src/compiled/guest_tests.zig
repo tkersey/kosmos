@@ -303,7 +303,7 @@ test "a live resident retains its guest and plan after Host cache eviction" {
     defer host.releasePrepared(second) catch @panic("lost alternate preparation");
     try std.testing.expect(try w6.Public.Diagnostics.selection(host, second) == .compiled);
     const before = try w6.Public.Diagnostics.physical(host, resident);
-    const binding = try host.runtimeBinding(resident);
+    const binding = try host.runtimeBinding(resident, null).result;
     try std.testing.expectEqual(try root.identity(), binding.artifact.digest);
     const checkpoint = (try host.checkpoint(resident, a, null).result).state;
     defer a.free(checkpoint);

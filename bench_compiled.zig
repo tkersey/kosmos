@@ -401,7 +401,7 @@ const Fixture = struct {
         const restore_ns = benchmark.since(context.io, start);
         const allocations: ?usize = if (round == 0) meter.allocations else null;
         defer host.discardResident(resident) catch @panic("W6 restore resident");
-        const binding = try host.runtimeBinding(resident);
+        const binding = try host.runtimeBinding(resident, null).result;
         if (!std.mem.eql(u8, &binding.artifact.digest, &artifact_id)) return error.WrongOrigin;
         const next = self.stream.publications[i];
         const drive_ns = try setup.advance(

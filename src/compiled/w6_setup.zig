@@ -34,7 +34,7 @@ pub fn start(
     defer host.discardResident(resident) catch @panic("W6 base resident");
     const physical = try w6.Public.Diagnostics.physical(host, resident);
     if (physical.executor != .base) return error.WrongExecutor;
-    const binding = try host.runtimeBinding(resident);
+    const binding = try host.runtimeBinding(resident, null).result;
     if (!std.mem.eql(u8, &root, &binding.artifact.digest)) return error.WrongOrigin;
     const first = (try host.checkpoint(resident, a, null).result).state;
     errdefer a.free(first);
