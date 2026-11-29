@@ -2,6 +2,9 @@ const std = @import("std");
 const boundary = @import("../boundary/host.zig");
 const capsules = @import("../semantic/capsule.zig");
 const w6 = @import("w6.zig");
+const session = @import("../semantic/session.zig");
+const Resident = @import("../interpreter_v2/resident.zig").Resident;
+const Fuel = @import("../semantic/lineage_root.zig").Fuel;
 const Host = w6.Public.Host;
 const grant_max = std.math.maxInt(u64);
 const guest = @embedFile("../../test/direct/release-9.3.0/loop.bpi3");
@@ -87,23 +90,37 @@ const Claim = struct {
 };
 
 pub fn receive(a: std.mem.Allocator, bytes: []const u8) ![32]u8 {
-    const host = try Host.create(a, .{ .prepared = 1, .resident = 2, .runtime = 0 });
+    const host = try Host.create(a, .{ .prepared = 1, .resident = 0, .runtime = 0 });
     defer host.destroy() catch @panic("busy receiver");
     const prepared = try w6.prepareLane(host, a, guest, .compiled);
     defer host.releasePrepared(prepared) catch @panic("lost preparation");
+    const held = try boundary.Access(Host).objects(host).lease(session.Prepared, prepared);
+    defer held.leave();
     var claim: Claim = .{ .expected = capsules.reference(bytes) };
     const verifier: capsules.Verifier = .{ .context = &claim, .claim = Claim.claim };
-    const restored = host.restoreCapsule(prepared, a, bytes, verifier, null, .{}, grant_max);
-    const resident = try restored.result;
-    defer host.discardResident(resident) catch @panic("lost receiver");
+    var fuel: Fuel = .init(grant_max);
+    var resident = try Resident.restoreCapsuleWithFuel(a, held.object, bytes, verifier, &fuel);
+    defer resident.discard();
     if (!claim.consumed) return error.MissingClaim;
-    const repeated = host.restoreCapsule(prepared, a, bytes, verifier, null, .{}, grant_max);
-    if (repeated.result) |unexpected| {
-        try host.discardResident(unexpected);
+    var repeated_fuel: Fuel = .init(grant_max);
+    if (Resident.restoreCapsuleWithFuel(a, held.object, bytes, verifier, &repeated_fuel)) |value| {
+        var unexpected = value;
+        unexpected.discard();
         return error.DuplicateClaim;
     } else |err| if (err != error.UnauthorizedCapsule) return err;
-    try pump(host, resident, 2);
-    const observation = try receipt(a, host, resident);
-    defer a.free(observation.capsule);
+    var allowance: Fuel = .init(2);
+    var progress = try resident.pumpWithFuel(&allowance);
+    defer progress.deinit();
+    if (progress != .suspended or allowance.work != 2 or allowance.remaining != 0)
+        return error.WrongFrontier;
+    if ((try resident.physical()).executor != .base) return error.ActiveCompiledTransfer;
+    var observed: Fuel = .init(grant_max);
+    const observation = try resident.publishCapsuleWithFuel(
+        a,
+        .outer_execution,
+        provenance,
+        &observed,
+    );
+    defer observation.deinit();
     return capsules.reference(observation.capsule).digest;
 }
