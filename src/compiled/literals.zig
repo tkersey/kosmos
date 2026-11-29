@@ -149,11 +149,12 @@ pub fn preflightImage(
 ) Error!void {
     index.* = null;
     const program = admitted.program();
-    var catalog = try repr.Catalog.init(a, program.schemas, admitted.schemaFacts().minimum);
+    var catalog = try repr.Catalog.forLiterals(a, admitted);
     defer catalog.deinit(a);
     var scan = try Scan.init(a, &catalog, extent);
     defer scan.deinit();
     for (program.constants, 0..) |literal, i| {
+        std.debug.assert(admitted.schemaFacts().exportable[@intCast(literal.schema)]);
         index.* = i;
         try extent.add(@sizeOf(repr.Literal));
         try scan.value(literal);

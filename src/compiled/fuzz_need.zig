@@ -7,6 +7,8 @@ const base = @import("../base/session.zig");
 const Store = @import("../interpreter_v2/store.zig").Store;
 const compiled = @import("session.zig");
 const engine = @import("engine.zig");
+const kci = @import("kci.zig");
+const lower = @import("lower.zig");
 const repr = @import("repr.zig");
 
 pub const Bound = struct {
@@ -100,13 +102,20 @@ const Shape = struct {
         const executor = @sizeOf(@TypeOf(self.session.executor.?.*));
         const files = @as(u64, limits.frames) * @sizeOf(engine.Frame) +
             @as(u64, limits.registers) * @sizeOf(repr.Word);
+        const image = self.session.code.main.image;
+        const moves = @max(image.moves_max, std.mem.alignForward(u64, image.slots_max, 8) / 8);
+        const arguments = if (image.operands_max > kci.operands_max) image.operands_max else 0;
+        const move_words = if (moves > lower.moves_max) moves else 0;
+        const wide = @as(u64, arguments) * (@sizeOf(repr.Native) + @sizeOf(repr.Word)) +
+            move_words * @sizeOf(repr.Word);
         const sites = self.frames *| @sizeOf(engine.Site);
         const heap = if (self.cells == 0) 0 else @sizeOf(repr.Word) *|
             (256 +| self.heap_words *| 5) +| 1024 +| self.cells *| 256;
         const codec: u64 = if (self.blobs == 0) 0 else 2 * 512;
         const output = 3 *| (self.payload +| 10) +| 2 * std.atomic.cache_line;
         const growth = (std.atomic.cache_line + 127) / 128;
-        const bytes = executor +| files +| sites +| (graph +| heap +| codec) *| growth +| output;
+        const bytes = executor +| files +| wide +| sites +| (graph +| heap +| codec) *| growth +|
+            output;
         if (bytes >= std.math.maxInt(usize) or self.heap_words > std.math.maxInt(u32)) return null;
         return .{
             .frames = self.frames,

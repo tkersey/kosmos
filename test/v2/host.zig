@@ -722,25 +722,27 @@ test "finite core pumps retain the same outer capsule as the base" {
 }
 
 test "a derived preparation retries a refused compilation and shares its result" {
-    const host = try Host.create(a, fixtures.capacities);
+    var code = std.testing.FailingAllocator.init(a, .{});
+    const host = try Host.create(code.allocator(), fixtures.capacities);
     defer fixtures.release(host);
     const program = try fixtures.image(false);
     defer a.free(program);
-    var code = std.testing.FailingAllocator.init(a, .{});
-    const prepared = try host.prepare(code.allocator(), program, .core);
-    const derived = try host.derive(prepared, .core);
+    const prepared = try host.prepare(a, program, .direct);
     try std.testing.expect((try Diagnostics.selection(host, prepared)) == .pending);
     code.fail_index = code.alloc_index;
-    const first = try host.start(prepared, a, &fixtures.argument, null).result;
-    try std.testing.expect((try Diagnostics.physical(host, first)).executor == .base);
+    const derived = try host.derive(prepared, .core);
     const refusal = try Diagnostics.selection(host, derived);
     try std.testing.expect(refusal == .refused and refusal.refused == .allocation);
+    const first = try host.start(derived, a, &fixtures.argument, null).result;
+    try std.testing.expect((try Diagnostics.physical(host, first)).executor == .base);
     code.fail_index = std.math.maxInt(usize);
-    const second = try host.start(derived, a, &fixtures.argument, null).result;
-    try std.testing.expect((try Diagnostics.physical(host, second)).executor == .compiled);
+    const retried = try host.derive(prepared, .core);
+    try std.testing.expect((try Diagnostics.selection(host, retried)) == .compiled);
     try std.testing.expect((try Diagnostics.selection(host, prepared)) == .compiled);
     const requests = code.alloc_index;
-    const third = try host.start(prepared, a, &fixtures.argument, null).result;
+    const second = try host.start(derived, a, &fixtures.argument, null).result;
+    try std.testing.expect((try Diagnostics.physical(host, second)).executor == .compiled);
+    const third = try host.start(retried, a, &fixtures.argument, null).result;
     try std.testing.expectEqual(requests, code.alloc_index);
     try std.testing.expectEqual(.core, try host.residentRealization(third));
 }

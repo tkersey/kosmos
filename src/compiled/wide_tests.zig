@@ -110,12 +110,16 @@ fn compare(arena: std.mem.Allocator, compiled: *lower.Compiled, image: []const u
             .word = try machine.values.product(&.{.{ .schema = 3, .word = byte.* }}),
         };
     }
-    const count = if (n > kci.operands_max) n else 0;
-    try std.testing.expectEqual(count, machine.word_scratch.overflow.len);
-    try std.testing.expectEqual(count, machine.operand_scratch.overflow.len);
-    try std.testing.expectEqual(count, machine.wide_positions.len);
-    const move_count = if (n > lower.moves_max) n else 0;
-    try std.testing.expectEqual(move_count, machine.move_scratch.overflow.len);
+    if (n > kci.operands_max) {
+        try std.testing.expectEqual(n, machine.word_scratch.overflow.len);
+        try std.testing.expectEqual(n, machine.operand_scratch.overflow.len);
+    } else {
+        try std.testing.expectEqual(kci.operands_max, machine.word_scratch.common.len);
+        try std.testing.expectEqual(kci.operands_max, machine.operand_scratch.common.len);
+    }
+    if (n > lower.moves_max) {
+        try std.testing.expectEqual(n, machine.move_scratch.overflow.len);
+    } else try std.testing.expectEqual(lower.moves_max, machine.move_scratch.common.len);
     try machine.start(0, inputs);
     var reference = try base.Session.initImage(a, image, bytes, .{
         .effects = compiled.program.effects,

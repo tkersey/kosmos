@@ -202,11 +202,33 @@ pub const Catalog = struct {
         schemas: []const p.Schema,
         minimum: []const u64,
     ) Error!Catalog {
+        return initLayouts(allocator, schemas, minimum, null);
+    }
+
+    pub fn forLiterals(
+        allocator: std.mem.Allocator,
+        admitted: *const data.program_image.Admitted,
+    ) Error!Catalog {
+        const facts = admitted.schemaFacts();
+        return initLayouts(allocator, admitted.program().schemas, facts.minimum, facts.exportable);
+    }
+
+    fn initLayouts(
+        allocator: std.mem.Allocator,
+        schemas: []const p.Schema,
+        minimum: []const u64,
+        exportable: ?[]const bool,
+    ) Error!Catalog {
         std.debug.assert(minimum.len == schemas.len);
         if (schemas.len >= std.math.maxInt(u32)) return error.InvalidValue;
         const layouts = try allocator.alloc(Layout, schemas.len);
         errdefer allocator.free(layouts);
-        for (schemas, layouts) |schema, *layout| layout.* = try direct(schema);
+        for (schemas, layouts, 0..) |schema, *layout, i| {
+            layout.* = if (exportable != null and !exportable.?[i])
+                .{ .kind = .empty }
+            else
+                try direct(schema);
+        }
         for (layouts) |*layout| if (layout.kind == .sum and tagOnly(schemas, layout.children)) {
             layout.kind = .tag;
         };

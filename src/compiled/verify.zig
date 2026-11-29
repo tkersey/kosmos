@@ -661,6 +661,7 @@ const Validator = struct {
             switch (arg.source) {
                 .slot => |slot| {
                     if (move.source != slot) return self.fail(.move);
+                    if (actual.consume and scrutinee == move.source) return self.fail(.released);
                     const kept = self.pool.contains(live, slot) and
                         !self.resume_assigned.isSet(move.source);
                     const dup = self.counted(slot) and (kept or
@@ -680,11 +681,7 @@ const Validator = struct {
         if (used != moves.len) return self.fail(.move);
         const consume = if (scrutinee) |s| self.counted(s) and !self.resume_read.isSet(s) and
             (!self.pool.contains(live, s) or self.resume_assigned.isSet(s)) else false;
-        if (actual.consume != consume) {
-            if (actual.consume and scrutinee != null and self.resume_read.isSet(scrutinee.?))
-                return self.fail(.released);
-            return self.fail(.ownership);
-        }
+        if (actual.consume != consume) return self.fail(.ownership);
         for (moves) |move| if (move.source != kci.returned) self.resume_read.unset(move.source);
         self.moves_max = @max(self.moves_max, actual.moves.len);
         const counted_result = if (result) |schema| self.catalog.counted(schema) else false;

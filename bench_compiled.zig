@@ -346,7 +346,13 @@ const Fixture = struct {
     root: [32]u8,
     stream: benchmark.Stream,
 
-    fn create(context: *Context, host: *w6.Public.Host, root: [32]u8) !Fixture {
+    fn create(context: *Context, root: [32]u8) !Fixture {
+        const host = try w6.Public.Host.create(context.a, .{
+            .prepared = 2,
+            .resident = 1,
+            .runtime = 0,
+        });
+        defer host.destroy() catch @panic("W6 producer host");
         const capture = context.capture;
         if (!std.mem.eql(u8, capture.image, w6.image) or
             !std.mem.eql(u8, capture.initial, w6.state) or
@@ -449,7 +455,7 @@ fn prepareCommand(context: *Context, out: Output, rounds: usize) !void {
     defer host.destroy() catch @panic("W6 preparation host");
     const parent = &context.compiled.selected;
     const root = try parent.identity();
-    const fixture = try Fixture.create(context, host, root);
+    const fixture = try Fixture.create(context, root);
     defer for (fixture.states) |state| a.free(state);
     const guest = try context.compiled.guest.admitted();
     var derived = try setup.derived(a, parent, guest);

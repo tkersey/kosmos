@@ -133,6 +133,7 @@ const RestoreJob = struct {
         while (!self.start.load(.acquire)) std.atomic.spinLoopHint(); // tiger: event-loop
         var current = try core.Session.restore(a, self.prepared, w6.state);
         defer current.deinit();
+        try std.testing.expect(current.driver.outer == .compiled);
         const binding = current.driver.binding orelse return error.MissingBinding;
         try std.testing.expectEqual(self.prepared.binding.?, binding);
         const output = try current.checkpoint(a);
@@ -225,7 +226,8 @@ fn unitSequenceGuest(length: []const u8) ![]u8 {
     defer scratch.deinit();
     const program: data.activation.Program = .{
         .roots = .{ .entry = 0, .result = 1, .failure = 0 },
-        .schemas = &.{ .unit, .{ .seq = 0 } },
+        .schemas = &.{ .unit, .{ .seq = 0 }, .{ .internal = .{ .region = 0 } } },
+        .scopes = .{ .region_count = 1 },
         .constants = &.{.{ .schema = 1, .bytes = length }},
         .effects = &.{},
         .functions = &.{.{

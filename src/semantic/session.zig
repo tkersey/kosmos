@@ -54,6 +54,7 @@ pub const Plan = struct {
     allocator: std.mem.Allocator,
     references: std.atomic.Value(usize) = .init(1),
     busy: std.atomic.Value(bool) = .init(false),
+    published: std.atomic.Value(bool) = .init(false),
     code: ?*driver.CompiledCode = null,
     refusal: ?code_types.Refusal = null,
     base_core: ?*artifact.Core = null,
@@ -80,8 +81,12 @@ pub const Plan = struct {
     }
 
     fn select(self: *Plan, a: std.mem.Allocator, selected: trusted.View) !?*driver.CompiledCode {
+        if (self.published.load(.acquire)) return self.code;
         if (self.busy.swap(true, .acquire)) return null;
-        defer self.busy.store(false, .release);
+        defer {
+            if (self.code != null or self.base_core != null) self.published.store(true, .release);
+            self.busy.store(false, .release);
+        }
         if (self.code) |code| return code;
         if (self.refusal) |refusal| if (refusal != .allocation) {
             try self.prepareBase(selected);
@@ -126,8 +131,7 @@ pub const Plan = struct {
     }
 
     pub fn baseLiterals(self: *Plan) ?base_literal.Lease {
-        if (self.busy.swap(true, .acquire)) return null;
-        defer self.busy.store(false, .release);
+        if (!self.published.load(.acquire)) return null;
         if (self.code) |code| return code.literalLease();
         const core = self.base_core orelse return null;
         return .{
@@ -140,8 +144,13 @@ pub const Plan = struct {
     }
 
     fn selection(self: *Plan) Selection {
+        if (self.published.load(.acquire)) return self.currentSelection();
         if (self.busy.swap(true, .acquire)) return .pending;
         defer self.busy.store(false, .release);
+        return self.currentSelection();
+    }
+
+    fn currentSelection(self: *Plan) Selection {
         if (self.code != null) return .compiled;
         return if (self.refusal) |reason| .{ .refused = reason } else .pending;
     }

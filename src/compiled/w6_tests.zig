@@ -511,8 +511,9 @@ test "three injected W6 compilation allocation failures leave compiled code abse
     defer counter.deinit();
     try shared.selectCompiled(counter.allocator());
     try std.testing.expect(shared.plan.?.code != null);
-    shared.plan.?.code.?.release();
-    shared.plan.?.code = null;
+    const vacant = try core.Plan.create(a);
+    shared.plan.?.release();
+    shared.plan = vacant;
     const allocations = counter.allocations;
     for ([_]usize{ 0, allocations / 2, allocations - 1 }) |index| {
         var injector: Faults = .{ .backing = a, .ledger = a, .fail_at = index };
