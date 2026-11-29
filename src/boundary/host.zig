@@ -307,11 +307,11 @@ fn prepareAdmittedBytes(
     image: []const u8,
     bytes: []const u8,
     expected: Digest,
-) !session.Prepared {
-    var admitted = try trusted.Artifact.init(allocator, bytes, expected);
+) errors.Error!session.Prepared {
+    var admitted = try errors.stable(trusted.Artifact.init(allocator, bytes, expected));
     defer admitted.deinit();
     try functions.authorize(backend, allocator, &admitted, .{});
-    return prepareRuntime(owner, allocator, image, &admitted, .core, false);
+    return errors.stable(prepareRuntime(owner, allocator, image, &admitted, .core, false));
 }
 
 pub fn createHost(

@@ -249,7 +249,11 @@ pub fn Registry(comptime owned: []const type) type {
             if (owner.vacant_count == 0) return errors.record(error.RegistryFull);
             const reservation = try errors.stable(serials.reserve());
             errdefer reservation.cancel();
-            const object = try guard.run(@call(.auto, construct, arguments));
+            const result = @call(.auto, construct, arguments);
+            const object = if (@TypeOf(result) == errors.Error!Object)
+                try result
+            else
+                try guard.run(result);
             owner.vacant_count -= 1;
             const slot = owner.vacant[owner.vacant_count];
             assert(owner.serials[slot] == 0);
