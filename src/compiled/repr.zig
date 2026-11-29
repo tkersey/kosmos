@@ -33,7 +33,7 @@ const Witness = struct { trips: std.EnumSet(Cause) = .empty };
 
 threadlocal var armed: ?*Witness = null;
 
-pub const Hook = struct {
+pub const DecisionHook = struct {
     strict: bool = true,
     fault: ?Decision = null,
     ordinal: usize = 0,
@@ -41,7 +41,8 @@ pub const Hook = struct {
     names: usize = 0,
 };
 
-pub threadlocal var hook: if (builtin.is_test) Hook else void = if (builtin.is_test) .{} else {};
+const DecisionState = if (builtin.is_test) DecisionHook else void;
+pub threadlocal var decision_hook: DecisionState = if (builtin.is_test) .{} else {};
 
 pub fn decide(
     comptime decision: Decision,
@@ -52,16 +53,16 @@ pub fn decide(
     const previous = armed;
     armed = &witness;
     defer armed = previous;
-    if (builtin.is_test and hook.fault == decision) {
+    if (builtin.is_test and decision_hook.fault == decision) {
         const names = comptime ordinaries(Failure(step));
-        hook.fault = null;
-        hook.names = names.len;
-        if (hook.ordinal < names.len) {
-            hook.raised = names[hook.ordinal];
-            return names[hook.ordinal];
+        decision_hook.fault = null;
+        decision_hook.names = names.len;
+        if (decision_hook.ordinal < names.len) {
+            decision_hook.raised = names[decision_hook.ordinal];
+            return names[decision_hook.ordinal];
         }
     }
-    const strict = if (builtin.is_test) hook.strict else options.strict_decisions;
+    const strict = if (builtin.is_test) decision_hook.strict else options.strict_decisions;
     const value = @call(.auto, step, arguments) catch |err| {
         const cause = causeOf(err) orelse return err;
         if (witness.trips.contains(cause)) return .{ .refused = cause };

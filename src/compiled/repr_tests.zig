@@ -232,8 +232,8 @@ test "overflowing the sum of two blob lengths propagates OutOfMemory through dec
     var pair: Pair = undefined;
     try pair.init();
     defer pair.deinit();
-    repr.hook.strict = false;
-    defer repr.hook.strict = true;
+    repr.decision_hook.strict = false;
+    defer repr.decision_hook.strict = true;
     const start: [*]const u8 = @ptrFromInt(0x1000);
     var length: usize = std.math.maxInt(usize) / 2 + 1;
     _ = &length;

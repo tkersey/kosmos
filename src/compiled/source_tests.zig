@@ -143,8 +143,8 @@ const owners = [_]Owner{
     .{ .name = "armed", .file = "repr.zig", .owner = "armed" },
     .{ .name = "armed", .file = "repr.zig", .owner = "decide" },
     .{ .name = "armed", .file = "repr.zig", .owner = "exhaust" },
-    .{ .name = "hook", .file = "repr.zig", .owner = "hook" },
-    .{ .name = "hook", .file = "repr.zig", .owner = "decide" },
+    .{ .name = "decision_hook", .file = "repr.zig", .owner = "decision_hook" },
+    .{ .name = "decision_hook", .file = "repr.zig", .owner = "decide" },
     .{ .name = "exhaust", .file = "repr.zig", .owner = "exhaust" },
     .{ .name = "exhaust", .file = "repr.zig", .owner = "refuse" },
     .{ .name = "exhaust", .file = "engine.zig", .owner = "outOfFuel" },
@@ -152,7 +152,7 @@ const owners = [_]Owner{
 };
 
 const private = [_][]const u8{ "trips", "Witness", "armed" };
-const public = [_][]const u8{ "hook", "exhaust" };
+const public = [_][]const u8{ "decision_hook", "exhaust" };
 
 const Sites = struct { counts: [owners.len]usize = @splat(0) };
 
@@ -290,7 +290,10 @@ test "capacity token fixtures outside their permitted owners are rejected" {
             .file = "engine.zig",
             .text = "fn enter() error{FuelExhausted} { return repr.exhaust(.fuel); }",
         },
-        .{ .file = "session.zig", .text = "pub fn f() void { repr.hook.strict = false; }" },
+        .{
+            .file = "session.zig",
+            .text = "pub fn f() void { repr.decision_hook.strict = false; }",
+        },
         .{ .file = "repr.zig", .text = "const forged: Witness = .{ .trips = .full };" },
         .{
             .file = "repr.zig",

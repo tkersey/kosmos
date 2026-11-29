@@ -450,23 +450,23 @@ const Faulted = struct {
     }
 
     fn entered(self: *Faulted, decision: repr.Decision, ordinal: usize) anyerror!void {
-        const injection: repr.Hook = .{ .fault = decision, .ordinal = ordinal };
+        const injection: repr.DecisionHook = .{ .fault = decision, .ordinal = ordinal };
         switch (decision) {
             .admission => {
-                repr.hook = injection;
+                repr.decision_hook = injection;
                 var session = try self.fixture.session(a);
                 session.deinit();
             },
             .pin, .segment, .settle => {
                 var session = try self.fixture.session(a);
                 defer session.deinit();
-                repr.hook = injection;
+                repr.decision_hook = injection;
                 _ = try session.run(null);
             },
             .materialize => {
                 var stored = try storedReplied(&self.fixture) orelse return error.NoFixture;
                 defer stored.deinit();
-                repr.hook = injection;
+                repr.decision_hook = injection;
                 _ = try stored.run(null);
             },
             .compact => {
@@ -474,7 +474,7 @@ const Faulted = struct {
                 defer session.deinit();
                 _ = try session.run(null);
                 session.tainted = true;
-                repr.hook = injection;
+                repr.decision_hook = injection;
                 var transaction = try session.begin();
                 transaction.rollback();
             },
@@ -484,7 +484,7 @@ const Faulted = struct {
                 try pair.pump();
                 const outer = &pair.candidate.outer;
                 try std.testing.expect(outer.* == .compiled);
-                repr.hook = injection;
+                repr.decision_hook = injection;
                 if (decision == .reoptimize) {
                     var transaction = try outer.begin();
                     transaction.rollback();
@@ -498,7 +498,7 @@ const Faulted = struct {
             .selection => {
                 var fresh = try core.Prepared.initRealization(a, w6.image, .core);
                 defer fresh.deinit();
-                repr.hook = injection;
+                repr.decision_hook = injection;
                 try fresh.selectCompiled(a);
             },
         }
@@ -511,13 +511,13 @@ test "decision entry points propagate the injected ordinary errors" {
     var faulted: Faulted = undefined;
     try faulted.init();
     defer faulted.deinit();
-    defer repr.hook = .{};
+    defer repr.decision_hook = .{};
     for (std.enums.values(repr.Decision)) |decision| {
         for (0..injected_names_max) |ordinal| {
             const entered = faulted.entered(decision, ordinal);
-            const names = repr.hook.names;
-            try std.testing.expectEqual(null, repr.hook.fault);
-            const raised = repr.hook.raised orelse {
+            const names = repr.decision_hook.names;
+            try std.testing.expectEqual(null, repr.decision_hook.fault);
+            const raised = repr.decision_hook.raised orelse {
                 try entered;
                 try std.testing.expectEqual(0, names);
                 break;
@@ -530,7 +530,7 @@ test "decision entry points propagate the injected ordinary errors" {
                 });
                 return err;
             };
-            repr.hook = .{};
+            repr.decision_hook = .{};
             if (ordinal + 1 == names) break;
         } else return error.Unexhausted;
     }

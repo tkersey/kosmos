@@ -227,8 +227,8 @@ fn except(comptime cause: engine.Cause) []const engine.Cause {
 
 fn decides(comptime E: type) !usize {
     @setEvalBranchQuota(1 << 16);
-    repr.hook.strict = false;
-    defer repr.hook.strict = true;
+    repr.decision_hook.strict = false;
+    defer repr.decision_hook.strict = true;
     var causes: usize = 0;
     inline for (@typeInfo(E).error_set.error_names.?) |name| {
         const err: E = @field(E, name);
@@ -284,8 +284,8 @@ const Nested = struct {
 };
 
 test "an inner allocation trip leaves the outer error unwitnessed until the outer trips" {
-    repr.hook.strict = false;
-    defer repr.hook.strict = true;
+    repr.decision_hook.strict = false;
+    defer repr.decision_hook.strict = true;
     try std.testing.expectError(error.OutOfMemory, repr.decide(.segment, Nested.outer, .{}));
     const decided = try repr.decide(.segment, Nested.after, .{});
     try std.testing.expectEqual(engine.Cause.allocation, decided.refused);
