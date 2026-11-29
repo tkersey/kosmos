@@ -152,7 +152,7 @@ comptime {
             }
         }
     }
-    const expected: u128 = 0xf306b0cd8a7e77bfc716ad838532a0cb;
+    const expected: u128 = 0x8bf805eeabc80ca103d807dafec1ea89;
     if (digest.final() != expected)
         @compileError(std.fmt.comptimePrint("stable host API changed: 0x{x}", .{digest.final()}));
 }
