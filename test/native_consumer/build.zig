@@ -15,11 +15,6 @@ pub fn build(b: *std.Build) void {
             "host-cpu",
             "CPU model for -Dhost-target (default: baseline)",
         ),
-        .@"qualify-candidate" = b.option(
-            bool,
-            "qualify-candidate",
-            "Run the consumer against the qualification candidate",
-        ) orelse false,
     });
     const imports: []const std.Build.Module.Import = &.{
         .{ .name = "kosmos", .module = dependency.module("kosmos") },
