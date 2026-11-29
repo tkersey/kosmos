@@ -492,11 +492,10 @@ pub const Session = struct {
 
     fn startFundedEntry(self: *Session) Error!void {
         const executor = try self.executorFor();
-        var inputs: [kci.operands_max]Native = undefined;
         const machine_ = &executor.main;
         machine_.entries = .{ .functions = if (self.entry_counter) |c| c.functions else &.{} };
         machine_.returns = .{ .functions = if (self.return_counter) |c| c.functions else &.{} };
-        try machine_.start(self.code.main.image.entry, try self.decodeArguments(&inputs));
+        try machine_.start(self.code.main.image.entry, try self.decodeArguments(machine_.inputScratch()));
     }
 
     fn runFundedEntry(self: *Session, steps: u64) Error!?base.Observation {
