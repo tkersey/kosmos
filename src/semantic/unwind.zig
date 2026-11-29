@@ -804,14 +804,23 @@ fn walkUnwindControl(
         }
         walk = try e.when(try is(e, selected_record, @backingInt(kind)), body, walk);
     }
-    walk = try e.when(try is(
-        e,
-        selected_record,
-        @backingInt(g.NodeTag.protection),
-    ), try e.call(d.cleanup.run, &.{ bindings.input, try e.payload(
-        selected_record,
-        @backingInt(g.NodeTag.protection),
-    ), bindings.exit_ref, bindings.root_exit }), walk);
+    const protection = try e.payload(selected_record, @backingInt(g.NodeTag.protection));
+    const normal = try e.call(d.cleanup.run, &.{
+        bindings.input, protection, bindings.exit_ref, bindings.exit,
+    });
+    const ambient = try e.call(d.cleanup.run, &.{
+        bindings.input, protection, bindings.exit_ref, bindings.root_exit,
+    });
+    const stop = try e.payload(try field(e, bindings.exit, g.Exit, "stop"), 1);
+    const target = try field(e, protection, @FieldType(g.Node, "protection"), "return_to");
+    const after = try e.payload(target, 1);
+    const returning = try e.binary(.equal, try e.field(stop, 0), try e.field(after, 0));
+    const run = try e.when(try is(e, try e.field(bindings.exit, 0), 0), try e.when(
+        returning,
+        normal,
+        ambient,
+    ), ambient);
+    walk = try e.when(try is(e, selected_record, @backingInt(g.NodeTag.protection)), run, walk);
     walk = try e.when(try is(
         e,
         selected_record,

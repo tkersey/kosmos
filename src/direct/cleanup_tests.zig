@@ -25,6 +25,8 @@ const Case = struct {
     result: enum { completed, failed, cancelled },
     yields: usize = 0,
     cancel_at: ?usize = null,
+    second_at: ?usize = null,
+    expected_reason: []const u8 = "stop",
     cancel_on_capture: bool = false,
     value: []const u8 = &completed,
     requests: usize = 0,
@@ -78,6 +80,7 @@ const Trace = struct {
                 if (cancel_yielded) return .resume_yield;
                 self.yields += 1;
                 if (case.cancel_at == self.yields) return .{ .cancel = .{ .text = "stop" } };
+                if (case.second_at == self.yields) return .{ .cancel = .{ .text = "second" } };
                 return .resume_yield;
             },
             .requested => |event| {
@@ -112,7 +115,7 @@ const Trace = struct {
             },
             .cancelled => |cancel| {
                 try std.testing.expectEqual(.cancelled, case.result);
-                try std.testing.expectEqualStrings("stop", cancel.reason.text);
+                try std.testing.expectEqualStrings(case.expected_reason, cancel.reason.text);
                 try std.testing.expectEqualSlices(u8, &.{0}, cancel.cleanup_failures);
             },
             else => return error.UnexpectedOutcome,
@@ -356,6 +359,21 @@ test "running cleanup transfers its owned result and settles its oracle outcome 
             .cleanup_failures = &.{0},
             .failure_reason = "stop",
         },
+        .{
+            .image = deferred_yield,
+            .result = .cancelled,
+            .yields = 2,
+            .second_at = 2,
+            .expected_reason = "second",
+        },
+        .{
+            .image = deferred_yield,
+            .result = .cancelled,
+            .yields = 2,
+            .cancel_at = 1,
+            .second_at = 2,
+            .expected_reason = "second",
+        },
     };
     var failures: usize = 0;
     for (cases, 0..) |case, index| {
@@ -366,6 +384,15 @@ test "running cleanup transfers its owned result and settles its oracle outcome 
         };
     }
     try std.testing.expectEqual(0, failures);
+}
+
+test "a normal protected return inside a cancelled cleanup receives its local primary" {
+    _ = try compareLanes(.{
+        .image = @embedFile("../../test/direct/cleanup-local-primary.bpi3"),
+        .result = .cancelled,
+        .cancel_at = 2,
+        .yields = 3,
+    });
 }
 
 test "8.1.0 captured cleanup on the live exit chain is invalid input to restore" {

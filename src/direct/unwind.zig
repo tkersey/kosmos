@@ -525,7 +525,15 @@ fn unwindNode(
         .region_scope => |scope| try position(session, scope.return_to, &.{}),
         .injection => |injected| try position(session, injected.continuation, &.{}),
         .disposal_return => |disposal| try position(session, disposal.parent, disposal.values),
-        .protection => |protection| try runCleanup(session, protection, exit_reference, root_exit),
+        .protection => |protection| try runCleanup(
+            session,
+            protection,
+            exit_reference,
+            if (exit.reason == .normal and std.meta.eql(exit.stop, protection.return_to))
+                exit
+            else
+                root_exit,
+        ),
         .cleanup_return => |frame| try crossedCleanupReturn(session, frame, exit),
         else => return error.InvalidState,
     }
@@ -535,7 +543,7 @@ fn runCleanup(
     session: *Session,
     protection: @FieldType(g.Node, "protection"),
     exit_reference: g.NodeRef,
-    root_exit: g.Exit,
+    protected_exit: g.Exit,
 ) Error!void {
     var obligation = (try session.store.get(protection.obligation.node)).obligation;
     if (obligation.status != .pending) return error.InvalidState;
@@ -554,7 +562,7 @@ fn runCleanup(
     defer scratch.deinit();
     var values = session.evaluator(scratch.allocator());
     const computation = session.program.schemas[@intCast(cleanup.schema)].internal.computation;
-    const info = try information(session, &values, computation.parameters[0], root_exit);
+    const info = try information(session, &values, computation.parameters[0], protected_exit);
     session.status = .active;
     const arguments = if (resource) |owned| &[_]g.Value{ info, owned } else &[_]g.Value{info};
     try session.applyComputation(cleanup, arguments, frame, protection.evidence, protection.region);
