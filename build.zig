@@ -82,7 +82,6 @@ pub fn build(b: *std.Build) void {
         .direct_checks = direct_checks,
     });
     const portable_checks = configurePortableChecks(b, kernel, fixtures);
-    const activation = configureActivation(b, wasm_modules);
     configureQualification(
         b,
         host_modules.target,
@@ -91,7 +90,7 @@ pub fn build(b: *std.Build) void {
         foreign_checks,
         source_checks,
         portable_checks,
-        activation,
+        configureActivation(b, wasm_modules),
     );
     if (options.compile_only) configureCompileOnly(b);
 }
