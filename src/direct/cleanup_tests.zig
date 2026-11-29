@@ -126,12 +126,12 @@ const Trace = struct {
 
     fn countOwners(
         self: *Trace,
-        bytes: []const u8,
+        cut: boundary.Checkpoint,
         image: []const u8,
         prepared: boundary.Prepared,
         host: *w6.Public.Host,
     ) !bool {
-        var graph = try data.state_image.decodeGraphBorrowed(a, bytes, .{});
+        var graph = try data.state_image.decodeGraphBorrowed(a, cut.state, .{});
         defer graph.deinit();
         const state = graph.state;
         var captured = false;
@@ -153,7 +153,8 @@ const Trace = struct {
             .cleanup_return => |owner| {
                 const parent = owner.parent orelse continue;
                 if (state.nodes[parent.id].record != .disposal_return) continue;
-                if (self.markers == 0) try checkMarker(state, index, image, host, prepared);
+                if (self.markers == 0)
+                    try checkMarker(state, index, image, host, prepared, cut.producer);
                 marked = true;
             },
             else => {},
@@ -170,9 +171,9 @@ fn run(case: Case, lane: w6.Lane, restore: bool) !Result {
     const prepared = try w6.prepareLane(host, a, case.image, lane);
     defer host.releasePrepared(prepared) catch |err| std.debug.panic("{t}", .{err});
     var resident: ?boundary.Resident = if (case.start) |state|
-        try host.restore(prepared, a, state)
+        try host.restore(prepared, a, state, boundary.packaged_root, null).result
     else
-        try host.start(prepared, a, &.{});
+        try host.start(prepared, a, &.{}, null).result;
     defer if (resident) |live|
         host.discardResident(live) catch |err| std.debug.panic("{t}", .{err});
     var control: protocol.Control = .none;
@@ -186,7 +187,7 @@ fn run(case: Case, lane: w6.Lane, restore: bool) !Result {
         const pubn = try host.publish(resident.?, .{ .encoded = a }, control, .{
             .quantum = quantum(control),
             .checkpoint = .receipt,
-        });
+        }).result;
         defer a.free(pubn.outcome.encoded);
         const cut = pubn.checkpoint orelse return error.MissingCheckpoint;
         defer a.free(cut.state);
@@ -195,7 +196,7 @@ fn run(case: Case, lane: w6.Lane, restore: bool) !Result {
             a.free(bytes);
             trace.switched = null;
         }
-        const frontier = try trace.countOwners(cut.state, case.image, prepared, host);
+        const frontier = try trace.countOwners(cut, case.image, prepared, host);
         const physical = try w6.Public.Diagnostics.physical(host, resident.?);
         try std.testing.expectEqualStrings(@tagName(lane), @tagName(physical.executor));
         if (lane == .compiled) try std.testing.expect(physical.segments != 0);
@@ -212,11 +213,11 @@ fn run(case: Case, lane: w6.Lane, restore: bool) !Result {
             .marked_cuts = trace.markers,
         };
         if (frontier and lane == .compiled)
-            trace.switched = try forcedBaseSuccessor(host, prepared, cut.state, control);
+            trace.switched = try forcedBaseSuccessor(host, prepared, cut, control);
         if (restore) {
             try host.transferCheckpoint(resident.?, cut);
             resident = null;
-            resident = try host.restore(prepared, a, cut.state);
+            resident = try host.restore(prepared, a, cut.state, cut.producer, null).result;
         }
     }
     return error.TooManyCuts;
@@ -229,18 +230,18 @@ fn quantum(control: protocol.Control) u64 {
 fn forcedBaseSuccessor(
     host: *w6.Public.Host,
     prepared: boundary.Prepared,
-    state: []const u8,
+    cut: boundary.Checkpoint,
     control: protocol.Control,
 ) ![]u8 {
-    const resident = try host.restore(prepared, a, state);
+    const resident = try host.restore(prepared, a, cut.state, cut.producer, null).result;
     defer host.discardResident(resident) catch |err| std.debug.panic("{t}", .{err});
-    try host.beginAdvance(resident, control, quantum(control));
-    var progress = try host.pump(resident, 1);
+    try host.beginAdvance(resident, control, quantum(control), null).result;
+    var progress = try host.pump(resident, 1).result;
     const physical = try w6.Public.Diagnostics.physical(host, resident);
     try std.testing.expectEqual(.base, physical.executor);
     for (0..256) |_| switch (progress) {
-        .cut => return host.checkpoint(resident, a),
-        .suspended => progress = try host.pump(resident, 65536),
+        .cut => return (try host.checkpoint(resident, a, null).result).state,
+        .suspended => progress = try host.pump(resident, 65536).result,
         else => return error.UnexpectedPump,
     };
     return error.TooManyPumps;
@@ -252,6 +253,7 @@ fn checkMarker(
     image: []const u8,
     host: *w6.Public.Host,
     prepared: boundary.Prepared,
+    producer: boundary.ProducingRoot,
 ) !void {
     const nodes = try a.dupe(data.process_state.Node, state.nodes);
     defer a.free(nodes);
@@ -268,26 +270,27 @@ fn checkMarker(
     var altered = state;
     altered.nodes = nodes;
     owner.parent = marker.parent;
-    try rejectedMarker(host, prepared, altered);
+    try rejectedMarker(host, prepared, altered, producer);
     owner.parent = ref;
     const schema = marker.schema;
     marker.schema = for (guest.program().schemas, 0..) |shape, index| {
         if (shape == .internal and shape.internal == .resumption and index != schema) break index;
     } else return error.MissingResumption;
-    try rejectedMarker(host, prepared, altered);
+    try rejectedMarker(host, prepared, altered, producer);
     marker.schema = schema;
     marker.values = &.{.{ .schema = 0, .body = .{ .scalar = @splat(0) } }};
-    try rejectedMarker(host, prepared, altered);
+    try rejectedMarker(host, prepared, altered, producer);
 }
 
 fn rejectedMarker(
     host: *w6.Public.Host,
     prepared: boundary.Prepared,
     state: data.process_state.State,
+    producer: boundary.ProducingRoot,
 ) !void {
     const bytes = try data.state_image.emit(a, state);
     defer a.free(bytes);
-    const result = host.restore(prepared, a, bytes);
+    const result = host.restore(prepared, a, bytes, producer, null).result;
     if (result) |live| {
         try host.discardResident(live);
         return error.AcceptedInvalidMarker;
@@ -320,7 +323,7 @@ fn rejectSpuriousMarker(
         } } };
         frame.parent = .{ .id = state.nodes.len };
         state.nodes = nodes;
-        return rejectedMarker(host, prepared, state);
+        return rejectedMarker(host, prepared, state, boundary.packaged_root);
     }
     return error.MissingCleanup;
 }
@@ -377,7 +380,8 @@ test "8.1.0 captured cleanup on the live exit chain is invalid input to restore"
     for (std.meta.tags(w6.Lane)) |lane| {
         const prepared = try w6.prepareLane(host, a, owned, lane);
         defer host.releasePrepared(prepared) catch |err| std.debug.panic("{t}", .{err});
-        try std.testing.expectError(error.InvalidInput, host.restore(prepared, a, old_capture));
+        const result = host.restore(prepared, a, old_capture, boundary.packaged_root, null);
+        try std.testing.expectError(error.InvalidInput, result.result);
         try rejectSpuriousMarker(host, prepared, state.state);
         if (lane == .base) try rejectBeforeClaim(host, prepared, state.state);
     }
@@ -394,14 +398,14 @@ fn rejectBeforeClaim(
     state.roots.exit = null;
     const valid = try data.state_image.emit(a, state);
     defer a.free(valid);
-    const source = try host.restore(prepared, a, valid);
+    const source = try host.restore(prepared, a, valid, boundary.packaged_root, null).result;
     var live = true;
     defer if (live) host.discardResident(source) catch |err| std.debug.panic("{t}", .{err});
     const receipt = try host.publishCapsule(source, a, .guest_cut, .{
         .execution = @splat(21),
         .custody = @splat(22),
         .publication = null,
-    });
+    }, null).result;
     defer a.free(receipt.capsule);
     try host.transferCapsule(source, receipt, .guest_cut);
     live = false;
@@ -418,9 +422,20 @@ fn rejectBeforeClaim(
         a,
         incompatible,
         verifier,
-    ));
+        null,
+        .{},
+        null,
+    ).result);
     try std.testing.expect(!claimed);
-    const restored = try host.restoreCapsule(prepared, a, receipt.capsule, verifier);
+    const restored = try host.restoreCapsule(
+        prepared,
+        a,
+        receipt.capsule,
+        verifier,
+        null,
+        .{},
+        null,
+    ).result;
     defer host.discardResident(restored) catch |err| std.debug.panic("{t}", .{err});
     try std.testing.expect(claimed);
 }
