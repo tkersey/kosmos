@@ -76,9 +76,11 @@ test "runtime observation failures preserve restored terminal state and retry bi
     defer completed.deinit();
     const checkpoint = try owner.checkpoint(a);
     defer a.free(checkpoint);
-    var measuring = std.testing.FailingAllocator.init(a, .{});
+    var measuring = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
     var reference = try runtime.Resident.restore(measuring.allocator(), &prepared, checkpoint);
     defer finish(&reference);
+    _ = try reference.runtimeBinding();
+    _ = try reference.diagnostics();
     const start = measuring.alloc_index;
     var expected = try reference.runtimeObservation(a);
     defer expected.deinit();
@@ -112,7 +114,7 @@ fn checkObservationRetry(
     expected: []const u8,
     offset: usize,
 ) !void {
-    var failing = std.testing.FailingAllocator.init(a, .{});
+    var failing = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
     var owner = try runtime.Resident.restore(failing.allocator(), prepared, checkpoint);
     defer finish(&owner);
     const before = try owner.runtimeBinding();

@@ -362,15 +362,7 @@ fn inspectAnchor(
                     parameters[0],
                     selected.bundle().recovery.layout.service_machine,
                 );
-            var recovered = try reify(
-                temporary,
-                session,
-                selected,
-                guest,
-                values,
-                machine,
-                fuel,
-            );
+            var recovered = try reify(temporary, session, selected, guest, values, machine, fuel);
             recovered.deinit();
             result.committed += 1;
         },

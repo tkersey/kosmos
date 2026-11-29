@@ -77,7 +77,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Destination` | union | `(enum(u1)) { encoded: Allocator = 0, buffer: []u8 = 1 }` |
 | `kosmos.ProducingRoot` | union | `(enum(u1)) { build: Digest = 0, authored: semantic.lineage_root.Approved = 1 }` |
 | `kosmos.RootedCheckpoint` | struct | `{ state: []u8, producer: ProducingRoot }` |
-| `kosmos.packaged_root` | value | `ProducingRoot = .{ .build = { 167, 220, 10, 15, 160, 128, 228, 154, 216, 83, 214, 177, 11, 1, 127, 51, 28, 212, 146, 162, 78, 168, 229, 16, 23, 178, 53, 75, 26, 61, 100, 135 } }` |
+| `kosmos.packaged_root` | value | `ProducingRoot = .{ .build = { 1, 23, 227, 118, 117, 56, 194, 77, 50, 18, 1, 35, 210, 94, 132, 189, 73, 191, 221, 101, 243, 208, 125, 37, 127, 235, 243, 14, 93, 8, 69, 237 } }` |
 | `kosmos.CheckpointMode` | enum | `(u2) { none = 0, inline_state = 1, receipt = 2 }` |
 | `kosmos.Publication` | struct | `{ producer: ProducingRoot, outcome: Published, checkpoint: ?Checkpoint, trace: ?Instrumentation.Output, guest_work: u64 }` |
 | `kosmos.Published` | union | `(enum(u1)) { encoded: []u8 = 0, buffer: usize = 1 }` |
@@ -161,7 +161,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Compiler.ValidationPolicy` | struct | `{ work: u64 = 64000000, approved_roots: []const Digest = &.{} }` |
 | `kosmos.Compiler.RootSource` | struct | `{ module: source.ast.Module, roles: []const Compiler.SourceRole, entries: Compiler.SourceEntries, helpers: [4]u64, hooks: semantic.authored_root.Hooks = .{ .control = null, .storage = null } }` |
 | `kosmos.Compiler.Options` | struct | `{ hooks: Instrumentation.Hooks = .{ .control = false, .storage = false }, policy: Compiler.Policy = .{ .work = 8000000, .keys_per_function = 128, .depth = 1024 } }` |
-| `kosmos.Compiler.horos_package` | value | `*const [56:0]u8 = "horos-9.0.0-flclaKp1XQD6PJYYfr_RB_Kks4dvg_lrJ2xCxWPVDN3z"` |
+| `kosmos.Compiler.horos_package` | value | `*const [56:0]u8 = "horos-9.0.0-flclaEyQXQC1Xl3LsbpDwp8G7h-vSIyo9go1MyiARTZz"` |
 | `kosmos.Compiler.RecordProposal` | struct | `{ selected: source.ast.Module, steps: []const source.relation_record.Step, interfaces: ?Compiler.Interfaces = null }` |
 | `kosmos.Compiler.SourceReferences` | struct | `{ source: Digest, users: []const []const []const source.relation_relocate.Reference }` |
 | `kosmos.Compiler.Interfaces` | struct | `{ roles: []const Compiler.SourceRole, entries: Compiler.SourceEntries, helpers: [4]u64, layout: Compiler.Layout, input: enum (u1) { program_and_initial = 0, initial = 1 } }` |
