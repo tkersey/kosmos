@@ -749,3 +749,8 @@ drive, guest transitions (`Session.run`) account for 70% of drive samples and
 checkpoint serialization with admission for 21%; `readValueMetered`, inside
 both, accounts for 20%, about 0.3 ms per step. The core spends 11–15% of a
 1.3-second step there.
+
+At `062a096`, five macOS arm64 ReleaseSafe samples of the compiled core through
+the Host gave a median W6 drive of 51.236 ms and a median warm restore of
+8.144 ms. Compiling and validating the main and projector took 4.459 ms median
+and peaked at 2,516,158 bytes.
