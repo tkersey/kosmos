@@ -1,5 +1,10 @@
 const std = @import("std");
 const kernel_abi = @import("src/kernel/abi.zig");
+pub const packaged_direct_qualified = std.mem.eql(
+    u8,
+    @import("src/semantic_packaged.zig").artifact_sha256,
+    &std.fmt.bytesToHex(@import("src/direct/qualification.zig").artifact_sha256, .lower),
+);
 const Profile = struct {
     zig: []const u8,
     target: []const u8,
@@ -206,11 +211,11 @@ fn configureOptions(b: *std.Build) Options {
         "economy-workload",
         "Select one semantic economy workload",
     );
-    const kernel_realization = b.option(
+    const kernel_realization: ?[]const u8 = b.option(
         []const u8,
         "kernel-realization",
         "Select the kernel and native peer realization: core, direct or lockstep",
-    );
+    ) orelse if (packaged_direct_qualified) null else "core";
     const capacities = configureCapacities(b, profile);
     const package = @import("build.zig.zon");
     const kernel_mode = std.meta.stringToEnum(

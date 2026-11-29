@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) void {
         bool,
         "candidate-core",
         "Run the intermediate evaluator on core",
-    ) orelse false);
+    ) orelse !@import("kosmos").packaged_direct_qualified);
     module.addOptions("selection", selection);
     const example = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = dependency.path("examples/host.zig"),
