@@ -1,6 +1,6 @@
 name: Closed pull request caches
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
 permissions:
   actions: write

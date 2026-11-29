@@ -428,9 +428,10 @@ others and every entry of an older key version (`kosmos-native-v<N>-` with N bel
 workflow's `KOSMOS_CACHE_VERSION`, or with no version); a newer version's entries, saved
 by a later workflow on the same ref, stay. If
 the ref's pull request has closed, it deletes every cache of the ref. Closing a pull
-request runs `Closed pull request caches` from the base branch through
-`pull_request_target`, also without checkout and with only `actions: write`; it deletes
-every cache of the pull request's merge ref. A run still in progress at the close can
+request runs `Closed pull request caches` through `pull_request`, also without checkout
+and with only `actions: write`; it deletes every cache of the pull request's merge ref.
+A fork's pull request runs it with a read-only token, and its ref holds no caches to
+delete. A run still in progress at the close can
 save after that, and its own retention job then finds the pull request closed and
 deletes those saves. Neither job can turn a run red. Each warns about a failed deletion
 and waits up to 30 seconds for the cache list to drop deleted entries, then warns about
@@ -462,7 +463,8 @@ has its own retention job, and an attempt whose retention is still to finish, st
 with a warning, timed out or was cancelled, keeps them until a later retention of the
 same or a newer version on the same ref succeeds. A closed pull
 request's ref holds none once `Closed pull request caches` or a later retention on it
-succeeds; when that cleanup stops with a warning, times out or is cancelled and no run
+succeeds; when that cleanup stops with a warning, times out, is cancelled or never starts
+(GitHub starts no `pull_request` run for a pull request with a merge conflict) and no run
 follows, its entries stay until GitHub removes caches unused for seven days.
 These counts hold for the entries of this workflow and its later versions. A full rerun
 of a run from before it, possible for 30 days after that run, saves under that run's
