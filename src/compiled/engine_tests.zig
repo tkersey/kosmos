@@ -34,10 +34,7 @@ test "the packaged main and four helpers lower to nonempty op arrays" {
 fn encode(module: source.Module) ![]u8 {
     var lowered = try source.lower(a, module);
     defer lowered.deinit();
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(lowered.program));
-    errdefer a.free(bytes);
-    _ = try lowered.encode(a, bytes);
-    return bytes;
+    return lowered.encode(a);
 }
 
 test "countdown from 300 completes with zero and the base transition count" {

@@ -12,7 +12,7 @@ test "behavior: exported mixed library client returns its scoped callable result
     const Client = @import("authoring_client").Application;
     var compiled = try horos.program.lower(testing.allocator, Client);
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var input: [17]u8 = @splat(0);
     std.mem.writeInt(u64, input[1..9], 7, .little);
@@ -57,7 +57,7 @@ test "ownership: encoded cursors export canonical immutable checkpoints and rest
     } }));
     var compiled = try source.lower(testing.allocator, builder.module(entry, unit));
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var input: [513]u8 = undefined;
     input[0] = 64;
@@ -92,7 +92,7 @@ test "behavior: owned FIFO package queues preserve scheduling through instructio
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try source.examples.schedulerFifo(&builder));
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{});
     defer session.deinit();
     try testing.expect(try drive(&session, null) == .yielded);
     const checkpoint = try session.checkpoint(testing.allocator);
@@ -176,7 +176,7 @@ test "behavior: fast projections still reject malformed unselected input payload
         try builder.define(entry, try builder.pure(projected));
         var compiled = try source.lower(testing.allocator, builder.module(entry, unit));
         defer compiled.deinit();
-        const image = try programBytes(compiled.program);
+        const image = try compiled.encode(testing.allocator);
         defer testing.allocator.free(image);
         const truncated: []const u8 = if (variant)
             &.{ 0, 16 }
@@ -209,7 +209,7 @@ test "behavior: higher-order scoped bodies retain definition and use capabilitie
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try source.examples.retainedScope(&builder));
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     for ([_]bool{ false, true }) |cancel| {
         var session = try Session.initImage(testing.allocator, image, &.{});
@@ -299,7 +299,11 @@ test "behavior: retained scoped interaction agrees at every quantum with general
             }
             program.handlers = handlers;
         }
-        var session = try initFromImage(testing.allocator, program, &.{});
+        var session = try initFromImage(
+            testing.allocator,
+            horos.data.program_image.Image.unhinted(program),
+            &.{},
+        );
         defer session.deinit();
         var yields: usize = 0;
         var releases: usize = 0;
@@ -428,7 +432,7 @@ test "behavior: tail clause checkpoints retain body cleanup on cancellation" {
     defer compiled.deinit();
     const selected = compiled.program.handlers[0].clauses[0];
     try testing.expect(selected.strategy == .tail);
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var session = try Session.initImage(testing.allocator, image, &.{1});
     defer session.deinit();
@@ -492,7 +496,7 @@ test "behavior: immediate lexical calls preserve checked results and retained ca
         defer compiled.deinit();
         var session = try initFromImage(
             testing.allocator,
-            compiled.program,
+            compiled.image(),
             &.{ 40, 0, 0, 0, 0, 0, 0, 0 },
         );
         defer session.deinit();
@@ -505,7 +509,7 @@ test "behavior: immediate lexical calls preserve checked results and retained ca
         );
         var overflow = try initFromImage(
             testing.allocator,
-            compiled.program,
+            compiled.image(),
             &(@as([8]u8, @splat(0xff))),
         );
         defer overflow.deinit();
@@ -550,7 +554,7 @@ test "ownership: live owned unwind preserves physical ownership and retry under 
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try source.examples.ownership(&builder));
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
@@ -744,7 +748,7 @@ test "ownership: rollback preserves replies cleanup and reentry on publication f
         defer builder.deinit();
         var compiled = try source.lower(testing.allocator, try example(&builder));
         defer compiled.deinit();
-        const image = try programBytes(compiled.program);
+        const image = try compiled.encode(testing.allocator);
         defer testing.allocator.free(image);
         var prepared = try kosmos.Prepared.init(testing.allocator, image);
         defer prepared.deinit();
@@ -807,7 +811,7 @@ test "behavior: resident output capacity and checkpoint transfer preserve custod
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try retainedInputExample(&builder));
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
@@ -868,7 +872,7 @@ test "ownership: shallow resumption preserves every resident boundary after fail
         try source.examples.shallowResumptions(&builder),
     );
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
@@ -938,7 +942,7 @@ test "behavior: independent native residents release shared preparation exactly 
         try source.examples.installations(&builder, 1),
     );
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var memory: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
     defer if (memory.deinit() != .ok) @panic("shared preparation leaked");
@@ -984,7 +988,7 @@ test "behavior: resident progress defers checkpoint publication until explicitly
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try retainedInputExample(&builder));
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
@@ -1026,7 +1030,7 @@ fn checkedCheckpoint(subject: *Session) !void {
     defer decoded.deinit();
     try horos.data.state_admission.validateStable(
         testing.allocator,
-        subject.program,
+        (try subject.driver.guest.admitted()).image(),
         decoded.state,
     );
     const reencoded = try horos.data.state_image.emit(testing.allocator, decoded.state);
@@ -1114,7 +1118,7 @@ test "ownership: failed PST3 export retains exactly the same resident instructio
         try source.examples.installations(&builder, 1),
     );
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{});
     defer session.deinit();
     try testing.expect(try session.run(1) == .progressed);
     const before = try session.checkpoint(testing.allocator);
@@ -1131,13 +1135,12 @@ test "ownership: failed PST3 export retains exactly the same resident instructio
 
 fn initFromImage(
     allocator: std.mem.Allocator,
-    program: horos.data.activation.Program,
+    source_image: horos.data.program_image.Image,
     arguments: []const u8,
 ) !Session {
     const codec = horos.data.program_image;
-    const image = try allocator.alloc(u8, try codec.encodedLength(program));
+    const image = try codec.encodeAlloc(allocator, source_image);
     defer allocator.free(image);
-    _ = try codec.encode(allocator, program, image);
     const result = try Session.initImage(allocator, image, arguments);
     @memset(image, 0xff);
     return result;
@@ -1145,10 +1148,7 @@ fn initFromImage(
 
 fn programBytes(program: horos.data.activation.Program) ![]u8 {
     const codec = horos.data.program_image;
-    const bytes = try testing.allocator.alloc(u8, try codec.encodedLength(program));
-    errdefer testing.allocator.free(bytes);
-    _ = try codec.encode(testing.allocator, program, bytes);
-    return bytes;
+    return codec.encodeAlloc(testing.allocator, codec.Image.unhinted(program));
 }
 
 test "behavior: prepared Programs reuse immutable code and facts across sequential Sessions" {
@@ -1157,7 +1157,7 @@ test "behavior: prepared Programs reuse immutable code and facts across sequenti
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try retainedInputExample(&builder));
     defer compiled.deinit();
-    const bytes = try programBytes(compiled.program);
+    const bytes = try compiled.encode(testing.allocator);
     defer testing.allocator.free(bytes);
     var prepared = try Prepared.init(testing.allocator, bytes);
     defer prepared.deinit();
@@ -1200,7 +1200,7 @@ test "behavior: Sessions retain preparation after all external prepared handles 
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try retainedInputExample(&builder));
     defer compiled.deinit();
-    const bytes = try programBytes(compiled.program);
+    const bytes = try compiled.encode(testing.allocator);
     defer testing.allocator.free(bytes);
     var prepared = try Prepared.init(testing.allocator, bytes);
     defer prepared.deinit();
@@ -1245,7 +1245,7 @@ test "ownership: failed prepared starts and restores preserve the reusable owner
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try retainedInputExample(&builder));
     defer compiled.deinit();
-    const bytes = try programBytes(compiled.program);
+    const bytes = try compiled.encode(testing.allocator);
     defer testing.allocator.free(bytes);
     var prepared = try kosmos.Prepared.init(testing.allocator, bytes);
     defer prepared.deinit();
@@ -1316,7 +1316,7 @@ test "ownership: fresh invocation binds captures and rejects stale replies witho
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try retainedInputExample(&builder));
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var first = try fresh.invoke(testing.allocator, .{ .image = image, .instance = .{
         .initial_args = &.{ 1, 0, 0, 0, 0, 0, 0, 0 },
@@ -1385,7 +1385,7 @@ test "behavior: current invocation preserves explicit yield polling and cancella
         builder.module(main, try builder.scalar(void)),
     );
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var yielded = try fresh.invoke(testing.allocator, .{
         .image = image,
@@ -1432,7 +1432,7 @@ test "behavior: cancellation rebinds a pending cleanup without repeating its sem
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try source.examples.unwind(&builder));
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{0});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{0});
     defer session.deinit();
     try testing.expect(try session.run(null) == .requested);
     var before = try session.pendingRequest(testing.allocator);
@@ -1488,12 +1488,12 @@ test "ownership: PST3 restore releases every partial owner on allocation failure
         try source.examples.installations(&builder, 1),
     );
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{});
     defer session.deinit();
     _ = try session.run(1);
     const checkpoint = try session.checkpoint(testing.allocator);
     defer testing.allocator.free(checkpoint);
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
@@ -1523,18 +1523,18 @@ test "behavior: PST3 restore rejects wrong identity, code position, slots, and c
         try source.examples.resourceScalar(&builder),
     );
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{});
     defer session.deinit();
     try testing.expect(try session.run(null) == .requested);
     try answerWithValue(&session, &.{ 41, 0, 0, 0, 0, 0, 0, 0 });
     try testing.expect(try session.run(null) == .requested);
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     const checkpoint = try session.checkpoint(testing.allocator);
     defer testing.allocator.free(checkpoint);
     var decoded = try data.state_image.decodeGraph(testing.allocator, checkpoint);
     defer decoded.deinit();
-    try data.state_admission.validateStable(testing.allocator, compiled.program, decoded.state);
+    try data.state_admission.validateStable(testing.allocator, compiled.image(), decoded.state);
     var forged = decoded.state;
     forged.program_identity[0] ^= 1;
     try rejectCheckpoint(image, forged);
@@ -1578,7 +1578,7 @@ test "behavior: PST3 restore rejects aliased unique packages after graph renumbe
         try source.examples.custodyOrder(&builder, 0),
     );
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{});
     defer session.deinit();
     try testing.expect(try session.run(null) == .yielded);
     const checkpoint = try session.checkpoint(testing.allocator);
@@ -1587,9 +1587,9 @@ test "behavior: PST3 restore rejects aliased unique packages after graph renumbe
     defer decoded.deinit();
     const nodes = try testing.allocator.dupe(data.process_state.Node, decoded.state.nodes);
     defer testing.allocator.free(nodes);
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
-    try data.state_admission.validateStable(testing.allocator, compiled.program, decoded.state);
+    try data.state_admission.validateStable(testing.allocator, compiled.image(), decoded.state);
     var first: ?data.graph.Value = null;
     for (nodes) |*node| if (node.record == .package) {
         if (first) |token| {
@@ -1746,7 +1746,7 @@ test "behavior: borrow admission distinguishes older from fresh references throu
                     } else {
                         var compiled = try source.lower(testing.allocator, module);
                         defer compiled.deinit();
-                        var session = try initFromImage(testing.allocator, compiled.program, &.{});
+                        var session = try initFromImage(testing.allocator, compiled.image(), &.{});
                         defer session.deinit();
                         try testing.expect(try drive(&session, null) == .yielded);
                         try session.resumeYield();
@@ -1766,7 +1766,7 @@ test "behavior: resource implementations preserve private authority and loans ac
         defer builder.deinit();
         var compiled = try source.lower(testing.allocator, try example(&builder));
         defer compiled.deinit();
-        var session = try initFromImage(testing.allocator, compiled.program, &.{});
+        var session = try initFromImage(testing.allocator, compiled.image(), &.{});
         defer session.deinit();
         var borrowed = false;
         for ([_][]const u8{
@@ -1804,7 +1804,7 @@ test "behavior: stable cancellation releases the resource while its protected bo
         try source.examples.resourceScalar(&builder),
     );
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{});
     defer session.deinit();
     try testing.expect(try drive(&session, null) == .requested);
     try answerWithValue(&session, &.{ 41, 0, 0, 0, 0, 0, 0, 0 });
@@ -1878,7 +1878,7 @@ test "behavior: stable source installs real handlers and keeps the final checked
             try source.examples.installations(&builder, count),
         );
         defer compiled.deinit();
-        var session = try initFromImage(testing.allocator, compiled.program, &.{});
+        var session = try initFromImage(testing.allocator, compiled.image(), &.{});
         defer session.deinit();
         const result = try drive(&session, null);
         try testing.expect(result == .completed);
@@ -1915,7 +1915,7 @@ test "behavior: stable source retains an external request and joins into the sam
     try builder.define(main, try builder.bind(value, request, branch));
     var compiled = try source.lower(testing.allocator, builder.module(main, unit));
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{1});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{1});
     defer session.deinit();
     try testing.expect(try drive(&session, 0) == .progressed);
     const pending = try drive(&session, null);
@@ -1938,7 +1938,7 @@ test "behavior: stable source owns its input and keeps tail-recursive control bo
     var compiled = try source.lower(testing.allocator, try source.examples.recursive(&builder));
     var session = initFromImage(
         testing.allocator,
-        compiled.program,
+        compiled.image(),
         &.{ 16, 39, 0, 0, 0, 0, 0, 0 },
     ) catch |err| {
         compiled.deinit();
@@ -1967,7 +1967,7 @@ test "behavior: stable source resumes an owned package after its handler clause 
     const module = try escapedPackageExample(&b);
     var compiled = try source.lower(testing.allocator, module);
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{});
     defer session.deinit();
     const observed = try drive(&session, null);
     try testing.expect(observed == .completed);
@@ -1993,10 +1993,10 @@ test "ownership: stable source releases partial native owners at every allocatio
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try source.examples.deep(&builder));
     defer compiled.deinit();
-    var reference = try initFromImage(testing.allocator, compiled.program, &.{});
+    var reference = try initFromImage(testing.allocator, compiled.image(), &.{});
     defer reference.deinit();
     try testing.expect(try drive(&reference, null) == .completed);
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
@@ -2009,7 +2009,7 @@ test "behavior: stable source reenters a live template-cell cycle without sharin
         defer builder.deinit();
         var compiled = try source.lower(testing.allocator, try example(&builder));
         defer compiled.deinit();
-        var session = try initFromImage(testing.allocator, compiled.program, &.{});
+        var session = try initFromImage(testing.allocator, compiled.image(), &.{});
         defer session.deinit();
         var result = try drive(&session, 1);
         var yielded = false;
@@ -2050,7 +2050,7 @@ test "behavior: source does not read a reclaimed copyable result only assigned t
     ));
     var compiled = try source.lower(testing.allocator, builder.module(main, unit));
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{});
     defer session.deinit();
     const result = try drive(&session, null);
     try testing.expect(result == .completed);
@@ -2058,7 +2058,11 @@ test "behavior: source does not read a reclaimed copyable result only assigned t
 }
 
 test "behavior: retained template preserves an older activation across loop-slot rebindings" {
-    var session = try initFromImage(testing.allocator, retainedTemplateProgram, &.{});
+    var session = try initFromImage(
+        testing.allocator,
+        horos.data.program_image.Image.unhinted(retainedTemplateProgram),
+        &.{},
+    );
     defer session.deinit();
     const result = try drive(&session, null);
     try testing.expect(result == .completed);
@@ -2073,7 +2077,7 @@ test "behavior: stable shallow value and computation resumptions omit the origin
         try source.examples.shallowResumptions(&builder),
     );
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{});
     defer session.deinit();
     var result = try drive(&session, 1);
     for (0..1_000_000) |_| {
@@ -2097,7 +2101,7 @@ test "behavior: stable injection selects definition-site versus use-site capabil
         var compiled = try source.lower(testing.allocator, try example(&builder));
         defer compiled.deinit();
         for ([_]u8{ 0, 1 }) |injecting| {
-            var session = try initFromImage(testing.allocator, compiled.program, &.{injecting});
+            var session = try initFromImage(testing.allocator, compiled.image(), &.{injecting});
             defer session.deinit();
             var result = try drive(&session, 1);
             var saw_injection = false;
@@ -2128,7 +2132,7 @@ test "behavior: stable cleanup preserves primary failure and resumes external cl
     var compiled = try source.lower(testing.allocator, try source.examples.unwind(&builder));
     defer compiled.deinit();
     for ([_]u8{ 0, 1 }) |primary| {
-        var session = try initFromImage(testing.allocator, compiled.program, &.{primary});
+        var session = try initFromImage(testing.allocator, compiled.image(), &.{primary});
         defer session.deinit();
         for ([_][]const u8{ "example/middle-cleanup", "example/outer-cleanup" }) |name| {
             const pending = try drive(&session, null);
@@ -2165,7 +2169,7 @@ test "behavior: stable cancellation during yielded cleanup preserves the first r
     );
     defer compiled.deinit();
     for ([_]u8{ 0, 1 }) |primary| {
-        var session = try initFromImage(testing.allocator, compiled.program, &.{primary});
+        var session = try initFromImage(testing.allocator, compiled.image(), &.{primary});
         defer session.deinit();
         for (0..2) |round| {
             try testing.expect(try drive(&session, null) == .yielded);
@@ -2194,7 +2198,7 @@ test "behavior: stable unwind preserves lexical and temporary-owner cleanup orde
             try source.examples.custodyOrder(&builder, @intCast(mode)),
         );
         defer compiled.deinit();
-        var session = try initFromImage(testing.allocator, compiled.program, &.{});
+        var session = try initFromImage(testing.allocator, compiled.image(), &.{});
         defer session.deinit();
         var requests: usize = 0;
         var yields: usize = 0;
@@ -2273,7 +2277,7 @@ test "behavior: cancellation preserves cleanup at entry yield request and answer
     var compiled = try source.lower(testing.allocator, b.module(main, integer));
     defer compiled.deinit();
     for (0..4) |phase| {
-        var session = try initFromImage(testing.allocator, compiled.program, &.{});
+        var session = try initFromImage(testing.allocator, compiled.image(), &.{});
         defer session.deinit();
         try testing.expectError(error.InvalidUtf8, session.cancel(.{ .text = &.{0xff} }));
         if (phase >= 1) try testing.expect(try drive(&session, null) == .yielded);
@@ -2301,7 +2305,7 @@ test "behavior: stable clause failure abandons a captured cleanup without losing
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try source.examples.clauseAbort(&builder));
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{});
     defer session.deinit();
     const pending = try drive(&session, null);
     try testing.expect(pending == .requested);
@@ -2326,7 +2330,7 @@ test "behavior: stable generator resumes private state and closes its retained c
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try source.examples.generator(&builder));
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{});
     defer session.deinit();
     var yields: usize = 0;
     var releases: usize = 0;
@@ -2373,7 +2377,7 @@ test "behavior: interaction phases follow atomic dispatch and the installed yiel
         builder.module(module.entry, module.failure),
     );
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var session = try Session.initImage(testing.allocator, image, &.{});
     defer session.deinit();
@@ -2449,7 +2453,7 @@ fn serviceWitness(
         try source.examples.statefulService(&builder);
     var compiled = try source.lower(testing.allocator, module);
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var session = try Session.initImage(testing.allocator, image, &.{});
     defer session.deinit();
@@ -2509,7 +2513,7 @@ test "behavior: stable successor return clauses retain older capability and cell
         try source.examples.successorState(&builder),
     );
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{});
     defer session.deinit();
     try testing.expect(try drive(&session, null) == .yielded);
     try roundTrip(&session);
@@ -2614,7 +2618,11 @@ fn checkReturnPaths(
     var decoded = try data.state_image.decodeGraph(testing.allocator, bytes);
     defer decoded.deinit();
     const state = decoded.state;
-    try data.state_admission.validateStable(testing.allocator, session.program, state);
+    try data.state_admission.validateStable(
+        testing.allocator,
+        (try session.driver.guest.admitted()).image(),
+        state,
+    );
     var selected = std.EnumArray(ReturnPathKind, ?usize).initFill(null);
     var cursor = state.roots.current;
     if (cursor) |ref| {
@@ -2673,7 +2681,7 @@ test "behavior: PST3 return paths reject disposal markers and preserve captured 
         const marker_schema = try b.schema(marker);
         var compiled = try compileDeclarations(b.module(module.entry, module.failure));
         defer compiled.deinit();
-        const image = try programBytes(compiled.program);
+        const image = try compiled.encode(testing.allocator);
         defer testing.allocator.free(image);
         var session = try Session.initImage(
             testing.allocator,
@@ -2737,13 +2745,13 @@ test "behavior: PST3 captured handler state obeys one-shot and multi bounds and 
         };
         var compiled = try compileDeclarations(b.module(module.entry, module.failure));
         defer compiled.deinit();
-        var session = try initFromImage(testing.allocator, compiled.program, &.{});
+        var session = try initFromImage(testing.allocator, compiled.image(), &.{});
         defer session.deinit();
         const bytes = try captureFrameCheckpoint(&session);
         defer testing.allocator.free(bytes);
         var decoded = try data.state_image.decodeGraph(testing.allocator, bytes);
         defer decoded.deinit();
-        try data.state_admission.validateStable(testing.allocator, compiled.program, decoded.state);
+        try data.state_admission.validateStable(testing.allocator, compiled.image(), decoded.state);
         try insertCapturedHandler(&decoded, extra, wide);
         const encoded = try data.state_image.emit(testing.allocator, decoded.state);
         defer testing.allocator.free(encoded);
@@ -2756,7 +2764,7 @@ test "behavior: PST3 captured handler state obeys one-shot and multi bounds and 
         if (!allowed) {
             try testing.expectError(error.InvalidOwnership, data.state_admission.validateStable(
                 testing.allocator,
-                compiled.program,
+                compiled.image(),
                 canonical.state,
             ));
             continue;
@@ -2774,7 +2782,7 @@ fn argumentImage() ![]u8 {
     try builder.define(entry, try builder.pure(try builder.reference(builder.parameter(entry, 1))));
     var compiled = try source.lower(testing.allocator, builder.module(entry, unit));
     defer compiled.deinit();
-    return programBytes(compiled.program);
+    return compiled.encode(testing.allocator);
 }
 
 fn argumentBytes(size: usize) ![]u8 {
@@ -2980,7 +2988,7 @@ test "behavior: handler continuation preserves staged operands across checkpoint
         try source.examples.installations(&builder, 8),
     );
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{});
     defer session.deinit();
     for (0..256) |_| {
         var before = try guestState(&session);
@@ -3043,7 +3051,7 @@ test "ownership: prepared contracts retain encoded bytes without canonicalizatio
     } }));
     var compiled = try source.lower(testing.allocator, b.module(entry, try b.scalar(void)));
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
@@ -3284,7 +3292,7 @@ test "behavior: public suspension releases large dead input backing while preser
             request_boundary,
         ));
         defer compiled.deinit();
-        const image = try programBytes(compiled.program);
+        const image = try compiled.encode(testing.allocator);
         defer testing.allocator.free(image);
         var prepared = try kosmos.Prepared.init(testing.allocator, image);
         defer prepared.deinit();
@@ -3335,7 +3343,7 @@ test "ownership: suspension reclamation preserves exhaustive rollback and large 
         try smallSurvivorExample(&builder, false, true),
     );
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
@@ -3397,7 +3405,7 @@ test "behavior: retained recursive tail fixture preserves transactional rollback
         try @import("../../test/v2/retained_loop_bench.zig").build(&builder, 3),
     );
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
@@ -3444,7 +3452,7 @@ test "behavior: handler return functions distinguish body value from state" {
         }
         var compiled = try source.lower(testing.allocator, b.module(module.entry, module.failure));
         defer compiled.deinit();
-        const image = try programBytes(compiled.program);
+        const image = try compiled.encode(testing.allocator);
         defer testing.allocator.free(image);
         var prepared = try kosmos.Prepared.init(testing.allocator, image);
         defer prepared.deinit();
@@ -3523,7 +3531,7 @@ test "behavior: a callable also used as handler state is materialized" {
     } }));
     var compiled = try source.lower(testing.allocator, b.module(entry, unit));
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{});
     defer session.deinit();
     var saw_callable = false;
     for (0..1_000_000) |_| {
@@ -3554,7 +3562,7 @@ test "behavior: sequence consumption keeps canonical state bounded and preserves
         try @import("../../test/v2/sequence_fixture.zig").build(&builder),
     );
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
@@ -3598,7 +3606,7 @@ test "behavior: mutual tail entry restores each changed guest function" {
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try source.examples.recursive(&builder));
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
@@ -3648,7 +3656,7 @@ test "behavior: handler returns preserve the caller results across every guest t
         try source.examples.installations(&builder, 8),
     );
     defer compiled.deinit();
-    var session = try initFromImage(testing.allocator, compiled.program, &.{});
+    var session = try initFromImage(testing.allocator, compiled.image(), &.{});
     defer session.deinit();
     var initial_state = try guestState(&session);
     defer initial_state.deinit();
@@ -3934,14 +3942,14 @@ fn expectLexicalCapture(builder: *source.Builder, original: source.Module) !void
     defer yielding.deinit();
     var paused = try initFromImage(
         testing.allocator,
-        yielding.program,
+        yielding.image(),
         &.{ 40, 0, 0, 0, 0, 0, 0, 0 },
     );
     defer paused.deinit();
     try testing.expect(try paused.run(null) == .yielded);
     const checkpoint = try paused.checkpoint(testing.allocator);
     defer testing.allocator.free(checkpoint);
-    const image = try programBytes(yielding.program);
+    const image = try yielding.encode(testing.allocator);
     defer testing.allocator.free(image);
     var restored = try Session.restoreImage(testing.allocator, image, checkpoint);
     defer restored.deinit();
@@ -4458,7 +4466,7 @@ fn expectCapturedHandlerKinds(
     const checked_nodes = @constCast(state.nodes);
     try data.state_admission.validateStable(
         testing.allocator,
-        program,
+        data.program_image.Image.unhinted(program),
         state,
     );
     const original = checked_nodes[handler_index];
@@ -4467,7 +4475,7 @@ fn expectCapturedHandlerKinds(
             checked_nodes[handler_index].record = emptyNodeRecord(tag);
             if (data.state_admission.validateStable(
                 testing.allocator,
-                program,
+                data.program_image.Image.unhinted(program),
                 state,
             )) |_| {
                 return error.AcceptedWrongCapturedHandlerKind;
@@ -4623,7 +4631,7 @@ test "behavior: logical context restores scopes attachments snapshots and cleanu
         try source.examples.logicalContext(&builder),
     );
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     for ([_]u64{ 10, 37 }) |seed| for ([_]bool{ false, true }) |cancel|
         try logicalScopeRestoration(image, seed, cancel);
@@ -4688,7 +4696,7 @@ test "behavior: logical context branches preserve immutable prefixes and sibling
         try source.examples.logicalBranching(&builder),
     );
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     for ([_]u64{ 10, 37 }) |seed| {
         var input: [8]u8 = undefined;
@@ -4731,7 +4739,7 @@ fn logicalRetentionWitness(retain: bool, count: u64) !LogicalRetentionMetrics {
         try source.examples.logicalRetention(&builder, retain),
     );
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     var prepared = try kosmos.Prepared.init(testing.allocator, image);
     defer prepared.deinit();
@@ -4784,7 +4792,7 @@ test "behavior: logical context query selects newest matching domain and key" {
     defer builder.deinit();
     var compiled = try source.lower(testing.allocator, try source.examples.logicalQuery(&builder));
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(testing.allocator);
     defer testing.allocator.free(image);
     for ([_]u64{ 1, 2, 3 }) |domain| {
         var input: [128]u8 = undefined;

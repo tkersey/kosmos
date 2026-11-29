@@ -367,10 +367,7 @@ fn scalarImage(opcode: data.program.Opcode, shape: data.program.Schema) ![]u8 {
     } } })));
     var lowered = try source.lower(a, b.module(entry, e.integer));
     defer lowered.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(lowered.program));
-    errdefer a.free(image);
-    _ = try lowered.encode(a, image);
-    return image;
+    return lowered.encode(a);
 }
 
 fn scalar(observation: anytype) Scalar {

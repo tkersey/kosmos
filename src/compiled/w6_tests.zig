@@ -382,10 +382,10 @@ fn alteredHelper(allocator: std.mem.Allocator, helper: []const u8) ![]u8 {
         break;
     } else return error.NoScalarConstant;
     program.constants = constants;
-    const image = try allocator.alloc(u8, try data.program_image.encodedLength(program));
-    errdefer allocator.free(image);
-    _ = try data.program_image.encode(allocator, program, image);
-    return image;
+    return data.program_image.encodeAlloc(
+        allocator,
+        data.program_image.Image.unhinted(program),
+    );
 }
 
 fn siblingArtifact(runtime: *const trusted.Artifact, helper: []const u8) !trusted.Artifact {
@@ -525,10 +525,7 @@ fn wideHelper() ![]u8 {
     try b.define(entry, try b.bind(held, tuple, try b.pure(first)));
     var lowered = try source.lower(a, b.module(entry, e.unit));
     defer lowered.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(lowered.program));
-    errdefer a.free(image);
-    _ = try lowered.encode(a, image);
-    return image;
+    return lowered.encode(a);
 }
 
 test "a 65-operand projector product selects base and reports its block" {
@@ -596,8 +593,9 @@ fn wideMain(runtime: *const trusted.Artifact) !trusted.Artifact {
     for (inputs[previous..], entry.layout.slots.len..) |*slot, index| slot.* = index;
     entry.layout.slots = slots;
     entry.inputs = inputs;
-    const bytes = try scratch.alloc(u8, try data.program_image.encodedLength(program));
-    const image = try data.program_image.encode(scratch, program, bytes);
+    const source_image = data.program_image.Image.unhinted(program);
+    const bytes = try scratch.alloc(u8, try data.program_image.encodedLength(source_image));
+    const image = try data.program_image.encode(scratch, source_image, bytes);
     const main = try data.program_image.Admitted.decode(scratch, image);
     defer main.deinit();
     var bundle = try runtime.bundle();

@@ -91,7 +91,7 @@ const horos_header =
     \\
     \\## Horos declarations in stable positions
     \\
-    \\Kosmos 9.4.x binds Horos 8.1.0 by package hash. Consumers import the package's
+    \\Kosmos 9.4.x binds Horos 9.0.0 by package hash. Consumers import the package's
     \\shared `horos` and `horos_data` modules. Kosmos 9.x moves the pin only when
     \\these declarations reachable through stable types and signatures stay unchanged.
     \\

@@ -225,6 +225,7 @@ fn resumeControl(
             else
                 &.{};
             const after = try captureContinuation(session, current, saved, frame, operation.next);
+            try resumption.resumeExits(session, token);
             if (comptime kind == .resume_with) {
                 try reinstall(session, saved, token, operation.handler, state, after, argument);
             } else {
@@ -632,6 +633,7 @@ fn suspendHandler(
 ) Error!g.Value {
     const resumption_schema = session.program.schemas[@intCast(capture.schema)];
     const multi = resumption_schema.internal.resumption.use == .multi;
+    if (!multi) try resumption.detach(session, capture);
     const token = try session.store.add(if (multi)
         .{ .multi_template = capture }
     else
@@ -691,16 +693,7 @@ fn inScope(session: *Session, parent: ?g.NodeRef, target: g.NodeRef) Error!void 
     var cursor = parent;
     while (cursor) |reference| {
         if (reference.id == target.id) return;
-        cursor = switch (try session.store.get(reference)) {
-            .continuation => |saved| saved.parent,
-            .attachment => |attachment| attachment.return_to,
-            .region_scope => |region| region.return_to,
-            .injection => |injection| injection.continuation,
-            .protection => |protection| protection.return_to,
-            .cleanup_return => |cleanup| cleanup.parent,
-            .disposal_return => |disposal| disposal.parent,
-            else => return error.InvalidScope,
-        };
+        cursor = resumption.frameParent(try session.store.get(reference));
     }
     return error.InvalidScope;
 }

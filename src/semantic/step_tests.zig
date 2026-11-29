@@ -111,9 +111,11 @@ test "authored products variants projections selection and aggregate control mat
     var core = try support.prepareCore();
     defer core.deinit();
 
-    const image = try a.alloc(u8, try data.program_image.encodedLength(aggregate_program));
+    const image = try data.program_image.encodeAlloc(
+        a,
+        data.program_image.Image.unhinted(aggregate_program),
+    );
     defer a.free(image);
-    _ = try data.program_image.encode(a, aggregate_program, image);
     for ([_]u64{ 0, 1, std.math.maxInt(u64) }) |input| try support.expectNativeCuts(
         &core,
         image,

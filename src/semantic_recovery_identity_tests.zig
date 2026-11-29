@@ -145,8 +145,19 @@ fn checkEvidenceLimits(bundle: artifact.Bundle) !void {
     );
 }
 
+fn hintedGuestImage() ![]u8 {
+    const plain = try @import("semantic/test_support.zig").guestImage();
+    defer a.free(plain);
+    const guest = try data.program_image.Admitted.decode(a, plain);
+    defer guest.deinit();
+    return data.program_image.encodeAlloc(a, .{
+        .program = guest.program(),
+        .hints = &.{.{ .function = 0, .slot = 0, .kind = .residual }},
+    });
+}
+
 test "specialized scalar recovery binds the guest compiler package and residual context" {
-    const image = try @import("semantic/test_support.zig").guestImage();
+    const image = try hintedGuestImage();
     defer a.free(image);
     const guest = try data.program_image.Admitted.decode(a, image);
     defer guest.deinit();
@@ -158,14 +169,20 @@ test "specialized scalar recovery binds the guest compiler package and residual 
     try std.testing.expectEqualSlices(u8, expected, projected);
     const same = try checked.program_image.Admitted.decode(a, image);
     defer same.deinit();
-    try records.checkProgram(guest, same.program());
-    var different = same.program();
-    const constants = try a.dupe(@TypeOf(different.constants[0]), different.constants);
+    try records.checkImage(guest, same.image());
+    var different = same.image();
+    different.hints = &.{};
+    try std.testing.expectError(error.InvalidRecovery, records.checkImage(guest, different));
+    different = same.image();
+    const constants = try a.dupe(
+        @TypeOf(different.program.constants[0]),
+        different.program.constants,
+    );
     defer a.free(constants);
     constants[0].bytes = &std.mem.toBytes(@as(u64, 8));
-    different.constants = constants;
+    different.program.constants = constants;
     _ = try checked.program_image.identity(a, different);
-    try std.testing.expectError(error.InvalidRecovery, records.checkProgram(guest, different));
+    try std.testing.expectError(error.InvalidRecovery, records.checkImage(guest, different));
     const policy = @import("horos").source.specialize.Policy{
         .work = compiler.recovery_limits.source_work + 1,
         .keys_per_function = 1,

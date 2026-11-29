@@ -814,15 +814,25 @@ fn generalEffect(
         capture_terms.bodies,
         capture_terms.token_value,
     );
+    const clause_machine = try e.b.variable(ctx.m.schema);
     var general = try emitPerformGeneral(
         ctx.calls,
         e,
         local_effect.attachment,
         local_effect.handler,
         local_effect.clause,
-        capture_terms.changed,
+        clause_machine,
         args,
     );
+    const captured_machine = try e.b.reference(capture_terms.changed);
+    const split = try e.call(ctx.tokens.exits.split, &.{
+        captured_machine, current, try e.b.reference(local_effect.selected),
+    });
+    general = try e.b.bind(clause_machine, try e.when(
+        try e.b.reference(capture_terms.multi),
+        try e.b.pure(captured_machine),
+        split,
+    ), general);
     var suspended = try e.replace(local_effect.attachment, 2, try e.literal(?g.NodeRef, null));
     suspended = try e.replace(suspended, 3, try e.literal(@FieldType(
         @FieldType(g.Node, "attachment"),
@@ -953,7 +963,11 @@ fn resumeOperation(
         capture_ref,
         body_result,
     );
-    body_result = try e.b.bind(captured, try e.call(ctx.calls.capture, &.{
+    const caller = try e.b.variable(ctx.m.schema);
+    body_result = try e.b.bind(captured, try e.call(ctx.tokens.exits.attach, &.{
+        try e.b.reference(caller), token, try e.b.constant(bool, false),
+    }), body_result);
+    body_result = try e.b.bind(caller, try e.call(ctx.calls.capture, &.{
         try e.field(try e.b.reference(taken), 0),
         current,
         control,

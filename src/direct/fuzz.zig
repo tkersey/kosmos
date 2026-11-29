@@ -293,9 +293,8 @@ pub fn generatePadded(allocator: std.mem.Allocator, seed: u64, padding_depth: us
     const entry = try generator.entry(padding_depth);
     var compiled = try source.lower(allocator, b.module(entry, e.unit));
     defer compiled.deinit();
-    const image = try allocator.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const image = try compiled.encode(allocator);
     errdefer allocator.free(image);
-    _ = try compiled.encode(allocator, image);
     return .{ .image = image, .arguments = try encodeArguments(allocator, prng.random()) };
 }
 
@@ -752,3 +751,5 @@ pub fn drive(
     for (0..cuts_max) |_| if (!try driver.advance()) return driver.summary;
     return error.UnboundedFuzzProgram;
 }
+
+pub const cleanup_generator = @import("cleanup_generator.zig");

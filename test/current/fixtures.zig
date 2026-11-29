@@ -184,10 +184,7 @@ fn linkedImage(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
         .symbol = "main",
     });
     defer linked.deinit();
-    const bytes = try allocator.alloc(u8, try data.program_image.encodedLength(linked.program));
-    errdefer allocator.free(bytes);
-    _ = try linked.encode(allocator, bytes);
-    return bytes;
+    return linked.encode(allocator);
 }
 
 fn specializedInvoke(a: std.mem.Allocator, io: std.Io, output: *std.Io.Writer) !void {
@@ -273,12 +270,8 @@ fn writeImage(a: std.mem.Allocator, name: []const u8, output: *std.Io.Writer) !v
         }
         compiled.program.handlers = handlers;
     }
-    const bytes = try a.alloc(
-        u8,
-        try horos.data.program_image.encodedLength(compiled.program),
-    );
+    const bytes = try compiled.encode(a);
     defer a.free(bytes);
-    _ = try compiled.encode(a, bytes);
     try output.writeAll(bytes);
 }
 

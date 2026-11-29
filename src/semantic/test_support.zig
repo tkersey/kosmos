@@ -24,10 +24,7 @@ pub fn encode(module: source.Module) ![]u8 {
 }
 
 pub fn encodeCompiled(compiled: *const source.Compiled) ![]u8 {
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
-    errdefer a.free(bytes);
-    _ = try compiled.encode(a, bytes);
-    return bytes;
+    return compiled.encode(a);
 }
 
 pub fn prepare(module: source.Module) !base.Prepared {
@@ -106,10 +103,7 @@ pub fn guestImage() ![]u8 {
             .{ .destination = 6, .opcode = .move, .operands = &.{3} },
         }, .terminator = .{ .return_value = 6 } }},
     };
-    const image = try a.alloc(u8, try data.program_image.encodedLength(program));
-    errdefer a.free(image);
-    _ = try data.program_image.encode(a, program, image);
-    return image;
+    return data.program_image.encodeAlloc(a, data.program_image.Image.unhinted(program));
 }
 
 pub fn expectNativeCuts(

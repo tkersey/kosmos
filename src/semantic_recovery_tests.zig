@@ -22,7 +22,7 @@ fn scalarBytes(value: u64) [8]u8 {
     return bytes;
 }
 
-fn branchGuest() ![]u8 {
+fn branchGuest(hints: []const data.binding_time.Hint) ![]u8 {
     const p: data.activation.Program = .{
         .roots = .{ .entry = 0, .result = 1, .failure = 0 },
         .schemas = &.{ .unit, .u64, .boolean },
@@ -51,10 +51,7 @@ fn branchGuest() ![]u8 {
             .{ .function = 0, .instructions = &.{}, .terminator = .{ .return_value = 2 } },
         },
     };
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(p));
-    errdefer a.free(bytes);
-    _ = try data.program_image.encode(a, p, bytes);
-    return bytes;
+    return data.program_image.encodeAlloc(a, .{ .program = p, .hints = hints });
 }
 
 const Custody = struct {
@@ -434,7 +431,7 @@ fn expectBranchPaths(
     optimized: *const trusted.Artifact,
     sites: []const Location,
 ) !void {
-    const image = try branchGuest();
+    const image = try branchGuest(&.{});
     defer a.free(image);
     var before: Coverage = .{};
     var after: Coverage = .{};
@@ -609,4 +606,82 @@ test "guest-specialized checked recovery restores an unfinished guest advance" {
         .answer = 11,
     }, &.{}, &coverage);
     try std.testing.expect(coverage.init and coverage.publish and coverage.finish);
+}
+
+const BoundCut = struct {
+    program: artifact.Digest,
+    state: artifact.Digest,
+    request: artifact.Digest,
+    work: u64,
+};
+
+fn parkedBindings(
+    selected: *trusted.Artifact,
+    image: []const u8,
+    other: *base.Prepared,
+) !BoundCut {
+    var guest = try base.Prepared.init(a, image);
+    defer guest.deinit();
+    const input = [1]u8{1} ++ scalarBytes(17) ++ scalarBytes(29);
+    var owner = try driver.Driver.start(a, &guest, selected, .{ .arguments = &input });
+    defer owner.deinit();
+    var initial = try owner.pump(null);
+    initial.deinit();
+    var parked = try owner.exchange(.{ .advance = .{ .control = .none, .quantum = 32 } });
+    defer parked.deinit();
+    try std.testing.expectEqual(.parked, parked.value.cut.status);
+    var pending = try owner.pendingBinding(a, false);
+    defer pending.deinit();
+    const binding = pending.request.binding;
+    const checkpoint = try owner.checkpoint(a);
+    defer a.free(checkpoint);
+    var decoded = try data.state_image.decodeGraph(a, checkpoint);
+    defer decoded.deinit();
+    const identity = (try guest.admitted()).identity();
+    try std.testing.expectEqual(identity, decoded.state.program_identity);
+    try std.testing.expectEqual(identity, binding.program_identity);
+    try std.testing.expectEqualSlices(u8, &scalarBytes(17), binding.payload);
+    const bytes = try capsule.publish(a, &owner, .guest_cut, provenance);
+    defer a.free(bytes);
+    var envelope = try capsule.read(a, bytes);
+    defer envelope.deinit();
+    try std.testing.expectEqual(capsule.reference(image), envelope.value.record.guest.image);
+    var custody: Custody = .{
+        .expected = capsule.reference(bytes),
+        .target = try selected.identity(),
+    };
+    try std.testing.expectError(error.InvalidCapsule, capsule.restore(
+        a,
+        other,
+        selected,
+        bytes,
+        custody.verifier(),
+    ));
+    try std.testing.expect(!custody.consumed);
+    return .{
+        .program = identity,
+        .state = binding.pending_state_digest,
+        .request = pending.request.request_identity,
+        .work = parked.value.cut.guest_work,
+    };
+}
+
+test "binding time hints preserve guest work and bind the checkpoint request and capsule" {
+    const ordinary = try branchGuest(&.{});
+    defer a.free(ordinary);
+    const hinted = try branchGuest(&.{.{ .function = 0, .slot = 0, .kind = .context }});
+    defer a.free(hinted);
+    var plain = try base.Prepared.init(a, ordinary);
+    defer plain.deinit();
+    var marked = try base.Prepared.init(a, hinted);
+    defer marked.deinit();
+    const bytes = @import("packaged_runtime").bytes;
+    var selected = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
+    defer selected.deinit();
+    const first = try parkedBindings(&selected, ordinary, &marked);
+    const second = try parkedBindings(&selected, hinted, &plain);
+    try std.testing.expectEqual(first.work, second.work);
+    try std.testing.expect(!std.meta.eql(first.program, second.program));
+    try std.testing.expect(!std.meta.eql(first.state, second.state));
+    try std.testing.expect(!std.meta.eql(first.request, second.request));
 }

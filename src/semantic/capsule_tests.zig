@@ -736,10 +736,7 @@ fn terminatorOnlyGuest() ![]u8 {
             .terminator = .{ .return_value = 0 },
         }},
     };
-    const image = try a.alloc(u8, try data.program_image.encodedLength(program));
-    errdefer a.free(image);
-    _ = try data.program_image.encode(a, program, image);
-    return image;
+    return data.program_image.encodeAlloc(a, data.program_image.Image.unhinted(program));
 }
 
 fn restoreTerminatorCut(

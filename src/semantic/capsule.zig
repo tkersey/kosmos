@@ -147,7 +147,7 @@ fn encodePublication(
     checkpoint: []const u8,
 ) ![]u8 {
     const selected = try driver.runtime(pump);
-    const guest_bytes = try image(a, try pump.guest.admitted());
+    const guest_bytes = try data.program_image.encodeAlloc(a, (try pump.guest.admitted()).image());
     defer a.free(guest_bytes);
     const artifact_ref: Reference = .{
         .digest = selected.identity(),
@@ -337,7 +337,7 @@ pub fn restoreWithCodeAndFuel(
     )) return error.IncompatibleRuntime;
     const admitted = try guest.admitted();
     const root = try lineage_root.of(a, selected);
-    const guest_bytes = try image(a, admitted);
+    const guest_bytes = try data.program_image.encodeAlloc(a, admitted.image());
     defer a.free(guest_bytes);
     try validateBindings(selected, root, admitted, guest_bytes, value);
     if (!lineage_root.same(root, try lineage_root.of(a, destination))) return error.RootMismatch;
@@ -402,13 +402,6 @@ fn disposition(a: std.mem.Allocator, value: Envelope) !void {
         };
         if (operation != expected) return error.InvalidCapsule;
     }
-}
-
-fn image(a: std.mem.Allocator, program: *const data.program_image.Admitted) ![]u8 {
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(program.program()));
-    errdefer a.free(bytes);
-    _ = try data.program_image.encode(a, program.program(), bytes);
-    return bytes;
 }
 
 fn validateBindings(
@@ -592,7 +585,7 @@ pub fn inspectOuter(
     const value = envelope.value;
     const record = value.record;
     if (record.kind != .outer_execution) return error.InvalidCapsule;
-    const guest_bytes = try image(a, guest);
+    const guest_bytes = try data.program_image.encodeAlloc(a, guest.image());
     defer a.free(guest_bytes);
     try validateBindings(view, try lineage_root.of(a, view), guest, guest_bytes, value);
     try disposition(a, value);

@@ -435,21 +435,25 @@ capsule custody unconsumed.
 Changing the packaged core changes its identity, and the direct engine is then
 unqualified for it. The artifact's manifest binds the digest of the semantic
 source closure (`semantic/source_identity.zig`), so every edit to that source
-produces a new packaged artifact. The packaged core keeps the Kosmos 9.3.0
-closure and artifact (`07f2541d…`) byte for byte, so legacy outer-execution
-capsules, which restore only on their exact origin artifact, still restore.
-Re-qualification requires the lockstep roots (`check-direct` and
-`check-lockstep`) to pass against the new core and the pin to be updated to its
-digest; `check-direct` fails while the pin differs from the builtin artifact's
-admitted identity or the packaged digest.
+produces a new packaged artifact. A Protean 9.2.0 outer capsule identifies the
+Kosmos 9.3.0 artifact (`07f2541d…`) and requires that exact origin to resume.
+Restoring it on the changed core fails before the verifier claims custody. The
+unaffected loop guest checkpoint retains its PST3 bytes across the change.
+
+During qualification, `-Dqualify-candidate=true` selects the core as the default.
+Native tests and explicit qualification builds exercise direct and lockstep on the candidate digest. Updating
+the production direct pin requires running the lockstep qualification on the
+final package.
 
 Both realizations share one canonical guest representation. The direct engine
 stores the same `graph.Node` records and activation frames that PST3 names,
 projects them through the same canonicalization, and admits every published cut
-with `state_admission.validateAdmitted`, exactly as the core's guest cut does.
-A cut that the core refuses to publish, such as the cancellation cut of an
-in-flight owned disposal, is refused by the direct realization with the same
-error. Restore admits the PST3 the same way, so either realization resumes the
+with `state_admission.validateAdmitted`. A one-shot capture parks the exits of
+its captured running cleanups. Horos 9 rejects old cuts that also leave a
+captured exit on the live chain. The Host returns `InvalidInput` on restore.
+During disposal, a stopless parked tail carries an empty `disposal_return`
+marker with the disposed schema. Cancellation at the first clause yield of the
+two-yield regression produces exactly one yield. Restore admits the PST3 the same way, so either realization resumes the
 other's checkpoints, native or WASM. Requests, pending-state digests, reply
 admission order and rejection names follow the core. Guest work counts the same
 logical transitions; scalar batching and the 64-bit handler-body fusion occur

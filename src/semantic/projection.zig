@@ -15,6 +15,7 @@ pub const Program = struct {
     /// Sorted live slot IDs at each block position, derived by the admitted
     /// owner. Private analysis-set handles never cross into the core.
     live: []const []const []const data.program.Id,
+    hints: []const data.binding_time.Hint,
 };
 pub const State = data.process_state.State;
 pub const Error = wire.Error || std.mem.Allocator.Error || error{InvalidValue};
@@ -47,6 +48,7 @@ pub fn programBytes(a: std.mem.Allocator, admitted: *const data.program_image.Ad
         .schemas = admitted.schemaFacts(),
         .uses = admitted.traits(),
         .live = live,
+        .hints = admitted.image().hints,
     });
 }
 

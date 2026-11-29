@@ -6,6 +6,7 @@ const g = data.graph;
 const read = @import("../interpreter_v2/operands.zig").read;
 const storage = @import("../interpreter_v2/store.zig");
 const Values = @import("../interpreter_v2/values.zig").Values;
+const resumption = @import("resumption.zig");
 const Session = @import("session.zig").Session;
 const Error = @import("session.zig").Error;
 const Reason = @FieldType(g.Exit, "reason");
@@ -181,6 +182,7 @@ fn borrowResource(session: *Session, body: g.Value, owned: g.Value, loan: g.Node
 pub fn dispose(session: *Session, disposal: anytype, slots: anytype, saved: g.Control) Error!void {
     const token = try session.takeCapture(try read(slots, disposal.owned));
     const after = try session.continuation(saved.block, slots, saved);
+    try resumption.markDisposal(session, token);
     try session.activate(token, after);
     try begin(session, .abandoned, token.capture, after, &.{});
 }
@@ -235,8 +237,113 @@ pub fn returned(session: *Session, reference: g.NodeRef) Error!void {
     var obligation = (try session.store.get(frame.obligation.node)).obligation;
     obligation.status = .completed;
     try session.store.replace(frame.obligation.node, .{ .obligation = obligation });
-    session.roots.exit = frame.exit;
+    session.roots.exit = if (session.roots.exit) |ambient|
+        try resumeSavedExit(session, frame, ambient)
+    else
+        frame.exit;
     try position(session, frame.parent, &.{});
+}
+
+fn ownsExit(session: *Session, frame: ?g.NodeRef, wanted: g.NodeRef) Error!bool {
+    var cursor = frame;
+    for (0..session.store.nodes.items.len) |_| {
+        const ref = cursor orelse return false;
+        const record = try session.store.get(ref);
+        if (record == .cleanup_return and record.cleanup_return.exit.id == wanted.id) return true;
+        cursor = resumption.frameParent(record);
+    }
+    return error.InvalidState;
+}
+
+fn resumeSavedExit(session: *Session, frame: anytype, ambient: g.NodeRef) Error!g.NodeRef {
+    if (ambient.id == frame.exit.id) return frame.exit;
+    var exit = (try session.store.get(frame.exit)).exit;
+    if (exit.cancellation != null or exit.cleanup_failures.len != 0) {
+        const tail = try outermost(session);
+        var current = (try session.store.get(tail)).exit;
+        const failures = try std.mem.concat(session.allocator, g.Value, &.{
+            current.cleanup_failures, exit.cleanup_failures,
+        });
+        defer session.allocator.free(failures);
+        current.cleanup_failures = failures;
+        current.cancellation = current.cancellation orelse exit.cancellation;
+        if (current.reason == .normal or current.reason == .abandoned) {
+            const discarded = try discardedNormal(session, current);
+            defer session.allocator.free(discarded);
+            current.discarded = discarded;
+            current.reason = exit.reason;
+            current.stop = null;
+            try session.store.replace(tail, .{ .exit = current });
+        } else try session.store.replace(tail, .{ .exit = current });
+        exit.cancellation = null;
+        exit.cleanup_failures = &.{};
+        if (exit.reason == .cancellation) {
+            if (current.reason == .failure) {
+                exit.reason = current.reason;
+            } else if (!try ownsExit(session, frame.parent, ambient)) {
+                if (ambient.id != tail.id) return error.InvalidState;
+                const outcome = (try session.store.get(tail)).exit;
+                var resumed = outcome;
+                const discarded = try std.mem.concat(session.allocator, g.Value, &.{
+                    exit.discarded, outcome.discarded,
+                });
+                defer session.allocator.free(discarded);
+                resumed.discarded = discarded;
+                try session.store.replace(tail, .{ .exit = resumed });
+                return ambient;
+            } else return error.InvalidState;
+        }
+    }
+    exit.outer = ambient;
+    try session.store.replace(frame.exit, .{ .exit = exit });
+    return frame.exit;
+}
+
+fn liveExit(session: *Session, saved: g.NodeRef) Error!bool {
+    var cursor = session.roots.exit;
+    for (0..session.store.nodes.items.len) |_| {
+        const ref = cursor orelse return false;
+        if (ref.id == saved.id) return true;
+        cursor = (try session.store.get(ref)).exit.outer;
+    }
+    return error.InvalidState;
+}
+
+fn settleParked(session: *Session, prior: g.Exit, incoming: g.Exit) Error!void {
+    const active = session.roots.exit orelse return error.InvalidState;
+    const root = try outermost(session);
+    var outcome = (try session.store.get(root)).exit;
+    var failures: std.ArrayList(g.Value) = .empty;
+    defer failures.deinit(session.allocator);
+    try failures.appendSlice(session.allocator, prior.cleanup_failures);
+    if (incoming.reason == .failure)
+        try failures.append(session.allocator, incoming.reason.failure);
+    try failures.appendSlice(session.allocator, outcome.cleanup_failures);
+    outcome.cleanup_failures = failures.items;
+    outcome.cancellation = prior.cancellation orelse outcome.cancellation;
+    const reason: Reason = if (prior.reason == .failure or
+        (prior.reason == .cancellation and incoming.reason == .failure))
+        prior.reason
+    else if (outcome.cancellation != null and incoming.reason != .failure)
+        .cancellation
+    else
+        incoming.reason;
+    if (active.id == root.id or outcome.reason == .normal or outcome.reason == .abandoned) {
+        if (reason == .failure or reason == .cancellation) {
+            const discarded = try discardedNormal(session, outcome);
+            defer session.allocator.free(discarded);
+            outcome.discarded = discarded;
+            outcome.reason = reason;
+            outcome.stop = null;
+            try session.store.replace(root, .{ .exit = outcome });
+        } else try session.store.replace(root, .{ .exit = outcome });
+    } else try session.store.replace(root, .{ .exit = outcome });
+    if (active.id != root.id and reason == .failure) {
+        var driver = incoming;
+        driver.reason = reason;
+        driver.stop = null;
+        try session.store.replace(active, .{ .exit = driver });
+    }
 }
 
 fn unlinkSuspendedExit(session: *Session, retired: g.NodeRef) Error!void {
@@ -282,6 +389,19 @@ pub fn returnedDisposal(session: *Session, frame: anytype, value: g.Value) Error
 
 fn crossedCleanupReturn(session: *Session, frame: anytype, exit: g.Exit) Error!void {
     var obligation = (try session.store.get(frame.obligation.node)).obligation;
+    if (!try liveExit(session, frame.exit)) {
+        const saved = (try session.store.get(frame.exit)).exit;
+        const discarded = try discardedNormal(session, saved);
+        defer session.allocator.free(discarded);
+        try settleParked(session, saved, exit);
+        obligation.status = if (exit.reason == .failure)
+            .{ .failed = exit.reason.failure }
+        else
+            .completed;
+        try session.store.replace(frame.obligation.node, .{ .obligation = obligation });
+        try position(session, frame.parent, discarded);
+        return;
+    }
     if (exit.reason == .abandoned or exit.reason == .cancellation) {
         const suspended = (try session.store.get(frame.exit)).exit;
         const discarded = try discardedNormal(session, suspended);
@@ -311,17 +431,17 @@ fn crossedCleanupReturn(session: *Session, frame: anytype, exit: g.Exit) Error!v
 pub fn step(session: *Session) Error!?void {
     const current = (try session.store.get(session.roots.current.?)).unwind;
     const exit_reference = session.roots.exit orelse return error.InvalidState;
-    const exit = (try session.store.get(exit_reference)).exit;
+    var exit = (try session.store.get(exit_reference)).exit;
     const root_reference = try outermost(session);
-    var root_exit = (try session.store.get(root_reference)).exit;
-    if (root_exit.discarded.len != 0) {
-        const count = root_exit.discarded.len;
+    const root_exit = (try session.store.get(root_reference)).exit;
+    if (exit.discarded.len != 0) {
+        const count = exit.discarded.len;
         const values = try session.allocator.alloc(g.Value, count + current.values.len);
         errdefer session.allocator.free(values);
-        @memcpy(values[0..count], root_exit.discarded);
+        @memcpy(values[0..count], exit.discarded);
         @memcpy(values[count..], current.values);
-        root_exit.discarded = &.{};
-        try session.store.replace(root_reference, .{ .exit = root_exit });
+        exit.discarded = &.{};
+        try session.store.replace(exit_reference, .{ .exit = exit });
         try positionOwned(session, current.cursor, values);
         return null;
     }
@@ -352,6 +472,7 @@ fn releaseValue(session: *Session, current: @FieldType(g.Node, "unwind")) Error!
     switch (record) {
         .one_shot => {
             const token = try session.takeCapture(value);
+            try resumption.markDisposal(session, token);
             const after = try session.store.add(.{ .disposal_return = .{
                 .schema = value.schema,
                 .parent = current.cursor,

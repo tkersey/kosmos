@@ -336,10 +336,7 @@ fn sequenceSum() ![]u8 {
 fn encodeModule(b: anytype, entry: data.program.Id, unit: data.program.Id) ![]u8 {
     var compiled = try @import("horos").source.lower(a, b.module(entry, unit));
     defer compiled.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
-    errdefer a.free(image);
-    _ = try compiled.encode(a, image);
-    return image;
+    return compiled.encode(a);
 }
 
 fn encodedIntegers(count: usize, padded: bool) ![]u8 {
@@ -2219,159 +2216,8 @@ test "a resident reports its last cut after a direct fallback exactly as the cor
     try std.testing.expect(compared != 0);
 }
 
-const disposal_owned = @embedFile("../../test/direct/cleanup-disposal-owned.bpi3");
-
-fn drainToEnd(resident: *Resident) ![]u8 {
-    var control: protocol.Control = .none;
-    for (0..cuts_max) |_| {
-        const encoded = try resident.driveEncoded(a, control, .{});
-        var decoded = try protocol.decode(protocol.Outcome, a, encoded);
-        defer decoded.deinit();
-        switch (decoded.value) {
-            .progressed => control = .none,
-            .yielded => control = .resume_yield,
-            else => {
-                try resident.close();
-                return encoded;
-            },
-        }
-        a.free(encoded);
-    }
-    return error.TooManyCuts;
-}
-
-fn refusesPublication(prepared: *const core.Prepared, state: []const u8) !bool {
-    var resident = try Resident.restore(a, prepared, state);
-    var cancelled = try resident.publish(.{ .encoded = a }, stop, .{ .quantum = 0 });
-    defer cancelled.deinit();
-    if (resident.checkpoint(a)) |bytes| {
-        a.free(bytes);
-        resident.discard();
-        return false;
-    } else |_| {
-        a.free(try drainToEnd(&resident));
-        return true;
-    }
-}
-
-const Frontier = struct {
-    origin: Origin,
-    steps: []const Step = &.{},
-
-    const Found = struct {
-        cuts: Cuts,
-        steps: std.ArrayList(Step) = .empty,
-        index: usize,
-
-        fn deinit(self: *Found) void {
-            self.steps.deinit(a);
-            self.cuts.deinit();
-        }
-        fn started(self: *const Found) Frontier {
-            return .{ .origin = .{ .arguments = &.{} }, .steps = self.steps.items };
-        }
-        fn restored(self: *const Found) Frontier {
-            return .{ .origin = .{ .state = self.cuts.items.items[self.index].state } };
-        }
-    };
-
-    fn find(prepared: *const core.Prepared) !Found {
-        const origin: Origin = .{ .arguments = &.{} };
-        var found: Found = .{
-            .cuts = try collectCuts(prepared, origin, .{ .workload = 0 }, 1),
-            .index = 0,
-        };
-        errdefer found.deinit();
-        try found.steps.append(a, .{ .control = .none, .quantum = 0 });
-        for (found.cuts.items.items, 0..) |*cut, index| {
-            if (cut.terminal()) break;
-            if (try refusesPublication(prepared, cut.state)) {
-                found.index = index;
-                return found;
-            }
-            try found.steps.append(a, .{ .control = cut.next(), .quantum = 1 });
-        }
-        return error.TestUnexpectedResult;
-    }
-};
-
-fn retire(resident: *Resident) void {
-    if (resident.takeCheckpoint(a)) |bytes| a.free(bytes) else |refused| {
-        const final = drainToEnd(resident) catch |err|
-            std.debug.panic("{s} after {s}", .{ @errorName(err), @errorName(refused) });
-        a.free(final);
-    }
-}
-
-fn frontierTranscript(prepared: *const core.Prepared, frontier: *const Frontier) !Transcript {
-    var transcript: Transcript = .{};
-    errdefer transcript.deinit();
-    var resident = try open(prepared, frontier.origin);
-    defer if (resident.live) retire(&resident);
-    for (frontier.steps) |step| {
-        const options: resident_types.Publish = .{ .quantum = step.quantum };
-        var published = try resident.publish(.{ .encoded = a }, step.control, options);
-        published.deinit();
-    }
-    var cancelled = try resident.publish(.{ .encoded = a }, stop, .{ .quantum = 0 });
-    defer cancelled.deinit();
-    try transcript.field(cancelled.outcome.encoded);
-    if (resident.checkpoint(a)) |bytes| {
-        a.free(bytes);
-        return error.TestUnexpectedResult;
-    } else |err| try transcript.refusal(err);
-    const binding = try resident.runtimeBinding();
-    try std.testing.expectEqual(.core, try resident.realization());
-    try transcript.field(&binding.artifact.digest);
-    try transcript.field(&std.mem.toBytes(binding.guest_revision));
-    try transcript.field(&std.mem.toBytes(binding.generation));
-    var observed = try resident.runtimeObservation(a);
-    defer observed.deinit();
-    try transcript.field(observed.observation);
-    try transcript.field(&std.mem.toBytes(observed.guest_work));
-    try resident.beginAdvance(.none, 1);
-    try transcript.field(&std.mem.toBytes(try pumpToCut(&resident, base_bulk)));
-    const final = try drainToEnd(&resident);
-    defer a.free(final);
-    try transcript.field(final);
-    return transcript;
-}
-
-test "a lockstep resident publishes and leaves a cut that neither engine publishes" {
-    var preparations = try Preparations.init(disposal_owned);
-    defer preparations.deinit();
-    var found = try Frontier.find(&preparations.reference);
-    defer found.deinit();
-    const frontiers = [_]Frontier{ found.restored(), found.started() };
-    for (&frontiers) |*reached| {
-        var expected = try frontierTranscript(&preparations.reference, reached);
-        defer expected.deinit();
-        var observed = try frontierTranscript(&preparations.paired, reached);
-        defer observed.deinit();
-        try std.testing.expectEqualSlices(u8, expected.bytes.items, observed.bytes.items);
-    }
-}
-
-fn unprojectableResident(prepared: *const core.Prepared, frontier: *const Frontier) !Resident {
-    var resident = try open(prepared, frontier.origin);
-    errdefer retire(&resident);
-    for (frontier.steps) |step| {
-        const options: resident_types.Publish = .{ .quantum = step.quantum };
-        var published = try resident.publish(.{ .encoded = a }, step.control, options);
-        published.deinit();
-    }
-    var cancelled = try resident.publish(.{ .encoded = a }, stop, .{ .quantum = 0 });
-    cancelled.deinit();
-    return resident;
-}
-
-fn rejectSwitch(
-    _: *anyopaque,
-    _: capsules.Binding,
-    _: []const u8,
-    _: []const u8,
-) capsules.SwitchDecision {
-    return .rejected;
+test {
+    _ = @import("cleanup_tests.zig");
 }
 
 test "core-only refusals preserve a terminal resident's realization and checkpoint" {
@@ -2449,64 +2295,8 @@ test "a switch replaces the source realization only on commitment" {
     }
 }
 
-fn expectCoreOnlyRefused(resident: *Resident, target: *const trusted.Artifact) !void {
-    const refused = error.UnprojectableCut;
-    var context: u8 = 0;
-    const unbound: capsules.Binding = .{
-        .artifact = .{ .digest = @splat(0), .bytes = 0 },
-        .guest_revision = 0,
-        .outer_revision = 0,
-        .generation = 0,
-    };
-    try std.testing.expectError(refused, resident.runtimeBinding());
-    try std.testing.expectError(refused, resident.runtimeObservation(a));
-    try std.testing.expectError(refused, resident.runtimeBytes(a));
-    try std.testing.expectError(refused, resident.realize(unbound, target, provenance, .{
-        .context = &context,
-        .publish = rejectSwitch,
-    }));
-    try std.testing.expectError(refused, resident.beginAdvance(.none, 1));
-    try std.testing.expectError(refused, resident.pump(base_bulk));
-    try std.testing.expectError(refused, resident.publishCapsule(a, .outer_execution, provenance));
-    try std.testing.expectEqual(.direct, try resident.realization());
-}
-
-fn expectCoreOnlyServed(resident: *Resident) !void {
-    _ = try resident.runtimeBinding();
-    var observed = try resident.runtimeObservation(a);
-    observed.deinit();
-    a.free(try resident.runtimeBytes(a));
-    try std.testing.expectError(
-        error.InvalidScope,
-        resident.publishCapsule(a, .outer_execution, provenance),
-    );
-    try resident.beginAdvance(.none, 1);
-    _ = try pumpToCut(resident, base_bulk);
-    try std.testing.expectEqual(.core, try resident.realization());
-}
-
-test "only a direct resident refuses core-only operations at a cut no engine projects" {
-    var preparations = try Preparations.init(disposal_owned);
-    defer preparations.deinit();
-    var found = try Frontier.find(&preparations.reference);
-    defer found.deinit();
-    const frontiers = [_]Frontier{ found.restored(), found.started() };
-    for (&frontiers) |*reached| {
-        var reference = try unprojectableResident(&preparations.reference, reached);
-        defer if (reference.live) retire(&reference);
-        try expectCoreOnlyServed(&reference);
-        const expected = try drainToEnd(&reference);
-        defer a.free(expected);
-        var candidate = try unprojectableResident(&preparations.candidate, reached);
-        defer if (candidate.live) retire(&candidate);
-        try expectCoreOnlyRefused(&candidate, &preparations.candidate.runtime);
-        const observed = try drainToEnd(&candidate);
-        defer a.free(observed);
-        try std.testing.expectEqualSlices(u8, expected, observed);
-    }
-}
-
 const release_9_3_0 = struct {
+    const artifact_sha256 = "07f2541d7237f57c684f7654eebba77339831ecc39ba8ae4b3a9142bd4c4e761";
     const runtime = @embedFile("../../test/direct/release-9.3.0/semantic-core.kar");
     const image = @embedFile("../../test/direct/release-9.3.0/loop.bpi3");
     const capsule = @embedFile("../../test/direct/release-9.3.0/outer-execution.capsule");
@@ -2519,56 +2309,49 @@ const release_9_3_0 = struct {
     }
 };
 
-test "the candidate changes only the source digest in the Kosmos 9.3.0 artifact" {
-    var previous = try release_9_3_0.admit();
-    defer previous.deinit();
-    var prepared = try core.Prepared.init(a, release_9_3_0.image);
-    defer prepared.deinit();
-    var candidate = try prepared.runtime.bundle();
-    const source = (try previous.bundle()).manifest.source;
-    try std.testing.expect(!std.mem.eql(u8, &candidate.manifest.source, &source));
-    candidate.manifest.source = source;
-    const normalized = try artifact.encode(a, candidate);
-    defer a.free(normalized);
-    try std.testing.expectEqualSlices(u8, release_9_3_0.runtime, normalized);
-}
-
-fn resumeReleaseCapsule(prepared: *const core.Prepared) !void {
-    var custody: Custody = .{ .capsule = capsules.reference(release_9_3_0.capsule) };
+test "the 9.3.0 outer capsule binds its historical core and refuses before claim" {
     const capsule = release_9_3_0.capsule;
-    var resident = try Resident.restoreCapsule(a, prepared, capsule, custody.verifier());
-    defer if (resident.live) resident.discard();
-    try std.testing.expect(custody.consumed);
-    try std.testing.expectEqual(.core, try resident.realization());
-    try std.testing.expectEqual(release_9_3_0.cut_work, try pumpToCut(&resident, base_bulk));
-    var published = try resident.publish(.{ .encoded = a }, .none, .{
-        .quantum = 0,
-        .checkpoint = .receipt,
-    });
-    defer published.deinit();
-    try std.testing.expectEqualSlices(u8, release_9_3_0.outcome, published.outcome.encoded);
-    try std.testing.expectEqualSlices(u8, release_9_3_0.receipt, published.checkpoint.?.bytes());
-    try resident.transferCheckpoint(published.checkpoint.?);
+    var envelope = try capsules.read(a, capsule);
+    defer envelope.deinit();
+    const origin = std.fmt.bytesToHex(envelope.value.record.artifact.digest, .lower);
+    try std.testing.expectEqualStrings(release_9_3_0.artifact_sha256, &origin);
+    for ([_]core.Realization{ .core, .direct, .lockstep }) |selected| {
+        var prepared = try core.Prepared.initRealization(a, release_9_3_0.image, selected);
+        defer prepared.deinit();
+        try std.testing.expect(!std.mem.eql(
+            u8,
+            &envelope.value.record.artifact.digest,
+            &try prepared.runtime.identity(),
+        ));
+        var custody: Custody = .{ .capsule = capsules.reference(capsule) };
+        try std.testing.expectError(error.InvalidCapsule, Resident.restoreCapsule(
+            a,
+            &prepared,
+            capsule,
+            custody.verifier(),
+        ));
+        try std.testing.expect(!custody.consumed);
+    }
 }
 
-test "an outer execution capsule written by Protean 9.2.0 restores and continues" {
-    var previous = try release_9_3_0.admit();
-    defer previous.deinit();
+test "the unchanged 9.3.0 loop guest cut retains its publication bytes" {
     for ([_]core.Realization{ .core, .direct, .lockstep }) |selected| {
-        var prepared = try core.Prepared.initWithRuntime(a, release_9_3_0.image, &previous);
+        var prepared = try core.Prepared.initRealization(a, release_9_3_0.image, selected);
         defer prepared.deinit();
-        prepared.realization = selected;
-        var custody: Custody = .{ .capsule = capsules.reference(release_9_3_0.capsule) };
-        var restored = try capsules.restore(
-            a,
-            &prepared.guest,
-            &prepared.runtime,
-            release_9_3_0.capsule,
-            custody.verifier(),
+        var resident = try Resident.restore(a, &prepared, release_9_3_0.receipt);
+        defer if (resident.live) resident.discard();
+        var publication = try resident.publish(.{ .encoded = a }, .none, .{
+            .quantum = 0,
+            .checkpoint = .receipt,
+        });
+        defer publication.deinit();
+        try std.testing.expectEqualSlices(u8, release_9_3_0.outcome, publication.outcome.encoded);
+        try std.testing.expectEqualSlices(
+            u8,
+            release_9_3_0.receipt,
+            publication.checkpoint.?.bytes(),
         );
-        restored.deinit();
-        try std.testing.expect(custody.consumed);
-        try resumeReleaseCapsule(&prepared);
+        try resident.transferCheckpoint(publication.checkpoint.?);
     }
 }
 

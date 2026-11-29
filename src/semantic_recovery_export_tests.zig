@@ -249,14 +249,14 @@ test "admitted guest program records transfer within explicit work and storage a
     const storage = arena.allocator();
     const limits = compiler.recovery_limits;
     var work = limits.source_work;
-    const program = try records.targetProgram(storage, guest, limits.lowering_bytes, &work);
-    try records.checkProgram(guest, program);
+    const program = try records.targetImage(storage, guest, limits.lowering_bytes, &work);
+    try records.checkImage(guest, program);
     var exact = limits.source_work - work;
-    _ = try records.targetProgram(storage, guest, limits.lowering_bytes, &exact);
+    _ = try records.targetImage(storage, guest, limits.lowering_bytes, &exact);
     try std.testing.expectEqual(0, exact);
     work = limits.source_work;
-    try std.testing.expectError(error.Capacity, records.targetProgram(storage, guest, 0, &work));
-    try std.testing.expectError(error.RelationLimit, records.targetProgram(
+    try std.testing.expectError(error.Capacity, records.targetImage(storage, guest, 0, &work));
+    try std.testing.expectError(error.RelationLimit, records.targetImage(
         storage,
         guest,
         limits.lowering_bytes,

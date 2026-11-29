@@ -201,8 +201,8 @@ fn emitDrain(
     discarded: Id,
     cursor: Id,
     current_values: Id,
-    root_ref: Id,
-    root_exit: Id,
+    exit_ref: Id,
+    exit: Id,
 ) Error!Id {
     return try e.b.bind(
         changed,
@@ -210,11 +210,11 @@ fn emitDrain(
             graph.replace,
             &.{
                 input,
-                try e.b.reference(root_ref),
+                exit_ref,
                 try e.variant(
                     node_type,
                     @backingInt(g.NodeTag.exit),
-                    try e.replace(root_exit, machines.index(g.Exit, "discarded"), try empty(e)),
+                    try e.replace(exit, machines.index(g.Exit, "discarded"), try empty(e)),
                 ),
             },
         ),
@@ -510,7 +510,7 @@ fn emitDispose(
     const captured = try e.b.variable(m.schema);
     const activated = try e.b.variable(m.schema);
     const token = try e.field(try e.b.reference(taken), 1);
-    var body = try e.b.bind(activated, try e.call(captures.activate, &.{
+    var body = try e.b.bind(activated, try e.call(captures.dispose, &.{
         try e.b.reference(captured), token, current,
     }), try e.call(d.begin, &.{
         try e.b.reference(activated),
@@ -873,7 +873,7 @@ fn unwindBindings(
     const root_ref = try e.b.variable(ref_type);
     const root_node = try e.b.variable(node_type);
     const root_exit = try e.payload(try e.b.reference(root_node), @backingInt(g.NodeTag.exit));
-    const discarded = try field(e, root_exit, g.Exit, "discarded");
+    const discarded = try field(e, exit, g.Exit, "discarded");
     const changed = try e.b.variable(m.schema);
     const drain = try emitDrain(
         d,
@@ -885,8 +885,8 @@ fn unwindBindings(
         discarded,
         cursor,
         current_values,
-        root_ref,
-        root_exit,
+        exit_ref,
+        exit,
     );
     return .{
         .input = input,
@@ -944,7 +944,7 @@ fn disposeToken(
         const frame = try graphs.record(e, .disposal_return, &.{
             try e.field(head, 0), cursor, tail,
         });
-        var body = try e.b.bind(changed, try e.call(captures.activate, &.{
+        var body = try e.b.bind(changed, try e.call(captures.dispose, &.{
             try e.field(try e.b.reference(after), 0),
             token,
             try e.field(try e.b.reference(after), 1),

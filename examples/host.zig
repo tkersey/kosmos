@@ -36,10 +36,7 @@ fn guest() ![]u8 {
     try b.define(entry, try b.bind(answer, asked, try b.pure(sum)));
     var compiled = try horos.program.compile(a, b.module(entry, unit));
     defer compiled.deinit();
-    const bytes = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
-    errdefer a.free(bytes);
-    _ = try compiled.encode(a, bytes);
-    return bytes;
+    return compiled.encode(a);
 }
 
 fn number(value: u64) [8]u8 {

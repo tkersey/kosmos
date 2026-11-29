@@ -602,10 +602,7 @@ fn ask(b: *source.Builder, e: Author, effect: Id, pair: Id, carried: Carried, n:
 fn encoded(b: *source.Builder, e: Author, entry: Id) ![]u8 {
     var lowered = try source.lower(a, b.module(entry, e.unit));
     defer lowered.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(lowered.program));
-    errdefer a.free(image);
-    _ = try lowered.encode(a, image);
-    return image;
+    return lowered.encode(a);
 }
 
 const roomy: compiled.Limits = .{

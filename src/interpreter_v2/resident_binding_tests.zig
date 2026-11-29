@@ -36,10 +36,7 @@ fn makeImage(cleanup: bool) ![]u8 {
     };
     var compiled = try horos.program.compile(a, module);
     defer compiled.deinit();
-    const result = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
-    errdefer a.free(result);
-    _ = try compiled.encode(a, result);
-    return result;
+    return compiled.encode(a);
 }
 fn finish(resident: *runtime.Resident) void {
     resident.close() catch |err| switch (err) {
@@ -424,10 +421,7 @@ fn sequentialImage() ![]u8 {
     try b.define(entry, try b.bind(try b.variable(unit), first_op, second_op));
     var compiled = try horos.program.compile(a, b.module(entry, unit));
     defer compiled.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
-    errdefer a.free(image);
-    _ = try compiled.encode(a, image);
-    return image;
+    return compiled.encode(a);
 }
 
 fn checkRestoredBinding(

@@ -34,10 +34,7 @@ pub fn image(external: bool) ![]u8 {
     try b.define(entry, body);
     var compiled = try horos.program.compile(a, b.module(entry, unit));
     defer compiled.deinit();
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
-    errdefer a.free(bytes);
-    _ = try compiled.encode(a, bytes);
-    return bytes;
+    return compiled.encode(a);
 }
 
 pub fn release(host: *Host) void {

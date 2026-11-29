@@ -8,10 +8,10 @@ const allocator = testing.allocator;
 const borrow_returns = @import("borrow_return_fixtures");
 
 fn programBytes(program: data.activation.Program) ![]u8 {
-    const bytes = try allocator.alloc(u8, try data.program_image.encodedLength(program));
-    errdefer allocator.free(bytes);
-    _ = try data.program_image.encode(allocator, program, bytes);
-    return bytes;
+    return data.program_image.encodeAlloc(
+        allocator,
+        data.program_image.Image.unhinted(program),
+    );
 }
 
 fn rejectState(
@@ -26,7 +26,7 @@ fn rejectState(
     defer canonical.deinit();
     try testing.expectError(expected, data.state_admission.validateStable(
         allocator,
-        program,
+        data.program_image.Image.unhinted(program),
         canonical.state,
     ));
     try testing.expectError(expected, Session.restoreImage(allocator, image, bytes));
@@ -289,7 +289,11 @@ fn rejectMalformedState(
     image: []const u8,
     state: data.process_state.State,
 ) !void {
-    if (data.state_admission.validateStable(allocator, program, state)) |_| {
+    if (data.state_admission.validateStable(
+        allocator,
+        data.program_image.Image.unhinted(program),
+        state,
+    )) |_| {
         return error.AcceptedMalformedState;
     } else |err| try testing.expect(err != error.OutOfMemory and err != error.Capacity);
     const bytes = data.state_image.emit(allocator, state) catch |err| {
@@ -331,7 +335,11 @@ test "current pending contracts blobs and identity reject before publishing a re
     defer allocator.free(checkpoint);
     var saved = try data.state_image.decodeGraph(allocator, checkpoint);
     defer saved.deinit();
-    try data.state_admission.validateStable(allocator, program, saved.state);
+    try data.state_admission.validateStable(
+        allocator,
+        data.program_image.Image.unhinted(program),
+        saved.state,
+    );
     const pending = &@constCast(saved.state.nodes)[
         @intCast(saved.state.roots.pending.?.id)
     ].record.pending;
@@ -993,7 +1001,7 @@ test "saved same-family capability substitution cannot escape through a helper r
             defer allocator.free(bytes);
             var snapshot = try data.state_image.decodeGraph(allocator, bytes);
             defer snapshot.deinit();
-            try data.state_admission.validateStable(allocator, compiled.program, snapshot.state);
+            try data.state_admission.validateStable(allocator, compiled.image(), snapshot.state);
             if (snapshot.state.roots.current) |current| {
                 const node = &@constCast(snapshot.state.nodes)[@intCast(current.id)];
                 if (node.record == .control) {

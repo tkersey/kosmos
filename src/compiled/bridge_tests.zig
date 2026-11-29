@@ -262,9 +262,10 @@ fn nested(arena: std.mem.Allocator, image: []const u8) !?[]u8 {
     }
     program.functions = functions;
     program.blocks = blocks;
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(program));
+    const source_image = data.program_image.Image.unhinted(program);
+    const bytes = try a.alloc(u8, try data.program_image.encodedLength(source_image));
     errdefer a.free(bytes);
-    _ = try data.program_image.encode(arena, program, bytes);
+    _ = try data.program_image.encode(arena, source_image, bytes);
     const rewritten = data.program_image.Admitted.decode(a, bytes) catch {
         a.free(bytes);
         return null;

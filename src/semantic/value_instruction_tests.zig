@@ -75,9 +75,11 @@ const ProjectionAdmissionFixture = struct {
                 .terminator = .{ .return_value = 0 },
             }},
         };
-        const image = try a.alloc(u8, try data.program_image.encodedLength(program));
+        const image = try data.program_image.encodeAlloc(
+            a,
+            data.program_image.Image.unhinted(program),
+        );
         defer a.free(image);
-        _ = try data.program_image.encode(a, program, image);
         const admitted = try data.program_image.Admitted.decode(a, image);
         defer admitted.deinit();
         const guest = try projection.programBytes(a, admitted);

@@ -48,9 +48,8 @@ pub fn encode(a: std.mem.Allocator, module: source.ast.Module, pure: bool) ![]u8
     var compiled = try source.lower(a, module);
     defer compiled.deinit();
     if (pure and compiled.program.effects.len != 0) return error.ImpureDiagnostic;
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const bytes = try compiled.encode(a);
     errdefer a.free(bytes);
-    _ = try compiled.encode(a, bytes);
     const admitted = try data.program_image.Admitted.decode(a, bytes);
     defer admitted.deinit();
     if (pure and admitted.program().effects.len != 0) return error.ImpureDiagnostic;

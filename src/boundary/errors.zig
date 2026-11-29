@@ -24,6 +24,7 @@ const Class = struct { result: Error, reasons: type };
 const classes = [_]Class{
     .{ .result = error.InvalidInput, .reasons = error{
         ArtifactIdentityMismatch,
+        CapturedExitOnLiveChain,
         DuplicateDestination,
         GuestIdentityMismatch,
         IncompatibleRuntime,

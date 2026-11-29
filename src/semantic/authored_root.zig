@@ -291,7 +291,7 @@ pub fn compile(allocator: std.mem.Allocator, value: Source, options: Options) ![
     var compiled = try source.lowerObserved(a, bound.module, .{ .recovery = true });
     defer compiled.deinit();
     const recovery = compiled.recovery_evidence orelse return error.InvalidCorrespondence;
-    const image = try construction.encodeImage(a, compiled.program);
+    const image = try compiled.encode(a);
     const program = try data.program_image.Admitted.decode(a, image);
     defer program.deinit();
     const helpers = try construction.helperImages(a, bound.module, value.helpers);

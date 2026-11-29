@@ -467,9 +467,8 @@ fn aliased(tally: *Tally) !void {
             .{ .function = 1, .instructions = &.{}, .terminator = .{ .return_value = 0 } },
         },
     };
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(program));
+    const bytes = try data.program_image.encodeAlloc(a, data.program_image.Image.unhinted(program));
     defer a.free(bytes);
-    _ = try data.program_image.encode(a, program, bytes);
     const admitted = try data.program_image.Admitted.decode(a, bytes);
     defer admitted.deinit();
     const compiled = try lower.compile(a, admitted, .{});

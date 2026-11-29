@@ -786,7 +786,15 @@ const Simulator = struct {
         const observed_error: ?anyerror = if (observed) |_| null else |err| err;
         if (observed_error) |err| if (self.detected(err)) return expected catch null;
         if (expected_error) |err| if (sameFailure(observed_error, err)) {
-            if (runtime_types.resourceFailure(err) == null) self.unprojected += 1;
+            if (runtime_types.resourceFailure(err) == null) {
+                if (std.mem.eql(u8, self.image, disposal_owned)) return self.violatedWith(
+                    .agreement,
+                    "both engines refused a reachable cleanup checkpoint",
+                    err,
+                    err,
+                );
+                self.unprojected += 1;
+            }
             return null;
         };
         if (expected_error != null or observed_error != null) return self.violatedWith(
@@ -883,6 +891,12 @@ const Simulator = struct {
     fn oracleProjects(self: *Simulator) !bool {
         const saved = self.oracle.?.checkpoint(self.allocator) catch |err| {
             if (runtime_types.resourceFailure(err)) |resource| return resource;
+            if (std.mem.eql(u8, self.image, disposal_owned)) return self.violatedWith(
+                .agreement,
+                "the reference refused a reachable cleanup checkpoint",
+                err,
+                null,
+            );
             return false;
         };
         self.allocator.free(saved);

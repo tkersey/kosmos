@@ -969,10 +969,8 @@ fn buildProposal(
     const module = try implementation.transformation.scalar(&builder);
     var compiled = try horos.source.lower(storage, module);
     defer compiled.deinit();
-    const image_length = try data.program_image.encodedLength(compiled.program);
-    const image_bytes = try storage.alloc(u8, image_length);
+    const image_bytes = try compiled.encode(storage);
     defer storage.free(image_bytes);
-    _ = try compiled.encode(storage, image_bytes);
     var prepared = try @import("base/session.zig").Prepared.init(storage, image_bytes);
     defer prepared.deinit();
     const construction_ns = elapsed(io, start);

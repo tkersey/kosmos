@@ -33,10 +33,7 @@ pub fn image(a: std.mem.Allocator, kind: Workload) ![]u8 {
     };
     var compiled = try horos.source.lower(a, module);
     defer compiled.deinit();
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
-    errdefer a.free(bytes);
-    _ = try compiled.encode(a, bytes);
-    return bytes;
+    return compiled.encode(a);
 }
 pub fn integerBytes(value: u64) [8]u8 {
     var bytes: [8]u8 = undefined;

@@ -1139,9 +1139,11 @@ pub fn case(allocator: std.mem.Allocator, random: std.Random, settings: Settings
     defer arguments.deinit(allocator);
     for (types) |schema| try value(allocator, random, b.schemas.items, schema, &arguments);
     const program = try forward(b.allocator(), random, settings.forward_chance, lowered.program);
-    const image = try allocator.alloc(u8, try data.program_image.encodedLength(program));
+    const image = try data.program_image.encodeAlloc(
+        allocator,
+        data.program_image.Image.unhinted(program),
+    );
     errdefer allocator.free(image);
-    _ = try data.program_image.encode(allocator, program, image);
     return .{ .image = image, .arguments = try arguments.toOwnedSlice(allocator) };
 }
 

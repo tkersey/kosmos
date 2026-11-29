@@ -113,6 +113,7 @@ fn projectedBytes(
     var program: projection.Program = .{
         .identity = guest.identity(),
         .code = guest.program(),
+        .hints = guest.image().hints,
         .schemas = guest.schemaFacts(),
         .uses = guest.traits(),
         .live = &.{},
@@ -411,6 +412,7 @@ const GuestProjection = struct {
     schemas: data.admission.SchemaFacts,
     uses: data.traits.Facts,
     live: []const []const []const u64,
+    hints: []const data.binding_time.Hint,
 };
 
 pub fn validateGuest(
@@ -434,7 +436,10 @@ fn checkGuest(a: Allocator, guest: artifact.Digest, bytes: []const u8, work: *u6
     defer known.deinit();
     const value = known.value;
     if (!std.mem.eql(u8, &value.identity, &guest)) return error.InvalidRealization;
-    var checked = try data.program_image.identityWithFlow(a, value.code, work);
+    var checked = try data.program_image.identityWithFlow(a, .{
+        .program = value.code,
+        .hints = value.hints,
+    }, work);
     defer checked.deinit();
     if (!std.mem.eql(u8, &checked.identity, &guest)) return error.InvalidRealization;
     try checkSchemaFacts(a, value.code.schemas, value.schemas, value.uses, work);

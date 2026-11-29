@@ -3,10 +3,10 @@ const data = @import("horos_data");
 const a = std.testing.allocator;
 
 pub fn imageBytes() ![]u8 {
-    const image = try a.alloc(u8, try data.program_image.encodedLength(control_program));
-    errdefer a.free(image);
-    _ = try data.program_image.encode(a, control_program, image);
-    return image;
+    return data.program_image.encodeAlloc(
+        a,
+        data.program_image.Image.unhinted(control_program),
+    );
 }
 
 const control_continuation: data.activation.Edge = .{ .block = 4, .assignments = &.{

@@ -180,9 +180,8 @@ test "source command predecessor remains available at every base cut through clo
     defer guest_source.deinit();
     var guest_code = try source.lower(a, try source.examples.cloned(&guest_source));
     defer guest_code.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(guest_code.program));
+    const image = try guest_code.encode(a);
     defer a.free(image);
-    _ = try guest_code.encode(a, image);
     const guest = try data.program_image.Admitted.decode(a, image);
     defer guest.deinit();
     const program = try projection.programBytes(a, guest);
@@ -378,9 +377,8 @@ test "specialized portable dispatch retains useful instructions amid multi-shot 
     defer b.deinit();
     var compiled = try source.lower(a, try source.examples.cloned(&b));
     defer compiled.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const image = try compiled.encode(a);
     defer a.free(image);
-    _ = try compiled.encode(a, image);
     try expectSpecializedCuts(image, &.{&.{}}, 400);
 }
 

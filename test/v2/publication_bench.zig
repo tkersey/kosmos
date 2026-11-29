@@ -31,10 +31,7 @@ fn program(a: std.mem.Allocator, external: bool) ![]u8 {
     } }), try b.pure(try b.reference(b.parameter(entry, 0)))));
     var compiled = try horos.program.compile(a, b.module(entry, unit));
     defer compiled.deinit();
-    const encoded = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
-    errdefer a.free(encoded);
-    _ = try compiled.encode(a, encoded);
-    return encoded;
+    return compiled.encode(a);
 }
 
 fn budget(a: std.mem.Allocator) Budget {

@@ -99,9 +99,11 @@ test "authored schema traversal handles recursion and enormous zero width cardin
     var core = try prepare(false);
     defer core.deinit();
 
-    const image = try a.alloc(u8, try data.program_image.encodedLength(traversal_program));
+    const image = try data.program_image.encodeAlloc(
+        a,
+        data.program_image.Image.unhinted(traversal_program),
+    );
     defer a.free(image);
-    _ = try data.program_image.encode(a, traversal_program, image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
     const projection_bytes = try projection.programBytes(a, admitted);
@@ -147,9 +149,11 @@ test "authored schema traversal handles recursion and enormous zero width cardin
 }
 
 fn traversalProgram() !projection.Owned(projection.Program) {
-    const image = try a.alloc(u8, try data.program_image.encodedLength(traversal_program));
+    const image = try data.program_image.encodeAlloc(
+        a,
+        data.program_image.Image.unhinted(traversal_program),
+    );
     defer a.free(image);
-    _ = try data.program_image.encode(a, traversal_program, image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
     const projection_bytes = try projection.programBytes(a, admitted);

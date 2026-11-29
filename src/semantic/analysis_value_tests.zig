@@ -64,9 +64,11 @@ test "pure analysis value admission agrees with Horos across canonical grammar" 
     var core = try prepare();
     defer core.deinit();
 
-    const image = try a.alloc(u8, try data.program_image.encodedLength(grammar_program));
+    const image = try data.program_image.encodeAlloc(
+        a,
+        data.program_image.Image.unhinted(grammar_program),
+    );
     defer a.free(image);
-    _ = try data.program_image.encode(a, grammar_program, image);
     const guest = try data.program_image.Admitted.decode(a, image);
     defer guest.deinit();
     const encoded = try projection.programBytes(a, guest);
