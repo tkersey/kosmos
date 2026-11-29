@@ -591,8 +591,6 @@ pub fn HostOf(comptime compiler: type) type {
             arguments: []const u8,
             fuel: *Fuel,
         ) errors.Error!Resident {
-            const scope = session.AllocationBudget.measure(allocator);
-            defer fuel.physical.allocation_peak_bytes = scope.finish();
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
             defer held.leave();
@@ -621,8 +619,6 @@ pub fn HostOf(comptime compiler: type) type {
             producer: ProducingRoot,
             fuel: *Fuel,
         ) errors.Error!Resident {
-            const scope = session.AllocationBudget.measure(allocator);
-            defer fuel.physical.allocation_peak_bytes = scope.finish();
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
             defer held.leave();
@@ -652,8 +648,6 @@ pub fn HostOf(comptime compiler: type) type {
             policy: functions.ValidationPolicy,
             fuel: *Fuel,
         ) errors.Error!Resident {
-            const scope = session.AllocationBudget.measure(allocator);
-            defer fuel.physical.allocation_peak_bytes = scope.finish();
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
             defer held.leave();
@@ -691,8 +685,6 @@ pub fn HostOf(comptime compiler: type) type {
         ) errors.Error!Publication {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            const scope = held.object.resident.measureAllocations();
-            defer fuel.physical.allocation_peak_bytes = scope.finish();
             const selected: residents.Destination = switch (destination) {
                 .encoded => |allocator| .{ .encoded = allocator },
                 .buffer => |buffer| .{ .buffer = buffer },
@@ -740,8 +732,6 @@ pub fn HostOf(comptime compiler: type) type {
         ) errors.Error!void {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            const scope = held.object.resident.measureAllocations();
-            defer fuel.physical.allocation_peak_bytes = scope.finish();
             return held.run(held.object.resident.beginAdvanceWithFuel(
                 control,
                 guest_quantum,
@@ -754,8 +744,6 @@ pub fn HostOf(comptime compiler: type) type {
         fn pumpResident(self: *Self, resident: Resident, fuel: *Fuel) errors.Error!Pump {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            const scope = held.object.resident.measureAllocations();
-            defer fuel.physical.allocation_peak_bytes = scope.finish();
             var progress = try held.run(held.object.resident.pumpWithFuel(fuel));
             defer progress.deinit();
             return switch (progress) {
@@ -784,8 +772,6 @@ pub fn HostOf(comptime compiler: type) type {
         ) errors.Error!RootedCheckpoint {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            const scope = held.object.resident.measureAllocations();
-            defer fuel.physical.allocation_peak_bytes = scope.finish();
             const resident_held = &held.object.resident;
             const producer = try held.run(resident_held.producingRoot());
             const state = try held.run(resident_held.checkpointWithFuel(output, fuel));
@@ -821,8 +807,6 @@ pub fn HostOf(comptime compiler: type) type {
         ) errors.Error!Capsule.Binding {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            const scope = held.object.resident.measureAllocations();
-            defer fuel.physical.allocation_peak_bytes = scope.finish();
             return held.run(held.object.resident.runtimeBindingWithFuel(fuel));
         }
         pub fn runtimeObservation(
@@ -842,8 +826,6 @@ pub fn HostOf(comptime compiler: type) type {
         ) errors.Error!RuntimeObservation {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            const scope = held.object.resident.measureAllocations();
-            defer fuel.physical.allocation_peak_bytes = scope.finish();
             const observed = try held.run(held.object.resident.runtimeObservationWithFuel(
                 output,
                 fuel,
@@ -875,8 +857,6 @@ pub fn HostOf(comptime compiler: type) type {
         ) errors.Error!CapsuleReceipt {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            const scope = held.object.resident.measureAllocations();
-            defer fuel.physical.allocation_peak_bytes = scope.finish();
             const resident_held = &held.object.resident;
             const receipt = try held.run(resident_held.publishCapsuleWithFuel(
                 output,
@@ -912,8 +892,6 @@ pub fn HostOf(comptime compiler: type) type {
             const table = self.objects();
             const held = try table.lease(Running, resident);
             defer held.leave();
-            const scope = held.object.resident.measureAllocations();
-            defer fuel.physical.allocation_peak_bytes = scope.finish();
             const selected = try table.resolve(trusted.Artifact, target);
             const resident_held = &held.object.resident;
             try functions.authorize(
@@ -955,8 +933,6 @@ pub fn HostOf(comptime compiler: type) type {
         ) errors.Error!RootedCheckpoint {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            const scope = held.object.resident.measureAllocations();
-            defer fuel.physical.allocation_peak_bytes = scope.finish();
             const resident_held = &held.object.resident;
             const producer = try held.run(resident_held.producingRoot());
             const state = try held.run(resident_held.takeCheckpointWithFuel(output, fuel));
@@ -1044,10 +1020,6 @@ pub fn HostOf(comptime compiler: type) type {
         ) errors.Error!void {
             const held = try self.objects().lease(Trial, experiment);
             defer held.leave();
-            const scope = session.AllocationBudget.measure(
-                held.object.experiment.execution.allocator,
-            );
-            defer fuel.physical.allocation_peak_bytes = scope.finish();
             return held.run(held.object.experiment.beginWithFuel(control, guest_quantum, fuel));
         }
         pub fn pumpExperiment(
@@ -1060,10 +1032,6 @@ pub fn HostOf(comptime compiler: type) type {
         fn pumpTrial(self: *Self, experiment: Experiment, fuel: *Fuel) errors.Error!ExperimentPump {
             const held = try self.objects().lease(Trial, experiment);
             defer held.leave();
-            const scope = session.AllocationBudget.measure(
-                held.object.experiment.execution.allocator,
-            );
-            defer fuel.physical.allocation_peak_bytes = scope.finish();
             return switch (try held.run(held.object.experiment.pumpWithFuel(fuel))) {
                 .suspended => .suspended,
                 .complete => |segment| .{ .complete = segmentOf(segment) },
@@ -1168,63 +1136,6 @@ pub fn Access(comptime Host: type) type {
         pub const derive = Host.deriveSelected;
         pub const deriveOuter = Host.deriveOuter;
         pub const realization = Host.readRealization;
-
-        pub const Operation = enum {
-            start,
-            restore,
-            restoreCapsule,
-            publish,
-            beginAdvance,
-            pump,
-            checkpoint,
-            runtimeBinding,
-            runtimeObservation,
-            publishCapsule,
-            realize,
-            takeCheckpoint,
-            beginExperiment,
-            pumpExperiment,
-        };
-
-        fn execution(comptime op: Operation) type {
-            return @TypeOf(@field(Host, @tagName(op)));
-        }
-
-        fn Measured(comptime op: Operation) type {
-            const Semantic = @typeInfo(execution(op)).@"fn".return_type.?;
-            return struct {
-                result: @FieldType(Semantic, "result"),
-                remaining: ?u64,
-                work: u64,
-                physical: lineage_root.PhysicalWork,
-            };
-        }
-
-        pub fn measure(
-            comptime op: Operation,
-            arguments: std.meta.ArgsTuple(execution(op)),
-        ) Measured(op) {
-            const entry = switch (op) {
-                .pump => Host.pumpResident,
-                .pumpExperiment => Host.pumpTrial,
-                else => @field(Host, @tagName(op) ++ "Metered"),
-            };
-            const last = arguments.len - 1;
-            var fuel: Fuel = .{ .remaining = if (op == .publish)
-                arguments[last].base_transitions
-            else
-                arguments[last] };
-            var inputs: std.meta.ArgsTuple(@TypeOf(entry)) = undefined;
-            inline for (0..inputs.len - 1) |i| inputs[i] = arguments[i];
-            inputs[inputs.len - 1] = &fuel;
-            const result = @call(.auto, entry, inputs);
-            return .{
-                .result = result,
-                .remaining = fuel.remaining,
-                .work = fuel.work,
-                .physical = fuel.physical,
-            };
-        }
     };
 }
 

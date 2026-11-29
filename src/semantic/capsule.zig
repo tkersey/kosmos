@@ -125,7 +125,7 @@ pub fn publishWithFuel(
     const checkpoint = if (kind == .guest_cut)
         try custodyCheckpoint(a, pump, fuel)
     else
-        try pump.outer.measured(fuel, driver.Outer.checkpoint, .{ &pump.outer, a });
+        try pump.outer.checkpoint(a);
     defer a.free(checkpoint);
     if (pump.root == .authored) {
         if (kind == .guest_cut) {

@@ -205,8 +205,7 @@ the last refusal reason, and the lockstep realization.
 | `kosmos.Diagnostics.realization` | fn | `fn (*Host, Resident) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!Diagnostics.Realization` |
 | `kosmos.Diagnostics.deriveBase` | fn | `fn (*Host, Prepared) Error!Prepared` |
 | `kosmos.Diagnostics.selection` | fn | `fn (*Host, Prepared) error{Busy, InvalidHandle}!semantic.session.Selection` |
-| `kosmos.Diagnostics.Physical` | struct | `{ executor: enum (u2) { base = 0, compiled = 1, direct = 2 }, segments: u64 = 0, projections: u64 = 0, deopts: compiled.session.Deopts = .{ .fuel = 0, .depth = 0, .allocation = 0, .reopts = 0, .blocked = 0 } }` |
-| `kosmos.Diagnostics.measure` | fn | `fn (comptime boundary.host.Access(boundary.host.HostOf(semantic.runtime_compiler)).Operation, anytype) anytype` |
+| `kosmos.Diagnostics.Physical` | struct | `{ executor: enum (u2) { base = 0, compiled = 1, direct = 2 }, segments: u64 = 0, projections: u64 = 0, discarded_transitions: u64 = 0, conversion_bytes: u64 = 0, deopts: compiled.session.Deopts = .{ .fuel = 0, .depth = 0, .allocation = 0, .reopts = 0, .blocked = 0 } }` |
 | `kosmos.Diagnostics.physical` | fn | `fn (*Host, Resident) Error!Diagnostics.Physical` |
 | `kosmos.Diagnostics.observeStatistics` | fn | `fn (*Host, Resident) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!void` |
 | `kosmos.Diagnostics.statistics` | fn | `fn (*Host, Resident) error{Busy, InvalidHandle}!Diagnostics.Statistics` |

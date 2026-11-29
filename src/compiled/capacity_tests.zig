@@ -40,11 +40,9 @@ const History = struct {
     }
 
     fn start(self: *History, host: *Host, prepared: boundary.Prepared) !void {
-        const result = w6.Public.Diagnostics.measure(.restore, .{
-            host, prepared, self.budget.allocator(), w6.state, boundary.packaged_root, grant,
-        });
+        const allocator = self.budget.allocator();
+        const result = host.restore(prepared, allocator, w6.state, boundary.packaged_root, grant);
         self.resident = try result.result;
-        try std.testing.expectEqual(self.budget.peak, result.physical.allocation_peak_bytes.?);
     }
 
     fn restoreOuter(self: *History, host: *Host, prepared: boundary.Prepared) !void {
@@ -85,11 +83,7 @@ const History = struct {
             .base_transitions = grant,
         };
         const dest: boundary.Destination = .{ .encoded = a };
-        const arguments = .{ host, self.resident.?, dest, control, options };
-        var call = w6.Public.Diagnostics.measure(.publish, arguments);
-        try std.testing.expectEqual(self.budget.peak, call.physical.allocation_peak_bytes.?);
-        try std.testing.expectEqual(0, call.physical.discarded_transitions);
-        try std.testing.expectEqual(0, call.physical.conversion_bytes);
+        var call = host.publish(self.resident.?, dest, control, options);
         try std.testing.expectEqual(grant - call.work, call.remaining.?);
         const published = call.result catch |err| retry: {
             if (err != error.OutOfMemory) return err;
@@ -99,14 +93,15 @@ const History = struct {
             self.failed = true;
             self.failed_work = @max(self.failed_work, call.work);
             self.budget.limit = unlimited;
-            call = w6.Public.Diagnostics.measure(.publish, arguments);
+            self.budget.resetObservation();
+            call = host.publish(self.resident.?, dest, control, options);
             break :retry try call.result;
         };
         defer a.free(published.outcome.encoded);
         defer if (published.checkpoint) |receipt| self.budget.allocator().free(receipt.state);
         try std.testing.expectEqual(grant - call.work, call.remaining.?);
         self.work[index] = call.work;
-        if (index != 0) self.peak = @max(self.peak, call.physical.allocation_peak_bytes.?);
+        if (index != 0) self.peak = @max(self.peak, self.budget.peak);
         return .{
             .outcome = w6.sha256(published.outcome.encoded),
             .checkpoint = w6.sha256(if (published.checkpoint) |r| r.state else &.{}),

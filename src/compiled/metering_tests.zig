@@ -71,11 +71,13 @@ fn compareProjection(
     const short = left.work - 1;
     const base = host.checkpoint(reference, a, short);
     try requireLimit(a, base.result);
-    const replayed = w6.Public.Diagnostics.measure(.checkpoint, .{ host, candidate, a, short });
+    const before = try w6.Public.Diagnostics.physical(host, candidate);
+    const replayed = host.checkpoint(candidate, a, short);
     try requireLimit(a, replayed.result);
+    const after = try w6.Public.Diagnostics.physical(host, candidate);
     if (base.work != short or replayed.work != short or base.remaining != replayed.remaining or
-        replayed.physical.discarded_transitions == 0 or replayed.physical.conversion_bytes == 0)
-        return error.ProjectionFallback;
+        after.discarded_transitions <= before.discarded_transitions or
+        after.conversion_bytes <= before.conversion_bytes) return error.ProjectionFallback;
     const retried = host.checkpoint(candidate, a, left.work);
     const funded = (try retried.result).state;
     defer a.free(funded);

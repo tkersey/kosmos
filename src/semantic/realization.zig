@@ -40,7 +40,7 @@ pub fn inspectWithFuel(
 ) !Inspection {
     try fuel.admit(try lineage_root.of(a, selected));
     if (outer.baseSession()) |session| return inspectBase(a, session, selected, guest, fuel);
-    var view = try outer.measured(fuel, driver.Outer.baseView, .{outer});
+    var view = try outer.baseView();
     defer view.deinit();
     return inspectBase(a, &view, selected, guest, fuel);
 }
@@ -130,7 +130,7 @@ pub fn custodyCutWithFuel(
     if (outer.baseSession()) |session| return baseCutWithFuel(a, session, selected, guest, fuel);
     try fuel.admit(try lineage_root.of(a, selected));
     if (!outer.viewable()) return error.GuestCutUnavailable;
-    var view = try outer.measured(fuel, driver.Outer.baseView, .{outer});
+    var view = try outer.baseView();
     defer view.deinit();
     return baseCutWithFuel(a, &view, selected, guest, fuel);
 }
@@ -150,8 +150,6 @@ fn served(
     var work: compiled.Session.ProjectionWork = .{ .grant = fuel.remaining };
     defer work.release(session);
     const args = .{ a, session, selected, guest, &work };
-    const physical = outer.physicalWork();
-    defer outer.accountPhysical(physical, fuel);
     const attempt = repr.decide(.cut, compiledCut, args) catch |err| {
         fuel.burn(work.transitions);
         return err;

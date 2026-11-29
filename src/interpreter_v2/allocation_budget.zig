@@ -6,7 +6,6 @@ pub const Budget = struct {
     limit: usize,
     live: usize = 0,
     peak: usize = 0,
-    call_peak: usize = 0,
     required: u64 = 0,
     failed: bool = false,
 
@@ -22,29 +21,6 @@ pub const Budget = struct {
             .resize = std.mem.Allocator.noResize,
             .remap = std.mem.Allocator.noRemap,
         } };
-    }
-
-    pub const Scope = struct {
-        budget: ?*Budget = null,
-        previous: usize = 0,
-
-        pub fn finish(self: Scope) ?u64 {
-            const budget = self.budget orelse return null;
-            const peak = budget.call_peak;
-            budget.call_peak = @max(peak, self.previous);
-            return peak;
-        }
-    };
-
-    pub fn measure(resident: std.mem.Allocator) Scope {
-        var probe: Budget = .{ .parent = resident, .limit = 0 };
-        var candidate = resident;
-        candidate.ptr = &probe;
-        if (!std.meta.eql(candidate, probe.allocator())) return .{};
-        const self: *Budget = @ptrCast(@alignCast(resident.ptr));
-        const previous = self.call_peak;
-        self.call_peak = self.live;
-        return .{ .budget = self, .previous = previous };
     }
     fn allocate(
         context: *anyopaque,
@@ -62,7 +38,6 @@ pub const Budget = struct {
         const result = self.parent.rawAlloc(length, alignment, ra) orelse return null;
         self.live += length;
         self.peak = @max(self.peak, self.live);
-        self.call_peak = @max(self.call_peak, self.live);
         return result;
     }
     fn release(context: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
@@ -87,24 +62,4 @@ test "budget failure preserves live allocations and freed capacity is reusable" 
     budget.resetObservation();
     try std.testing.expectEqual(0, budget.live);
     try std.testing.expect(!budget.failed);
-}
-
-test "nested allocation peaks preserve enclosing call and allocator observations" {
-    var budget: Budget = .{ .parent = std.testing.allocator, .limit = 63 };
-    const resident = budget.allocator();
-    const prior = try resident.alloc(u8, 60);
-    resident.free(prior);
-    const outer = Budget.measure(resident);
-    const retained = try resident.alloc(u8, 8);
-    defer resident.free(retained);
-    const inner = Budget.measure(resident);
-    const scratch = try resident.alloc(u8, 16);
-    resident.free(scratch);
-    try std.testing.expectError(error.OutOfMemory, resident.alloc(u8, 96));
-    try std.testing.expectEqual(24, inner.finish().?);
-    try std.testing.expectEqual(24, outer.finish().?);
-    try std.testing.expectEqual(60, budget.peak);
-    try std.testing.expectEqual(104, budget.required);
-    try std.testing.expectEqual(8, Budget.measure(resident).finish().?);
-    try std.testing.expectEqual(null, Budget.measure(std.testing.allocator).finish());
 }
