@@ -93,19 +93,7 @@ pub const Execution = struct {
         arguments: []const u8,
         fuel: *Fuel,
     ) Error!Execution {
-        return adopt(allocator, prepared, switch (try admit(prepared)) {
-            .core => .{ .core = try core.Session.startWithFuel(
-                allocator,
-                prepared,
-                arguments,
-                fuel,
-            ) },
-            .direct => .{ .direct = try direct.Session.start(allocator, prepared, arguments) },
-            .lockstep => .{ .lockstep = try paired(
-                allocator,
-                lockstep.Lockstep.startWithFuel(allocator, prepared, arguments, fuel),
-            ) },
-        });
+        return open(allocator, prepared, arguments, null, fuel);
     }
 
     pub fn restore(
@@ -125,57 +113,45 @@ pub const Execution = struct {
         root: core.Root,
         fuel: *Fuel,
     ) Error!Execution {
-        const selected = try admit(prepared);
-        if (!lineage_root.same(root, prepared.root)) return error.RootMismatch;
-        return adopt(allocator, prepared, switch (selected) {
-            .core => .{ .core = try core.Session.restoreWithFuel(
-                allocator,
-                prepared,
-                checkpoint_bytes,
-                root,
-                fuel,
-            ) },
-            .direct => .{ .direct = try direct.Session.restore(
-                allocator,
-                prepared,
-                checkpoint_bytes,
-            ) },
-            .lockstep => .{ .lockstep = try paired(
-                allocator,
-                lockstep.Lockstep.restoreWithFuel(
-                    allocator,
-                    prepared,
-                    checkpoint_bytes,
-                    root,
-                    fuel,
-                ),
-            ) },
-        });
+        return open(allocator, prepared, checkpoint_bytes, root, fuel);
     }
 
-    fn adopt(
+    fn open(
         allocator: std.mem.Allocator,
         prepared: *const core.Prepared,
-        realized: Realized,
+        input: []const u8,
+        root: ?core.Root,
+        fuel: *Fuel,
     ) Error!Execution {
-        var result: Execution = .{
-            .allocator = allocator,
-            .realized = realized,
-        };
-        errdefer result.deinit();
-        result.fallback = try fallbackFor(allocator, prepared);
-        return result;
-    }
-
-    fn paired(
-        allocator: std.mem.Allocator,
-        result: lockstep.Error!lockstep.Lockstep,
-    ) Error!*lockstep.Lockstep {
-        var pair = try result;
-        errdefer pair.deinit();
-        const owned = try allocator.create(lockstep.Lockstep);
-        owned.* = pair;
-        return owned;
+        const selected = try admit(prepared);
+        if (root) |origin| if (!lineage_root.same(origin, prepared.root)) return error.RootMismatch;
+        switch (selected) {
+            .core => return .{
+                .allocator = allocator,
+                .realized = .{ .core = if (root) |origin|
+                    try core.Session.restoreWithFuel(allocator, prepared, input, origin, fuel)
+                else
+                    try core.Session.startWithFuel(allocator, prepared, input, fuel) },
+            },
+            .direct => {
+                var session = if (root != null)
+                    try direct.Session.restore(allocator, prepared, input)
+                else
+                    try direct.Session.start(allocator, prepared, input);
+                errdefer session.deinit();
+                return .{
+                    .allocator = allocator,
+                    .realized = .{ .direct = session },
+                    .fallback = try fallbackFor(allocator, prepared),
+                };
+            },
+            .lockstep => {
+                const pair = try allocator.create(lockstep.Lockstep);
+                errdefer allocator.destroy(pair);
+                try pair.initialize(allocator, prepared, input, root, fuel);
+                return .{ .allocator = allocator, .realized = .{ .lockstep = pair } };
+            },
+        }
     }
 
     fn fallbackFor(

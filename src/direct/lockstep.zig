@@ -60,13 +60,9 @@ pub const Lockstep = struct {
         arguments: []const u8,
         fuel: *Fuel,
     ) Error!Lockstep {
-        try qualification.check(prepared);
-        return pair(
-            allocator,
-            core.Session.startWithFuel(allocator, &prepared.baseReference(), arguments, fuel),
-            direct.Session.start(allocator, prepared, arguments),
-            fuel,
-        );
+        var result: Lockstep = undefined;
+        try result.initialize(allocator, prepared, arguments, null, fuel);
+        return result;
     }
 
     pub fn restore(
@@ -91,59 +87,54 @@ pub const Lockstep = struct {
         root: core.Root,
         fuel: *Fuel,
     ) Error!Lockstep {
-        try qualification.check(prepared);
-        return pair(
-            allocator,
-            core.Session.restoreWithFuel(
-                allocator,
-                &prepared.baseReference(),
-                checkpoint_bytes,
-                root,
-                fuel,
-            ),
-            direct.Session.restore(allocator, prepared, checkpoint_bytes),
-            fuel,
-        );
-    }
-
-    fn pair(
-        allocator: std.mem.Allocator,
-        reference_result: core.Error!core.Session,
-        candidate_result: direct.Error!direct.Session,
-        fuel: *Fuel,
-    ) Error!Lockstep {
-        var result = try own(allocator, reference_result, candidate_result);
-        errdefer result.deinit();
-        try result.compareCut(fuel);
+        var result: Lockstep = undefined;
+        try result.initialize(allocator, prepared, checkpoint_bytes, root, fuel);
         return result;
     }
 
-    fn own(
+    pub fn initialize(
+        self: *Lockstep,
         allocator: std.mem.Allocator,
-        reference_result: core.Error!core.Session,
-        candidate_result: direct.Error!direct.Session,
-    ) Error!Lockstep {
-        var candidate = candidate_result catch |candidate_error| {
-            var reference = reference_result catch |reference_error| {
-                try resourceFailure(reference_error);
-                try resourceFailure(candidate_error);
-                if (sameError(reference_error, candidate_error)) return reference_error;
-                return error.RealizationDiverged;
-            };
-            reference.deinit();
-            try resourceFailure(candidate_error);
-            return error.RealizationDiverged;
-        };
-        const reference = reference_result catch |reference_error| {
-            candidate.deinit();
-            try resourceFailure(reference_error);
-            return error.RealizationDiverged;
-        };
-        return .{
-            .allocator = allocator,
-            .reference = reference,
-            .candidate = candidate,
-        };
+        prepared: *const core.Prepared,
+        input: []const u8,
+        root: ?core.Root,
+        fuel: *Fuel,
+    ) Error!void {
+        try qualification.check(prepared);
+        self.* = .{ .allocator = allocator, .reference = undefined, .candidate = undefined };
+        const reference = self.initReference(allocator, &prepared.baseReference(), input, root, fuel);
+        errdefer if (reference) |_| self.reference.deinit() else |_| {};
+        const candidate = self.initCandidate(allocator, prepared, input, root);
+        errdefer if (candidate) |_| self.candidate.deinit() else |_| {};
+        try self.agree(reference, candidate);
+        try self.compareCut(fuel);
+    }
+
+    fn initReference(
+        self: *Lockstep,
+        allocator: std.mem.Allocator,
+        prepared: *const core.Prepared,
+        input: []const u8,
+        root: ?core.Root,
+        fuel: *Fuel,
+    ) Error!void {
+        self.reference = if (root) |origin|
+            try core.Session.restoreWithFuel(allocator, prepared, input, origin, fuel)
+        else
+            try core.Session.startWithFuel(allocator, prepared, input, fuel);
+    }
+
+    fn initCandidate(
+        self: *Lockstep,
+        allocator: std.mem.Allocator,
+        prepared: *const core.Prepared,
+        input: []const u8,
+        root: ?core.Root,
+    ) Error!void {
+        self.candidate = if (root != null)
+            try direct.Session.restore(allocator, prepared, input)
+        else
+            try direct.Session.start(allocator, prepared, input);
     }
 
     pub fn deinit(self: *Lockstep) void {
