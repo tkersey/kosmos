@@ -1,3 +1,4 @@
+const std = @import("std");
 const data = @import("horos_data");
 const source = @import("horos").source;
 const machines = @import("machine.zig");
@@ -116,10 +117,15 @@ fn foldedReason(e: Author, saved: Id, incoming: Id, cancellation: Id) Error!Id {
     )));
 }
 
-fn setAbrupt(c: Context, exit: Id, reason: Id, discarded: Id) Error!Id {
-    var result = try c.e.replace(exit, 0, reason);
-    result = try c.e.replace(result, machines.index(g.Exit, "stop"), c.none);
-    return c.e.replace(result, machines.index(g.Exit, "discarded"), discarded);
+const ExitFields = std.enums.EnumFieldStruct(std.meta.FieldEnum(g.Exit), ?Id, @as(?Id, null));
+
+fn exitWith(c: Context, exit: Id, updates: ExitFields) Error!Id {
+    const fields = @typeInfo(g.Exit).@"struct".field_names;
+    var values: [fields.len]Id = undefined;
+    inline for (fields, 0..) |field, i| {
+        values[i] = @field(updates, field) orelse try c.e.field(exit, i);
+    }
+    return c.e.tuple(c.exit, &values);
 }
 
 fn setOutcome(
@@ -131,7 +137,11 @@ fn setOutcome(
 ) Error!Id {
     const e = c.e;
     const keep = try e.b.pure(exit);
-    const update = try e.b.pure(try setAbrupt(c, exit, reason, discarded));
+    const update = try e.b.pure(try exitWith(c, exit, .{
+        .reason = reason,
+        .stop = c.none,
+        .discarded = discarded,
+    }));
     const abrupt = try e.when(try is(e, reason, 1), update, try e.when(
         try is(e, reason, 2),
         update,
@@ -163,10 +173,7 @@ fn emitCrossed(c: Context, f: Id) Error!void {
     const changed = try e.b.variable(c.m.schema);
     const primary = try e.b.reference(reason);
     const same = try c.same(active, tail_ref);
-    const local = try e.replace(try e.replace(incoming, 0, primary), machines.index(
-        g.Exit,
-        "stop",
-    ), c.none);
+    const local = try exitWith(c, incoming, .{ .reason = primary, .stop = c.none });
     const keep = try e.b.pure(try e.b.reference(changed));
     var body = try e.when(same, keep, try e.when(try is(e, primary, 1), try c.write(
         try e.b.reference(changed),
@@ -176,8 +183,10 @@ fn emitCrossed(c: Context, f: Id) Error!void {
     body = try e.b.bind(changed, try c.write(input, tail_ref, try e.b.reference(outcome)), body);
     const cancel_index = machines.index(g.Exit, "cancellation");
     const fail_index = machines.index(g.Exit, "cleanup_failures");
-    var merged = try e.replace(root, cancel_index, try e.b.reference(cancellation));
-    merged = try e.replace(merged, fail_index, try e.b.reference(failures));
+    const merged = try exitWith(c, root, .{
+        .cancellation = try e.b.reference(cancellation),
+        .cleanup_failures = try e.b.reference(failures),
+    });
     body = try e.b.bind(outcome, try setOutcome(
         c,
         merged,
@@ -186,8 +195,8 @@ fn emitCrossed(c: Context, f: Id) Error!void {
         try e.b.reference(discarded),
     ), body);
     body = try e.b.bind(discarded, try e.call(c.u.discarded, &.{root}), body);
-    const prefix = try e.field(saved, machines.index(g.Exit, "cleanup_failures"));
-    const suffix = try e.field(root, machines.index(g.Exit, "cleanup_failures"));
+    const prefix = try e.field(saved, fail_index);
+    const suffix = try e.field(root, fail_index);
     const incoming_reason = try e.field(incoming, 0);
     const failure = try unwind.seq(e, &.{try e.payload(incoming_reason, 1)});
     body = try e.b.bind(failures, try e.when(try is(e, incoming_reason, 1), try e.b.pure(
@@ -302,11 +311,11 @@ fn restoreDeferred(c: Context, input: Id, saved: Id, ref: Id, ambient: Id, paren
     const fail_index = machines.index(g.Exit, "cleanup_failures");
     const cancel_index = machines.index(g.Exit, "cancellation");
     const link = try e.replace(saved, machines.index(g.Exit, "outer"), ambient);
-    var transferred = try e.replace(link, fail_index, try unwind.empty(e));
-    transferred = try e.replace(transferred, cancel_index, try e.literal(
-        ?data.invocation.Reason,
-        null,
-    ));
+    const transferred = try exitWith(c, saved, .{
+        .outer = ambient,
+        .cleanup_failures = try unwind.empty(e),
+        .cancellation = try e.literal(?data.invocation.Reason, null),
+    });
     const result = try e.b.reference(changed);
     const tail_exit = try e.b.reference(outcome);
     const store = try c.write(input, tail_ref, tail_exit);
@@ -325,12 +334,14 @@ fn restoreDeferred(c: Context, input: Id, saved: Id, ref: Id, ambient: Id, paren
     const initial = try e.field(saved, 0);
     const use = try e.when(try is(e, initial, 2), resumed, attached);
     var body = try e.b.bind(changed, store, try e.when(try is(e, initial, 1), resumed, use));
-    var merged = try e.replace(root, fail_index, try unwind.concat(
-        e,
-        try e.field(root, fail_index),
-        try e.field(saved, fail_index),
-    ));
-    merged = try e.replace(merged, cancel_index, try e.b.reference(cancellation));
+    const merged = try exitWith(c, root, .{
+        .cleanup_failures = try unwind.concat(
+            e,
+            try e.field(root, fail_index),
+            try e.field(saved, fail_index),
+        ),
+        .cancellation = try e.b.reference(cancellation),
+    });
     const primary = try e.field(saved, 0);
     const preserve = try e.b.constant(bool, false);
     const selected = try setOutcome(c, merged, primary, preserve, try e.b.reference(discarded));
