@@ -449,6 +449,22 @@ pub const Execution = struct {
         };
     }
 
+    pub fn observeCensus(self: *Execution) Error!void {
+        switch (self.engine()) {
+            .direct => |session| try session.observeCensus(),
+            .lockstep => |pair| try pair.candidate.observeCensus(),
+            .core => return error.InvalidState,
+        }
+    }
+
+    pub fn encodeCensus(self: *Execution, allocator: std.mem.Allocator) Error![]u8 {
+        return switch (self.engine()) {
+            .direct => |session| session.encodeCensus(allocator),
+            .lockstep => |pair| pair.candidate.encodeCensus(allocator),
+            .core => error.InvalidState,
+        };
+    }
+
     pub fn setStatistics(self: *Execution, value: ?*Statistics) void {
         switch (self.engine()) {
             inline else => |session| session.setStatistics(value),

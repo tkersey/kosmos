@@ -1,4 +1,5 @@
 // Copyright (c) 2026 World contributors. MIT license.
+const std = @import("std");
 const errors = @import("errors.zig");
 const boundary = @import("host.zig");
 const functions = @import("functions.zig");
@@ -60,6 +61,20 @@ fn DiagnosticsOf(comptime Host: type) type {
             const held = try boundary.Access(Host).objects(host).lease(boundary.Running, resident);
             defer held.leave();
             return held.run(held.object.resident.setStatistics(&held.object.counters));
+        }
+        pub fn observeGuestCensus(host: *Host, resident: boundary.Resident) !void {
+            const held = try boundary.Access(Host).objects(host).lease(boundary.Running, resident);
+            defer held.leave();
+            return held.run(held.object.resident.observeCensus());
+        }
+        pub fn guestCensus(
+            host: *Host,
+            resident: boundary.Resident,
+            output: std.mem.Allocator,
+        ) ![]u8 {
+            const held = try boundary.Access(Host).objects(host).lease(boundary.Running, resident);
+            defer held.leave();
+            return held.run(held.object.resident.encodeCensus(output));
         }
         pub fn statistics(host: *Host, resident: boundary.Resident) errors.Handle!Statistics {
             const table = boundary.Access(Host).objects(host);

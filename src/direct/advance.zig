@@ -8,6 +8,7 @@ const bindings = @import("../interpreter_v2/activation_frames.zig");
 const Session = @import("session.zig").Session;
 const Error = @import("session.zig").Error;
 const control = @import("control.zig");
+const Site = @import("census.zig").Site;
 
 const collection_period = 256;
 
@@ -18,6 +19,7 @@ pub fn step(session: *Session, allowance: u8) Error!u8 {
         (session.status != .active and session.status != .unwinding)) return error.InvalidState;
     errdefer session.poisoned = true;
     const current = session.roots.current orelse return error.InvalidState;
+    const site = if (session.census != null) censusSite(session, current) else null;
     const work: Work = if (session.status == .unwinding) unwinding: {
         _ = try @import("unwind.zig").step(session);
         break :unwinding .{};
@@ -26,6 +28,7 @@ pub fn step(session: *Session, allowance: u8) Error!u8 {
         if (try session.store.get(current) == .control) try session.frames.remove(current.id);
     }
     session.transitions +%= work.units;
+    if (session.census) |census| census.record(session.program, site, work.units);
     if (session.statistics) |statistics| {
         statistics.transitions +|= work.units;
         statistics.dispatches +|= 1;
@@ -37,6 +40,14 @@ pub fn step(session: *Session, allowance: u8) Error!u8 {
         try collect(session);
     }
     return work.units;
+}
+
+fn censusSite(session: *Session, current: g.NodeRef) ?Site {
+    if (session.status == .unwinding) return null;
+    const node = session.store.get(current) catch return null;
+    if (node != .control) return null;
+    const frame = session.frames.get(current.id) catch return null;
+    return .{ .block = @intCast(node.control.block), .position = @intCast(frame.position) };
 }
 
 fn stepActive(session: *Session, current: g.NodeRef, allowance: u8) Error!Work {

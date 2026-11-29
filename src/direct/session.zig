@@ -17,6 +17,7 @@ const qualification = @import("qualification.zig");
 const protocol = data.invocation;
 pub const Prepared = @import("../semantic/session.zig").Prepared;
 pub const Statistics = runtime_types.Statistics;
+pub const Census = @import("census.zig").Census;
 pub const Observation = runtime_types.Observation;
 pub const ExpectedReply = runtime_types.ExpectedReply;
 pub const Pending = @import("../base/session.zig").Pending;
@@ -45,6 +46,7 @@ pub const Session = struct {
     collection_cursors: usize = 8,
     pending_blob_collection: bool = false,
     statistics: ?*Statistics = null,
+    census: ?*Census = null,
 
     pub const Cut = struct {
         guest_work: u64 = 0,
@@ -187,6 +189,10 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
+        if (self.census) |owned| {
+            owned.deinit();
+            self.allocator.destroy(owned);
+        }
         self.offsets.deinit();
         self.frames.deinit();
         self.store.deinit();
@@ -198,6 +204,19 @@ pub const Session = struct {
     pub fn setStatistics(self: *Session, statistics: ?*Statistics) void {
         self.statistics = statistics;
         self.store.statistics = if (statistics) |value| &value.storage else null;
+    }
+
+    pub fn observeCensus(self: *Session) error{OutOfMemory}!void {
+        if (self.census != null) return;
+        const owned = try self.allocator.create(Census);
+        errdefer self.allocator.destroy(owned);
+        owned.* = try .init(self.allocator, self.program);
+        self.census = owned;
+    }
+
+    pub fn encodeCensus(self: *const Session, allocator: std.mem.Allocator) Error![]u8 {
+        const owned = self.census orelse return error.InvalidState;
+        return owned.encode(allocator);
     }
 
     pub fn evaluator(self: *Session, allocator: std.mem.Allocator) Values {
@@ -396,6 +415,9 @@ pub const Session = struct {
             steps +|= try advance.step(self, @intCast(remaining));
         }
         try advance.finishRetention(self);
+        if (steps != 0) if (self.census) |census| {
+            census.segments += 1;
+        };
         if (exchanged) self.cut = try self.cut.settled(steps, false);
         return self.observe();
     }

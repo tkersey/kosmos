@@ -1335,6 +1335,16 @@ pub const Resident = struct {
     }
 
     /// Counters are caller-owned and must outlive their attachment to this handle.
+    pub fn observeCensus(self: *Resident) !void {
+        const state = try self.enter();
+        defer self.leave();
+        try state.session.observeCensus();
+    }
+    pub fn encodeCensus(self: *Resident, allocator: std.mem.Allocator) ![]u8 {
+        const state = try self.enter();
+        defer self.leave();
+        return state.session.encodeCensus(allocator);
+    }
     pub fn setStatistics(self: *Resident, statistics: ?*Statistics) !void {
         const state = try self.enter();
         defer self.leave();
