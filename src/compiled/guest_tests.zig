@@ -59,10 +59,10 @@ fn withLargeGuestBlob(image: []const u8) ![]u8 {
     @memset(bytes[writer.position..], 1);
     entries[entries.len - 1] = .{ .schema = schemas.len - 1, .bytes = bytes };
     program.constants = entries;
-    const result = try a.alloc(u8, try data.program_image.encodedLength(program));
-    errdefer a.free(result);
-    _ = try data.program_image.encode(tmp, program, result);
-    return result;
+    return data.program_image.encodeAlloc(a, .{
+        .program = program,
+        .hints = admitted.image().hints,
+    });
 }
 
 test "exceeding guest preparation capacity preserves shared code for a fitting guest" {
@@ -222,8 +222,6 @@ test "two admitted runtimes prepare distinct bindings for one guest" {
 }
 
 fn unitSequenceGuest(length: []const u8) ![]u8 {
-    var scratch = std.heap.ArenaAllocator.init(a);
-    defer scratch.deinit();
     const program: data.activation.Program = .{
         .roots = .{ .entry = 0, .result = 1, .failure = 0 },
         .schemas = &.{ .unit, .{ .seq = 0 }, .{ .internal = .{ .region = 0 } } },
@@ -242,10 +240,7 @@ fn unitSequenceGuest(length: []const u8) ![]u8 {
             .terminator = .{ .return_value = 0 },
         }},
     };
-    const out = try a.alloc(u8, try data.program_image.encodedLength(program));
-    errdefer a.free(out);
-    _ = try data.program_image.encode(scratch.allocator(), program, out);
-    return out;
+    return data.program_image.encodeAlloc(a, .unhinted(program));
 }
 
 test "one generic plan executes compact unit sequences at their exact guest lengths" {
@@ -287,32 +282,37 @@ test "a live resident retains its guest and plan after Host cache eviction" {
     const artifact = @import("../semantic/artifact.zig");
     var root = try core.builtin(a);
     defer root.deinit();
-    var distinct = try root.bundle();
-    distinct.evidence = "eviction";
-    const bytes = try artifact.encode(a, distinct);
+    const program = try data.program_image.Admitted.decode(a, w6.image);
+    defer program.deinit();
+    var rewritten = try @import("w6_setup.zig").derived(a, &root, program);
+    defer rewritten.deinit();
+    const bytes = try artifact.encode(a, try rewritten.bundle());
     defer a.free(bytes);
     const host = try w6.Public.Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 1 });
     defer host.destroy() catch @panic("busy eviction test Host");
     const resident = acquired: {
         const first = try host.prepare(a, w6.image, .core);
         defer host.releasePrepared(first) catch @panic("lost original preparation");
-        break :acquired try host.restore(first, a, w6.state);
+        const origin = @import("../boundary/host.zig").packaged_root;
+        break :acquired try host.restore(first, a, w6.state, origin, null).result;
     };
     defer host.discardResident(resident) catch @panic("lost surviving resident");
     const alternate = try host.admitRuntime(a, bytes, artifact.digest(bytes));
     defer host.releaseRuntime(alternate) catch @panic("lost alternate runtime");
-    const second = try host.prepareWithRuntime(a, w6.image, alternate);
+    const second = try host.prepareWithRuntime(a, w6.image, alternate, .{});
     defer host.releasePrepared(second) catch @panic("lost alternate preparation");
     try std.testing.expect(try w6.Public.Diagnostics.selection(host, second) == .compiled);
     const before = try w6.Public.Diagnostics.physical(host, resident);
     const binding = try host.runtimeBinding(resident);
     try std.testing.expectEqual(try root.identity(), binding.artifact.digest);
-    const checkpoint = try host.checkpoint(resident, a);
+    const checkpoint = (try host.checkpoint(resident, a, null).result).state;
     defer a.free(checkpoint);
     try std.testing.expectEqualSlices(u8, w6.state, checkpoint);
     const decodes = guest.Test.decodes;
     const encodes = guest.Test.encodes;
-    const published = try host.publish(resident, .{ .encoded = a }, .none, .{ .quantum = 1 });
+    const published = try host.publish(resident, .{ .encoded = a }, .none, .{
+        .quantum = 1,
+    }).result;
     defer a.free(published.outcome.encoded);
     try std.testing.expectEqual(1, published.guest_work);
     const after = try w6.Public.Diagnostics.physical(host, resident);

@@ -129,7 +129,7 @@ const schema_count = count: {
     @setEvalBranchQuota(3_000_000);
     var count: usize = 0;
     const types = .{
-        projection.Program, service.Initial, projection.State, service.Event, service.Command,
+        service.Initial, projection.State, service.Event, service.Command,
     };
     for (types) |T|
         count += ShapeSize(native.info(T)).count;
@@ -139,7 +139,6 @@ const schema_count = count: {
 const Protocol = struct {
     schemas: [schema_count]p.Schema = undefined,
     length: usize = 0,
-    program: Id = 0,
     initial: Id = 0,
     state: Id = 0,
     event: Id = 0,
@@ -182,7 +181,6 @@ const Protocol = struct {
 const protocol = blk: {
     @setEvalBranchQuota(3_000_000);
     var types: Protocol = .{};
-    types.program = types.add(native.info(projection.Program));
     types.initial = types.add(native.info(service.Initial));
     types.state = types.add(native.info(projection.State));
     types.event = types.add(native.info(service.Event));
@@ -221,8 +219,8 @@ fn checkMain(a: Allocator, core: *const artifact.Core) Error!void {
     const layout = bundle.recovery.layout;
     const machine = try machineSchema(core);
     const stored = try field(program.schemas, machine, layout.machine_program);
-    try fixed.require(stored, protocol.program);
-    if (has_program) try fixed.require(parameter(function, 0), protocol.program);
+    _ = projection.format(program.schemas, stored, null) catch
+        return error.InvalidCallingConvention;
     try fixed.require(parameter(function, arity - 1), protocol.initial);
     const bridge = program.effects[0];
     if (!bridge.external or !std.mem.eql(u8, bridge.identity, service.identity) or
@@ -232,6 +230,7 @@ fn checkMain(a: Allocator, core: *const artifact.Core) Error!void {
     try fixed.require(bridge.result, protocol.command);
     var local = try Match.init(a, program.schemas, program.schemas);
     defer local.deinit();
+    if (has_program) try local.require(parameter(function, 0), stored);
     for (bundle.recovery.anchors) |anchor| {
         for (anchor.parameters, 0..) |arg, i| if (arg.ordinal != i)
             return error.InvalidCallingConvention;

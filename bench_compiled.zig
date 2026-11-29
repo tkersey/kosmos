@@ -396,7 +396,8 @@ const Fixture = struct {
         var meter: Counting = .{ .backing = context.a };
         const storage = if (round == 0) meter.allocator() else context.a;
         const start = clock.now(context.io);
-        const resident = try host.restore(prepared, storage, self.states[i]);
+        const origin = @import("src/boundary/host.zig").packaged_root;
+        const resident = try host.restore(prepared, storage, self.states[i], origin, null).result;
         const restore_ns = benchmark.since(context.io, start);
         const allocations: ?usize = if (round == 0) meter.allocations else null;
         defer host.discardResident(resident) catch @panic("W6 restore resident");
@@ -481,10 +482,10 @@ fn prepareCommand(context: *Context, out: Output, rounds: usize) !void {
         admitted += 1;
         const admission_ns = benchmark.since(context.io, start);
         start = std.Io.Clock.awake.now(context.io);
-        try host.validateRuntimeAgainst(runtimes[i], runtimes[0], a);
+        try host.validateRuntimeAgainst(runtimes[i], runtimes[0], a, .{});
         const policy_ns = benchmark.since(context.io, start);
         start = std.Io.Clock.awake.now(context.io);
-        preparations[i] = try host.prepareWithRuntime(a, w6.image, runtimes[i]);
+        preparations[i] = try host.prepareWithRuntime(a, w6.image, runtimes[i], .{});
         bound += 1;
         const preparation_ns = benchmark.since(context.io, start);
         try out.emit(.{

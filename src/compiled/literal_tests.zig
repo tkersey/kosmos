@@ -27,8 +27,10 @@ fn withStorageLiterals(literals: []const []const u8) !trusted.Artifact {
     const extras = try tmp.alloc(p.Literal, literals.len);
     for (extras, literals) |*extra, bytes| extra.* = .{ .schema = unit + 1, .bytes = bytes };
     program.constants = try std.mem.concat(tmp, p.Literal, &.{ program.constants, extras });
-    const image = try tmp.alloc(u8, try data.program_image.encodedLength(program));
-    _ = try data.program_image.encode(tmp, program, image);
+    const image = try data.program_image.encodeAlloc(tmp, .{
+        .program = program,
+        .hints = view.helpers()[1].image().hints,
+    });
     const admitted = try data.program_image.Admitted.decode(tmp, image);
     defer admitted.deinit();
     var bundle = view.bundle();

@@ -81,7 +81,7 @@ pub const Code = struct {
     admission: ?*artifact.Core = null,
     compiler: [32]u8,
     references: std.atomic.Value(usize) = .init(1),
-    projected: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
+    projected: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
 
     pub fn create(
         allocator: std.mem.Allocator,
@@ -187,7 +187,7 @@ pub const Code = struct {
             const encoded = contracts.encoded(core.content.value, role);
             digests[i] = seal.image(role, admitted.identity(), encoded, compiled);
         }
-        self.projected.store(try contracts.machineSchema(core), .monotonic);
+        self.projected.store(@intCast(try contracts.machineSchema(core)), .monotonic);
         self.helpers = helpers;
         self.artifact = core.identity;
         self.code_digest = seal.artifact(core.identity, digests);

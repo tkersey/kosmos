@@ -495,7 +495,8 @@ pub const Session = struct {
         const machine_ = &executor.main;
         machine_.entries = .{ .functions = if (self.entry_counter) |c| c.functions else &.{} };
         machine_.returns = .{ .functions = if (self.return_counter) |c| c.functions else &.{} };
-        try machine_.start(self.code.main.image.entry, try self.decodeArguments(machine_.inputScratch()));
+        const inputs = try self.decodeArguments(machine_.inputScratch());
+        try machine_.start(self.code.main.image.entry, inputs);
     }
 
     fn runFundedEntry(self: *Session, steps: u64) Error!?base.Observation {

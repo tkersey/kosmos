@@ -92,8 +92,7 @@ fn fixture(
         },
         .blocks = blocks,
     };
-    const out = try arena.alloc(u8, try data.program_image.encodedLength(program));
-    return data.program_image.encode(arena, program, out);
+    return data.program_image.encodeAlloc(arena, .unhinted(program));
 }
 
 fn compare(arena: std.mem.Allocator, compiled: *lower.Compiled, image: []const u8, n: usize) !void {
@@ -246,8 +245,7 @@ test "a wide branch releases exactly the untaken predecessor values" {
     };
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const bytes = try arena.allocator().alloc(u8, try data.program_image.encodedLength(program));
-    const image = try data.program_image.encode(arena.allocator(), program, bytes);
+    const image = try data.program_image.encodeAlloc(arena.allocator(), .unhinted(program));
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
     const compiled = try lower.compile(a, admitted, .{});

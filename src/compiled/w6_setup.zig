@@ -30,13 +30,13 @@ pub fn start(
     defer host.releasePrepared(prepared) catch @panic("W6 base preparation");
     var saved = try data.state_image.decodeGraph(a, w6.state);
     defer saved.deinit();
-    const resident = try host.start(prepared, a, try initialArguments(saved.state));
+    const resident = try host.start(prepared, a, try initialArguments(saved.state), null).result;
     defer host.discardResident(resident) catch @panic("W6 base resident");
     const physical = try w6.Public.Diagnostics.physical(host, resident);
     if (physical.executor != .base) return error.WrongExecutor;
     const binding = try host.runtimeBinding(resident);
     if (!std.mem.eql(u8, &root, &binding.artifact.digest)) return error.WrongOrigin;
-    const first = try host.checkpoint(resident, a);
+    const first = (try host.checkpoint(resident, a, null).result).state;
     errdefer a.free(first);
     if (!std.mem.eql(u8, first, initial)) return error.WrongStartingCut;
     const published = try host.publish(
@@ -44,7 +44,7 @@ pub fn start(
         .{ .encoded = a },
         .none,
         .{ .quantum = w6.quantum, .checkpoint = .receipt },
-    );
+    ).result;
     defer a.free(published.outcome.encoded);
     const receipt = published.checkpoint orelse return error.MissingCheckpoint;
     errdefer a.free(receipt.state);
@@ -67,7 +67,7 @@ pub fn advance(
         .{ .encoded = a },
         .none,
         .{ .quantum = w6.quantum, .checkpoint = .receipt },
-    );
+    ).result;
     const end_time = std.Io.Clock.awake.now(io);
     defer a.free(published.outcome.encoded);
     const receipt = published.checkpoint orelse return error.MissingCheckpoint;
@@ -93,8 +93,7 @@ pub fn derived(
     defer builder.deinit();
     var lowered = try source.lower(temp, try transformation.scalar(&builder));
     defer lowered.deinit();
-    const image = try temp.alloc(u8, try data.program_image.encodedLength(lowered.program));
-    _ = try lowered.encode(temp, image);
+    const image = try lowered.encode(temp);
     var prepared = try base.Prepared.init(temp, image);
     defer prepared.deinit();
     const input = try projection.encode(transformation.Input, temp, .{
@@ -221,10 +220,7 @@ fn shortBlockImage(a: std.mem.Allocator) ![]u8 {
             } },
         },
     };
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(program));
-    errdefer a.free(bytes);
-    _ = try data.program_image.encode(a, program, bytes);
-    return bytes;
+    return data.program_image.encodeAlloc(a, .unhinted(program));
 }
 
 test "a five-unit base grant reaches the middle of the second of two short blocks" {

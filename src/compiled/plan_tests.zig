@@ -140,7 +140,7 @@ test "the execution Host retains one validated tuple across independent preparat
     const runtime = try host.retainRuntime(first);
     defer host.releaseRuntime(runtime) catch @panic("lost runtime");
     try host.releasePrepared(first);
-    const second = try host.prepareWithRuntime(a, w6.image, runtime);
+    const second = try host.prepareWithRuntime(a, w6.image, runtime, .{});
     defer host.releasePrepared(second) catch @panic("lost preparation");
     try std.testing.expectEqual(5, roles_checked);
     try std.testing.expectEqual(role_literals, counts.decodes - initial);

@@ -89,10 +89,7 @@ pub const Binding = struct {
         if (self.encoded.load(.acquire)) |entry| return entry.*;
         const a = self.allocator;
         const admitted = try self.guest.admitted();
-        const bytes = switch (self.format) {
-            .public => try projection.programBytes(a, admitted),
-            .planned => try projection.plannedBytes(a, admitted),
-        };
+        const bytes = try projection.encodeProgram(a, admitted, self.format);
         errdefer a.free(bytes);
         const entry = try a.create(data.program.Literal);
         entry.* = .{ .schema = self.schema, .bytes = bytes };
