@@ -4,7 +4,7 @@ import { copyBytes, digest, hex } from "./wire.mjs";
 import { KERNEL_ABI_VERSION, KERNEL_EXPORTS } from "./abi.mjs";
 
 export const MAXIMUM_KERNEL_BYTES = 64 * 1024 * 1024;
-export const MAXIMUM_MEMORY_PAGES = 65536;
+export const MAXIMUM_MEMORY_PAGES = 4096;
 
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const VALUE_TYPES = new Map([
@@ -164,6 +164,7 @@ function inspectValidated(bytes) {
   let functions = null;
   let memory = null;
   let exports = null;
+  let tables = [], elementSegments = 0;
   let importCount = 0;
   let hasStart = false;
 
@@ -189,6 +190,9 @@ function inspectValidated(bytes) {
       case 3:
         functions = parseFunctions(section);
         break;
+      case 4:
+        tables = parseTables(section);
+        break;
       case 5:
         memory = parseMemory(section);
         break;
@@ -198,6 +202,9 @@ function inspectValidated(bytes) {
       case 8:
         hasStart = true;
         throw profileError("Kernel must not have a start section");
+      case 9:
+        elementSegments = section.varUint32();
+        break;
       default:
         break;
     }
@@ -214,6 +221,8 @@ function inspectValidated(bytes) {
     importCount,
     exportCount: exports.size,
     hasStart,
+    tables,
+    elementSegments,
     memory: {
       initialPages: memory.initialPages,
       maximumPages: memory.maximumPages,
@@ -288,6 +297,21 @@ function parseMemory(reader) {
     });
   }
   return { initialPages, maximumPages };
+}
+
+function parseTables(reader) {
+  const count = boundedCount(reader.varUint32(), reader, "table");
+  const tables = [];
+  for (let i = 0; i < count; i++) {
+    const type = valueType(reader);
+    const flags = reader.varUint32();
+    if (flags > 1) throw profileError("Unsupported kernel table limits");
+    const minimum = reader.varUint32();
+    const maximum = flags === 1 ? reader.varUint32() : null;
+    tables.push({ type, minimum, maximum });
+  }
+  reader.expectDone();
+  return tables;
 }
 
 function parseExports(reader) {

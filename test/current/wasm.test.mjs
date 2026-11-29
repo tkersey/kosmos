@@ -47,8 +47,12 @@ test('kernel admission preserves the cross-realm Uint8Array domain', async () =>
 test('static ABI admission accepts the exact interface and rejects altered types, imports and names',()=>{
   const valid=kernel();assert.ok(WebAssembly.validate(valid));
   const admitted=inspectKernelWasm(valid);
+  const privateTable = inspectKernelWasm(kernel({ table: 'private', maximumPages: 4096 }));
+  assert.deepEqual(privateTable.tables, [{ type: 'funcref', minimum: 1, maximum: null }]);
+  assert.equal(privateTable.elementSegments, 1);
   assert.equal(admitted.importCount,0);assert.equal(admitted.exportCount,26);
   for(const change of [{wrongType:true},{extraExport:true},{missingExport:true},{imports:true},{start:true},{shared:true},
+    {table:'imported'},{table:'exported'},{maximumPages:4097},
     {rename:(name)=>name==='memory'?'\uFEFFmemory':name},
     {rename:(name)=>name==='world_invoke'?'\uFEFFworld_invoke':name}]) {
     const bytes=kernel(change);assert.ok(WebAssembly.validate(bytes),'negative fixture must be structurally valid WASM');
