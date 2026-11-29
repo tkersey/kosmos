@@ -609,9 +609,10 @@ fn emitClassify(b: Boundaries) Error!void {
         .resume_with,
         .dispose,
     }) |tag| {
-        const operation = try e.payload(term, @backingInt(tag));
+        const index = machines.index(ir.Terminator, @tagName(tag));
+        const operation = try e.payload(term, index);
         const yes = try continuationBoundary(b, machine, program, attached, block, operation, tag);
-        select = try e.when(try unwind.is(e, term, @backingInt(tag)), yes, select);
+        select = try e.when(try unwind.is(e, term, index), yes, select);
     }
     const choose = try e.when(
         try unwind.is(e, frame, @backingInt(g.NodeTag.continuation)),
