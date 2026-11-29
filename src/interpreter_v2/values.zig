@@ -10,6 +10,7 @@ const EncodedOrigin = @import("store.zig").EncodedOrigin;
 const ElementOffsets = @import("element_offsets.zig").ElementOffsets;
 const Error = @import("runtime_types.zig").Error;
 const read = @import("operands.zig").read;
+const encoding = @import("value_encoding.zig");
 pub const Parts = struct { tag: p.Id = 0, fields: []const g.Value };
 pub const EvaluationError = Error || error{ CollectionCapacity, ElementIndex, WrongVariant };
 
@@ -173,15 +174,33 @@ const Collection = struct {
 };
 
 pub const Values = struct {
+    pub const Value = g.Value;
     allocator: std.mem.Allocator,
     schemas: []const p.Schema,
     store: *Store,
+    constants: []const p.Literal = &.{},
     facts: ?data.admission.SchemaFacts = null,
     traits: ?data.traits.Facts = null,
     /// The restricted base retains ordinary recursive data as shared records.
     /// Historical guest execution keeps its existing eager encoding policy.
     aggregate_storage: enum { encoded, structured } = .encoded,
     offsets: ?*ElementOffsets = null,
+
+    pub fn constant(self: *Values, id: p.Id) Error!g.Value {
+        return self.store.literal(self.schemas, self.constants[@intCast(id)]);
+    }
+
+    pub fn checkedBits(self: *Values, shape: p.Schema, value: g.Value) Error![8]u8 {
+        return data.scalar.fromBytes(shape, try self.bytes(&value));
+    }
+
+    pub fn bits(_: *const Values, value: g.Value) [8]u8 {
+        return value.body.scalar;
+    }
+
+    pub fn word(_: *const Values, schema: p.Id, scalar_bits: [8]u8) g.Value {
+        return .{ .schema = schema, .body = .{ .scalar = scalar_bits } };
+    }
 
     pub fn readElement(self: *Values, element: p.Id, reader: *data.wire.Reader) Error![]const u8 {
         return data.admission.readValue(
@@ -207,7 +226,8 @@ pub const Values = struct {
             ).?],
             .blob => |ref| self.store.blobs.items[@intCast(ref.id)].bytes,
             .reference => blk: {
-                const encoded = try @import("value_encoding.zig").encode(
+                const encoded = try encoding.encode(
+                    self.store.allocator,
                     self.store.allocator,
                     self.schemas,
                     self.store,
@@ -226,12 +246,7 @@ pub const Values = struct {
         return .{ .schema = schema, .body = .{ .scalar = bytes_value } };
     }
     fn write(self: Values, writer: *data.wire.Writer, schema: p.Id, parts: Parts) Error!void {
-        switch (self.schemas[@intCast(schema)]) {
-            .product, .array => {},
-            .sum => try writer.natural(parts.tag),
-            .seq, .vector => try writer.natural(parts.fields.len),
-            else => return error.TypeMismatch,
-        }
+        try encoding.prefix(writer, self.schemas[@intCast(schema)], parts.tag, parts.fields.len);
         for (parts.fields) |*field| try writer.put(try self.bytes(field));
     }
     pub fn aggregate(self: *Values, schema: p.Id, parts: Parts) Error!g.Value {
@@ -285,17 +300,15 @@ pub const Values = struct {
 
     /// These accessors consume already admitted or constructed values. Input and
     /// State admission still validate the entire encoding, including unused data.
-    fn readTag(self: *Values, value: g.Value) Error!p.Id {
+    pub fn variantTag(self: *Values, value: g.Value) Error!p.Id {
         if (try self.structured(value)) |parts| return parts.tag;
         const shape = self.schemas[@intCast(value.schema)];
         if (shape != .sum) return error.TypeMismatch;
         var reader: data.wire.Reader = .{ .input = try self.bytes(&value) };
-        const selected = try reader.natural();
-        if (selected >= shape.sum.len) return error.InvalidValue;
-        return selected;
+        return encoding.variantTag(shape.sum.len, &reader);
     }
 
-    fn projectField(self: *Values, value: g.Value, index: p.Id) Error!g.Value {
+    pub fn project(self: *Values, value: g.Value, index: p.Id) Error!g.Value {
         if (try self.structured(value)) |parts| return parts.fields[@intCast(index)];
         const shape = self.schemas[@intCast(value.schema)];
         if (shape != .product or index >= shape.product.len) return error.TypeMismatch;
@@ -330,12 +343,22 @@ pub const Values = struct {
         return result;
     }
 
-    fn variantPayload(self: *Values, value: g.Value, expected: p.Id) EvaluationError!g.Value {
+    pub fn variantPayload(self: *Values, value: g.Value, selected: p.Id) Error!g.Value {
+        if (try self.structured(value)) |parts| return parts.fields[0];
+        var reader: data.wire.Reader = .{ .input = try self.bytes(&value) };
+        _ = try reader.natural();
+        return self.store.literal(self.schemas, .{
+            .schema = self.schemas[@intCast(value.schema)].sum[@intCast(selected)],
+            .bytes = reader.input[reader.position..],
+        });
+    }
+
+    fn expectPayload(self: *Values, value: g.Value, expected: p.Id) EvaluationError!g.Value {
         if (try self.structured(value)) |parts| {
             if (parts.tag != expected) return error.WrongVariant;
             return parts.fields[0];
         }
-        const selected = try self.readTag(value);
+        const selected = try self.variantTag(value);
         if (selected != expected) return error.WrongVariant;
         var reader: data.wire.Reader = .{ .input = try self.bytes(&value) };
         _ = try reader.natural();
@@ -386,7 +409,7 @@ pub const Values = struct {
         return .{ .tag = tag, .fields = fields };
     }
 
-    fn collection(self: *Values, value: g.Value) Error!Collection {
+    pub fn collection(self: *Values, value: g.Value) Error!Collection {
         const shape = self.schemas[@intCast(value.schema)];
         const element = switch (shape) {
             .seq => |id| id,
@@ -419,10 +442,9 @@ pub const Values = struct {
             else => {},
         }
         var reader: data.wire.Reader = .{ .input = try self.bytes(&value) };
-        const count = if (shape == .array) shape.array.length else try reader.natural();
         return .{
             .element = element,
-            .count = count,
+            .count = try encoding.itemCount(shape, &reader),
             .storage = .{ .encoded = reader.input[reader.position..] },
             .encoded_origin = if (value.body == .blob) .{
                 .blob = value.body.blob,
@@ -441,7 +463,7 @@ pub const Values = struct {
         count: u64,
         segments: []const Collection,
     ) Error!void {
-        if (self.schemas[@intCast(schema)] != .array) try writer.natural(count);
+        try encoding.prefix(writer, self.schemas[@intCast(schema)], 0, count);
         for (segments) |segment| try segment.write(self, writer);
     }
 
@@ -457,6 +479,15 @@ pub const Values = struct {
                 return error.CollectionCapacity;
             count = std.math.add(u64, count, segment.count) catch return error.InvalidLength;
         }
+        return self.rebuild(schema, segments);
+    }
+
+    fn rebuild(self: *Values, schema: p.Id, segments: []const Collection) Error!g.Value {
+        const shape = self.schemas[@intCast(schema)];
+        var count: u64 = 0;
+        for (segments) |segment|
+            count = std.math.add(u64, count, segment.count) catch return error.InvalidLength;
+        std.debug.assert(shape != .vector or count <= shape.vector.maximum);
         if ((try self.schemaFacts()).exportable[@intCast(schema)]) {
             if (segments.len == 1 and (try self.schemaFacts()).minimum[
                 @intCast(segments[0].element)
@@ -512,6 +543,77 @@ pub const Values = struct {
         return self.aggregate(schema, .{ .fields = fields });
     }
 
+    pub fn find(self: *Values, items: Collection, index: u64) Error!?g.Value {
+        return items.find(self, index);
+    }
+
+    pub fn get(self: *Values, items: Collection, index: u64) Error!g.Value {
+        return items.get(self, index);
+    }
+
+    fn single(items: Collection, item: *const g.Value) Collection {
+        return .{ .element = items.element, .count = 1, .storage = .{ .fields = item[0..1] } };
+    }
+
+    pub fn appended(self: *Values, schema: p.Id, items: Collection, item: g.Value) Error!g.Value {
+        return self.rebuild(schema, &.{ items, single(items, &item) });
+    }
+
+    pub fn concatenated(
+        self: *Values,
+        schema: p.Id,
+        items: Collection,
+        other: Collection,
+    ) Error!g.Value {
+        return self.rebuild(schema, &.{ items, other });
+    }
+
+    pub fn replaced(
+        self: *Values,
+        schema: p.Id,
+        items: Collection,
+        index: u64,
+        item: g.Value,
+    ) Error!g.Value {
+        return self.rebuild(schema, &.{
+            try items.slice(self, 0, index),
+            single(items, &item),
+            try items.slice(self, index + 1, items.count - index - 1),
+        });
+    }
+
+    pub fn taken(self: *Values, schema: p.Id, items: Collection, count: u64) Error!g.Value {
+        return self.rebuild(schema, &.{try items.slice(self, 0, count)});
+    }
+
+    pub fn dropped(self: *Values, schema: p.Id, items: Collection, start: u64) Error!g.Value {
+        return self.rebuild(schema, &.{try items.slice(self, start, items.count - start)});
+    }
+
+    pub fn blobBytes(self: *Values, value: g.Value) Error![]const u8 {
+        var reader: data.wire.Reader = .{ .input = try self.bytes(&value) };
+        const content = try reader.bytes();
+        try reader.finish();
+        return content;
+    }
+
+    pub fn blob(self: *Values, schema: p.Id, parts: []const []const u8) Error!g.Value {
+        var size: usize = 0;
+        for (parts) |part|
+            size = std.math.add(usize, size, part.len) catch return error.OutOfMemory;
+        var measure: data.wire.Writer = .{};
+        try measure.natural(size);
+        const output = try self.store.allocator.alloc(
+            u8,
+            std.math.add(usize, measure.position, size) catch return error.OutOfMemory,
+        );
+        errdefer self.store.allocator.free(output);
+        var writer: data.wire.Writer = .{ .output = output };
+        try writer.natural(size);
+        for (parts) |part| try writer.put(part);
+        return self.store.literalOwned(self.schemas, schema, output);
+    }
+
     pub fn evaluate(
         self: *Values,
         instruction: data.activation.Instruction,
@@ -532,9 +634,9 @@ pub const Values = struct {
         }
         const source = (try read(slots, instruction.operands[0]));
         switch (instruction.opcode) {
-            .field => return self.projectField(source, instruction.immediate),
-            .variant_tag => return natural(result, try self.readTag(source)),
-            .variant_payload => return self.variantPayload(source, instruction.immediate),
+            .field => return self.project(source, instruction.immediate),
+            .variant_tag => return natural(result, try self.variantTag(source)),
+            .variant_payload => return self.expectPayload(source, instruction.immediate),
             else => {},
         }
         return self.evaluateCollection(instruction, result, slots);

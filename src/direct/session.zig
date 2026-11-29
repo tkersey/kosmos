@@ -229,7 +229,7 @@ pub const Session = struct {
         for (self.store.nodes.items, self.store.alive.items, nodes, 0..) |node, alive, *out, id| {
             out.* = if (alive) .{
                 .record = node,
-                .activation = try self.frames.project(id, a),
+                .activation = try self.frames.project(id, a, null),
             } else .{ .record = .{ .control = .{ .block = std.math.maxInt(u64) } } };
         }
         const public_state = try @import("../interpreter_v2/value_projection.zig").project(

@@ -83,6 +83,15 @@ fn SlotIterator(comptime Store: type) type {
         live: u16 = 0,
         base: usize = 0,
 
+        pub fn countRemaining(self: *@This()) Store.Error!usize {
+            var count: usize = 0;
+            while (try self.next()) |_| {
+                count += 1 + @as(usize, @popCount(self.live));
+                self.live = 0;
+            }
+            return count;
+        }
+
         pub fn next(self: *@This()) Store.Error!?Store.Binding {
             if ((try self.store.lookupView(self.handle)).revision != self.revision)
                 return error.StaleIterator;

@@ -550,6 +550,29 @@ pub const Store = struct {
         return .{ .schema = copied.schema, .body = .{ .blob = .{ .id = id } } };
     }
 
+    pub fn admitArguments(
+        admitted: *const data.program_image.Admitted,
+        input: []const u8,
+        scratch: std.mem.Allocator,
+        literals: []data.program.Literal,
+    ) (Error || data.program_image.Error)!void {
+        const program = admitted.program();
+        const entry = program.functions[@intCast(program.roots.entry)];
+        std.debug.assert(literals.len == entry.inputs.len);
+        var reader: data.wire.Reader = .{ .input = input };
+        for (literals, entry.inputs) |*item, slot| {
+            const schema = entry.layout.slots[@intCast(slot)];
+            item.* = .{ .schema = schema, .bytes = try data.admission.readValue(
+                scratch,
+                program.schemas,
+                admitted.schemaFacts(),
+                schema,
+                &reader,
+            ) };
+        }
+        try reader.finish();
+    }
+
     /// Own one snapshot of the complete argument buffer. All typed blob slices
     /// are derived here, so no external borrowed storage can enter this backing.
     /// Result descriptors belong to scratch and are used only during Session entry.
@@ -567,20 +590,11 @@ pub const Store = struct {
         const entry = program.functions[@intCast(program.roots.entry)];
         const literals = try scratch.alloc(data.program.Literal, entry.inputs.len);
         const values = try scratch.alloc(g.Value, entry.inputs.len);
-        var reader: data.wire.Reader = .{ .input = owned };
+        try admitArguments(admitted, owned, scratch, literals);
         var blob_count: usize = 0;
-        for (literals, entry.inputs) |*item, slot| {
-            const schema = entry.layout.slots[@intCast(slot)];
-            item.* = .{ .schema = schema, .bytes = try data.admission.readValue(
-                scratch,
-                program.schemas,
-                admitted.schemaFacts(),
-                schema,
-                &reader,
-            ) };
-            if (data.scalar.width(program.schemas[@intCast(schema)]) == null) blob_count += 1;
+        for (literals) |item| {
+            if (data.scalar.width(program.schemas[@intCast(item.schema)]) == null) blob_count += 1;
         }
-        try reader.finish();
         const flags = try self.allocator.alloc(bool, blob_count);
         errdefer self.allocator.free(flags);
         @memset(flags, false);

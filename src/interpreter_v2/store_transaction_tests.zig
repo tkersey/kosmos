@@ -93,10 +93,13 @@ fn encodedCursorFailure(allocator: std.mem.Allocator) !void {
     _ = try store.add(.{ .environment = .{ .values = &.{}, .tail = null } });
     store.rollback();
     try testing.expectEqual(@as(u64, 1), store.encoded_sequences.get(@intCast(cursor.id)).?.count);
-    const encoded = try @import("value_encoding.zig").encode(allocator, &schemas, &store, .{
-        .schema = 1,
-        .body = .{ .reference = cursor },
-    });
+    const encoded = try @import("value_encoding.zig").encode(
+        allocator,
+        allocator,
+        &schemas,
+        &store,
+        .{ .schema = 1, .body = .{ .reference = cursor } },
+    );
     defer allocator.free(encoded);
     try testing.expectEqualSlices(u8, &.{ 1, 2, 0, 0, 0, 0, 0, 0, 0 }, encoded);
 }

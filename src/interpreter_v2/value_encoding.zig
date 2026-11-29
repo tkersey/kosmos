@@ -21,12 +21,7 @@ const Encoder = struct {
             v.count
         else
             node.fields.len;
-        switch (self.schemas[@intCast(value.schema)]) {
-            .product, .array => {},
-            .sum => try writer.natural(node.tag),
-            .seq, .vector => try writer.natural(count),
-            else => return error.InvalidValue,
-        }
+        try prefix(writer, self.schemas[@intCast(value.schema)], node.tag, count);
     }
     fn size(self: *Encoder, value: g.Value) Error!usize {
         return switch (value.body) {
@@ -110,13 +105,35 @@ const Encoder = struct {
     }
 };
 
+pub const Prefix = data.wire.Error || error{InvalidValue};
+
+pub fn prefix(writer: *data.wire.Writer, shape: p.Schema, tag: u64, count: u64) Prefix!void {
+    switch (shape) {
+        .product, .array => {},
+        .sum => try writer.natural(tag),
+        .seq, .vector => try writer.natural(count),
+        else => return error.InvalidValue,
+    }
+}
+
+pub fn itemCount(shape: p.Schema, reader: *data.wire.Reader) data.wire.Error!u64 {
+    return if (shape == .array) shape.array.length else reader.natural();
+}
+
+pub fn variantTag(variants: usize, reader: *data.wire.Reader) Prefix!u64 {
+    const selected = try reader.natural();
+    if (selected >= variants) return error.InvalidValue;
+    return selected;
+}
+
 pub fn encode(
+    work: std.mem.Allocator,
     allocator: std.mem.Allocator,
     schemas: []const p.Schema,
     store: *const Store,
     value: g.Value,
 ) Error![]u8 {
-    var scratch = std.heap.ArenaAllocator.init(allocator);
+    var scratch = std.heap.ArenaAllocator.init(work);
     defer scratch.deinit();
     var encoder: Encoder = .{
         .allocator = scratch.allocator(),

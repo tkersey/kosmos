@@ -10,10 +10,7 @@ const read = @import("operands.zig").read;
 pub const Result = union(enum) { value: g.Value, fault: p.Fault };
 
 fn payload(values: *Values, value: g.Value) Error![]const u8 {
-    var reader: data.wire.Reader = .{ .input = try values.bytes(&value) };
-    const bytes = try reader.take(try reader.count());
-    try reader.finish();
-    return bytes;
+    return values.blobBytes(value);
 }
 fn maximum(shape: p.Schema) u64 {
     return switch (shape) {
@@ -26,17 +23,7 @@ fn blob(values: *Values, schema: p.Id, parts: []const []const u8) Error!Result {
     var size: usize = 0;
     for (parts) |part| size = std.math.add(usize, size, part.len) catch return error.OutOfMemory;
     if (size > maximum(values.schemas[@intCast(schema)])) return .{ .fault = .capacity_exceeded };
-    var measure: data.wire.Writer = .{};
-    try measure.natural(size);
-    const output = try values.store.allocator.alloc(
-        u8,
-        std.math.add(usize, measure.position, size) catch return error.OutOfMemory,
-    );
-    errdefer values.store.allocator.free(output);
-    var writer: data.wire.Writer = .{ .output = output };
-    try writer.natural(size);
-    for (parts) |part| try writer.put(part);
-    return .{ .value = try values.store.literalOwned(values.schemas, schema, output) };
+    return .{ .value = try values.blob(schema, parts) };
 }
 pub fn evaluate(
     values: *Values,
