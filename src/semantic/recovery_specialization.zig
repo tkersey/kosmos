@@ -11,7 +11,8 @@ const Hooks = runtime.instrumentation.Hooks;
 pub const limits: source.recovery_optimization.Limits = .{};
 const producer_passes = 3;
 const producer_work = producer_passes * limits.source_work;
-pub const policy = "kosmos.source-lower/3";
+const recovery_identity = @import("recovery_identity.zig");
+pub const policy = recovery_identity.policy;
 pub const Derivation = struct {
     residual: source.Module,
     request: source.specialize.Request,
@@ -31,7 +32,7 @@ pub const Derivation = struct {
 };
 
 pub const sources = @import("recovery_options").sources;
-pub const Source = struct { path: []const u8, bytes: []const u8 };
+pub const Source = recovery_identity.Source;
 pub const embedded = embed: {
     var result: [sources.len]Source = undefined;
     for (sources, &result) |path, *entry| entry.* = .{ .path = path, .bytes = @embedFile(path) };
@@ -47,18 +48,12 @@ fn identityFromCore(core: artifact.Digest) artifact.Digest {
 }
 
 pub fn identityOver(core: artifact.Digest, inputs: []const Source) artifact.Digest {
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update(policy);
-    hash.update(&core);
-    hash.update(runtime.packaged.horos_package);
-    hash.update(@import("recovery_options").horos_package);
-    for (inputs) |input| inline for (.{ input.path, input.bytes }) |bytes| {
-        var length: [8]u8 = undefined;
-        std.mem.writeInt(u64, &length, bytes.len, .little);
-        hash.update(&length);
-        hash.update(bytes);
-    };
-    return hash.finalResult();
+    return recovery_identity.digest(
+        core,
+        runtime.packaged.horos_package,
+        @import("recovery_options").horos_package,
+        inputs,
+    );
 }
 
 pub fn context(guest: artifact.Digest, hooks: Hooks) source.specialize.Context {

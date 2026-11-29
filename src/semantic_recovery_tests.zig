@@ -544,6 +544,26 @@ fn expectIdentity(legacy: *const trusted.Artifact, optimized: *const trusted.Art
     try std.testing.expectError(error.InvalidTag, compiler.validate(a, &wrong));
 }
 
+fn expectBuildFamily(legacy: *const trusted.Artifact, checked: *const trusted.Artifact) !void {
+    const roots = @import("semantic/lineage_root.zig");
+    const expected = try roots.ofAdmitted(a, legacy);
+    try std.testing.expect(roots.same(expected, try roots.ofAdmitted(a, checked)));
+    const Change = enum { stale_source, stale_package, ordinary_source };
+    for (std.enums.values(Change)) |change| {
+        var bundle = try checked.bundle();
+        switch (change) {
+            .stale_source => bundle.manifest.source[0] ^= 1,
+            .stale_package => bundle.manifest.compiler.horos_package = "foreign-horos",
+            .ordinary_source => bundle.manifest.source = (try legacy.bundle()).manifest.source,
+        }
+        const bytes = try artifact.encode(a, bundle);
+        defer a.free(bytes);
+        var altered_root = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
+        defer altered_root.deinit();
+        try std.testing.expect(!roots.same(expected, try roots.ofAdmitted(a, &altered_root)));
+    }
+}
+
 test "checked scalar recovery executes both paths and restores interrupted phases" {
     const retained = @import("packaged_runtime").bytes;
     var legacy = try trusted.Artifact.init(a, retained, artifact.digest(retained));
@@ -557,6 +577,7 @@ test "checked scalar recovery executes both paths and restores interrupted phase
     var optimized = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer optimized.deinit();
     try compiler.validate(a, &optimized);
+    try expectBuildFamily(&legacy, &optimized);
     try expectIdentity(&legacy, &optimized);
     try expectForgedEndpoint(&optimized);
     var arena = std.heap.ArenaAllocator.init(a);

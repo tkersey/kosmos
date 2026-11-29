@@ -36,10 +36,14 @@ pub fn same(left: Root, right: Root) bool {
     };
 }
 
-fn family(source: artifact.Digest, package: []const u8) Root {
+fn family(source: artifact.Digest, package: []const u8, compiler_policy: []const u8) Root {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update("kosmos.build-source/1");
     hash.update(&source);
+    var length: [8]u8 = undefined;
+    std.mem.writeInt(u64, &length, compiler_policy.len, .little);
+    hash.update(&length);
+    hash.update(compiler_policy);
     hash.update(package);
     return .{ .build = hash.finalResult() };
 }
@@ -49,7 +53,9 @@ fn bundled(bytes: []const u8) !Root {
     if (!std.mem.eql(u8, try reader.bytes(), artifact.identity)) return error.UnsupportedArtifact;
     _ = try reader.take(32);
     const source = (try reader.take(32))[0..32].*;
-    return family(source, try reader.bytes());
+    const package = try reader.bytes();
+    _ = try reader.bytes();
+    return family(source, package, try reader.bytes());
 }
 
 pub fn packaged() Root {
@@ -79,7 +85,13 @@ fn fromManifest(manifest: artifact.Manifest, identity: artifact.Digest, bytes: u
         .bytes = bytes,
         .source = manifest.source,
     } };
-    return family(manifest.source, manifest.compiler.horos_package);
+    const release = @import("session.zig").packaged_runtime;
+    const compiler = manifest.compiler;
+    if (std.mem.eql(u8, compiler.policy, @import("recovery_identity.zig").policy) and
+        std.mem.eql(u8, &manifest.source, &release.recovery_source) and
+        std.mem.eql(u8, compiler.horos_package, release.recovery_package))
+        return family(release.ordinary_source, release.ordinary_package, artifact.build_policy);
+    return family(manifest.source, compiler.horos_package, compiler.policy);
 }
 
 pub fn run(session: *base.Session, fuel: *Fuel) !base.Observation {

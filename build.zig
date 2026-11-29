@@ -531,6 +531,7 @@ const HostModules = struct {
     horos: *std.Build.Module,
     recovery: *std.Build.Module,
     recovery_options: *std.Build.Step.Options,
+    runtime_bindings: []const u8,
     compiler_options: *std.Build.Step.Options,
     diagnostic_fixture: *std.Build.Module,
 
@@ -579,12 +580,9 @@ fn configureHostModules(b: *std.Build, options: Options, dependencies: Dependenc
     else
         horosModule(b, dependencies.recovery_source, options.host, host_mode, null);
     const recovery_options = b.addOptions();
-    recovery_options.addOption(
-        []const u8,
-        "horos_package",
-        options.package.horos_recovery.hash,
-    );
-    recovery_options.addOption([]const []const u8, "sources", recoverySources(b));
+    recovery_options.addOption([]const u8, "horos_package", options.package.horos_recovery.hash);
+    const sources = recoverySources(b);
+    recovery_options.addOption([]const []const u8, "sources", sources);
     dependencies.recovery_kosmos.addOptions("recovery_options", recovery_options);
     dependencies.recovery_kosmos.addImport("horos_recovery", if (recovery_shares_horos)
         public_horos
@@ -610,6 +608,8 @@ fn configureHostModules(b: *std.Build, options: Options, dependencies: Dependenc
         .horos = horos,
         .recovery = recovery,
         .recovery_options = recovery_options,
+        .runtime_bindings = runtimeBindings(b, options, sources) catch |err|
+            std.debug.panic("runtime bindings: {t}", .{err}),
         .compiler_options = dependencies.compiler.ordinary,
         .diagnostic_fixture = diagnostic_fixture,
     };
@@ -709,10 +709,7 @@ fn configureRuntimeModules(
 ) RuntimeModules {
     const runtime_files = b.addWriteFiles();
     _ = runtime_files.addCopyFile(artifact_images.selected_artifact, "semantic-core.kar");
-    const runtime_source = runtime_files.add(
-        "runtime.zig",
-        "pub const bytes = @embedFile(\"semantic-core.kar\");\n",
-    );
+    const runtime_source = runtime_files.add("runtime.zig", host_modules.runtime_bindings);
     const packaged_runtime = b.createModule(.{
         .root_source_file = runtime_source,
         .target = options.host,
@@ -978,10 +975,7 @@ fn configureDriver(
     const retained_files = b.addWriteFiles();
     _ = retained_files.addCopyFile(b.path("src/semantic-core.kar"), "semantic-core.kar");
     const retained_runtime = b.createModule(.{
-        .root_source_file = retained_files.add(
-            "runtime.zig",
-            "pub const bytes = @embedFile(\"semantic-core.kar\");\n",
-        ),
+        .root_source_file = retained_files.add("runtime.zig", host_modules.runtime_bindings),
         .target = host_modules.target,
         .optimize = host_modules.host_mode,
     });
@@ -2047,6 +2041,30 @@ const Walk = struct {
         while (paths.next()) |path| try self.append(path.*);
     }
 };
+
+fn runtimeBindings(b: *std.Build, options: Options, sources: []const []const u8) ![]const u8 {
+    const provenance = @import("src/semantic/recovery_identity.zig");
+    const inputs = try b.allocator.alloc(provenance.Source, sources.len);
+    for (sources, inputs) |name, *input| {
+        const path = try resolveImport(b.allocator, recovery_directory, name);
+        input.* = .{ .path = name, .bytes = try readSource(b, path) };
+    }
+    const core = @import("src/semantic/source_identity.zig").digest();
+    const ordinary = @import("src/semantic_packaged.zig").horos_package;
+    const checked = options.package.horos_recovery.hash;
+    const recovery = provenance.digest(core, ordinary, checked, inputs);
+    return b.fmt(
+        \\pub const bytes = @embedFile("semantic-core.kar");
+        \\pub const ordinary_source: [32]u8 = "{f}".*;
+        \\pub const recovery_source: [32]u8 = "{f}".*;
+        \\pub const ordinary_package = "{f}";
+        \\pub const recovery_package = "{f}";
+        \\
+    , .{
+        std.zig.fmtString(&core),    std.zig.fmtString(&recovery),
+        std.zig.fmtString(ordinary), std.zig.fmtString(checked),
+    });
+}
 
 fn recoverySources(b: *std.Build) []const []const u8 {
     return recoveryClosure(b) catch |err|
