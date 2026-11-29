@@ -377,6 +377,12 @@ const Builder = struct {
         return @intCast(self.layout[s]);
     }
 
+    fn slotLayout(self: *const Builder, s: u32) Error!repr.Layout {
+        const id = self.layout[s];
+        if (id >= self.catalog.layouts.len) return error.LivenessShape;
+        return self.catalog.layouts[@intCast(id)];
+    }
+
     fn counted(self: *const Builder, s: u32) bool {
         return self.catalog.counted(self.layout[s]);
     }
@@ -513,7 +519,7 @@ const Builder = struct {
         selected: @FieldType(ir.Terminator, "switch_variant"),
     ) Error!kci.Op {
         const s = try self.read(selected.value);
-        const layout = self.catalog.layouts[self.layout[s]];
+        const layout = try self.slotLayout(s);
         if (layout.kind != .sum and layout.kind != .tag) return error.LivenessShape;
         if (selected.cases.len != layout.children.len) return error.LivenessShape;
         const scrutinee: ?u32 = if (layout.kind == .sum) s else null;
@@ -539,7 +545,7 @@ const Builder = struct {
         unpack: @FieldType(ir.Terminator, "unpack_product"),
     ) Error!kci.Op {
         const s = try self.read(unpack.value);
-        const layout = self.catalog.layouts[self.layout[s]];
+        const layout = try self.slotLayout(s);
         if (layout.kind != .product and layout.kind != .empty) return error.LivenessShape;
         if (unpack.destinations.len != layout.children.len) return error.LivenessShape;
         if (self.expanded) {

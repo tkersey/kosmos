@@ -63,7 +63,8 @@ pub fn build(b: *std.Build) void {
     );
     const kernel = configureKernel(b, options, wasm_modules);
     const runtime_profile = configureRuntimeProfile(b, options, wasm_modules, kernel);
-    const packages = configurePackages(b, kernel, runtime_profile, artifact_images.selected_artifact);
+    const artifact = artifact_images.selected_artifact;
+    const packages = configurePackages(b, kernel, runtime_profile, artifact);
     const fixtures = configureFixtures(b, options, host_modules, publication);
     const signatures = configureKernelSignatures(b, publication);
     configureHostApi(b, host_modules, publication, driver);

@@ -278,15 +278,7 @@ pub fn invokePackaged(
     try protocol.validate(protocol.Input, allocator, command);
     var prepared = try runtime.Prepared.initRealization(allocator, command.image, .core);
     defer prepared.deinit();
-    if (selected != .core) {
-        const qualification = @import("../direct/qualification.zig");
-        if (qualification.check(&prepared)) {
-            prepared.realization = selected;
-        } else |err| switch (err) {
-            error.RealizationUnqualified => {},
-        }
-    }
-    const base = prepared.baseReference();
+    const base = packagedReference(&prepared, selected);
     var result = try invokeObserved(
         allocator,
         &base,
@@ -297,6 +289,19 @@ pub fn invokePackaged(
     );
     defer result.deinit();
     return protocol.encodeOwned(protocol.Outcome, output, result.record);
+}
+
+pub fn packagedReference(
+    prepared: *const runtime.Prepared,
+    selected: Realization,
+) runtime.Prepared {
+    const qualification = @import("../direct/qualification.zig");
+    var reference = prepared.baseReference();
+    reference.realization = .core;
+    if (selected == .core) return reference;
+    qualification.check(prepared) catch return reference;
+    reference.realization = selected;
+    return reference;
 }
 
 /// The completed invocation is private until all output checks pass. Input and

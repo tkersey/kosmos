@@ -1,9 +1,9 @@
 const std = @import("std");
 const identity = @import("compiled/identity.zig");
 
-pub fn main() !void {
-    if (check_identity() != 1) return error.CompilerIdentityMismatch;
-    try @import("compiled/width_probe.zig").check();
+pub fn main() u8 {
+    if (check_identity() != 1) return 1;
+    return if (check_width() == 1) 0 else 2;
 }
 
 export fn check_identity() u32 {

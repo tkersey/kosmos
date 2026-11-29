@@ -437,6 +437,9 @@ test "an interpreter artifact other than the qualified core runs only on the cor
     defer a.free(saved);
     for (direct_realizations) |selected| {
         prepared.realization = selected;
+        const one_shot = core.invocation.packagedReference(&prepared, selected);
+        try std.testing.expectEqual(.core, one_shot.realization);
+        try std.testing.expectEqual(null, try one_shot.code());
         try expectRefused(a, &prepared, input, saved);
         var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
         try expectRefused(exhausted.allocator(), &prepared, input, saved);

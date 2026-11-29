@@ -121,13 +121,13 @@ async function issueCompanion(path, family, guest, state) {
 }
 
 export async function invoke({ inputPath, kernelPath, expectedSha256, limits, checkpointIn, checkpointOut }) {
+  const bytes = await readRegularFile(kernelPath, assertKernelByteLength);
   const input = await readRegularFile(inputPath, length => {
     if (length > (256n << 20n)) throw new RangeError("input file exceeds 256 MiB host limit");
   });
   const binding = inputBinding(input);
   if (binding.state !== null && !checkpointIn) throw new Error("state input requires --checkpoint-in");
   if (binding.state === null && checkpointIn) throw new Error("--checkpoint-in requires state input");
-  const bytes = await readRegularFile(kernelPath, assertKernelByteLength);
   const family = checkpointIn || checkpointOut ? await installedFamily(bytes) : null;
   if (checkpointIn) await verifyCompanion(checkpointIn, family, binding);
   const kernel = await Kernel.create({ bytes, expectedSha256 });
