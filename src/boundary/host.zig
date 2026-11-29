@@ -238,6 +238,8 @@ pub const Trial = struct {
 
 const Objects = registry.Registry(&.{ session.Prepared, Running, trusted.Artifact, Trial });
 
+const fence_capacity = 64;
+
 const State = struct {
     registry_allocator: std.mem.Allocator,
     builtin_allocator: std.mem.Allocator,
@@ -246,8 +248,48 @@ const State = struct {
     plans: std.ArrayList(Entry) = .empty,
     plans_max: usize,
     next_plan: usize = 0,
+    certifier: ?u64 = null,
+    fences: [fence_capacity]residents.Pair = undefined,
+    fence_count: usize = 0,
+    saturated: bool = false,
 
     const Entry = struct { identity: Digest, plan: *session.Plan };
+
+    fn fenced(self: *const State, pair: residents.Pair) bool {
+        if (self.saturated) return true;
+        for (self.fences[0..self.fence_count]) |known| {
+            if (std.mem.eql(u8, &known.artifact, &pair.artifact) and
+                std.mem.eql(u8, &known.compiler, &pair.compiler)) return true;
+        }
+        return false;
+    }
+
+    fn fence(self: *State, pair: residents.Pair) void {
+        if (self.fenced(pair)) return;
+        if (self.fence_count == fence_capacity) {
+            self.saturated = true;
+            return;
+        }
+        self.fences[self.fence_count] = pair;
+        self.fence_count += 1;
+    }
+
+    fn eligible(self: *const State, pair: ?residents.Pair) bool {
+        const selected = pair orelse return false;
+        return self.certifier != null and !self.fenced(selected);
+    }
+
+    fn executable(self: *const State, prepared: *const session.Prepared) session.Prepared {
+        var selected = prepared.*;
+        if (selected.realization == .core and !self.eligible(preparedPair(prepared)))
+            selected.force_base = true;
+        return selected;
+    }
+
+    fn gate(self: *const State, resident: *residents.Resident) !void {
+        const pair = (try resident.executingPair()) orelse return;
+        if (!self.eligible(pair)) try resident.retireCompiled();
+    }
 
     fn sharePlan(self: *State, prepared: *session.Prepared) !void {
         assert(self.objects.busy and self.plans_max != 0);
@@ -289,6 +331,19 @@ const State = struct {
     }
 };
 
+fn preparedPair(prepared: *const session.Prepared) ?residents.Pair {
+    if (comptime !@import("../compiled/code.zig").supported) return null;
+    if (prepared.force_base) return null;
+    const plan = prepared.plan orelse return null;
+    if (!plan.published.load(.acquire)) return null;
+    const code = plan.code orelse return null;
+    return .{
+        .artifact = code.artifact orelse return null,
+        .compiler = code.compiler,
+        .code = code.code_digest,
+    };
+}
+
 fn prepareRuntime(
     owner: *State,
     a: std.mem.Allocator,
@@ -309,17 +364,22 @@ fn prepareRuntime(
 }
 
 fn prepareAdmittedBytes(
-    comptime backend: type,
     owner: *State,
     allocator: std.mem.Allocator,
     image: []const u8,
     bytes: []const u8,
     expected: Digest,
+    approved: []align(1) const Digest,
 ) errors.Error!session.Prepared {
     var admitted = try errors.stable(trusted.Artifact.init(allocator, bytes, expected));
     defer admitted.deinit();
-    try functions.authorize(backend, allocator, &admitted, .{});
-    return errors.stable(prepareRuntime(owner, allocator, image, &admitted, .core, false));
+    const identity = try errors.stable(admitted.identity());
+    const listed = for (approved) |digest| {
+        if (std.mem.eql(u8, &digest, &identity)) break true;
+    } else std.mem.eql(u8, &identity, &functions.pinned);
+    if (!listed) return errors.checked(error.UnapprovedRoot);
+    const unowned = owner.certifier == null;
+    return errors.stable(prepareRuntime(owner, allocator, image, &admitted, .core, unowned));
 }
 
 pub fn createHost(
@@ -594,10 +654,11 @@ pub fn HostOf(comptime compiler: type) type {
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
             defer held.leave();
+            const selected = self.ownerState().executable(held.object);
             return held.create(
                 Running,
                 Running.start,
-                .{ allocator, held.object, arguments, fuel },
+                .{ allocator, &selected, arguments, fuel },
             );
         }
         pub fn restore(
@@ -622,7 +683,8 @@ pub fn HostOf(comptime compiler: type) type {
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
             defer held.leave();
-            const args = .{ allocator, held.object, state, producer, fuel };
+            const selected = self.ownerState().executable(held.object);
+            const args = .{ allocator, &selected, state, producer, fuel };
             return held.create(Running, Running.restore, args);
         }
         pub fn restoreCapsule(
@@ -661,7 +723,8 @@ pub fn HostOf(comptime compiler: type) type {
                 prepared_root.authored.identity,
             )) return errors.checked(error.UnapprovedRoot);
             if (origin != null) try functions.authorize(compiler, allocator, source, policy);
-            const arguments = .{ allocator, held.object, source, bytes, verifier, fuel };
+            const selected = self.ownerState().executable(held.object);
+            const arguments = .{ allocator, &selected, source, bytes, verifier, fuel };
             return held.create(Running, Running.restoreCapsule, arguments);
         }
 
@@ -685,6 +748,7 @@ pub fn HostOf(comptime compiler: type) type {
         ) errors.Error!Publication {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
+            try held.run(self.ownerState().gate(&held.object.resident));
             const selected: residents.Destination = switch (destination) {
                 .encoded => |allocator| .{ .encoded = allocator },
                 .buffer => |buffer| .{ .buffer = buffer },
@@ -732,6 +796,7 @@ pub fn HostOf(comptime compiler: type) type {
         ) errors.Error!void {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
+            try held.run(self.ownerState().gate(&held.object.resident));
             return held.run(held.object.resident.beginAdvanceWithFuel(
                 control,
                 guest_quantum,
@@ -744,6 +809,7 @@ pub fn HostOf(comptime compiler: type) type {
         fn pumpResident(self: *Self, resident: Resident, fuel: *Fuel) errors.Error!Pump {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
+            try held.run(self.ownerState().gate(&held.object.resident));
             var progress = try held.run(held.object.resident.pumpWithFuel(fuel));
             defer progress.deinit();
             return switch (progress) {
@@ -1092,12 +1158,13 @@ pub fn HostOf(comptime compiler: type) type {
             image: []const u8,
             bytes: []const u8,
             expected: Digest,
+            approved: []align(1) const Digest,
         ) errors.Error!Prepared {
             const table = self.objects();
             try table.enter();
             defer table.leave();
             return table.create(session.Prepared, prepareAdmittedBytes, .{
-                compiler, self.ownerState(), allocator, image, bytes, expected,
+                self.ownerState(), allocator, image, bytes, expected, approved,
             });
         }
         fn deriveSelected(
@@ -1127,9 +1194,176 @@ pub fn HostOf(comptime compiler: type) type {
     };
 }
 
+pub fn Certification(comptime Host: type) type {
+    const attempts = @import("../semantic/certification.zig");
+    return struct {
+        pub const Key = residents.Key;
+        pub const Pair = residents.Pair;
+        pub const Verdict = attempts.Verdict;
+        pub const Replayed = struct { verdict: ?Verdict, work: u64 };
+        pub const Executor = enum(u8) { base, compiled, direct, pending };
+        pub const Description = struct {
+            executor: Executor,
+            artifact: Digest,
+            pair: ?Pair,
+            fenced: bool,
+            owner: bool,
+        };
+
+        fn state(host: *Host) *State {
+            return Access(Host).state(host);
+        }
+
+        fn result(value: anytype) errors.Error!@typeInfo(@TypeOf(value)).error_union.payload {
+            return value catch |err| errors.checked(err);
+        }
+
+        pub fn attach(host: *Host, issuer: u64) errors.Error!void {
+            if (issuer == 0) return errors.checked(error.InvalidCapsule);
+            const table = Access(Host).objects(host);
+            try table.enter();
+            defer table.leave();
+            const owner = state(host);
+            if (owner.certifier) |current| if (current != issuer)
+                return errors.checked(error.InvalidState);
+            owner.certifier = issuer;
+        }
+
+        pub fn detach(host: *Host) errors.Error!void {
+            const table = Access(Host).objects(host);
+            try table.enter();
+            defer table.leave();
+            state(host).certifier = null;
+        }
+
+        pub fn arm(host: *Host, resident: Resident, key: Key) errors.Error!void {
+            const held = try Access(Host).objects(host).lease(Running, resident);
+            defer held.leave();
+            if (state(host).certifier != key.issuer) return errors.checked(error.InvalidState);
+            return result(held.object.resident.arm(key));
+        }
+
+        pub fn evidence(
+            host: *Host,
+            resident: Resident,
+            output: std.mem.Allocator,
+            key: Key,
+        ) errors.Error!?[]u8 {
+            const held = try Access(Host).objects(host).lease(Running, resident);
+            defer held.leave();
+            return result(held.object.resident.takeEvidence(output, key));
+        }
+
+        pub fn adopt(host: *Host, resident: Resident, record: []const u8) errors.Error!void {
+            const held = try Access(Host).objects(host).lease(Running, resident);
+            defer held.leave();
+            return result(held.object.resident.adoptAttempt(record));
+        }
+
+        pub fn executing(host: *Host, resident: Resident) errors.Error!?Pair {
+            const held = try Access(Host).objects(host).lease(Running, resident);
+            defer held.leave();
+            return result(held.object.resident.executingPair());
+        }
+
+        pub fn planned(host: *Host, prepared: Prepared) errors.Error!?Pair {
+            const held = try Access(Host).objects(host).lease(session.Prepared, prepared);
+            defer held.leave();
+            return preparedPair(held.object);
+        }
+
+        pub fn replay(
+            host: *Host,
+            prepared: Prepared,
+            allocator: std.mem.Allocator,
+            record: []const u8,
+            budget: u64,
+        ) errors.Error!Replayed {
+            var job = job: {
+                const held = try Access(Host).objects(host).lease(session.Prepared, prepared);
+                defer held.leave();
+                break :job try result(attempts.Job.init(allocator, held.object, record));
+            };
+            defer job.deinit();
+            const verdict = try result(job.run(budget));
+            return .{ .verdict = verdict, .work = job.used };
+        }
+
+        pub fn attached(host: *Host) bool {
+            return state(host).certifier != null;
+        }
+
+        pub fn describePrepared(host: *Host, prepared: Prepared) errors.Error!Description {
+            const held = try Access(Host).objects(host).lease(session.Prepared, prepared);
+            defer held.leave();
+            const object = held.object;
+            const pair = preparedPair(object);
+            const selected: Executor = switch (object.selection()) {
+                .compiled => .compiled,
+                .pending => .pending,
+                .base, .refused => .base,
+            };
+            const executor: Executor = if (object.realization == .core) selected else .direct;
+            return describe(host, executor, try result(object.runtime.identity()), pair);
+        }
+
+        pub fn describeResident(host: *Host, resident: Resident) errors.Error!Description {
+            const held = try Access(Host).objects(host).lease(Running, resident);
+            defer held.leave();
+            const live = &held.object.resident;
+            const physical = try result(live.physical());
+            const executor: Executor = switch (physical.executor) {
+                .base => .base,
+                .compiled => .compiled,
+                .direct => .direct,
+            };
+            const pair = try result(live.executingPair());
+            return describe(host, executor, try result(live.artifactIdentity()), pair);
+        }
+
+        fn describe(host: *Host, executor: Executor, artifact_id: Digest, pair: ?Pair) Description {
+            const owner = state(host);
+            return .{
+                .executor = executor,
+                .artifact = artifact_id,
+                .pair = pair,
+                .fenced = if (pair) |known| owner.fenced(known) else false,
+                .owner = owner.certifier != null,
+            };
+        }
+
+        pub fn fence(host: *Host, verdict: Verdict) errors.Error!void {
+            const mismatch = switch (verdict) {
+                .mismatch => |value| value,
+                .agreement, .incomplete => return errors.checked(error.InvalidState),
+            };
+            const owner = state(host);
+            if (owner.certifier != mismatch.key.issuer) return errors.checked(error.InvalidState);
+            return importFence(host, mismatch.pair);
+        }
+
+        pub fn importFence(host: *Host, pair: Pair) errors.Error!void {
+            const table = Access(Host).objects(host);
+            try table.enter();
+            defer table.leave();
+            const owner = state(host);
+            if (owner.certifier == null) return errors.checked(error.InvalidState);
+            owner.fence(pair);
+        }
+
+        pub fn fenced(host: *Host, pair: Pair) errors.Error!bool {
+            const table = Access(Host).objects(host);
+            try table.enter();
+            defer table.leave();
+            return state(host).fenced(pair);
+        }
+    };
+}
+
 pub fn Access(comptime Host: type) type {
     return struct {
         pub const objects = Host.objects;
+        pub const state = Host.ownerState;
         pub const prepare = Host.prepareSelected;
         pub const prepareBuiltin = Host.prepareBuiltin;
         pub const admitAndPrepare = Host.admitAndPrepare;

@@ -117,6 +117,18 @@ pub const Outer = union(enum) {
             inline else => |*session| session.deinit(),
         }
     }
+    pub fn retire(self: *Outer) !void {
+        switch (self.*) {
+            .base => {},
+            .compiled => |*session| try session.retire(),
+        }
+    }
+    pub fn code(self: *const Outer) ?*const CompiledCode {
+        return switch (self.*) {
+            .base => null,
+            .compiled => |*session| if (session.retired) null else session.code,
+        };
+    }
     pub fn baseSession(self: *Outer) ?*base.Session {
         return switch (self.*) {
             .base => |*session| session,

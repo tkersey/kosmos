@@ -47,6 +47,7 @@ fn DiagnosticsOf(comptime Host: type) type {
             const table = boundary.Access(Host).objects(host);
             return table.call(session.Prepared, prepared, session.Prepared.selection, .{});
         }
+        pub const Certification = boundary.Certification(Host);
         pub const Physical = session.Resident.Physical;
         pub fn physical(host: *Host, resident: boundary.Resident) errors.Error!Physical {
             const held = try boundary.Access(Host).objects(host).lease(boundary.Running, resident);

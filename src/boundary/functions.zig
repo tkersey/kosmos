@@ -157,6 +157,13 @@ pub fn validation(policy: ValidationPolicy) legacy.ValidationPolicy {
     };
 }
 
+pub const pinned: Digest = pinned: {
+    var decoded: Digest = undefined;
+    _ = std.fmt.hexToBytes(&decoded, packaged.artifact_sha256) catch |err|
+        @compileError(@errorName(err));
+    break :pinned decoded;
+};
+
 pub fn authorize(
     comptime backend: type,
     scratch: Allocator,
@@ -164,12 +171,6 @@ pub fn authorize(
     policy: ValidationPolicy,
 ) errors.Error!void {
     const identity = try errors.stable(runtime.identity());
-    const pinned: Digest = comptime pinned: {
-        var decoded: Digest = undefined;
-        _ = std.fmt.hexToBytes(&decoded, packaged.artifact_sha256) catch |err|
-            @compileError(@errorName(err));
-        break :pinned decoded;
-    };
     if (std.mem.eql(u8, &identity, &pinned)) return;
     return compilerCall(backend, "validateWithPolicy", .{ scratch, runtime, validation(policy) });
 }

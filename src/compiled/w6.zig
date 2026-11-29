@@ -20,6 +20,7 @@ pub fn prepareLane(
     guest: []const u8,
     lane: Lane,
 ) !boundary.Prepared {
+    if (lane == .compiled) try Public.Diagnostics.Certification.attach(host, 1);
     const prepared = try host.prepare(allocator, guest, if (lane == .direct) .direct else .core);
     if (lane != .base) return prepared;
     defer host.releasePrepared(prepared) catch |err| std.debug.panic("{t}", .{err});

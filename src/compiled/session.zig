@@ -32,6 +32,7 @@ pub const Deopts = struct {
     allocation: u64 = 0,
     reopts: u64 = 0,
     blocked: u64 = 0,
+    retired: u64 = 0,
 };
 
 const Phase = union(enum) {
@@ -107,6 +108,7 @@ pub const Session = struct {
     cuts: u64 = 0,
     discarded_transitions: u64 = 0,
     conversion_bytes: u64 = 0,
+    retired: bool = false,
 
     storage_statistics: @FieldType(@FieldType(base.Session, "store"), "statistics") = null,
     entry_counter: ?base.Counter = null,
@@ -1001,8 +1003,24 @@ pub const Session = struct {
         return self.phase == .fallback and self.phase.fallback.transacting();
     }
 
+    pub fn retire(self: *Session) Error!void {
+        if (self.poisoned or self.transacting()) return error.InvalidState;
+        if (self.retired) return;
+        switch (self.phase) {
+            .initial, .stored => try self.fallBack(),
+            .parked, .replied => {
+                try self.store();
+                try self.fallBack();
+            },
+            .finished, .yielded, .fallback => {},
+        }
+        self.retired = true;
+        self.deopts.retired += 1;
+    }
+
     fn recover(self: *Session) Error!void {
         if (self.tainted and (try repr.decide(.compact, compact, .{self})) == .refused) return;
+        if (self.retired) return;
         const promotion = try repr.decide(.reoptimize, tryPromotion, .{self});
         if (promotion == .refused) self.deopts.blocked += 1;
     }

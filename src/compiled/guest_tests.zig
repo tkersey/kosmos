@@ -290,6 +290,7 @@ test "a live resident retains its guest and plan after Host cache eviction" {
     defer a.free(bytes);
     const host = try w6.Public.Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 1 });
     defer host.destroy() catch @panic("busy eviction test Host");
+    try w6.Public.Diagnostics.Certification.attach(host, 1);
     const resident = acquired: {
         const first = try host.prepare(a, w6.image, .core);
         defer host.releasePrepared(first) catch @panic("lost original preparation");

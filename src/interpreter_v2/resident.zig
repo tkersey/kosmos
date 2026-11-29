@@ -15,6 +15,9 @@ const Execution = @import("execution.zig").Execution;
 const invocation = runtime.invocation;
 pub const Drive = struct { quantum: ?u64 = null, checkpoint: bool = false };
 const certification = @import("../direct/certification.zig");
+const attempts = @import("../semantic/certification.zig");
+pub const Key = attempts.Key;
+pub const Pair = attempts.Pair;
 pub const Segment = certification.Segment;
 pub const Certificate = certification.Certificate;
 pub const Refusal = error{
@@ -127,7 +130,10 @@ const State = struct {
     generation: u64 = 0,
     switching: ?*SwitchStorage = null,
     fence: ?Fence = null,
+    attempt: ?*attempts.Attempt = null,
+    evidence: ?*Evidence = null,
 };
+const Evidence = struct { key: Key, bytes: []u8 };
 const Fence = enum {
     diverged,
     mismatched,
@@ -265,6 +271,14 @@ pub const Resident = struct {
         };
         return construct(allocator, prepared, Execution.resumeCapsuleWithFuel, .{ capsule, fuel });
     }
+    pub fn restoreOuter(
+        allocator: std.mem.Allocator,
+        prepared: *const runtime.Prepared,
+        parts: capsules.Outer,
+        transitions: u64,
+    ) !Resident {
+        return construct(allocator, prepared, Execution.resumeOuter, .{ parts, transitions });
+    }
     fn construct(
         allocator: std.mem.Allocator,
         prepared: *const runtime.Prepared,
@@ -322,6 +336,38 @@ pub const Resident = struct {
     ) !Publication {
         const state = try self.enter();
         defer self.leave();
+        const attempt = try opened(state);
+        const grant = fuel.remaining;
+        const work = fuel.work;
+        const segments = compiledSegments(state);
+        const result = publishEntered(state, destination, control, options, fuel);
+        const active = attempt orelse return result;
+        active.compiled +|= compiledSegments(state) -% segments;
+        const a = active.allocator();
+        const input: anyerror!attempts.Input = if (attempts.copyControl(a, control)) |copy| .{
+            .publish = .{
+                .control = copy,
+                .quantum = options.quantum,
+                .checkpoint = options.checkpoint,
+            },
+        } else |err| err;
+        const publication = result catch |err| {
+            noted(active, input, grant, fuel.work -% work, attempts.failure(a, err));
+            if (!attempts.physical(err)) settle(state, active);
+            return err;
+        };
+        noted(active, input, grant, fuel.work -% work, attempts.published(a, &publication));
+        settle(state, active);
+        return publication;
+    }
+
+    fn publishEntered(
+        state: *State,
+        destination: Destination,
+        control: protocol.Control,
+        options: Publish,
+        fuel: *Fuel,
+    ) !Publication {
         const session = &state.session;
         const producer = try session.producingRoot();
         try fuel.admit(producer);
@@ -786,6 +832,31 @@ pub const Resident = struct {
     ) !void {
         const state = try self.enter();
         defer self.leave();
+        const attempt = try opened(state);
+        const grant = fuel.remaining;
+        const work = fuel.work;
+        const segments = compiledSegments(state);
+        const result = beginEntered(state, control, guest_quantum, fuel);
+        const active = attempt orelse return result;
+        active.compiled +|= compiledSegments(state) -% segments;
+        const a = active.allocator();
+        const input: anyerror!attempts.Input = if (attempts.copyControl(a, control)) |copy| .{
+            .begin = .{ .control = copy, .quantum = guest_quantum },
+        } else |err| err;
+        result catch |err| {
+            noted(active, input, grant, fuel.work -% work, attempts.failure(a, err));
+            if (!attempts.physical(err)) settle(state, active);
+            return err;
+        };
+        noted(active, input, grant, fuel.work -% work, .begun);
+    }
+
+    fn beginEntered(
+        state: *State,
+        control: protocol.Control,
+        guest_quantum: u64,
+        fuel: *Fuel,
+    ) !void {
         const generation = std.math.add(u64, state.generation, 1) catch return error.InvalidState;
         var access = try state.session.stageCoreWithFuel(fuel);
         errdefer access.cancel();
@@ -809,6 +880,23 @@ pub const Resident = struct {
     pub fn pumpWithFuel(self: *Resident, fuel: *Fuel) !runtime.Session.Pump {
         const state = try self.enter();
         defer self.leave();
+        const attempt = try opened(state);
+        const grant = fuel.remaining;
+        const work = fuel.work;
+        const segments = compiledSegments(state);
+        const result = pumpEntered(state, fuel);
+        const active = attempt orelse return result;
+        active.compiled +|= compiledSegments(state) -% segments;
+        const a = active.allocator();
+        const progress = result catch |err| {
+            noted(active, .pump, grant, fuel.work -% work, attempts.failure(a, err));
+            return err;
+        };
+        noted(active, .pump, grant, fuel.work -% work, attempts.pumped(a, &progress));
+        return progress;
+    }
+
+    fn pumpEntered(state: *State, fuel: *Fuel) !runtime.Session.Pump {
         const generation = std.math.add(u64, state.generation, 1) catch return error.InvalidState;
         var access = try state.session.stageCoreFor(.pump, fuel);
         errdefer access.cancel();
@@ -889,6 +977,182 @@ pub const Resident = struct {
         if (!names(ticket orelse created(state), kind, state)) return error.InvalidState;
         self.retire();
     }
+    pub fn arm(self: *Resident, key: Key) !void {
+        const state = try self.enter();
+        defer self.leave();
+        if (state.session.currentCore() == null) return error.RealizationUnsupported;
+        if (state.attempt != null) return error.InvalidState;
+        state.attempt = try attempts.Attempt.create(state.session.allocator, key);
+    }
+
+    pub fn adoptAttempt(self: *Resident, record: []const u8) !void {
+        const state = try self.enter();
+        defer self.leave();
+        if (state.session.currentCore() == null) return error.RealizationUnsupported;
+        if (state.attempt != null) return error.InvalidState;
+        state.attempt = try attempts.Attempt.adopt(state.session.allocator, record);
+    }
+
+    pub fn takeEvidence(self: *Resident, output: std.mem.Allocator, key: Key) !?[]u8 {
+        const state = try self.enter();
+        defer self.leave();
+        if (state.evidence) |evidence| if (std.meta.eql(evidence.key, key)) {
+            const bytes = try output.dupe(u8, evidence.bytes);
+            dropEvidence(state);
+            return bytes;
+        };
+        const attempt = state.attempt orelse return null;
+        if (!std.meta.eql(attempt.key, key)) return null;
+        if (!attempt.started) {
+            state.attempt = null;
+            attempt.destroy();
+            return null;
+        }
+        const bytes = try attempt.seal(output, null, true);
+        state.attempt = null;
+        attempt.destroy();
+        return bytes;
+    }
+
+    pub fn installStart(
+        self: *Resident,
+        expected: ?runtime.ExpectedReply,
+        reply: ?runtime.ExpectedReply,
+        view: bool,
+    ) !void {
+        const state = try self.enter();
+        defer self.leave();
+        const session = state.session.currentCore() orelse return error.InvalidState;
+        state.expected = expected;
+        session.driver.expected_reply = reply;
+        if (!view or session.view != null) return;
+        var fuel = Fuel.init(std.math.maxInt(u64));
+        _ = try session.observeWithFuel(&fuel);
+    }
+
+    pub fn outerCheckpoint(self: *Resident, output: std.mem.Allocator) ![]u8 {
+        const state = try self.enter();
+        defer self.leave();
+        const session = state.session.currentCore() orelse return error.InvalidState;
+        return session.driver.outer.checkpoint(output);
+    }
+
+    pub fn executingPair(self: *Resident) Refusal!?Pair {
+        const state = try self.enter();
+        defer self.leave();
+        const session = state.session.currentCore() orelse return null;
+        return pairOf(&session.driver.outer);
+    }
+
+    pub fn artifactIdentity(self: *Resident) ![32]u8 {
+        const state = try self.enter();
+        defer self.leave();
+        return (try state.session.runtime()).identity();
+    }
+
+    pub fn retireCompiled(self: *Resident) !void {
+        const state = try self.enter();
+        defer self.leave();
+        const session = state.session.currentCore() orelse return;
+        try session.driver.outer.retire();
+    }
+
+    pub fn pairOf(outer: *const drivers.Outer) ?Pair {
+        if (comptime !@import("../compiled/code.zig").supported) return null;
+        const code = outer.code() orelse return null;
+        return .{
+            .artifact = code.artifact orelse return null,
+            .compiler = code.compiler,
+            .code = code.code_digest,
+        };
+    }
+
+    fn compiledSegments(state: *State) u64 {
+        const session = state.session.currentCore() orelse return 0;
+        return switch (session.driver.outer) {
+            .base => 0,
+            .compiled => |*compiled| compiled.segments,
+        };
+    }
+
+    fn opened(state: *State) !?*attempts.Attempt {
+        const attempt = state.attempt orelse return null;
+        if (attempt.started) return attempt;
+        const session = state.session.currentCore() orelse return error.InvalidState;
+        attempt.start = capture(attempt.allocator(), session) catch |err| start: {
+            if (attempts.physical(err)) return err;
+            break :start null;
+        };
+        attempt.transitions = session.transitions;
+        attempt.expected = state.expected;
+        attempt.reply = session.driver.expected_reply;
+        attempt.view = session.view != null;
+        attempt.pair = pairOf(&session.driver.outer);
+        attempt.started = true;
+        return attempt;
+    }
+
+    fn capture(a: std.mem.Allocator, session: *runtime.Session) ![]u8 {
+        const driver = &session.driver;
+        if (driver.closed or driver.transaction_active) return error.InvalidState;
+        const outer = try driver.outer.checkpoint(a);
+        return @import("../semantic/projection.zig").encode(capsules.Outer, a, .{
+            .checkpoint = outer,
+            .initial = driver.initial,
+            .command = driver.command,
+            .operation = driver.operation,
+            .last_cut = driver.last_cut,
+            .outer_revision = driver.revision,
+            .guest_revision = driver.guest_revision,
+        });
+    }
+
+    fn noted(
+        attempt: *attempts.Attempt,
+        input: anyerror!attempts.Input,
+        grant: ?u64,
+        work: u64,
+        result: anyerror!attempts.Result,
+    ) void {
+        attempt.note(.{
+            .input = input catch {
+                attempt.lost = true;
+                return;
+            },
+            .grant = grant,
+            .work = work,
+            .result = result catch {
+                attempt.lost = true;
+                return;
+            },
+        });
+    }
+
+    fn settle(state: *State, attempt: *attempts.Attempt) void {
+        state.attempt = null;
+        defer attempt.destroy();
+        const allocator = state.session.allocator;
+        const session = state.session.currentCore() orelse return;
+        const end: ?[]u8 = session.driver.outer.checkpoint(allocator) catch null;
+        defer if (end) |bytes| allocator.free(bytes);
+        const bytes = attempt.seal(allocator, end, false) catch return;
+        const evidence = allocator.create(Evidence) catch {
+            allocator.free(bytes);
+            return;
+        };
+        evidence.* = .{ .key = attempt.key, .bytes = bytes };
+        dropEvidence(state);
+        state.evidence = evidence;
+    }
+
+    fn dropEvidence(state: *State) void {
+        const evidence = state.evidence orelse return;
+        const allocator = state.session.allocator;
+        allocator.free(evidence.bytes);
+        allocator.destroy(evidence);
+        state.evidence = null;
+    }
+
     pub fn certify(self: *Resident, segment: Segment) Error!Certificate {
         const state = try self.enter();
         defer self.leave();
@@ -932,6 +1196,9 @@ pub const Resident = struct {
     fn retire(self: *Resident) void {
         std.debug.assert(self.live);
         const state = self.owner();
+        if (state.attempt) |attempt| attempt.destroy();
+        state.attempt = null;
+        dropEvidence(state);
         state.session.deinit();
         state.expected = null;
         self.live = false;

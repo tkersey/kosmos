@@ -507,6 +507,16 @@ fn reconstruct(
     return restored;
 }
 
+pub const Outer = struct {
+    checkpoint: []const u8,
+    initial: []const u8,
+    command: []const u8,
+    operation: ?driver.Operation,
+    last_cut: ?service.Cut,
+    outer_revision: u64,
+    guest_revision: u64,
+};
+
 fn restoreOuterExecution(
     a: std.mem.Allocator,
     guest: *const preparation.Prepared,
@@ -549,6 +559,47 @@ fn restoreOuterExecution(
         .last_cut = record.last_cut,
         .revision = record.outer_revision,
         .guest_revision = record.guest_revision,
+    };
+}
+
+pub fn restoreOuter(
+    a: std.mem.Allocator,
+    guest: *const preparation.Prepared,
+    selected: trusted.View,
+    parts: Outer,
+    root: lineage_root.Root,
+    plan: driver.Preparation,
+) !driver.Driver {
+    var retained = try selected.retain();
+    errdefer retained.deinit();
+    var guest_lease = try guest.clone();
+    errdefer guest_lease.deinit();
+    const initial_copy = try a.dupe(u8, parts.initial);
+    errdefer a.free(initial_copy);
+    const command_copy = try a.dupe(u8, parts.command);
+    errdefer a.free(command_copy);
+    const binding = try driver.Driver.bind(a, guest, selected, plan.binding);
+    errdefer if (binding) |owned| owned.release();
+    var outer: driver.Outer = .{ .base = try base.Session.restore(
+        a,
+        selected.executable(),
+        parts.checkpoint,
+        selected.bridge(),
+    ) };
+    driver.Driver.attachBaseLiterals(&outer, selected, plan.literals);
+    return driver.Driver{
+        .allocator = a,
+        .guest = guest_lease,
+        .selected = retained,
+        .root = root,
+        .outer = outer,
+        .binding = binding,
+        .initial = initial_copy,
+        .command = command_copy,
+        .operation = parts.operation,
+        .last_cut = parts.last_cut,
+        .revision = parts.outer_revision,
+        .guest_revision = parts.guest_revision,
     };
 }
 

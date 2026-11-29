@@ -205,7 +205,28 @@ the last refusal reason, and the lockstep realization.
 | `kosmos.Diagnostics.realization` | fn | `fn (*Host, Resident) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!Diagnostics.Realization` |
 | `kosmos.Diagnostics.deriveBase` | fn | `fn (*Host, Prepared) Error!Prepared` |
 | `kosmos.Diagnostics.selection` | fn | `fn (*Host, Prepared) error{Busy, InvalidHandle}!semantic.session.Selection` |
-| `kosmos.Diagnostics.Physical` | struct | `{ executor: enum (u2) { base = 0, compiled = 1, direct = 2 }, segments: u64 = 0, projections: u64 = 0, discarded_transitions: u64 = 0, conversion_bytes: u64 = 0, deopts: compiled.session.Deopts = .{ .fuel = 0, .depth = 0, .allocation = 0, .reopts = 0, .blocked = 0 } }` |
+| `kosmos.Diagnostics.Certification` | namespace |  |
+| `kosmos.Diagnostics.Certification.Key` | struct | `{ issuer: u64, sequence: u64 }` |
+| `kosmos.Diagnostics.Certification.Pair` | struct | `{ artifact: Digest, compiler: Digest, code: Digest }` |
+| `kosmos.Diagnostics.Certification.Verdict` | union | `(enum(u2)) { agreement: struct { key: Diagnostics.Certification.Key, pair: ?Diagnostics.Certification.Pair, steps: u64, compiled: u64 } = 0, mismatch: struct { key: Diagnostics.Certification.Key, pair: Diagnostics.Certification.Pair, step: u64, field: semantic.certification.Field } = 1, incomplete: struct { key: Diagnostics.Certification.Key, reason: semantic.certification.Reason } = 2 }` |
+| `kosmos.Diagnostics.Certification.Replayed` | struct | `{ verdict: ?Diagnostics.Certification.Verdict, work: u64 }` |
+| `kosmos.Diagnostics.Certification.Executor` | enum | `(u8) { base = 0, compiled = 1, direct = 2, pending = 3 }` |
+| `kosmos.Diagnostics.Certification.Description` | struct | `{ executor: Diagnostics.Certification.Executor, artifact: Digest, pair: ?Diagnostics.Certification.Pair, fenced: bool, owner: bool }` |
+| `kosmos.Diagnostics.Certification.attach` | fn | `fn (*Host, u64) Error!void` |
+| `kosmos.Diagnostics.Certification.detach` | fn | `fn (*Host) Error!void` |
+| `kosmos.Diagnostics.Certification.arm` | fn | `fn (*Host, Resident, Diagnostics.Certification.Key) Error!void` |
+| `kosmos.Diagnostics.Certification.evidence` | fn | `fn (*Host, Resident, Allocator, Diagnostics.Certification.Key) Error!?[]u8` |
+| `kosmos.Diagnostics.Certification.adopt` | fn | `fn (*Host, Resident, []const u8) Error!void` |
+| `kosmos.Diagnostics.Certification.executing` | fn | `fn (*Host, Resident) Error!?Diagnostics.Certification.Pair` |
+| `kosmos.Diagnostics.Certification.planned` | fn | `fn (*Host, Prepared) Error!?Diagnostics.Certification.Pair` |
+| `kosmos.Diagnostics.Certification.replay` | fn | `fn (*Host, Prepared, Allocator, []const u8, u64) Error!Diagnostics.Certification.Replayed` |
+| `kosmos.Diagnostics.Certification.attached` | fn | `fn (*Host) bool` |
+| `kosmos.Diagnostics.Certification.describePrepared` | fn | `fn (*Host, Prepared) Error!Diagnostics.Certification.Description` |
+| `kosmos.Diagnostics.Certification.describeResident` | fn | `fn (*Host, Resident) Error!Diagnostics.Certification.Description` |
+| `kosmos.Diagnostics.Certification.fence` | fn | `fn (*Host, Diagnostics.Certification.Verdict) Error!void` |
+| `kosmos.Diagnostics.Certification.importFence` | fn | `fn (*Host, Diagnostics.Certification.Pair) Error!void` |
+| `kosmos.Diagnostics.Certification.fenced` | fn | `fn (*Host, Diagnostics.Certification.Pair) Error!bool` |
+| `kosmos.Diagnostics.Physical` | struct | `{ executor: enum (u2) { base = 0, compiled = 1, direct = 2 }, segments: u64 = 0, projections: u64 = 0, discarded_transitions: u64 = 0, conversion_bytes: u64 = 0, deopts: compiled.session.Deopts = .{ .fuel = 0, .depth = 0, .allocation = 0, .reopts = 0, .blocked = 0, .retired = 0 } }` |
 | `kosmos.Diagnostics.physical` | fn | `fn (*Host, Resident) Error!Diagnostics.Physical` |
 | `kosmos.Diagnostics.observeStatistics` | fn | `fn (*Host, Resident) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!void` |
 | `kosmos.Diagnostics.statistics` | fn | `fn (*Host, Resident) error{Busy, InvalidHandle}!Diagnostics.Statistics` |
@@ -345,8 +366,10 @@ public name. A host names them through the declaration that reaches them.
 | `semantic.authored_root.Hooks` | struct | `{ control: ?u64 = null, storage: ?u64 = null }` |
 | `interpreter_v2.store.Statistics` | struct | `{ added_nodes: u64 = 0, copied_blob_bytes: u64 = 0, traced_nodes: u64 = 0, traced_edges: u64 = 0, swept_slots: u64 = 0, journal_nodes: u64 = 0, journal_blobs: u64 = 0, aggregate_field_copies: u64 = 0, owned_blob_bytes: u64 = 0, collection_index_checks: u64 = 0, collection_range_checks: u64 = 0, retirement_table_entries: u64 = 0, blob_retirements: u64 = 0, base_field_evaluations: u64 = 0, base_move_slot_reads: u64 = 0, field_projection_hits: u64 = 0, field_projection_scans: u64 = 0, element_projection_hits: u64 = 0 }` |
 | `semantic.session.Selection` | union | `(enum(u2)) { base: void = 0, pending: void = 1, compiled: void = 2, refused: compiled.code.Refusal = 3 }` |
-| `compiled.session.Deopts` | struct | `{ fuel: u64 = 0, depth: u64 = 0, allocation: u64 = 0, reopts: u64 = 0, blocked: u64 = 0 }` |
+| `compiled.session.Deopts` | struct | `{ fuel: u64 = 0, depth: u64 = 0, allocation: u64 = 0, reopts: u64 = 0, blocked: u64 = 0, retired: u64 = 0 }` |
 | `compiled.code.Refusal` | union | `(enum(u3)) { unsupported_target: void = 0, allocation: void = 1, reference_limit: void = 2, lowering: struct { image: compiled.role_contracts.Role, reason: error{Capacity, DuplicateDestination, InvalidBridge, InvalidBuffers, InvalidCallingConvention, InvalidEffect, InvalidFamily, InvalidFlags, InvalidLength, InvalidOwnership, InvalidProgram, InvalidReference, InvalidScalar, InvalidSchema, InvalidState, InvalidTag, InvalidTranslation, InvalidUtf8, InvalidValue, LimitExceeded, LiteralExtent, LivenessShape, NonCanonical, NotInteger, OutOfMemory, OverwrittenOwner, PreparationCapacity, RelationLimit, Truncated, TypeMismatch, UnavailableSlot, UnsupportedBaseDeclaration, UnsupportedBaseOperation, UnsupportedBaseSchema, UnsupportedFamily, UnsupportedInstruction, UnsupportedProfile, UnsupportedVersion, ValueWorkLimit}, block: ?u64 } = 3, validation: struct { image: compiled.role_contracts.Role, at: compiled.verify.Diagnostic } = 4, literal_extent: struct { image: compiled.role_contracts.Role, index: u64, extent: compiled.literals.Extent } = 5, capacity: struct { image: compiled.role_contracts.Role, required_bytes: u64 } = 6, guest_extent: struct { guest: Digest, extent: compiled.literals.Extent } = 7 }` |
+| `semantic.certification.Field` | enum | `(u3) { result = 0, work = 1, outcome = 2, checkpoint = 3, trace = 4, guest_work = 5, event = 6, end = 7 }` |
+| `semantic.certification.Reason` | enum | `(u3) { open = 0, start = 1, capture = 2, restore = 3, origin = 4 }` |
 | `compiled.role_contracts.Role` | enum | `(u8) { main = 0, projector = 1, storage = 2, clone_context = 3, clone_rebase = 4 }` |
 | `compiled.verify.Diagnostic` | struct | `{ function: u32 = 0, block: u32 = 0, position: u32 = 0, reason: compiled.verify.Reason = .image }` |
 | `compiled.literals.Extent` | struct | `{ bytes: u64 = 0, limit: u64 = 16777216, requested: u64 = 0, kind: compiled.literals.Limit = .bytes }` |

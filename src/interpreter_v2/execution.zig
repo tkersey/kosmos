@@ -209,6 +209,22 @@ pub const Execution = struct {
         };
     }
 
+    pub fn resumeOuter(
+        allocator: std.mem.Allocator,
+        prepared: *const core.Prepared,
+        parts: capsules.Outer,
+        origin: u64,
+    ) !Execution {
+        const selected = try trusted.view(&prepared.runtime);
+        const root = try lineage_root.of(allocator, selected);
+        const plan = try prepared.executor();
+        const guest = &prepared.guest;
+        const restored = try capsules.restoreOuter(allocator, guest, selected, parts, root, plan);
+        var session = try core.Session.fromPreparedDriver(restored, prepared);
+        session.transitions = origin;
+        return .{ .allocator = allocator, .realized = .{ .core = session } };
+    }
+
     const Engine = union(Realization) {
         core: *core.Session,
         direct: *direct.Session,

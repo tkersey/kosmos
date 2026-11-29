@@ -694,6 +694,7 @@ test "finite core pumps retain the same outer capsule as the base" {
     var fixture: Fixture = try .init(false, .core);
     defer fixture.deinit();
     const host = fixture.host;
+    try Diagnostics.Certification.attach(host, 1);
     const reference = try Diagnostics.deriveBase(host, fixture.prepared);
     const candidate = try fixture.start();
     const base = try host.start(reference, a, &fixtures.argument, null).result;
@@ -725,6 +726,7 @@ test "a derived preparation retries a refused compilation and shares its result"
     var code = std.testing.FailingAllocator.init(a, .{});
     const host = try Host.create(code.allocator(), fixtures.capacities);
     defer fixtures.release(host);
+    try Diagnostics.Certification.attach(host, 1);
     const program = try fixtures.image(false);
     defer a.free(program);
     const prepared = try host.prepare(a, program, .direct);
