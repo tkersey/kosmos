@@ -44,7 +44,7 @@ jobs:
       matrix:
         lane: [sessions, session-ownership, source-regressions, native, native-driver, native-recovery, specialization, recovery-specialization, publication, source, source-second, portable, browser, consumer, direct, direct-generated, compiled, compiled-lockstep, lockstep, lockstep-second, lockstep-third]
         include:
-          - {lane: sessions, build: build-session-check -Dsession-group=behavior, tests: 59}
+          - {lane: sessions, build: build-session-check -Dsession-group=behavior, tests: 58}
           - {lane: session-ownership, build: build-session-check -Dsession-group=ownership, tests: 17}
           - {lane: source-regressions, build: build-session-check -Dsession-group=regressions, tests: 17}
           - {lane: specialization, build: check-ordinary-specialization}
@@ -269,7 +269,7 @@ jobs:
         if: matrix.tests
         run: |
           set -o pipefail
-          if grep '^test "' test/v2/stable_source.zig | grep -Ev '^test "(behavior|ownership): '; then
+          if grep '^test "' src/semantic/stable_source_tests.zig | grep -Ev '^test "(behavior|ownership): '; then
             exit 1
           fi
           zig-out/verification/sessions 2>&1 | tee "$RUNNER_TEMP/session-tests.log"
