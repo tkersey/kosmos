@@ -197,9 +197,9 @@ const Run = struct {
             coverage.finish = true;
             restore = true;
         }
-        if (owner.outer.roots.current) |current| {
-            const control = (try owner.outer.store.get(current)).control;
-            const frame = try owner.outer.frames.get(current.id);
+        if (owner.outer.base.roots.current) |current| {
+            const control = (try owner.outer.base.store.get(current)).control;
+            const frame = try owner.outer.base.frames.get(current.id);
             if (self.awaiting) |site| {
                 try std.testing.expectEqual(site.block, control.block);
                 try std.testing.expectEqual(site.position + 1, frame.position);
@@ -233,7 +233,7 @@ const Run = struct {
         for ((try self.selected.bundle()).recovery.anchors) |anchor| {
             if (anchor.function != frame.function or anchor.role != .committed_service) continue;
             const parameter = anchor.parameters[0];
-            const view = try self.owner.?.outer.frames.slots.reader(frame.view);
+            const view = try self.owner.?.outer.base.frames.slots.reader(frame.view);
             const value = view.at(@intCast(parameter.slot)) catch |err| switch (err) {
                 error.UninitializedSlot => continue,
                 else => return err,

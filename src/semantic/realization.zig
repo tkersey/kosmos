@@ -6,6 +6,10 @@ const artifact = @import("artifact.zig");
 const trusted = @import("trusted.zig");
 const projection = @import("projection.zig");
 const base = @import("../base/session.zig");
+const driver = @import("driver.zig");
+const compiled = @import("../compiled/session.zig");
+const repr = @import("../compiled/repr.zig");
+const Code = @import("../compiled/code.zig").Code;
 const Values = @import("../interpreter_v2/values.zig").Values;
 const g = data.graph;
 
@@ -16,6 +20,18 @@ pub const Inspection = struct {
 };
 
 pub fn inspect(
+    a: std.mem.Allocator,
+    outer: *driver.Outer,
+    selected: trusted.View,
+    guest: *const data.program_image.Admitted,
+) !Inspection {
+    if (outer.baseSession()) |session| return inspectBase(a, session, selected, guest);
+    var view = try outer.baseView();
+    defer view.deinit();
+    return inspectBase(a, &view, selected, guest);
+}
+
+fn inspectBase(
     a: std.mem.Allocator,
     session: *base.Session,
     selected: trusted.View,
@@ -67,14 +83,98 @@ pub fn inspect(
 /// Other committed anchors certify private progress but are not guest results.
 pub fn guestCut(
     a: std.mem.Allocator,
+    outer: *driver.Outer,
+    selected: trusted.View,
+    guest: *const data.program_image.Admitted,
+) !data.state_image.Owned {
+    if (outer.baseSession()) |session| return baseCut(a, session, selected, guest);
+    if (try served(a, outer, selected, guest)) |cut| return cut;
+    if (!outer.viewable()) return error.GuestCutUnavailable;
+    var view = try outer.baseView();
+    defer view.deinit();
+    return baseCut(a, &view, selected, guest);
+}
+
+fn served(
+    a: std.mem.Allocator,
+    outer: *driver.Outer,
+    selected: trusted.View,
+    guest: *const data.program_image.Admitted,
+) !?data.state_image.Owned {
+    if (comptime !@import("../compiled/code.zig").supported) return null;
+    const session = switch (outer.*) {
+        .base => return null,
+        .compiled => |*session| session,
+    };
+    return switch (try repr.decide(.cut, compiledCut, .{ a, session, selected, guest })) {
+        .done => |cut| cut,
+        .refused => null,
+    };
+}
+
+fn compiledCut(
+    owner: std.mem.Allocator,
+    session: *compiled.Session,
+    selected: trusted.View,
+    guest: *const data.program_image.Admitted,
+) !?data.state_image.Owned {
+    var metered: repr.Metered = .{ .parent = owner };
+    const a = metered.allocator();
+    if (!session.code.boundTo(selected.identity())) return null;
+    const parked = session.service() orelse return null;
+    const recovery = selected.bundle().recovery;
+    const anchor = for (recovery.anchors) |anchor| {
+        if (anchor.function == parked.function and anchor.role == .published_service) break anchor;
+    } else return null;
+    if (anchor.parameters.len != 1) return null;
+    const parameter = anchor.parameters[0];
+    if (std.mem.indexOfScalar(u32, parked.spills, @intCast(parameter.slot)) == null) return null;
+    const catalog = session.catalog();
+    const service_layout = catalog.layouts[@intCast(parameter.schema)];
+    if (service_layout.kind != .product or
+        recovery.layout.service_machine >= service_layout.children.len) return null;
+    const machine_schema = service_layout.children[@intCast(recovery.layout.service_machine)];
+    const machine_layout = catalog.layouts[@intCast(machine_schema)];
+    if (machine_layout.kind != .product or
+        recovery.layout.machine_program >= machine_layout.children.len) return null;
+    const saved = parked.registers[@intCast(parameter.slot)];
+    const machine = repr.fields(saved)[@intCast(recovery.layout.service_machine)];
+    const program = repr.fields(machine)[@intCast(recovery.layout.machine_program)];
+    if (program != session.guestProgramWord() orelse return null) return null;
+    if (!try sameGuest(a, session, guest)) return null;
+    if (!try session.code.projects(a, machine_schema)) return null;
+    var projected: std.ArrayList(u8) = .empty;
+    defer projected.deinit(a);
+    const native: repr.Native = .{ .word = machine, .schema = machine_schema, .owned = false };
+    if (try session.project(a, native, &projected) != .projected) return null;
+    var canonical = try admitProjection(a, guest, projected.items);
+    session.cuts += 1;
+    canonical.arena.child_allocator = owner;
+    return canonical;
+}
+
+fn sameGuest(
+    a: std.mem.Allocator,
+    session: *compiled.Session,
+    guest: *const data.program_image.Admitted,
+) !bool {
+    const identity = guest.identity();
+    if (session.verified_guest) |verified| if (std.mem.eql(u8, &verified, &identity)) return true;
+    const expected = try projection.programBytes(a, guest);
+    defer a.free(expected);
+    if (!std.mem.eql(u8, expected, session.program_bytes)) return false;
+    session.verified_guest = identity;
+    return true;
+}
+
+pub fn baseCut(
+    a: std.mem.Allocator,
     session: *base.Session,
     selected: trusted.View,
     guest: *const data.program_image.Admitted,
 ) !data.state_image.Owned {
-    if (session.status != .parked) return error.GuestCutUnavailable;
-    const pending = (try session.store.get(
-        session.roots.pending orelse return error.GuestCutUnavailable,
-    )).pending;
+    if (!session.parked()) return error.GuestCutUnavailable;
+    const pending = try session.request();
     const frame = try session.frames.get(pending.continuation.id);
     const reader = try session.frames.slots.reader(frame.view);
     for (selected.bundle().recovery.anchors) |anchor| {
@@ -128,13 +228,17 @@ fn reify(
     defer helper.deinit();
     const outcome = try helper.run(null);
     if (outcome != .completed) return error.InvalidRecovery;
-    var projected = try projection.decode(
-        data.process_state.State,
-        a,
-        try helper.bytes(&outcome.completed),
-    );
-    defer projected.deinit();
-    var canonical = try data.state_image.canonicalize(a, projected.value);
+    return admitProjection(a, guest, try helper.bytes(&outcome.completed));
+}
+
+fn admitProjection(
+    a: std.mem.Allocator,
+    guest: *const data.program_image.Admitted,
+    bytes: []const u8,
+) !data.state_image.Owned {
+    var decoded = try projection.decode(data.process_state.State, a, bytes);
+    defer decoded.deinit();
+    var canonical = try data.state_image.canonicalize(a, decoded.value);
     errdefer canonical.deinit();
     try data.state_admission.validateAdmitted(a, guest, canonical.state);
     return canonical;
@@ -179,15 +283,9 @@ fn arguments(
     var bytes: std.ArrayList(u8) = .empty;
     errdefer bytes.deinit(a);
     for (parameters, entry.inputs) |parameter, slot| {
-        const actual = try data.schema.encodeOwned(a, schemas, parameter.schema);
-        defer a.free(actual);
-        const expected = try data.schema.encodeOwned(
-            a,
-            program.schemas,
-            entry.layout.slots[@intCast(slot)],
-        );
-        defer a.free(expected);
-        if (!std.mem.eql(u8, actual, expected)) return error.InvalidRecovery;
+        const input = entry.layout.slots[@intCast(slot)];
+        if (!try Code.sameSchema(a, schemas, parameter.schema, program.schemas, input))
+            return error.InvalidRecovery;
         try bytes.appendSlice(a, try values.bytes(&parameter));
     }
     return bytes.toOwnedSlice(a);

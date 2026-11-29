@@ -364,11 +364,11 @@ fn counted(context: Context, prepared: *const kosmos.Prepared) !struct {
             const fields = stats.storage.base_field_evaluations;
             const moves = stats.storage.base_move_slot_reads;
             const guest_before = session.transitions;
-            const base_before = session.driver.outer.transitions;
+            const base_before = session.driver.outer.transitions();
             _ = try kosmos.invocation.advance(&session, step.control, 256);
             cost.field_evaluations += stats.storage.base_field_evaluations - fields;
             cost.move_slot_reads += stats.storage.base_move_slot_reads - moves;
-            cost.base_work += session.driver.outer.transitions -% base_before;
+            cost.base_work += session.driver.outer.transitions() -% base_before;
             try checkCut(context, &session, step, session.transitions -% guest_before, &observed);
         }
         cost.resident_peak_bytes = m.peak;

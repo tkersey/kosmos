@@ -143,7 +143,7 @@ pub const Experiment = struct {
         const actual = try self.execution.outer.observe();
         if (actual != .requested or actual.requested.effect != 0 or !std.mem.eql(
             u8,
-            self.execution.outer.program.effects[0].identity,
+            self.execution.outer.program().effects[0].identity,
             service.identity,
         )) return error.InvalidServiceEvent;
         var event = try projection.decode(
@@ -311,12 +311,12 @@ fn restoreExecution(
         .allocator = a,
         .guest = guest,
         .selected = selected,
-        .outer = try base.Session.restore(
+        .outer = .{ .base = try base.Session.restore(
             a,
             runtime.executable(),
             record.checkpoint,
             runtime.bridge(),
-        ),
+        ) },
         .initial = initial,
         .command = command,
         .operation = record.operation,

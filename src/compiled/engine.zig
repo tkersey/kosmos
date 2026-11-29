@@ -1,0 +1,701 @@
+// Copyright (c) 2026 World contributors. MIT license.
+const std = @import("std");
+const data = @import("horos_data");
+const p = data.program;
+const ir = data.activation;
+const ops = @import("../base/ops.zig");
+const kci = @import("kci.zig");
+const repr = @import("repr.zig");
+const lower = @import("lower.zig");
+const Word = repr.Word;
+const Native = repr.Native;
+
+pub const Error = repr.Error || error{ InvalidProgram, FuelExhausted, DepthExhausted };
+
+pub const Cause = repr.Cause;
+
+pub const Request = struct { effect: u32, payload: Native };
+
+pub const Outcome = union(enum) {
+    requested: Request,
+    yielded,
+    completed: Native,
+    failed: Native,
+};
+
+pub const Limits = struct {
+    frames: u32 = 1 << 12,
+    registers: u32 = 1 << 20,
+};
+
+pub const Frame = struct { function: u32, base: u32, continuation: u32, site: u32 };
+
+pub const Site = struct { function: u32, block: u32 };
+
+const State = enum { idle, ready, parked, yielded, finished, poisoned };
+
+const Counter = struct {
+    functions: []const p.Id = &.{},
+    count: u64 = 0,
+
+    fn observe(self: *Counter, function: u32) void {
+        if (std.mem.indexOfScalar(p.Id, self.functions, function) != null) self.count +|= 1;
+    }
+};
+
+pub const Engine = struct {
+    allocator: std.mem.Allocator,
+    compiled: *const lower.Compiled,
+    image: *const kci.Image,
+    catalog: *const repr.Catalog,
+    heap: *repr.Heap,
+    values: repr.Repr,
+    registers: []Word,
+    frames: []Frame,
+    depth: u32 = 0,
+    current: [*]Word = undefined,
+    ip: u32 = 0,
+    entering: u32 = 0,
+    pending: u32 = 0,
+    site: u32 = 0,
+    effect: u32 = 0,
+    payload: Native = .{ .word = 0, .schema = 0 },
+    transitions: u64 = 0,
+    entries: Counter = .{},
+    returns: Counter = .{},
+    limit: u64 = 0,
+    state: State = .idle,
+    operand_scratch: [kci.operands_max]Native = undefined,
+    word_scratch: [kci.operands_max]Word = undefined,
+    move_scratch: [lower.moves_max]Word = undefined,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        compiled: *const lower.Compiled,
+        heap: *repr.Heap,
+        limits: Limits,
+    ) Error!Engine {
+        const registers = try allocator.alloc(Word, limits.registers);
+        errdefer allocator.free(registers);
+        const frames = try allocator.alloc(Frame, limits.frames);
+        return .{
+            .allocator = allocator,
+            .compiled = compiled,
+            .image = &compiled.image,
+            .catalog = &compiled.catalog,
+            .heap = heap,
+            .values = compiled.representation(heap),
+            .registers = registers,
+            .frames = frames,
+        };
+    }
+
+    pub fn deinit(self: *Engine) void {
+        self.allocator.free(self.registers);
+        self.allocator.free(self.frames);
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *Engine) void {
+        self.depth = 0;
+        self.ip = 0;
+        self.transitions = 0;
+        self.payload = .{ .word = 0, .schema = 0 };
+        self.state = .idle;
+    }
+
+    pub const Parked = struct { function: u32, registers: [*]const Word };
+
+    pub fn parked(self: *const Engine) Error!Parked {
+        if (self.state != .parked) return error.InvalidState;
+        return .{ .function = self.frames[self.depth].function, .registers = self.window() };
+    }
+
+    pub fn isParked(self: *const Engine) bool {
+        return self.state == .parked;
+    }
+
+    pub inline fn end(self: *const Engine, frame: Frame) u32 {
+        return frame.base + self.image.functions[frame.function].slots;
+    }
+
+    pub fn registersOf(self: *const Engine, index: usize) [*]Word {
+        return self.registers.ptr + self.frames[index].base;
+    }
+
+    pub fn spillsAt(self: *const Engine, index: usize) []const u32 {
+        return self.image.spills(self.suspension().siteAt(index));
+    }
+
+    pub fn discard(self: *Engine) void {
+        std.debug.assert(self.state == .parked);
+        for (0..self.depth + 1) |index| {
+            const function = self.frames[index].function;
+            const layout = self.compiled.program.functions[function].layout.slots;
+            const registers = self.registersOf(index);
+            for (self.spillsAt(index)) |slot|
+                self.heap.drop(self.catalog, @intCast(layout[slot]), registers[slot]);
+        }
+        self.values.release(self.payload);
+        self.payload = .{ .word = 0, .schema = 0 };
+        self.depth = 0;
+        self.state = .idle;
+    }
+
+    pub const Suspension = struct {
+        frames: []const Frame = &.{},
+        site: u32 = 0,
+        pending: u32 = 0,
+        effect: u32 = 0,
+        payload: Native = .{ .word = 0, .schema = 0 },
+
+        pub fn siteAt(self: Suspension, index: usize) u32 {
+            std.debug.assert(index < self.frames.len);
+            return if (index + 1 == self.frames.len) self.site else self.frames[index + 1].site;
+        }
+    };
+
+    pub fn suspension(self: *const Engine) Suspension {
+        std.debug.assert(self.state == .parked);
+        return .{
+            .frames = self.frames[0 .. self.depth + 1],
+            .site = self.site,
+            .pending = self.pending,
+            .effect = self.effect,
+            .payload = self.payload,
+        };
+    }
+
+    pub fn reinstate(self: *Engine, suspended: Suspension) void {
+        std.debug.assert(self.state == .idle and suspended.frames.len != 0);
+        @memcpy(self.frames[0..suspended.frames.len], suspended.frames);
+        self.depth = @intCast(suspended.frames.len - 1);
+        self.site = suspended.site;
+        self.pending = suspended.pending;
+        self.effect = suspended.effect;
+        self.payload = suspended.payload;
+        self.focus();
+        self.state = .parked;
+    }
+
+    pub fn abandon(self: *Engine) void {
+        self.payload = .{ .word = 0, .schema = 0 };
+        self.depth = 0;
+        self.state = .idle;
+    }
+
+    pub fn park(self: *Engine, sites: []const Site, payload: Native) Error!void {
+        if (self.state != .idle or sites.len == 0) return error.InvalidState;
+        try self.reach(sites.len, 0);
+        var base: u32 = 0;
+        var continuation: u32 = 0;
+        var caller: u32 = 0;
+        for (sites, 0..) |item, index| {
+            const op = try self.siteOp(item, index + 1 == sites.len);
+            if (index + 1 < sites.len and !self.returnsAs(sites[index + 1].function, op.target))
+                return error.InvalidState;
+            const slots = self.image.functions[item.function].slots;
+            try self.reach(sites.len, base + slots);
+            self.frames[index] = .{
+                .function = item.function,
+                .base = base,
+                .continuation = continuation,
+                .site = caller,
+            };
+            @memset(self.registers[base..][0..slots], 0);
+            continuation = op.alternate;
+            caller = item.block;
+            base += slots;
+        }
+        self.depth = @intCast(sites.len - 1);
+        self.pending = continuation;
+        self.site = caller;
+        self.effect = self.image.terminator(caller).target;
+        self.focus();
+        self.payload = payload;
+        self.state = .parked;
+    }
+
+    fn returnsAs(self: *const Engine, function: u32, callee: u32) bool {
+        const functions = self.compiled.program.functions;
+        if (function >= functions.len or callee >= functions.len) return false;
+        return functions[function].result == functions[callee].result;
+    }
+
+    fn siteOp(self: *const Engine, site: Site, top: bool) Error!kci.Op {
+        if (site.function >= self.image.functions.len or
+            site.block >= self.image.blocks.len) return error.InvalidState;
+        const op = self.image.terminator(site.block);
+        const expected: kci.Code = if (top) .perform else .call;
+        if (op.code != expected or op.block != site.block) return error.InvalidState;
+        return op;
+    }
+
+    pub fn start(self: *Engine, function: u32, arguments: []const Native) Error!void {
+        if (self.state != .idle) return error.InvalidState;
+        if (function >= self.image.functions.len) return error.InvalidState;
+        const callee = self.image.functions[function];
+        try self.reach(1, callee.slots);
+        if (arguments.len != callee.inputs.len) return error.InvalidState;
+        const words = &self.word_scratch;
+        if (arguments.len > words.len) return error.InvalidState;
+        for (arguments, 0..) |argument, k| words[k] = self.values.adopt(argument);
+        self.frames[0] = .{ .function = function, .base = 0, .continuation = 0, .site = 0 };
+        self.depth = 0;
+        self.focus();
+        self.entering = self.enterFunction(function, 0, words[0..arguments.len]);
+        self.state = .ready;
+    }
+
+    pub fn run(self: *Engine, fuel: u64) Error!Outcome {
+        if (self.state != .ready) return error.InvalidState;
+        self.limit = self.transitions +| fuel;
+        errdefer self.state = .poisoned;
+        const outcome = try self.dispatch();
+        self.state = switch (outcome) {
+            .requested => .parked,
+            .yielded => .yielded,
+            .completed, .failed => .finished,
+        };
+        return outcome;
+    }
+
+    pub fn reply(self: *Engine, value: Native) Error!void {
+        if (self.state != .parked) return error.InvalidState;
+        errdefer self.state = .poisoned;
+        const word = self.values.adopt(value);
+        self.values.release(self.payload);
+        self.payload = .{ .word = 0, .schema = 0 };
+        self.entering = self.applyEdge(self.window(), self.pending, word);
+        self.state = .ready;
+    }
+
+    pub fn resumeYield(self: *Engine) Error!void {
+        if (self.state != .yielded) return error.InvalidState;
+        self.state = .ready;
+    }
+
+    fn window(self: *const Engine) [*]Word {
+        return self.current;
+    }
+
+    fn focus(self: *Engine) void {
+        self.current = self.registers.ptr + self.frames[self.depth].base;
+    }
+
+    fn enter(self: *Engine, block: u32) Error!u32 {
+        const lowered = self.image.blocks[block];
+        const charged = self.transitions + lowered.charge;
+        if (lowered.guard and charged > self.limit) return outOfFuel();
+        self.transitions = charged;
+        return lowered.ip;
+    }
+
+    fn outOfFuel() error{FuelExhausted} {
+        return repr.exhaust(.fuel);
+    }
+
+    inline fn reach(self: *const Engine, frames: usize, words: usize) Error!void {
+        return within(frames, self.frames.len, words, self.registers.len);
+    }
+
+    pub inline fn within(
+        frames: usize,
+        frames_max: usize,
+        words: usize,
+        words_max: usize,
+    ) error{DepthExhausted}!void {
+        if (frames > frames_max or words > words_max) return outOfDepth();
+    }
+
+    fn outOfDepth() error{DepthExhausted} {
+        return repr.exhaust(.depth);
+    }
+
+    fn dropList(self: *Engine, registers: [*]Word, drops: kci.Range) void {
+        for (drops.of(kci.Drop, self.image.drops)) |item| self.dropOne(registers, item);
+    }
+
+    inline fn dropOne(self: *Engine, registers: [*]Word, item: kci.Drop) void {
+        self.heap.dropCounted(self.catalog, item.schema, registers[item.slot]);
+    }
+
+    fn enterFunction(self: *Engine, function: u32, base: u32, arguments: ?[]const Word) u32 {
+        self.entries.observe(function);
+        const callee = self.image.functions[function];
+        const registers = self.registers.ptr + base;
+        const inputs = callee.inputs.of(u32, self.image.indices);
+        if (arguments) |words| for (inputs, words) |slot, word| {
+            registers[slot] = word;
+        };
+        for (callee.input_drops.of(kci.Drop, self.image.drops)) |item|
+            self.heap.drop(self.catalog, item.schema, registers[inputs[item.slot]]);
+        return callee.entry;
+    }
+
+    const Scrutinee = struct { value: Native, moved: bool };
+
+    fn Transfer(comptime straight: bool) type {
+        return struct {
+            engine: *Engine,
+            registers: [*]Word,
+            returned: Word,
+            scrutinee: ?Scrutinee,
+
+            const Self = @This();
+            pub const Failure = error{};
+
+            pub inline fn consume(self: *Self) Failure!void {
+                const scrutinee = self.scrutinee.?;
+                const value = scrutinee.value;
+                if (scrutinee.moved) {
+                    self.engine.heap.shell(self.engine.catalog, value.schema, value.word);
+                } else self.engine.values.release(value);
+            }
+
+            pub inline fn read(self: *Self, k: usize, move: kci.Move) Failure!void {
+                const word = if (move.source == kci.returned)
+                    self.returned
+                else
+                    self.registers[move.source];
+                if (move.dup) repr.dup(word);
+                if (straight) {
+                    self.registers[move.destination] = word;
+                } else self.engine.move_scratch[k] = word;
+            }
+
+            pub inline fn release(self: *Self, schema: u32) Failure!void {
+                self.engine.heap.drop(self.engine.catalog, schema, self.returned);
+            }
+
+            pub inline fn drop(self: *Self, item: kci.Drop) Failure!void {
+                self.engine.dropOne(self.registers, item);
+            }
+
+            pub inline fn write(self: *Self, k: usize, move: kci.Move) Failure!void {
+                if (!straight) self.registers[move.destination] = self.engine.move_scratch[k];
+            }
+        };
+    }
+
+    fn applyEdge(self: *Engine, registers: [*]Word, index: u32, returned: Word) u32 {
+        return self.transferEdge(registers, index, returned, null);
+    }
+
+    fn transferEdge(
+        self: *Engine,
+        registers: [*]Word,
+        index: u32,
+        returned: Word,
+        scrutinee: ?Scrutinee,
+    ) u32 {
+        const edge = self.image.edges[index];
+        const moves = edge.moves.of(kci.Move, self.image.moves);
+        std.debug.assert(moves.len <= self.move_scratch.len);
+        const drops = edge.drops.of(kci.Drop, self.image.drops);
+        switch (edge.straight) {
+            inline else => |straight| {
+                var machine: Transfer(straight) = .{
+                    .engine = self,
+                    .registers = registers,
+                    .returned = returned,
+                    .scrutinee = scrutinee,
+                };
+                return kci.transfer(edge, moves, drops, &machine) catch |err| switch (err) {};
+            },
+        }
+    }
+
+    fn dispatch(self: *Engine) Error!Outcome {
+        const code = self.image.ops;
+        var ip = try self.enter(self.entering);
+        dispatch: switch (code[ip].code) {
+            .jump => {
+                ip = try self.enter(self.applyEdge(self.window(), code[ip].target, 0));
+                continue :dispatch code[ip].code;
+            },
+            .branch => {
+                ip = try self.branch(code[ip]);
+                continue :dispatch code[ip].code;
+            },
+            .switch_variant => {
+                ip = try self.switchVariant(code[ip]);
+                continue :dispatch code[ip].code;
+            },
+            .unpack_product => {
+                ip = try self.unpackProduct(code[ip]);
+                continue :dispatch code[ip].code;
+            },
+            .call => {
+                ip = try self.call(code[ip]);
+                continue :dispatch code[ip].code;
+            },
+            .tail_call => {
+                ip = try self.tailCall(code[ip]);
+                continue :dispatch code[ip].code;
+            },
+            .return_value => {
+                ip = try self.returnValue(code[ip]) orelse
+                    return .{ .completed = self.result(code[ip]) };
+                continue :dispatch code[ip].code;
+            },
+            .yield_value => {
+                self.entering = self.applyEdge(self.window(), code[ip].target, 0);
+                return .yielded;
+            },
+            .perform => return self.perform(code[ip]),
+            .fail => {
+                const op = code[ip];
+                self.dropList(self.window(), op.drops);
+                return .{ .failed = self.result(op) };
+            },
+            inline else => |instruction| {
+                const op = &code[ip];
+                if (try self.execute(instruction, op)) |failure|
+                    return .{ .failed = failure };
+                ip += 1;
+                continue :dispatch code[ip].code;
+            },
+        }
+    }
+
+    fn result(self: *const Engine, op: kci.Op) Native {
+        return .{ .word = self.window()[op.slot], .schema = op.schema };
+    }
+
+    fn execute(self: *Engine, comptime code: kci.Code, op: *const kci.Op) Error!?Native {
+        switch (op.class) {
+            inline else => |class| if (try self.special(code, class, op)) return null,
+        }
+        return self.generic(kci.opcode(code), op);
+    }
+
+    fn special(
+        self: *Engine,
+        comptime code: kci.Code,
+        comptime class: kci.Class,
+        op: *const kci.Op,
+    ) Error!bool {
+        if (comptime !handles(code, class)) return false;
+        const registers = self.window();
+        const operands = op.operands.of(kci.Operand, self.image.operands);
+        const word: Word = switch (code) {
+            .constant => self.values.literal(@intCast(op.immediate)),
+            .enum_tag => ops.enumTag(registers[operands[0].slot]),
+            .field => repr.member(
+                registers[operands[0].slot],
+                @intCast(op.immediate),
+                class == .counted,
+            ),
+            .variant_tag => repr.discriminant(registers[operands[0].slot], comptime kind(class)),
+            .variant_payload => payload: {
+                const source = registers[operands[0].slot];
+                const tag = repr.discriminant(source, comptime kind(class));
+                if (!ops.selects(op.immediate, tag)) return false;
+                break :payload repr.carried(source, comptime kind(class), class == .counted);
+            },
+            .product => if (class == .plain) repr.empty else try self.values.product(
+                self.marshal(registers, operands),
+            ),
+            .variant => if (class == .tag) repr.tagged(op.immediate) else try self.values.sum(
+                @intCast(op.immediate),
+                self.marshal(registers, operands)[0],
+            ),
+            else => switch (ops.scalarBinary(
+                kci.opcode(code),
+                comptime scalarTag(class).?,
+                registers[operands[0].slot],
+                registers[operands[1].slot],
+            )) {
+                .fault => return false,
+                .value => |bits| bits,
+            },
+        };
+        self.settle(registers, op, word);
+        return true;
+    }
+
+    fn handles(comptime code: kci.Code, comptime class: kci.Class) bool {
+        return switch (code) {
+            .constant => class == .plain,
+            .enum_tag => class == .enumeration,
+            .field => class == .plain or class == .counted,
+            .variant_tag => class == .tag or class == .counted,
+            .variant_payload => class == .tag or class == .plain or class == .counted,
+            .product => class == .plain or class == .counted,
+            .variant => class == .tag or class == .counted,
+            else => if (comptime !ops.checked(code)) false else if (scalarTag(class)) |tag|
+                ops.acceptsBinary(kci.opcode(code), @unionInit(p.Schema, @tagName(tag), {}))
+            else
+                false,
+        };
+    }
+
+    fn scalarTag(comptime class: kci.Class) ?p.SchemaTag {
+        return switch (class) {
+            .u8, .u16, .u32, .u64, .i8, .i16, .i32, .i64, .boolean => @field(
+                p.SchemaTag,
+                @tagName(class),
+            ),
+            else => null,
+        };
+    }
+
+    fn kind(comptime class: kci.Class) repr.Kind {
+        return if (class == .tag) .tag else .sum;
+    }
+
+    fn marshal(self: *Engine, registers: [*]Word, operands: []const kci.Operand) []const Native {
+        const values = &self.operand_scratch;
+        for (operands, 0..) |operand, k| values[k] = .{
+            .word = registers[operand.slot],
+            .schema = operand.schema,
+            .owned = operand.owned,
+        };
+        return values[0..operands.len];
+    }
+
+    inline fn settle(self: *Engine, registers: [*]Word, op: *const kci.Op, word: Word) void {
+        self.dropList(registers, op.drops);
+        if (op.dead) {
+            self.heap.drop(self.catalog, op.schema, word);
+        } else registers[op.slot] = word;
+    }
+
+    fn generic(self: *Engine, comptime opcode: p.Opcode, op: *const kci.Op) Error!?Native {
+        const registers = self.window();
+        const operands = op.operands.of(kci.Operand, self.image.operands);
+        const instruction: ir.Instruction = .{
+            .destination = 0,
+            .opcode = opcode,
+            .operands = lower.positions[0..operands.len],
+            .immediate = op.immediate,
+        };
+        const outcome = try ops.operate(
+            opcode,
+            &self.values,
+            instruction,
+            op.schema,
+            self.marshal(registers, operands),
+        );
+        switch (outcome) {
+            .fault => |fault| {
+                self.transitions -= op.refund;
+                const source = self.image.sources[op.instruction].*;
+                const id = ops.failure(source, fault) orelse return error.InvalidProgram;
+                return try self.values.constant(id);
+            },
+            .value => |value| {
+                self.settle(registers, op, self.values.adopt(value));
+                return null;
+            },
+        }
+    }
+
+    fn branch(self: *Engine, op: kci.Op) Error!u32 {
+        const registers = self.window();
+        const condition = self.values.bits(.{ .word = registers[op.slot], .schema = op.schema });
+        const edge = if (ops.truth(condition)) op.target else op.alternate;
+        return self.enter(self.applyEdge(registers, edge, 0));
+    }
+
+    fn switchVariant(self: *Engine, op: kci.Op) Error!u32 {
+        const registers = self.window();
+        const value: Native = .{ .word = registers[op.slot], .schema = op.schema };
+        const tag = try self.values.variantTag(value);
+        const cases = op.list.of(u32, self.image.indices);
+        if (tag >= cases.len) return error.InvalidState;
+        const edge = cases[@intCast(tag)];
+        const form = self.catalog.kind(op.schema);
+        if (form != .sum) return self.enter(
+            self.applyEdge(registers, edge, repr.carried(value.word, form, false)),
+        );
+        const child = self.catalog.layouts[op.schema].children[@intCast(tag)];
+        const moved = self.image.edges[edge].consume and repr.unique(value.word);
+        const payload = repr.carried(value.word, form, !moved and self.catalog.counted(child));
+        const scrutinee: Scrutinee = .{ .value = value, .moved = moved };
+        return self.enter(self.transferEdge(registers, edge, payload, scrutinee));
+    }
+
+    fn unpackProduct(self: *Engine, op: kci.Op) Error!u32 {
+        const registers = self.window();
+        const value: Native = .{ .word = registers[op.slot], .schema = op.schema };
+        const destinations = op.list.of(u32, self.image.indices);
+        if (self.catalog.kind(op.schema) != .product)
+            return self.enter(self.applyEdge(registers, op.target, 0));
+        const children = self.catalog.layouts[op.schema].children;
+        const moved = self.image.edges[op.target].consume and repr.unique(value.word);
+        for (destinations, children, 0..) |destination, child, k| registers[destination] =
+            repr.member(value.word, k, !moved and self.catalog.counted(child));
+        const scrutinee: Scrutinee = .{ .value = value, .moved = moved };
+        return self.enter(self.transferEdge(registers, op.target, 0, scrutinee));
+    }
+
+    fn gather(self: *Engine, op: kci.Op, into: [*]Word, places: ?[]const u32) void {
+        const registers = self.window();
+        for (op.operands.of(kci.Operand, self.image.operands), 0..) |operand, k| {
+            into[if (places) |map| map[k] else k] = self.values.adopt(.{
+                .word = registers[operand.slot],
+                .schema = operand.schema,
+                .owned = operand.owned,
+            });
+        }
+    }
+
+    fn call(self: *Engine, op: kci.Op) Error!u32 {
+        const frame = self.frames[self.depth];
+        const base = self.end(frame);
+        const callee = self.image.functions[op.target];
+        if (op.guard) try self.reach(self.depth + 2, base + callee.slots);
+        const inputs = callee.inputs.of(u32, self.image.indices);
+        @call(.always_inline, gather, .{ self, op, self.registers.ptr + base, inputs });
+        self.dropList(self.window(), op.drops);
+        self.depth += 1;
+        self.frames[self.depth] = .{
+            .function = op.target,
+            .base = base,
+            .continuation = op.alternate,
+            .site = op.block,
+        };
+        self.focus();
+        return self.enter(@call(.always_inline, enterFunction, .{ self, op.target, base, null }));
+    }
+
+    fn tailCall(self: *Engine, op: kci.Op) Error!u32 {
+        const frame = &self.frames[self.depth];
+        const callee = self.image.functions[op.target];
+        if (op.guard) try self.reach(self.depth + 1, frame.base + callee.slots);
+        const arguments = self.word_scratch[0..op.operands.len];
+        @call(.always_inline, gather, .{ self, op, arguments.ptr, null });
+        self.dropList(self.window(), op.drops);
+        frame.function = op.target;
+        return self.enter(self.enterFunction(op.target, frame.base, arguments));
+    }
+
+    fn returnValue(self: *Engine, op: kci.Op) Error!?u32 {
+        self.returns.observe(self.frames[self.depth].function);
+        const registers = self.window();
+        self.dropList(registers, op.drops);
+        if (self.depth == 0) return null;
+        const returned = registers[op.slot];
+        const continuation = self.frames[self.depth].continuation;
+        self.depth -= 1;
+        self.focus();
+        return try self.enter(self.applyEdge(self.window(), continuation, returned));
+    }
+
+    fn perform(self: *Engine, op: kci.Op) Error!Outcome {
+        const registers = self.window();
+        const payload: Native = .{ .word = registers[op.slot], .schema = op.schema };
+        if (self.catalog.counted(op.schema)) repr.dup(payload.word);
+        self.payload = payload;
+        self.dropList(registers, op.drops);
+        self.pending = op.alternate;
+        self.site = op.block;
+        self.effect = op.target;
+        return .{ .requested = .{
+            .effect = op.target,
+            .payload = .{ .word = payload.word, .schema = payload.schema, .owned = false },
+        } };
+    }
+};

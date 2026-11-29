@@ -608,3 +608,52 @@ fn digestOf(bytes: []const u8) kosmos.Digest {
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
     return digest;
 }
+
+test "finite core pumps retain the same outer capsule as the base" {
+    var fixture: Fixture = try .init(false, .core);
+    defer fixture.deinit();
+    const host = fixture.host;
+    const reference = try Diagnostics.deriveBase(host, fixture.prepared);
+    const candidate = try fixture.start();
+    const base = try host.start(reference, a, &fixtures.argument);
+    try std.testing.expectEqual(.core, try host.residentRealization(candidate));
+    try std.testing.expect((try Diagnostics.physical(host, candidate)).executor == .compiled);
+    try std.testing.expect((try Diagnostics.physical(host, base)).executor == .base);
+    try host.releasePrepared(fixture.prepared);
+    try host.releasePrepared(reference);
+    try host.beginAdvance(candidate, .none, 256);
+    try host.beginAdvance(base, .none, 256);
+    for ([_]u64{ 0, 1, 31 }) |budget| {
+        const expected = try host.pump(base, budget);
+        try std.testing.expectEqualDeep(expected, try host.pump(candidate, budget));
+        const first = try host.publishCapsule(base, a, .outer_execution, provenance);
+        defer a.free(first.capsule);
+        const second = try host.publishCapsule(candidate, a, .outer_execution, provenance);
+        defer a.free(second.capsule);
+        try std.testing.expectEqualSlices(u8, first.capsule, second.capsule);
+    }
+}
+
+test "a derived preparation retries a refused compilation and shares its result" {
+    const host = try Host.create(a, fixtures.capacities);
+    defer fixtures.release(host);
+    const program = try fixtures.image(false);
+    defer a.free(program);
+    var code = std.testing.FailingAllocator.init(a, .{});
+    const prepared = try host.prepare(code.allocator(), program, .core);
+    const derived = try host.derive(prepared, .core);
+    try std.testing.expect((try Diagnostics.selection(host, prepared)) == .pending);
+    code.fail_index = code.alloc_index;
+    const first = try host.start(prepared, a, &fixtures.argument);
+    try std.testing.expect((try Diagnostics.physical(host, first)).executor == .base);
+    const refusal = try Diagnostics.selection(host, derived);
+    try std.testing.expect(refusal == .refused and refusal.refused == .allocation);
+    code.fail_index = std.math.maxInt(usize);
+    const second = try host.start(derived, a, &fixtures.argument);
+    try std.testing.expect((try Diagnostics.physical(host, second)).executor == .compiled);
+    try std.testing.expect((try Diagnostics.selection(host, prepared)) == .compiled);
+    const requests = code.alloc_index;
+    const third = try host.start(prepared, a, &fixtures.argument);
+    try std.testing.expectEqual(requests, code.alloc_index);
+    try std.testing.expectEqual(.core, try host.residentRealization(third));
+}

@@ -4,6 +4,7 @@ const std = @import("std");
 pub const sources = [_][]const u8{
     "base",
     "boundary",
+    "compiled",
     "diagnostic_replay",
     "direct",
     "embedding",

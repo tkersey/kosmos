@@ -40,6 +40,19 @@ fn DiagnosticsOf(comptime Host: type) type {
         pub const prepare = boundary.Access(Host).prepare;
         pub const derive = boundary.Access(Host).derive;
         pub const realization = boundary.Access(Host).realization;
+        pub fn deriveBase(host: *Host, prepared: boundary.Prepared) errors.Error!boundary.Prepared {
+            return boundary.Access(Host).deriveOuter(host, prepared, .core, true);
+        }
+        pub fn selection(host: *Host, prepared: boundary.Prepared) errors.Handle!session.Selection {
+            const table = boundary.Access(Host).objects(host);
+            return table.call(session.Prepared, prepared, session.Prepared.selection, .{});
+        }
+        pub const Physical = session.Resident.Physical;
+        pub fn physical(host: *Host, resident: boundary.Resident) errors.Error!Physical {
+            const held = try boundary.Access(Host).objects(host).lease(boundary.Running, resident);
+            defer held.leave();
+            return held.run(held.object.resident.physical());
+        }
         pub fn observeStatistics(host: *Host, resident: boundary.Resident) !void {
             const held = try boundary.Access(Host).objects(host).lease(boundary.Running, resident);
             defer held.leave();

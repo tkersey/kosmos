@@ -9,7 +9,6 @@ const driver = @import("driver.zig");
 const projection = @import("projection.zig");
 const results = @import("results.zig");
 const realization = @import("realization.zig");
-const base = @import("../base/session.zig");
 const preparation = @import("../interpreter_v2/prepared.zig");
 
 pub const identity = "kosmos.runtime-capsule/1";
@@ -162,6 +161,15 @@ pub fn rehydrate(
     original: *driver.Driver,
     target: *const trusted.Artifact,
 ) !driver.Driver {
+    return rehydrateWithCode(a, original, target, null);
+}
+
+pub fn rehydrateWithCode(
+    a: std.mem.Allocator,
+    original: *driver.Driver,
+    target: *const trusted.Artifact,
+    code: ?*driver.CompiledCode,
+) !driver.Driver {
     if (original.operation != null or original.closed) return error.GuestCutUnavailable;
     const destination = try trusted.view(target);
     if (!data.record.equal(
@@ -176,7 +184,9 @@ pub fn rehydrate(
     defer decoded.deinit();
     var guest = try original.guest.clone();
     defer guest.deinit();
-    var candidate = try driver.Driver.start(a, &guest, target, .{ .state = decoded.state });
+    var candidate = try driver.Driver.startOuter(a, &guest, target, .{
+        .state = decoded.state,
+    }, code);
     errdefer candidate.deinit();
     var event = try candidate.pump(null);
     if (event != .event) return error.InvalidCapsule;
@@ -212,6 +222,18 @@ pub fn restoreSelected(
     target: *const trusted.Artifact,
     bytes: []const u8,
     verifier: Verifier,
+) !driver.Driver {
+    return restoreWithCode(a, guest, origin, target, bytes, verifier, null);
+}
+
+pub fn restoreWithCode(
+    a: std.mem.Allocator,
+    guest: *const preparation.Prepared,
+    origin: *const trusted.Artifact,
+    target: *const trusted.Artifact,
+    bytes: []const u8,
+    verifier: Verifier,
+    code: ?*driver.CompiledCode,
 ) !driver.Driver {
     const selected = try trusted.view(origin);
     const destination = try trusted.view(target);
@@ -250,9 +272,9 @@ pub fn restoreSelected(
         try driver.admitInitial(a, admitted, initial.value);
     }
     var result = if (record.kind == .guest_cut)
-        try restoreGuestCut(a, guest, target, value)
+        try restoreGuestCut(a, guest, target, value, code)
     else
-        try restoreOuterExecution(a, guest, selected, value);
+        try restoreOuterExecution(a, guest, destination, value, code);
     errdefer result.deinit();
     try validateRestored(a, &result, record);
     try verifier.claim(verifier.context, reference(bytes), record, target_ref);
@@ -345,13 +367,16 @@ fn restoreGuestCut(
     guest: *const preparation.Prepared,
     destination: *const trusted.Artifact,
     value: Envelope,
+    code: ?*driver.CompiledCode,
 ) !driver.Driver {
     const record = value.record;
     var state = try data.state_image.decodeGraph(a, value.checkpoint);
     defer state.deinit();
     if (record.last_cut == null or
         state.state.status != record.last_cut.?.status) return error.InvalidCapsule;
-    var restored = try driver.Driver.start(a, guest, destination, .{ .state = state.state });
+    var restored = try driver.Driver.startOuter(a, guest, destination, .{
+        .state = state.state,
+    }, code);
     errdefer restored.deinit();
     var first = try restored.pump(null);
     if (first != .event) return error.InvalidCapsule;
@@ -367,6 +392,7 @@ fn restoreOuterExecution(
     guest: *const preparation.Prepared,
     selected: trusted.View,
     value: Envelope,
+    code: ?*driver.CompiledCode,
 ) !driver.Driver {
     const record = value.record;
     var retained = try selected.retain();
@@ -384,12 +410,7 @@ fn restoreOuterExecution(
         .allocator = a,
         .guest = guest_lease,
         .selected = retained,
-        .outer = try base.Session.restore(
-            a,
-            selected.executable(),
-            value.checkpoint,
-            selected.bridge(),
-        ),
+        .outer = try driver.Driver.restoreOuter(a, selected, value.checkpoint, code),
         .initial = initial_copy,
         .command = command_copy,
         .operation = record.operation,

@@ -189,8 +189,8 @@ fn query(a: std.mem.Allocator, c: Comparison) !Report {
         .right_boundary = right_status,
         .states_equal = c.states_equal,
         .states_compared = c.states_compared,
-        .left_base_steps = c.left.execution.outer.transitions,
-        .right_base_steps = c.right.execution.outer.transitions,
+        .left_base_steps = c.left.execution.outer.transitions(),
+        .right_base_steps = c.right.execution.outer.transitions(),
         .discrepancy_revision = result.value.revision,
     };
 }

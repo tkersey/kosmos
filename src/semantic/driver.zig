@@ -3,6 +3,8 @@
 const std = @import("std");
 const data = @import("horos_data");
 const base = @import("../base/session.zig");
+const compiled_code = @import("../compiled/code.zig");
+const compiled = @import("../compiled/session.zig");
 const preparation = @import("../interpreter_v2/prepared.zig");
 const artifact = @import("artifact.zig");
 const trusted = @import("trusted.zig");
@@ -28,11 +30,140 @@ pub const Pump = union(enum) {
 
 pub const ExpectedReply = @import("../interpreter_v2/runtime_types.zig").ExpectedReply;
 
+pub const CompiledCode = compiled_code.Shared;
+const Compiled = if (compiled_code.supported) compiled.Session else noreturn;
+const CompiledTransaction = if (compiled_code.supported) compiled.Session.Transaction else noreturn;
+const StorageStatistics = @FieldType(@FieldType(base.Session, "store"), "statistics");
+const EntryCounter = @FieldType(base.Session, "entry_counter");
+const ReturnCounter = @FieldType(base.Session, "return_counter");
+
+pub const Outer = union(enum) {
+    base: base.Session,
+    compiled: Compiled,
+
+    pub const Transaction = union(enum) {
+        base: base.Session.Transaction,
+        compiled: CompiledTransaction,
+
+        pub fn commit(self: *Transaction) void {
+            switch (self.*) {
+                inline else => |*active| active.commit(),
+            }
+        }
+        pub fn rollback(self: *Transaction) void {
+            switch (self.*) {
+                inline else => |*active| active.rollback(),
+            }
+        }
+    };
+
+    pub fn begin(self: *Outer) !Transaction {
+        return switch (self.*) {
+            .base => |*session| .{ .base = try session.begin() },
+            .compiled => |*session| .{ .compiled = try session.begin() },
+        };
+    }
+    pub fn run(self: *Outer, budget: ?u64) !base.Observation {
+        return switch (self.*) {
+            .base => |*session| session.run(budget),
+            .compiled => |*session| if (budget) |steps|
+                session.runBounded(steps)
+            else
+                session.run(null),
+        };
+    }
+    pub fn observe(self: *Outer) !base.Observation {
+        return switch (self.*) {
+            inline else => |*session| session.observe(),
+        };
+    }
+    pub fn bytes(self: *Outer, value: *const data.graph.Value) ![]const u8 {
+        return switch (self.*) {
+            inline else => |*session| session.bytes(value),
+        };
+    }
+    pub fn replyBridge(self: *Outer, image: [32]u8, effect: u64, value: []const u8) !void {
+        return switch (self.*) {
+            inline else => |*session| session.replyBridge(image, effect, value),
+        };
+    }
+    pub fn checkpoint(self: *Outer, a: std.mem.Allocator) ![]u8 {
+        return switch (self.*) {
+            inline else => |*session| session.checkpoint(a),
+        };
+    }
+    pub fn program(self: *const Outer) data.activation.Program {
+        return switch (self.*) {
+            inline else => |*session| session.program,
+        };
+    }
+    pub fn transitions(self: *const Outer) usize {
+        return switch (self.*) {
+            .base => |*session| session.transitions,
+            .compiled => |*session| session.transitions,
+        };
+    }
+    pub fn deinit(self: *Outer) void {
+        switch (self.*) {
+            inline else => |*session| session.deinit(),
+        }
+    }
+    pub fn baseSession(self: *Outer) ?*base.Session {
+        return switch (self.*) {
+            .base => |*session| session,
+            .compiled => |*session| session.fallbackSession(),
+        };
+    }
+    pub fn committedStore(self: *Outer) ?*@FieldType(base.Session, "store") {
+        const session = self.baseSession() orelse return null;
+        return &session.store;
+    }
+    pub fn endMutableBorrows(self: *Outer) void {
+        if (self.baseSession()) |session| session.frames.endMutableBorrows();
+    }
+    pub fn diagnose(self: *Outer, comptime T: type, comptime project: anytype) !T {
+        if (self.baseSession()) |session| return project(session);
+        var view = try self.baseView();
+        defer view.deinit();
+        return project(&view);
+    }
+    pub fn baseView(self: *Outer) !base.Session {
+        return switch (self.*) {
+            .base => error.InvalidState,
+            .compiled => |*session| session.baseView(),
+        };
+    }
+    pub fn viewable(self: *const Outer) bool {
+        return switch (self.*) {
+            .base => false,
+            .compiled => |*session| session.viewable(),
+        };
+    }
+    pub fn setStorageStatistics(self: *Outer, statistics: StorageStatistics) void {
+        switch (self.*) {
+            .base => |*session| session.store.statistics = statistics,
+            .compiled => |*session| {
+                session.storage_statistics = statistics;
+                session.attachCounters();
+            },
+        }
+    }
+    pub fn setCounters(self: *Outer, entry: EntryCounter, returned: ReturnCounter) void {
+        switch (self.*) {
+            inline else => |*session| {
+                session.entry_counter = entry;
+                session.return_counter = returned;
+            },
+        }
+        if (compiled_code.supported and self.* == .compiled) self.compiled.attachCounters();
+    }
+};
+
 pub const Driver = struct {
     allocator: std.mem.Allocator,
     guest: preparation.Prepared,
     selected: trusted.Artifact,
-    outer: base.Session,
+    outer: Outer,
     operation: ?Operation = .initialize,
     /// Retained until the next command, so an outer publication can name the
     /// exact operation whose control has already been consumed once.
@@ -49,7 +180,7 @@ pub const Driver = struct {
 
     pub const Transaction = struct {
         issuer: *Driver,
-        outer: base.Session.Transaction,
+        outer: Outer.Transaction,
         operation: ?Operation,
         command: []u8,
         last_cut: ?service.Cut,
@@ -109,6 +240,16 @@ pub const Driver = struct {
         selected: *const trusted.Artifact,
         initial: service.Initial,
     ) !Driver {
+        return startOuter(a, guest, selected, initial, null);
+    }
+
+    pub fn startOuter(
+        a: std.mem.Allocator,
+        guest: *const preparation.Prepared,
+        selected: *const trusted.Artifact,
+        initial: service.Initial,
+        code: ?*CompiledCode,
+    ) !Driver {
         var lease = try guest.clone();
         errdefer lease.deinit();
         const admitted = try lease.admitted();
@@ -141,9 +282,63 @@ pub const Driver = struct {
             .guest = lease,
             .selected = retained,
             .initial = input,
-            .outer = try base.Session.start(a, executed.executable(), arguments, executed.bridge()),
+            .outer = try startExecutor(a, executed, arguments, code),
         };
     }
+    fn qualified(selected: trusted.View, code: ?*CompiledCode) ?*CompiledCode {
+        const candidate = code orelse return null;
+        return if (candidate.qualifies(selected.identity())) candidate else null;
+    }
+
+    fn startExecutor(
+        a: std.mem.Allocator,
+        selected: trusted.View,
+        arguments: []const u8,
+        code: ?*CompiledCode,
+    ) !Outer {
+        if (compiled_code.supported) if (qualified(selected, code)) |candidate| return .{
+            .compiled = try compiled.Session.start(
+                a,
+                candidate,
+                selected.executable(),
+                arguments,
+                selected.bridge(),
+                artifact.hasProgramArgument(selected.bundle()),
+                .{},
+            ),
+        };
+        return .{ .base = try base.Session.start(
+            a,
+            selected.executable(),
+            arguments,
+            selected.bridge(),
+        ) };
+    }
+
+    pub fn restoreOuter(
+        a: std.mem.Allocator,
+        selected: trusted.View,
+        checkpoint_bytes: []const u8,
+        code: ?*CompiledCode,
+    ) !Outer {
+        const restored = try base.Session.restore(
+            a,
+            selected.executable(),
+            checkpoint_bytes,
+            selected.bridge(),
+        );
+        if (compiled_code.supported) if (qualified(selected, code)) |candidate| return .{
+            .compiled = compiled.Session.fromBase(
+                candidate,
+                selected.executable(),
+                restored,
+                selected.bridge(),
+                artifact.hasProgramArgument(selected.bundle()),
+            ),
+        };
+        return .{ .base = restored };
+    }
+
     pub fn deinit(self: *Driver) void {
         self.allocator.free(self.command);
         self.allocator.free(self.initial);
@@ -168,7 +363,7 @@ pub const Driver = struct {
         const revision = try std.math.add(u64, self.revision, 1);
         const bytes = try projection.encode(service.Command, self.allocator, command);
         errdefer self.allocator.free(bytes);
-        var transaction: ?base.Session.Transaction = if (self.transaction_active)
+        var transaction: ?Outer.Transaction = if (self.transaction_active)
             null
         else
             try self.outer.begin();
@@ -213,7 +408,7 @@ pub const Driver = struct {
             .requested => |request| {
                 if (request.effect != 0 or !std.mem.eql(
                     u8,
-                    self.outer.program.effects[0].identity,
+                    self.outer.program().effects[0].identity,
                     service.identity,
                 )) return error.InvalidBridge;
                 var event = try results.decode(
@@ -306,7 +501,7 @@ pub const Driver = struct {
         const actual = try self.outer.observe();
         if (actual != .requested or actual.requested.effect != 0 or !std.mem.eql(
             u8,
-            self.outer.program.effects[0].identity,
+            self.outer.program().effects[0].identity,
             service.identity,
         ))
             return error.InvalidServiceEvent;

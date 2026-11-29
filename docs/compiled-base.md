@@ -1,0 +1,162 @@
+# Compiled base executor
+
+The compiled executor lowers the selected interpreter artifact's main image and
+its projector (helper 0) to KCI, which tier T's engine runs behind
+`driver.Outer`. The base (`src/base/session.zig`) is the definition it is
+checked against. Each law below is the assertion of the named test or check
+step; that code is its definition.
+
+## Components
+
+| File | Role |
+|---|---|
+| `src/base/ops.zig` | `ops.operate`, the dispatch of operations for the base and tier T's generic path. |
+| `src/compiled/kci.zig` | KCI, the compiled image, and the rules `classify`, `consumes`, `straight` and `transfer`. |
+| `src/compiled/lower.zig` | `lower.compile`: an admitted image and its liveness facts to KCI, within `lower.Limits`. |
+| `src/compiled/verify.zig` | `verify.validate`: KCI checked against its admitted image; `verify.straight`. |
+| `src/compiled/repr.zig` | Native layouts (`Catalog`), the reference-counted `Heap`, and the capacity decision (`decide`, `exhaust`, `Metered`). |
+| `src/compiled/codec.zig` | `Codec` and `Encoder`: native values from and to canonical bytes. |
+| `src/compiled/engine.zig` | `Engine`: tier T's executor over KCI, counting base transitions. |
+| `src/compiled/bridge.zig` | `Exact.toState`, `Exact.toBytes` and `Exact.fromState`: a parked engine to and from the base's outer state. |
+| `src/compiled/session.zig` | `Session`: the compiled outer, with transactions, deoptimization and re-optimization. |
+| `src/compiled/code.zig` | `Code.create` binds validated main and projector images to the artifact and κ. `createImage` has no artifact and always fails `qualifies`. |
+| `src/compiled/identity.zig` | `over` computes κ with SHA-256 over length-framed inputs in order. `digest` caches it in process. |
+| `src/compiled/lockstep.zig` | `Triple`: the core, the compiled outer and the direct engine in lockstep. |
+
+## Laws
+
+Tests are in `src/compiled/`.
+
+### Selection and identity
+
+κ hashes the contract, semantic source digest, Horos package identifier, each
+listed source path and its bytes, tier, and target architecture–OS–ABI string.
+Code and κ stay in process. Zig version, optimization mode, standard library,
+strict-decision setting and build script are outside that identity.
+
+- `three injected W6 compilation allocation failures leave compiled code absent` (`w6_tests.zig`)
+- `a 65-operand projector product selects base and reports its block`,
+  `a missing projector entry guard selects base and reports the validator location`,
+  `a 65-input main selects base and reports the entry block` (`w6_tests.zig`)
+- `W6 and its projector sibling select compiled only with their matching code` (`w6_tests.zig`)
+- `the listed inclusions and exclusions hold and byte edits change the digest` (`identity_tests.zig`)
+- Configuration fails for a compiled-path file that `parsedSource` reports
+  unfollowed (`build.zig`, `Closure.derive`).
+
+### Lowering, validation and the engine
+
+- `the packaged main and four helpers lower to nonempty op arrays` (`engine_tests.zig`)
+- `validation accepts the five packaged images and 256 generated programs` (`verify_tests.zig`)
+- `applied and rejected mutation counts match in each seeded class` (`verify_tests.zig`)
+- `consuming the forwarded scrutinee in the pinned fixture reports a released read` (`verify_tests.zig`)
+- `straightness agrees for four registers and up to three nonduplicating moves` (`verify_tests.zig`)
+- `countdown from 300 completes with zero and the base transition count` (`engine_tests.zig`)
+- `4096 differential seeds cover the permitted opcodes, terminators and schema tags` (`fuzz_tests.zig`)
+- `1024 differential seeds agree with instruction classes forced generic` (`fuzz_tests.zig`)
+- `4096 differential seeds agree with straight edge transfers disabled` (`fuzz_tests.zig`)
+- `sampled scalar results and errors agree with the Horos oracle` (`engine_tests.zig`)
+
+### Values and bridge state
+
+- `generated values round-trip and match base accessors across the admitted schema tags` (`repr_tests.zig`)
+- `malformed value fixtures return their expected errors and leave zero live cells` (`repr_tests.zig`)
+- `overflowing the sum of two blob lengths propagates OutOfMemory through decide` (`repr_tests.zig`)
+- `generated requests round-trip outer checkpoints and reject the sampled corruptions` (`bridge_tests.zig`)
+- `generated requests with nonzero custody round-trip the outer checkpoint` (`bridge_tests.zig`)
+- `W6 paired bridges agree on outer bytes and transitions and round-trip the outer bytes` (`w6_tests.zig`)
+
+### Session
+
+- `1024 session seeds exercise refusal, capacity, rollback and reoptimization` (`fuzz_tests.zig`), with the pinned seeds listed there
+- `seven argument defects each have a matching start refusal in 64 seeds` (`fuzz_tests.zig`)
+- `start allocation refusals leave fallback checkpoints equal to the base start` (`session_tests.zig`)
+- `768 paired session drives agree and exercise all three deopt causes and reoptimization` (`session_tests.zig`)
+- `nested begin preserves checkpoint and live bytes in three tested phases` (`session_tests.zig`)
+- `W6 begin increments sampled spill counts and commit and rollback restore them` (`w6_tests.zig`)
+- `nested W6 begin and inspection of a poisoned compiled outer return InvalidState` (`w6_tests.zig`)
+- Guest cuts: `W6 cuts reject another guest and reject a changed parked program field`,
+  `a poisoned W6 base checkpoint reports GuestCutUnavailable after a failed submit`,
+  `clearing the parked W6 base pending request makes guestCut return InvalidState`,
+  `changing the verified W6 guest returns InvalidState and leaves the cut count unchanged`,
+  `W6 cuts match base bytes through the allocation sweep and count native successes` (`w6_tests.zig`)
+
+### Physical capacity (O2')
+
+`Drive.fail` and `Stage.mismatch` report the seed and `fuzz.Law` clause.
+Errors propagated by `fuzz.sessions` through `try` can reach the caller directly.
+
+- `synthetic trips classify matching capacity errors in the four sampled error sets` (`engine_tests.zig`)
+- `an inner allocation trip leaves the outer error unwitnessed until the outer trips` (`engine_tests.zig`)
+- `extent, blob, cell and allocator refusals are witnessed as allocation` (`repr_tests.zig`)
+- `decision entry points propagate the injected ordinary errors` (`session_tests.zig`)
+- `compiled-path token scans pass and find the expected capacity owners and sites`,
+  with `capacity token fixtures outside their permitted owners are rejected`,
+  `the listed allocator spellings are rejected in session functions` and
+  `the listed indirect allocation and computed field spellings pass the scan` (`source_tests.zig`)
+- `countdown reports depth at eight frames and fuel at half the base count` (`engine_tests.zig`)
+- `building a three-element sequence with three heap words reports allocation` (`engine_tests.zig`)
+- `six reply sweeps reach deoptimization, refusal and rollback with matching retries` (`session_tests.zig`)
+- `sampled post-deopt allocation failures leave observe, checkpoint, begin and run invalid` (`session_tests.zig`)
+- `a trailing reply byte returns NonCanonical and poisons without a deopt` (`session_tests.zig`)
+- `W6 close leaves zero resident bytes and drive makes zero code allocator requests` (`w6_tests.zig`)
+- `W6 retries cover the recorded clean allocation sites and reproduce the publication sequence` (`w6_tests.zig`)
+- Re-optimization: `swept reoptimization needs meet the depth, dead and held bounds`,
+  `six depth-16 allocation sweeps preserve checkpoint bytes after a refused begin or rollback`,
+  `a 64-deep chain one frame or register short blocks without another allocation request`,
+  `a 64-deep product chain with two heap words stays on fallback at the same live bytes` (`session_tests.zig`)
+
+### Lockstep
+
+- `three-way economy drives complete with the scheduled checkpoint restores` (`lockstep_tests.zig`)
+- `three-way drives complete for 256 seeds and encounter requests and rejections` (`lockstep_tests.zig`)
+- `multi-shot and W6 resident publication bytes agree across the three realizations` (`lockstep_tests.zig`)
+- `base and direct scalar outcomes agree on the sampled operand boundaries` (`lockstep_tests.zig`)
+
+## Checks
+
+- `zig build check-compiled` runs `src/compiled/tests.zig`.
+- `zig build check-compiled-lockstep` runs `src/compiled/lockstep_tests.zig`.
+- `zig build compiled-fuzz` installs `compiled-fuzz FIRST COUNT`, which runs
+  `fuzz.differential` and `fuzz.sessions` over the seed range. Seeds divisible by
+  16 also run the scratch and forced-generic differentials. JSON tallies report
+  these extra runs separately. `-Dcompiled-fuzz-strict` (default true) keeps `decide`'s witness
+  checks. No CI lane runs it.
+- `zig build compiled-bench` installs the W6 replay and benchmark. No check
+  enforces a speed limit.
+- The configuration check runs whenever `zig build` configures
+  (`compilerOptions`).
+
+## Open limits
+
+- `verify.validate` takes its catalog and liveness facts from the lowering's
+  output (`verify.Subject.of`), uses the lowering's `kci.fromOpcode`,
+  `kci.terminates`, `kci.consumes`, `kci.classify`, `kci.transfer`,
+  `kci.Image.terminator`, `kci.returned`, `kci.operands_max`,
+  `lower.moves_max` and `repr.Catalog.counted`, and the base's `ops.isTail`.
+  It derives straightness itself (`verify.straight`).
+- The KCI mutation corpus (`applied and rejected mutation counts match in each seeded class`) seeds deviations from the lowering's output and requires the validator to reject each; see `768 paired session drives agree and exercise all three deopt causes and reoptimization` and `three-way drives complete for 256 seeds and encounter requests and rejections`.
+- Selection keeps the core on a lowering or validation refusal, including an
+  entry, operation or call wider than `kci.operands_max`.
+- `Exact.fromState` places a state without admitting it. In `Session` its
+  inputs are the session's own `Exact.toBytes` read back with
+  `data.state_image.decodeGraph` and a fallback base's `base.Session.reachable`
+  projection.
+- The deep-fixture bound accounts for node, discovery-order, hash-table,
+  site and frame storage. Hash-table capacity rounds up by powers of two.
+- Register files are allocated whole when first needed.
+- After a deoptimization the session holds no decoded guest program, so its
+  guest cuts take the base's path.
+- A fallback's history stays in its footprint until the compiled state is
+  built, so the peak is the current footprint plus the need to leave the base.
+- A state the compiled heap cannot hold is not refused before the
+  re-optimization starts, so every `begin` projects and partly adopts it again.
+- Sequence and blob operations, conversions, moves, selects, `integer_bit_not`
+  and `boolean_not` run on the generic path. Tail calls gather arguments through scratch.
+- A compiled session cannot snapshot or checkpoint a yielded state; the Driver
+  treats outer yields as a runtime failure.
+- The compiler roots contribute their relative `.zig` import closure. The
+  runtime walk adds a file outside `src/compiled/` only if one of its own
+  direct relative imports resolves under `src/compiled/`.
+- `build.zig` reads a closure file before the build runner hashes it as a
+  configuration input, so an edit landing between the two leaves a cached
+  configuration that predates it until a declared file changes again.

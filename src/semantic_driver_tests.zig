@@ -447,7 +447,7 @@ test "host pump binds guest ERS3 while retaining private operation microprogress
     var initialized = try complete(&pump);
     initialized.deinit();
     var statistics: @import("interpreter_v2/runtime_types.zig").Statistics = .{};
-    pump.outer.statistics = &statistics;
+    pump.outer.base.statistics = &statistics;
     try std.testing.expectError(error.InvalidBridge, pump.outer.replyBridge(@splat(0), 0, &.{}));
     try std.testing.expectError(
         error.InvalidBridge,
@@ -569,8 +569,8 @@ fn expectInstrumentationCuts(image: []const u8, selected: *const trusted.Artifac
         "instrumentation_witness guest_steps=6 generic_base={d} instrumen" ++
             "ted_base={d} generic_artifact_bytes={d} instrumented_artifact_bytes={d}\n",
         .{
-            plain.driver.outer.transitions,
-            instrumented.driver.outer.transitions,
+            plain.driver.outer.transitions(),
+            instrumented.driver.outer.transitions(),
             packaged.bytes.len,
             try selected.encodedLength(),
         },
@@ -1227,7 +1227,10 @@ fn expectCandidateWork(
     defer before.deinit();
     var after = try facade.Session.start(a, &transformed, &input);
     defer after.deinit();
-    const initialized = [2]u64{ before.driver.outer.transitions, after.driver.outer.transitions };
+    const initialized = [2]u64{
+        before.driver.outer.transitions(),
+        after.driver.outer.transitions(),
+    };
     for (0..6) |_| {
         _ = try before.run(1);
         _ = try after.run(1);
@@ -1241,11 +1244,11 @@ fn expectCandidateWork(
         "source_candidate_work guest_steps=6 generic_init={d} candidate_init={d} " ++
             "generic_total={d} candidate_total={d}\n",
         .{
-            initialized[0],                  initialized[1],
-            before.driver.outer.transitions, after.driver.outer.transitions,
+            initialized[0],                    initialized[1],
+            before.driver.outer.transitions(), after.driver.outer.transitions(),
         },
     );
-    return after.driver.outer.transitions < before.driver.outer.transitions;
+    return after.driver.outer.transitions() < before.driver.outer.transitions();
 }
 
 fn expectGeneratedWork(

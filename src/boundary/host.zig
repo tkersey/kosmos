@@ -190,12 +190,23 @@ const State = struct {
         assert(self.objects.busy);
         var runtime = self.builtin orelse try session.builtin(self.builtin_allocator);
         errdefer if (self.builtin == null) runtime.deinit();
-        var prepared = try session.Prepared.initWithRuntime(allocator, image, &runtime);
-        prepared.realization = selected;
+        const prepared = try prepareRuntime(allocator, image, &runtime, selected);
         self.builtin = runtime;
         return prepared;
     }
 };
+
+fn prepareRuntime(
+    a: std.mem.Allocator,
+    image: []const u8,
+    runtime: *const trusted.Artifact,
+    selected: runtime_types.Realization,
+) session.Error!session.Prepared {
+    var prepared = try session.Prepared.initWithRuntime(a, image, runtime);
+    prepared.realization = selected;
+    prepared.force_base = false;
+    return prepared;
+}
 
 pub fn createHost(
     comptime Host: type,
@@ -356,8 +367,8 @@ pub fn HostOf(comptime compiler: type) type {
             defer held.leave();
             return held.create(
                 session.Prepared,
-                session.Prepared.initWithRuntime,
-                .{ allocator, image, held.object },
+                prepareRuntime,
+                .{ allocator, image, held.object, .core },
             );
         }
         pub fn derive(
@@ -745,10 +756,19 @@ pub fn HostOf(comptime compiler: type) type {
             prepared: Prepared,
             selected: runtime_types.Realization,
         ) !Prepared {
+            return self.deriveOuter(prepared, selected, false);
+        }
+        fn deriveOuter(
+            self: *Self,
+            prepared: Prepared,
+            selected: runtime_types.Realization,
+            force_base: bool,
+        ) !Prepared {
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
             defer held.leave();
-            return held.create(session.Prepared, deriveFrom, .{ held.object, selected });
+            const arguments = .{ held.object, selected, force_base };
+            return held.create(session.Prepared, deriveFrom, arguments);
         }
         fn readRealization(self: *Self, resident: Resident) !runtime_types.Realization {
             const held = try self.objects().lease(Running, resident);
@@ -763,6 +783,7 @@ pub fn Access(comptime Host: type) type {
         pub const objects = Host.objects;
         pub const prepare = Host.prepareSelected;
         pub const derive = Host.deriveSelected;
+        pub const deriveOuter = Host.deriveOuter;
         pub const realization = Host.readRealization;
     };
 }
@@ -807,8 +828,10 @@ fn viewBinding(
 fn deriveFrom(
     source: *const session.Prepared,
     selected: runtime_types.Realization,
+    force_base: bool,
 ) session.Error!session.Prepared {
     var copy = try source.clone();
+    copy.force_base = force_base;
     copy.realization = selected;
     return copy;
 }

@@ -1,7 +1,7 @@
 # Kosmos kernel ABI 5 and byte embedding
 
 `src/kernel.zig` compiles one import-free wasm32 module from the stable
-evaluator. It defines unshared memory with a declared maximum (256 MiB by default)
+evaluator. The wasm core realization uses the base executor. The kernel defines unshared memory with a declared maximum (256 MiB by default)
 and no start function. Programs are BPI3 data; adding an application does not
 recompile the kernel. Production construction imports Horos's pure data module
 only. Fixture compilation is an explicit, separate test build.

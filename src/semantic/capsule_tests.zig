@@ -40,7 +40,7 @@ fn retainedCacheRange(
     owner: *driver.Driver,
     values: *@import("../interpreter_v2/values.zig").Values,
 ) !data.graph.Value {
-    const outer = &owner.outer;
+    const outer = &owner.outer.base;
     const pending = (try outer.store.get(outer.roots.pending.?)).pending;
     const frame = try outer.frames.get(pending.continuation.id);
     const reader = try outer.frames.slots.reader(frame.view);
@@ -66,8 +66,8 @@ fn shiftedCacheCapsule(owner: *driver.Driver, original: []const u8) ![]u8 {
     const Values = @import("../interpreter_v2/values.zig").Values;
     var values: Values = .{
         .allocator = scratch.allocator(),
-        .schemas = owner.outer.program.schemas,
-        .store = &owner.outer.store,
+        .schemas = owner.outer.base.program.schemas,
+        .store = &owner.outer.base.store,
         .aggregate_storage = .structured,
     };
     const range = try retainedCacheRange(owner, &values);
@@ -80,13 +80,13 @@ fn shiftedCacheCapsule(owner: *driver.Driver, original: []const u8) ![]u8 {
         8,
     ));
     switch (range.body) {
-        .reference => |reference| try owner.outer.store.replace(reference, .{ .aggregate = .{
+        .reference => |reference| try owner.outer.base.store.replace(reference, .{ .aggregate = .{
             .schema = range.schema,
             .tag = 0,
             .fields = &fields,
         } }),
         .blob => |reference| {
-            const bytes = owner.outer.store.blobs.items[@intCast(reference.id)].bytes;
+            const bytes = owner.outer.base.store.blobs.items[@intCast(reference.id)].bytes;
             try std.testing.expectEqual(@as(usize, 24), bytes.len);
             for (&fields, 0..) |*field, i|
                 @memcpy(@constCast(bytes[i * 8 ..][0..8]), try values.bytes(field));
@@ -373,7 +373,7 @@ fn checkCompletedSegment(
 ) !void {
     const before = try candidate.checkpointOuter(a);
     defer a.free(before);
-    const transitions = candidate.execution.outer.transitions;
+    const transitions = candidate.execution.outer.transitions();
     var completed = try candidate.completedSegment(a);
     defer completed.deinit();
     try std.testing.expectEqualSlices(u8, expected.checkpoint, completed.checkpoint);
@@ -381,7 +381,7 @@ fn checkCompletedSegment(
     try std.testing.expectEqual(expected.guest_work, completed.guest_work);
     try std.testing.expectEqual(expected.stage, completed.stage);
     try std.testing.expect(completed.observation.ptr != candidate.observation.ptr);
-    try std.testing.expectEqual(transitions, candidate.execution.outer.transitions);
+    try std.testing.expectEqual(transitions, candidate.execution.outer.transitions());
     const after = try candidate.checkpointOuter(a);
     defer a.free(after);
     try std.testing.expectEqualSlices(u8, before, after);
@@ -494,10 +494,10 @@ fn finishExperiment(
 ) !experiment.Segment {
     var retained: [5]bool = @splat(false);
     for (0..100_000) |_| {
-        const before = candidate.execution.outer.transitions;
+        const before = candidate.execution.outer.transitions();
         const phase = candidate.phase;
         const result = try candidate.pump(31);
-        try std.testing.expect(candidate.execution.outer.transitions - before <= 31);
+        try std.testing.expect(candidate.execution.outer.transitions() - before <= 31);
         if (result == .complete) {
             var completed = result.complete;
             errdefer completed.deinit();
@@ -1575,9 +1575,9 @@ fn inspectCloneCursor(
     progress: *CloneProgress,
 ) !void {
     if (progress.after) return;
-    const current = owner.outer.roots.current orelse return;
-    const frame = try owner.outer.frames.get(current.id);
-    const reader = try owner.outer.frames.slots.reader(frame.view);
+    const current = owner.outer.base.roots.current orelse return;
+    const frame = try owner.outer.base.frames.get(current.id);
+    const reader = try owner.outer.base.frames.slots.reader(frame.view);
     for (cursors) |binding| {
         if (binding.function != frame.function) continue;
         var parameters: [3]data.graph.Value = undefined;
@@ -1592,8 +1592,8 @@ fn inspectCloneCursor(
         defer scratch.deinit();
         var values: OuterValues = .{
             .allocator = scratch.allocator(),
-            .schemas = owner.outer.program.schemas,
-            .store = &owner.outer.store,
+            .schemas = owner.outer.base.program.schemas,
+            .store = &owner.outer.base.store,
             .aggregate_storage = .structured,
         };
         const cursor = switch (binding.cursor) {
@@ -1624,9 +1624,9 @@ fn inspectCloneCursor(
 }
 
 fn mixedCloneRegion(owner: *driver.Driver, regions: []const CloneRegion) !?CloneRegion {
-    const current = owner.outer.roots.current orelse return null;
-    const frame = try owner.outer.frames.get(current.id);
-    const reader = try owner.outer.frames.slots.reader(frame.view);
+    const current = owner.outer.base.roots.current orelse return null;
+    const frame = try owner.outer.base.frames.get(current.id);
+    const reader = try owner.outer.base.frames.slots.reader(frame.view);
     for (regions) |region| {
         if (region.function != frame.function) continue;
         const argument = reader.at(@intCast(region.slot)) catch |err| switch (err) {
@@ -1638,8 +1638,8 @@ fn mixedCloneRegion(owner: *driver.Driver, regions: []const CloneRegion) !?Clone
         defer scratch.deinit();
         var values: OuterValues = .{
             .allocator = scratch.allocator(),
-            .schemas = owner.outer.program.schemas,
-            .store = &owner.outer.store,
+            .schemas = owner.outer.base.program.schemas,
+            .store = &owner.outer.base.store,
             .aggregate_storage = .structured,
         };
         const tree = if (region.tree) argument else (try values.split(argument)).fields[2];
@@ -1883,7 +1883,7 @@ fn validateCloneCursor(
     for (parameters, 0..) |parameter, i| {
         const actual = try data.schema.encodeOwned(
             a,
-            owner.outer.program.schemas,
+            owner.outer.base.program.schemas,
             parameter.schema,
         );
         defer a.free(actual);

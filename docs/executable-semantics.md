@@ -1,8 +1,8 @@
 # Executable guest semantics
 
 The public guest facade has two realizations of one guest semantics. The
-semantic core runs `semantic/service.zig` as ordinary Horos code on
-`base/session.zig`; the build emits `semantic-core.kar`, and adding a guest image
+semantic core runs `semantic/service.zig` as ordinary Horos code on the base
+or its [native compiled executor](compiled-base.md). The build emits `semantic-core.kar`, and adding a guest image
 does not rebuild the generic evaluator. The direct realization in `direct/` is a
 native port of one pinned semantic-core artifact. It executes the same BPI3
 program natively over the current storage owners and the same Horos admission and
@@ -342,6 +342,12 @@ the selection; `Host.residentRealization` reports a lockstep resident as
 `lockstep`. The internal `session.Session` is always the semantic core. The
 `kernel-realization` build option selects the realization of the ABI 5 kernel and
 the native fixture peer.
+
+The first eligible core start or restore compiles the bound runtime’s main and projector.
+Derived preparations share the result. A refused translation leaves the base available.
+`Diagnostics.deriveBase` selects the base reference, `Diagnostics.selection` reads the
+preparation’s decision and `Diagnostics.physical` reads the resident’s executor and counters.
+A finite outer pump advances within the supplied base-transition budget.
 
 The direct engine is a native port of exactly one semantic-core artifact and is
 qualified by lockstep against that artifact alone. `direct/qualification.zig`

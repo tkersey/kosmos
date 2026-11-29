@@ -51,7 +51,7 @@ pub const Lockstep = struct {
         try qualification.check(prepared);
         return pair(
             allocator,
-            core.Session.start(allocator, prepared, arguments),
+            core.Session.start(allocator, &prepared.baseReference(), arguments),
             direct.Session.start(allocator, prepared, arguments),
         );
     }
@@ -64,7 +64,7 @@ pub const Lockstep = struct {
         try qualification.check(prepared);
         return pair(
             allocator,
-            core.Session.restore(allocator, prepared, checkpoint_bytes),
+            core.Session.restore(allocator, &prepared.baseReference(), checkpoint_bytes),
             direct.Session.restore(allocator, prepared, checkpoint_bytes),
         );
     }

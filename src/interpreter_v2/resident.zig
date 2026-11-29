@@ -328,10 +328,10 @@ pub const Resident = struct {
 
     fn compactCommitted(execution: *Execution) void {
         switch (execution.realized) {
-            .core => |*core| compactStore(&core.driver.outer.store),
+            .core => |*core| if (core.driver.outer.committedStore()) |store| compactStore(store),
             .direct => |*direct| compactStore(&direct.store),
             .lockstep => |pair| {
-                compactStore(&pair.reference.driver.outer.store);
+                if (pair.reference.driver.outer.committedStore()) |store| compactStore(store);
                 compactStore(&pair.candidate.store);
             },
         }
@@ -346,10 +346,10 @@ pub const Resident = struct {
 
     fn endMutableBorrows(execution: *Execution) void {
         switch (execution.realized) {
-            .core => |*core| core.driver.outer.frames.endMutableBorrows(),
+            .core => |*core| core.driver.outer.endMutableBorrows(),
             .direct => |*direct| direct.frames.endMutableBorrows(),
             .lockstep => |pair| {
-                pair.reference.driver.outer.frames.endMutableBorrows();
+                pair.reference.driver.outer.endMutableBorrows();
                 pair.candidate.frames.endMutableBorrows();
             },
         }
@@ -481,6 +481,30 @@ pub const Resident = struct {
         defer self.leave();
         return state.session.realization();
     }
+    pub const Physical = struct {
+        executor: enum { base, compiled, direct },
+        segments: u64 = 0,
+        deopts: @import("../compiled/session.zig").Deopts = .{},
+    };
+
+    pub fn physical(self: *Resident) Refusal!Physical {
+        const state = try self.enter();
+        defer self.leave();
+        const outer = switch (state.session.realized) {
+            .core => |*core| &core.driver.outer,
+            .lockstep => |pair| &pair.reference.driver.outer,
+            .direct => return .{ .executor = .direct },
+        };
+        return switch (outer.*) {
+            .base => .{ .executor = .base },
+            .compiled => |*compiled| if (@TypeOf(compiled.*) != noreturn) .{
+                .executor = if (compiled.fallbackSession() == null) .compiled else .base,
+                .segments = compiled.segments,
+                .deopts = compiled.deopts,
+            } else unreachable,
+        };
+    }
+
     pub fn retainRuntime(self: *Resident) !@import("../semantic/trusted.zig").Artifact {
         const state = try self.enter();
         defer self.leave();
@@ -555,9 +579,7 @@ pub const Resident = struct {
             return error.StaleRuntimeBinding;
         const generation = try std.math.add(u64, state.generation, 1);
         const a = state.session.allocator;
-        var candidate = try runtime.Session.fromDriver(
-            try capsules.rehydrate(a, &current.driver, target),
-        );
+        var candidate = try current.rehydrate(target);
         errdefer candidate.deinit();
         const source = try capsules.publish(a, &current.driver, .guest_cut, provenance);
         errdefer a.free(source);
@@ -749,8 +771,9 @@ pub const Resident = struct {
         defer self.leave();
         const session = &state.session;
         return switch (session.realized) {
-            .core => |*core| outerDiagnostics(&core.driver.outer),
-            .lockstep => |pair| outerDiagnostics(&pair.reference.driver.outer),
+            .core => |*core| try core.driver.outer.diagnose(Diagnostics, outerDiagnostics),
+            .lockstep => |pair| try pair.reference.driver.outer
+                .diagnose(Diagnostics, outerDiagnostics),
             .direct => |*direct| directDiagnostics(direct),
         };
     }

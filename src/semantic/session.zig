@@ -8,6 +8,7 @@ const service = @import("service.zig");
 const projection = @import("projection.zig");
 const driver = @import("driver.zig");
 const realization = @import("realization.zig");
+const repr = @import("../compiled/repr.zig");
 const g = data.graph;
 const GuestPrepared = @import("../interpreter_v2/prepared.zig").Prepared;
 pub const ExpectedReply = driver.ExpectedReply;
@@ -31,6 +32,61 @@ pub const Error = Errors(driver.Driver.start) || Errors(driver.Driver.pump) ||
     InvalidState,
 };
 
+const code_types = @import("../compiled/code.zig");
+
+pub const Selection = union(enum) {
+    base,
+    pending,
+    compiled,
+    refused: code_types.Refusal,
+};
+
+const Plan = struct {
+    allocator: std.mem.Allocator,
+    references: std.atomic.Value(usize) = .init(1),
+    busy: std.atomic.Value(bool) = .init(false),
+    code: ?*driver.CompiledCode = null,
+    refusal: ?code_types.Refusal = null,
+
+    fn create(a: std.mem.Allocator) !*Plan {
+        const plan = try a.create(Plan);
+        plan.* = .{ .allocator = a };
+        return plan;
+    }
+
+    fn retain(self: *Plan) *Plan {
+        const prior = self.references.fetchAdd(1, .monotonic);
+        std.debug.assert(prior > 0 and prior < std.math.maxInt(usize));
+        return self;
+    }
+
+    fn release(self: *Plan) void {
+        if (self.references.fetchSub(1, .acq_rel) != 1) return;
+        if (self.code) |code| code.release();
+        self.allocator.destroy(self);
+    }
+
+    fn select(self: *Plan, a: std.mem.Allocator, selected: trusted.View) !?*driver.CompiledCode {
+        if (self.busy.swap(true, .acquire)) return null;
+        defer self.busy.store(false, .release);
+        if (self.code) |code| return code;
+        if (self.refusal) |refusal| if (refusal != .allocation) return null;
+        const args = .{ a, selected.core, &self.refusal };
+        switch (try repr.decide(.selection, driver.CompiledCode.create, args)) {
+            .done => |code| self.code = code,
+            .refused => self.refusal = .allocation,
+        }
+        return self.code;
+    }
+
+    fn selection(self: *Plan) Selection {
+        if (self.busy.swap(true, .acquire)) return .pending;
+        defer self.busy.store(false, .release);
+        if (self.code != null) return .compiled;
+        return if (self.refusal) |reason| .{ .refused = reason } else .pending;
+    }
+};
+
 /// Repeated sessions share both admitted guest metadata and the evaluator's
 /// prepared code. Session allocation never recompiles or re-admits that code.
 pub const Prepared = struct {
@@ -38,6 +94,8 @@ pub const Prepared = struct {
     guest: GuestPrepared,
     runtime: trusted.Artifact,
     realization: Realization = runtime_types.default_realization,
+    plan: ?*Plan = null,
+    force_base: bool = true,
     pub fn init(a: std.mem.Allocator, image: []const u8) Error!Prepared {
         return initRealization(a, image, runtime_types.default_realization);
     }
@@ -61,17 +119,17 @@ pub const Prepared = struct {
         errdefer runtime.deinit();
         var guest = try GuestPrepared.init(a, image);
         errdefer guest.deinit();
-        return bind(guest, runtime, .core);
+        return bind(a, guest, runtime, .core);
     }
     pub fn initWithGuest(a: std.mem.Allocator, selected_guest: *const Guest) Error!Prepared {
         var guest = try selected_guest.clone();
         errdefer guest.deinit();
         var runtime = try builtin(a);
         errdefer runtime.deinit();
-        return bind(guest, runtime, runtime_types.default_realization);
+        return bind(a, guest, runtime, runtime_types.default_realization);
     }
     pub fn initWithGuestAndRuntime(
-        _: std.mem.Allocator,
+        a: std.mem.Allocator,
         selected_guest: *const Guest,
         selected_runtime: *const trusted.Artifact,
     ) Error!Prepared {
@@ -79,28 +137,63 @@ pub const Prepared = struct {
         errdefer runtime.deinit();
         var guest = try selected_guest.clone();
         errdefer guest.deinit();
-        return bind(guest, runtime, .core);
+        return bind(a, guest, runtime, .core);
     }
-    fn bind(guest: Guest, runtime: trusted.Artifact, selected: Realization) Error!Prepared {
+    fn bind(
+        a: std.mem.Allocator,
+        guest: Guest,
+        runtime: trusted.Artifact,
+        selected: Realization,
+    ) Error!Prepared {
         if (try runtime.guest()) |identity| if (!std.mem.eql(
             u8,
             &identity,
             &(try guest.admitted()).identity(),
         )) return error.GuestIdentityMismatch;
-        return .{ .guest = guest, .runtime = runtime, .realization = selected };
+        return .{
+            .guest = guest,
+            .runtime = runtime,
+            .realization = selected,
+            .plan = try Plan.create(a),
+        };
     }
     pub fn clone(self: *const Prepared) Error!Prepared {
         var guest = try self.guest.clone();
         errdefer guest.deinit();
+        var runtime = try self.runtime.clone();
+        errdefer runtime.deinit();
         return .{
             .guest = guest,
-            .runtime = try self.runtime.clone(),
+            .runtime = runtime,
             .realization = self.realization,
+            .plan = if (self.plan) |plan| plan.retain() else null,
+            .force_base = self.force_base,
         };
     }
     pub fn deinit(self: *Prepared) void {
+        if (self.plan) |plan| plan.release();
+        self.plan = null;
         self.guest.deinit();
         self.runtime.deinit();
+    }
+    pub fn selectCompiled(self: *Prepared, a: std.mem.Allocator) !void {
+        const plan = self.plan orelse return error.InvalidState;
+        _ = try plan.select(a, try trusted.view(&self.runtime));
+        self.force_base = false;
+    }
+    pub fn selection(self: *const Prepared) Selection {
+        if (self.force_base) return .base;
+        return if (self.plan) |plan| plan.selection() else .base;
+    }
+    pub fn code(self: *const Prepared) Error!?*driver.CompiledCode {
+        if (self.force_base) return null;
+        const plan = self.plan orelse return null;
+        return plan.select(plan.allocator, try trusted.view(&self.runtime));
+    }
+    pub fn baseReference(self: *const Prepared) Prepared {
+        var borrowed = self.*;
+        borrowed.force_base = true;
+        return borrowed;
     }
     pub fn discard(self: *Prepared) void {
         self.deinit();
@@ -218,6 +311,7 @@ pub const Session = struct {
     program: data.activation.Program,
     program_identity: [32]u8,
     driver: driver.Driver,
+    plan: ?*Plan = null,
     view: ?View = null,
     transitions: usize = 0,
     statistics: ?*@import("../interpreter_v2/runtime_types.zig").Statistics = null,
@@ -271,14 +365,49 @@ pub const Session = struct {
         selected: *const trusted.Artifact,
         initial: service.Initial,
     ) Error!Session {
-        var execution = try driver.Driver.start(a, &prepared.guest, selected, initial);
+        var execution = try driver.Driver.startOuter(
+            a,
+            &prepared.guest,
+            selected,
+            initial,
+            try prepared.code(),
+        );
         {
             errdefer execution.deinit();
             var first = try execution.pump(null);
             if (first != .event) return error.InvalidServiceEvent;
             first.event.deinit();
         }
-        return fromDriver(execution);
+        return fromPreparedDriver(execution, prepared);
+    }
+    pub fn fromPreparedDriver(execution: driver.Driver, prepared: *const Prepared) Error!Session {
+        var session = try fromDriver(execution);
+        if (!prepared.force_base) {
+            session.plan = if (prepared.plan) |plan| plan.retain() else null;
+        }
+        return session;
+    }
+    pub fn rehydrate(self: *Session, target: *const trusted.Artifact) !Session {
+        const capsule = @import("capsule.zig");
+        const source_plan = self.plan orelse
+            return fromDriver(try capsule.rehydrate(self.allocator, &self.driver, target));
+        const selected = try trusted.view(target);
+        const current = try driver.runtime(&self.driver);
+        const plan = if (selected.same(current))
+            source_plan.retain()
+        else
+            try Plan.create(source_plan.allocator);
+        errdefer plan.release();
+        const compiled = try plan.select(plan.allocator, selected);
+        const execution = try capsule.rehydrateWithCode(
+            self.allocator,
+            &self.driver,
+            target,
+            compiled,
+        );
+        var session = try fromDriver(execution);
+        session.plan = plan;
+        return session;
     }
     pub fn fromDriver(execution: driver.Driver) Error!Session {
         var owned = execution;
@@ -316,6 +445,7 @@ pub const Session = struct {
     pub fn deinit(self: *Session) void {
         self.clearView();
         self.driver.deinit();
+        if (self.plan) |plan| plan.release();
         self.* = undefined;
     }
     pub fn setStatistics(self: *Session, statistics: ?*@import(
@@ -324,20 +454,19 @@ pub const Session = struct {
         self.statistics = statistics;
         self.driver.statistics = statistics;
         self.attachCounters();
-        self.driver.outer.store.statistics = if (statistics) |value| &value.storage else null;
+        self.driver.outer.setStorageStatistics(if (statistics) |value| &value.storage else null);
     }
     fn attachCounters(self: *Session) void {
         const selected = driver.runtime(&self.driver) catch null;
         const bundle = if (selected) |view| view.bundle() else null;
         const statistics = if (bundle != null) self.statistics else null;
-        self.driver.outer.entry_counter = if (statistics) |counted| .{
+        self.driver.outer.setCounters(if (statistics) |counted| .{
             .functions = bundle.?.template_entries,
             .count = &counted.multi_templates,
-        } else null;
-        self.driver.outer.return_counter = if (statistics) |counted| .{
+        } else null, if (statistics) |counted| .{
             .functions = bundle.?.branch_returns,
             .count = &counted.branch_activations,
-        } else null;
+        } else null);
     }
     fn clearView(self: *Session) void {
         if (self.view) |*view| view.deinit();
@@ -382,9 +511,9 @@ pub const Session = struct {
     fn control(self: *Session, command: service.Control, quantum: u64) Error!void {
         if (self.isTerminal()) return error.InvalidState;
         self.attachCounters();
-        const before = self.driver.outer.transitions;
+        const before = self.driver.outer.transitions();
         defer if (self.statistics) |statistics| {
-            statistics.base_transitions +|= self.driver.outer.transitions -% before;
+            statistics.base_transitions +|= self.driver.outer.transitions() -% before;
         };
         var event = try self.driver.exchange(.{ .advance = .{
             .control = command,
@@ -446,9 +575,9 @@ pub const Session = struct {
     /// cut. The caller owns observation/projection output until Pump.deinit.
     pub fn pump(self: *Session, quantum: u64) Error!Pump {
         self.attachCounters();
-        const before = self.driver.outer.transitions;
+        const before = self.driver.outer.transitions();
         defer if (self.statistics) |statistics| {
-            statistics.base_transitions +|= self.driver.outer.transitions -% before;
+            statistics.base_transitions +|= self.driver.outer.transitions() -% before;
         };
         const result = try self.driver.pump(quantum);
         if (result == .event and result.event.value == .cut) {

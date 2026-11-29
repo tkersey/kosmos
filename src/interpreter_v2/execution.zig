@@ -158,17 +158,18 @@ pub const Execution = struct {
         capsule: Capsule,
     ) !Execution {
         _ = try admit(prepared);
-        const restored = try capsules.restoreSelected(
+        const restored = try capsules.restoreWithCode(
             allocator,
             &prepared.guest,
             capsule.origin,
             &prepared.runtime,
             capsule.bytes,
             capsule.verifier,
+            try prepared.code(),
         );
         return .{
             .allocator = allocator,
-            .realized = .{ .core = try core.Session.fromDriver(restored) },
+            .realized = .{ .core = try core.Session.fromPreparedDriver(restored, prepared) },
         };
     }
 

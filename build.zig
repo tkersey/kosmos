@@ -44,7 +44,8 @@ pub fn build(b: *std.Build) void {
     const sessions = configureSessions(b, options, dependencies, host_modules, publication);
     const driver = configureDriver(b, host_modules, runtime_modules, baseline);
     configureSemantics(b, storage_checks, host_modules, baseline, sessions, driver);
-    const direct_checks = configureDirect(b, options, host_modules, runtime_modules, publication);
+    const direct_checks = configureDirect(b, options, host_modules, publication);
+    configureCompiled(b, options, dependencies, publication, runtime_modules);
     configurePublicTests(b, host_modules, publication, driver);
     configureRegistry(b, options.host, dependencies, publication, driver);
     const wasm_modules = configureWasmModules(
@@ -58,7 +59,7 @@ pub fn build(b: *std.Build) void {
     const runtime_profile = configureRuntimeProfile(b, options, wasm_modules, kernel);
     const packages = configurePackages(b, kernel, runtime_profile);
     const fixtures = configureFixtures(b, options, host_modules, publication);
-    const signatures = configureKernelSignatures(b, host_modules, publication);
+    const signatures = configureKernelSignatures(b, publication);
     configureHostApi(b, host_modules, publication, driver);
     const foreign_checks = configureForeignChecks(b, kernel, packages, fixtures, signatures);
     const source_checks = configureSourceChecks(b, options, dependencies, kernel, fixtures);
@@ -130,6 +131,7 @@ const Options = struct {
     package: @TypeOf(@import("build.zig.zon")),
     kernel_mode: std.lang.Optimize,
     kernel_realization: ?[]const u8,
+    compiled_fuzz_strict: bool,
 };
 
 fn hostTarget(b: *std.Build) std.Build.ResolvedTarget {
@@ -198,6 +200,7 @@ fn configureOptions(b: *std.Build) Options {
         "fixture-profile",
         "Select native fixture commands (default: full)",
     ) orelse .full;
+    const compiled_fuzz_strict = compiledFuzzStrict(b);
     const economy_workload = b.option(
         []const u8,
         "economy-workload",
@@ -234,6 +237,7 @@ fn configureOptions(b: *std.Build) Options {
         .package = package,
         .kernel_mode = kernel_mode,
         .kernel_realization = kernel_realization,
+        .compiled_fuzz_strict = compiled_fuzz_strict,
     };
 }
 
@@ -261,6 +265,14 @@ fn configureGroups(b: *std.Build) Groups {
             "Select the fixed or the generated direct realization tests (default: both)",
         ),
     };
+}
+
+fn compiledFuzzStrict(b: *std.Build) bool {
+    return b.option(
+        bool,
+        "compiled-fuzz-strict",
+        "Keep the capacity decision's witness checks in compiled-fuzz (default: true)",
+    ) orelse true;
 }
 
 const Capacities = struct {
@@ -307,6 +319,7 @@ const Dependencies = struct {
     public_kosmos: *std.Build.Module,
     recovery_kosmos: *std.Build.Module,
     selection: *std.Build.Step.Options,
+    compiler: CompilerOptions,
 };
 
 fn configureRecoveryPrefetch(b: *std.Build, options: Options, deps: Dependencies) void {
@@ -382,6 +395,7 @@ fn configureDependencies(b: *std.Build, options: Options) ?Dependencies {
         .public_kosmos = public_kosmos,
         .recovery_kosmos = recovery_kosmos,
         .selection = selection,
+        .compiler = compilerOptions(b, options),
     };
 }
 
@@ -517,11 +531,16 @@ const HostModules = struct {
     horos: *std.Build.Module,
     recovery: *std.Build.Module,
     recovery_options: *std.Build.Step.Options,
+    compiler_options: *std.Build.Step.Options,
     diagnostic_fixture: *std.Build.Module,
 
     fn bindRecovery(self: HostModules, module: *std.Build.Module) void {
         module.addImport("horos_recovery", self.recovery);
         module.addOptions("recovery_options", self.recovery_options);
+    }
+
+    fn bindCompiler(self: HostModules, module: *std.Build.Module) void {
+        module.addOptions("compiler_options", self.compiler_options);
     }
 };
 
@@ -533,13 +552,11 @@ fn configureHostModules(b: *std.Build, options: Options, dependencies: Dependenc
     const source_data = if (host_mode == options.optimize)
         dependencies.host_data
     else
-        b.createModule(
-            .{
-                .root_source_file = dependencies.source.path(b, "src/data/root.zig"),
-                .target = options.host,
-                .optimize = host_mode,
-            },
-        );
+        b.createModule(.{
+            .root_source_file = dependencies.source.path(b, "src/data/root.zig"),
+            .target = options.host,
+            .optimize = host_mode,
+        });
     const native = buildsForHost(options.host, options.target) and host_mode == options.optimize;
     const horos = horosModule(b, dependencies.source, options.host, host_mode, source_data);
     const public_horos = if (native) horos else horosModule(
@@ -578,6 +595,8 @@ fn configureHostModules(b: *std.Build, options: Options, dependencies: Dependenc
         options.optimize,
         null,
     ));
+    for ([_]*std.Build.Module{ dependencies.public_kosmos, dependencies.recovery_kosmos }) |mod|
+        mod.addOptions("compiler_options", dependencies.compiler.ordinary);
     const diagnostic_fixture = b.createModule(.{
         .root_source_file = b.path("src/diagnostic_replay_fixture.zig"),
         .target = options.host,
@@ -591,6 +610,7 @@ fn configureHostModules(b: *std.Build, options: Options, dependencies: Dependenc
         .horos = horos,
         .recovery = recovery,
         .recovery_options = recovery_options,
+        .compiler_options = dependencies.compiler.ordinary,
         .diagnostic_fixture = diagnostic_fixture,
     };
 }
@@ -732,6 +752,7 @@ const Publication = struct {
     horos: *std.Build.Module,
     packaged_runtime: *std.Build.Module,
     selection: *std.Build.Step.Options,
+    compiler: *std.Build.Step.Options,
 
     fn sources(self: Publication, b: *std.Build, root: []const u8) *std.Build.Module {
         const module = b.createModule(.{
@@ -745,6 +766,7 @@ const Publication = struct {
             },
         });
         module.addOptions("kosmos_selection", self.selection);
+        module.addOptions("compiler_options", self.compiler);
         return module;
     }
 };
@@ -772,6 +794,7 @@ fn configurePublication(
         host_kosmos.addImport("packaged_runtime", runtime_modules.packaged_runtime);
         host_kosmos.addImport("horos", host_modules.horos);
         host_kosmos.addOptions("kosmos_selection", dependencies.selection);
+        host_modules.bindCompiler(host_kosmos);
     }
     const publication: Publication = .{
         .host_kosmos = host_kosmos,
@@ -780,6 +803,7 @@ fn configurePublication(
         .horos = host_modules.horos,
         .packaged_runtime = runtime_modules.packaged_runtime,
         .selection = dependencies.selection,
+        .compiler = dependencies.compiler.ordinary,
     };
     const publication_bench = b.addExecutable(.{
         .name = "publication-bench",
@@ -870,6 +894,7 @@ fn configureEconomy(
             ),
         },
     );
+    host_modules.bindCompiler(economy_bench.root_module);
     const run_economy_bench = b.addRunArtifact(economy_bench);
     if (std.mem.eql(u8, options.economy_workload orelse "", "recovery_scalar_chain_large")) {
         host_modules.bindRecovery(economy_bench.root_module);
@@ -972,6 +997,7 @@ fn configureDriver(
             .module = retained_runtime,
         } },
     }) });
+    host_modules.bindCompiler(driver_tests.root_module);
     const run_driver_tests = b.addRunArtifact(driver_tests);
     driver_tests.root_module.addImport("diagnostic_fixture", host_modules.diagnostic_fixture);
     b.step("build-semantic-driver-executable", "Build the ordinary native driver test executable")
@@ -1024,6 +1050,7 @@ fn configureRecoveryDriver(
         .filters = &.{ "src.semantic_recovery_tests.", "src.semantic.recovery_" },
     });
     host.bindRecovery(tests.root_module);
+    host.bindCompiler(tests.root_module);
     const ordinary = b.modules.get("kosmos").?;
     const public_module = b.createModule(.{
         .root_source_file = b.path("test/native_consumer/module_types.zig"),
@@ -1076,6 +1103,7 @@ fn configureDiagnosticExample(
             .{ .name = "diagnostic_fixture", .module = host_modules.diagnostic_fixture },
         },
     });
+    host_modules.bindCompiler(example);
     const executable = b.addExecutable(.{
         .name = "diagnostic-replay",
         .root_module = b.createModule(.{
@@ -1124,7 +1152,6 @@ fn configureDirect(
     b: *std.Build,
     options: Options,
     host_modules: HostModules,
-    runtime_modules: RuntimeModules,
     publication: Publication,
 ) *std.Build.Step {
     const check = b.step("check-direct", "Check the direct realization against the semantic core");
@@ -1134,18 +1161,8 @@ fn configureDirect(
     });
     for (std.enums.values(DirectGroup)) |group| {
         if (options.direct_group) |selected| if (selected != group) continue;
-        const tests = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path(roots.get(group)),
-            .target = host_modules.target,
-            .optimize = host_modules.host_mode,
-            .imports = &.{
-                .{ .name = "horos_data", .module = host_modules.source_data },
-                .{ .name = "horos", .module = host_modules.horos },
-                .{ .name = "packaged_runtime", .module = runtime_modules.packaged_runtime },
-            },
-        }) });
+        const tests = b.addTest(.{ .root_module = publication.sources(b, roots.get(group)) });
         host_modules.bindRecovery(tests.root_module);
-        tests.root_module.addOptions("kosmos_selection", publication.selection);
         const run = b.addRunArtifact(tests);
         run.setCwd(b.path("."));
         run.has_side_effects = true;
@@ -1210,6 +1227,74 @@ fn configureSealedControls(
     }
 }
 
+fn configureCompiled(
+    b: *std.Build,
+    options: Options,
+    dependencies: Dependencies,
+    publication: Publication,
+    runtime_modules: RuntimeModules,
+) void {
+    configureCompiledBenchmark(b, options, dependencies, runtime_modules);
+    const tests = b.addTest(.{ .root_module = publication.sources(b, "test_compiled.zig") });
+    const run = b.addRunArtifact(tests);
+    run.has_side_effects = true;
+    b.step("check-compiled", "Check the compiled base executor against the base")
+        .dependOn(&run.step);
+    const triple = publication.sources(b, "test_compiled_lockstep.zig");
+    const lockstep = b.addTest(.{ .root_module = triple });
+    const run_lockstep = b.addRunArtifact(lockstep);
+    run_lockstep.has_side_effects = true;
+    b.step(
+        "check-compiled-lockstep",
+        "Check core, compiled and direct in three-way lockstep on the packaged core",
+    ).dependOn(&run_lockstep.step);
+}
+
+fn configureCompiledBenchmark(
+    b: *std.Build,
+    options: Options,
+    dependencies: Dependencies,
+    runtime_modules: RuntimeModules,
+) void {
+    const horos = b.modules.get("horos").?;
+    const exe = b.addExecutable(.{ .name = "compiled-bench", .root_module = b.createModule(.{
+        .root_source_file = b.path("bench_compiled.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+        .link_libc = !options.target.result.cpu.arch.isWasm(),
+        .imports = &.{
+            .{ .name = "horos_data", .module = dependencies.data },
+            .{ .name = "horos", .module = horos },
+            .{ .name = "packaged_runtime", .module = b.createModule(.{
+                .root_source_file = runtime_modules.runtime_source,
+                .target = options.target,
+                .optimize = options.optimize,
+            }) },
+        },
+    }) });
+    exe.root_module.addOptions("compiler_options", dependencies.compiler.ordinary);
+    exe.root_module.addOptions("kosmos_selection", dependencies.selection);
+    const install = b.addInstallArtifact(exe, .{});
+    b.step("compiled-bench", "Install the compiled W6 replay and benchmark executable")
+        .dependOn(&install.step);
+    const fuzzer = b.addExecutable(.{ .name = "compiled-fuzz", .root_module = b.createModule(.{
+        .root_source_file = b.path("fuzz_compiled.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+        .imports = &.{
+            .{ .name = "horos_data", .module = dependencies.data },
+            .{ .name = "horos", .module = horos },
+        },
+    }) });
+    fuzzer.root_module.addOptions("compiler_options", if (options.compiled_fuzz_strict)
+        dependencies.compiler.strict
+    else
+        dependencies.compiler.ordinary);
+    const install_fuzzer = b.addInstallArtifact(fuzzer, .{});
+    b.step("compiled-fuzz", "Install the compiled differential fuzzer (seed range)")
+        .dependOn(&install_fuzzer.step);
+}
+
 fn configureSpecialization(
     b: *std.Build,
     host_modules: HostModules,
@@ -1242,6 +1327,7 @@ fn configureSpecialization(
         .filters = &.{ "src.semantic_recovery_", "src.semantic.recovery_" },
     });
     host_modules.bindRecovery(recovery_tests.root_module);
+    host_modules.bindCompiler(recovery_tests.root_module);
     const run_recovery = b.addRunArtifact(recovery_tests);
     run_recovery.has_side_effects = true;
     const recovery = b.step("check-recovery-specialization", "Check recovery identity and export");
@@ -1321,6 +1407,7 @@ fn configureRegistry(
             },
         });
         kosmos.addOptions("kosmos_selection", publication.selection);
+        kosmos.addOptions("compiler_options", publication.compiler);
         const host_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("test/v2/native_publication.zig"),
             .target = host,
@@ -1391,6 +1478,7 @@ fn configureWasmModules(
             .{ .name = "packaged_runtime", .module = wasm_runtime },
         },
     });
+    current_module.addOptions("compiler_options", dependencies.compiler.ordinary);
     current_module.addOptions("kernel_options", current_options);
     current_module.addOptions("kosmos_selection", dependencies.selection);
 
@@ -1569,23 +1657,12 @@ const ForeignChecks = struct {
 
 fn configureKernelSignatures(
     b: *std.Build,
-    host_modules: HostModules,
     publication: Publication,
 ) *std.Build.Step {
     const generator = b.addExecutable(.{
         .name = "kernel-signatures",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/kernel_signatures.zig"),
-            .target = host_modules.target,
-            .optimize = host_modules.host_mode,
-            .imports = &.{
-                .{ .name = "horos_data", .module = publication.horos_data },
-                .{ .name = "horos", .module = publication.horos },
-                .{ .name = "packaged_runtime", .module = publication.packaged_runtime },
-            },
-        }),
+        .root_module = publication.sources(b, "src/kernel_signatures.zig"),
     });
-    generator.root_module.addOptions("kosmos_selection", publication.selection);
     const generated = b.addRunArtifact(generator).captureStdOut(.{});
     const update = b.addUpdateSourceFiles();
     update.addCopyFileToSource(generated, "src/embedding/abi.mjs");
@@ -1607,19 +1684,9 @@ fn configureHostApi(
 ) void {
     const generator = b.addExecutable(.{
         .name = "host-api",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/host_api.zig"),
-            .target = host_modules.target,
-            .optimize = host_modules.host_mode,
-            .imports = &.{
-                .{ .name = "horos_data", .module = publication.horos_data },
-                .{ .name = "horos", .module = publication.horos },
-                .{ .name = "packaged_runtime", .module = publication.packaged_runtime },
-            },
-        }),
+        .root_module = publication.sources(b, "src/host_api.zig"),
     });
     host_modules.bindRecovery(generator.root_module);
-    generator.root_module.addOptions("kosmos_selection", publication.selection);
     const generated = b.addRunArtifact(generator).captureStdOut(.{});
     const update = b.addUpdateSourceFiles();
     update.addCopyFileToSource(generated, "docs/host-api.md");
@@ -2140,6 +2207,134 @@ fn aliased(tree: *const Ast, node: Ast.Node.Index, alias: ?[]const u8) bool {
     const name = alias orelse return false;
     if (tree.nodeTag(node) != .identifier) return false;
     return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
+}
+
+const compiler_roots = [_][]const u8{ "src/compiled/code.zig", "src/compiled/session.zig" };
+const compiler_directory = "src/compiled";
+const compiler_embedder = "src/compiled/identity.zig";
+const runtime_importer = "src/semantic/session.zig";
+const closure_modules = [_][]const u8{
+    "std",
+    "builtin",
+    "horos",
+    "horos_data",
+    "compiler_options",
+};
+
+const CompilerOptions = struct {
+    ordinary: *std.Build.Step.Options,
+    strict: *std.Build.Step.Options,
+};
+
+fn compilerOptions(b: *std.Build, options: Options) CompilerOptions {
+    var closure: Closure = .{ .b = b };
+    closure.derive() catch |err| std.debug.panic("compiler source closure: {t}", .{err});
+    var result: [2]*std.Build.Step.Options = undefined;
+    for (&result, [_]bool{ false, true }) |*item, strict| {
+        item.* = b.addOptions();
+        item.*.addOption([]const []const u8, "sources", closure.sources.items);
+        item.*.addOption([]const []const u8, "compiled_path", closure.compiled_path.items);
+        item.*.addOption([]const u8, "horos_package", options.package.dependencies.horos.hash);
+        item.*.addOption(bool, "strict_decisions", strict);
+    }
+    return .{ .ordinary = result[0], .strict = result[1] };
+}
+
+const Source = struct {
+    imports: []const []const u8,
+    embeds: []const []const u8,
+    unfollowed: ?[]const u8,
+};
+
+const Closure = struct {
+    b: *std.Build,
+    parsed: std.StringHashMapUnmanaged(Source) = .empty,
+    sources: std.ArrayList([]const u8) = .empty,
+    compiled_path: std.ArrayList([]const u8) = .empty,
+
+    fn derive(self: *Closure) !void {
+        const arena = self.b.allocator;
+        const covered = (try self.of(core_closure_list)).embeds;
+        for (try self.walk(&compiler_roots)) |path| {
+            try self.compiled_path.append(arena, path);
+            for (covered) |item| {
+                if (std.mem.eql(u8, item, path)) break;
+            } else try self.sources.append(arena, try relativeTo(arena, compiler_directory, path));
+        }
+        const prefix = compiler_directory ++ "/";
+        for (try self.walk(&.{ runtime_aggregator, "src/root.zig", "src/kernel.zig" })) |path| {
+            if (std.mem.startsWith(u8, path, prefix)) continue;
+            for ((try self.of(path)).imports) |imported| {
+                if (!std.mem.startsWith(u8, imported, prefix)) continue;
+                try self.compiled_path.append(arena, path);
+                break;
+            }
+        }
+        for (self.compiled_path.items) |*path| {
+            if ((try self.of(path.*)).unfollowed) |form|
+                std.process.fatal("{s}: the compiled path does not follow {s}", .{ path.*, form });
+            path.* = try relativeTo(arena, compiler_directory, path.*);
+        }
+        std.mem.sortUnstable([]const u8, self.compiled_path.items, {}, earlierPath);
+    }
+
+    fn walk(self: *Closure, roots: []const []const u8) ![]const []const u8 {
+        const arena = self.b.allocator;
+        var queue: std.ArrayList([]const u8) = .empty;
+        try queue.appendSlice(arena, roots);
+        var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for (0..closure_imports_max) |position| {
+            if (position == queue.items.len) {
+                const result = try arena.dupe([]const u8, seen.keys());
+                std.mem.sortUnstable([]const u8, result, {}, earlierPath);
+                return result;
+            }
+            const path = queue.items[position];
+            if ((try seen.getOrPut(arena, path)).found_existing) continue;
+            try queue.appendSlice(arena, (try self.of(path)).imports);
+        }
+        return error.SourceLimit;
+    }
+
+    fn of(self: *Closure, path: []const u8) !Source {
+        const entry = try self.parsed.getOrPut(self.b.allocator, path);
+        if (!entry.found_existing) entry.value_ptr.* = try compilerSource(self.b, path);
+        return entry.value_ptr.*;
+    }
+};
+
+fn compilerSource(b: *std.Build, path: []const u8) !Source {
+    const arena = b.allocator;
+    const tree = try parsedSource(b, path);
+    const parent = std.fs.path.dirnamePosix(path) orelse ".";
+    var imports: std.ArrayList([]const u8) = .empty;
+    var embeds: std.ArrayList([]const u8) = .empty;
+    var unfollowed: ?[]const u8 = null;
+    for (0..tree.nodes.len) |index| {
+        var buffer: [2]Ast.Node.Index = undefined;
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
+        const arguments = tree.builtinCallParams(&buffer, node) orelse continue;
+        const call = tree.tokenSlice(tree.nodeMainToken(node));
+        const embed = std.mem.eql(u8, call, "@embedFile");
+        if (!embed and !std.mem.eql(u8, call, "@import")) continue;
+        if (arguments.len != 1 or tree.nodeTag(arguments[0]) != .string_literal) {
+            if (!embed or !std.mem.eql(u8, path, compiler_embedder)) unfollowed = call;
+            continue;
+        }
+        const quoted = tree.tokenSlice(tree.nodeMainToken(arguments[0]));
+        const name = quoted[1 .. quoted.len - 1];
+        if (embed) {
+            if (!std.mem.eql(u8, path, core_closure_list)) unfollowed = quoted;
+            try embeds.append(arena, try resolveImport(arena, parent, name));
+        } else if (std.mem.endsWith(u8, name, ".zig")) {
+            try imports.append(arena, try resolveImport(arena, parent, name));
+        } else if (std.mem.eql(u8, name, "packaged_runtime")) {
+            if (!std.mem.eql(u8, path, runtime_importer)) unfollowed = quoted;
+        } else for (closure_modules) |module| {
+            if (std.mem.eql(u8, module, name)) break;
+        } else unfollowed = quoted;
+    }
+    return .{ .imports = imports.items, .embeds = embeds.items, .unfollowed = unfollowed };
 }
 
 fn resolveImport(arena: std.mem.Allocator, parent: []const u8, name: []const u8) ![]const u8 {

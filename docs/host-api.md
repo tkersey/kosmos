@@ -195,6 +195,10 @@ the last refusal reason, and the lockstep realization.
 | `kosmos.Diagnostics.prepare` | fn | `fn (*Host, Allocator, []const u8, Diagnostics.Realization) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!Prepared` |
 | `kosmos.Diagnostics.derive` | fn | `fn (*Host, Prepared, Diagnostics.Realization) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!Prepared` |
 | `kosmos.Diagnostics.realization` | fn | `fn (*Host, Resident) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!Diagnostics.Realization` |
+| `kosmos.Diagnostics.deriveBase` | fn | `fn (*Host, Prepared) Error!Prepared` |
+| `kosmos.Diagnostics.selection` | fn | `fn (*Host, Prepared) error{Busy, InvalidHandle}!semantic.session.Selection` |
+| `kosmos.Diagnostics.Physical` | struct | `{ executor: enum (u2) { base = 0, compiled = 1, direct = 2 }, segments: u64 = 0, deopts: compiled.session.Deopts = .{ .fuel = 0, .depth = 0, .allocation = 0, .reopts = 0, .blocked = 0 } }` |
+| `kosmos.Diagnostics.physical` | fn | `fn (*Host, Resident) Error!Diagnostics.Physical` |
 | `kosmos.Diagnostics.observeStatistics` | fn | `fn (*Host, Resident) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!void` |
 | `kosmos.Diagnostics.statistics` | fn | `fn (*Host, Resident) error{Busy, InvalidHandle}!Diagnostics.Statistics` |
 
@@ -307,8 +311,8 @@ passes an invalid handle of every kind in every one of these positions
 
 | Handle | Positions | Sites |
 |---|---|---|
-| `Prepared` | 11 | `derive:1, releasePrepared:1, hooksEnabled:1, retainRuntime:1, inspect:1, inspectDetailed:1, inspectOuter:1, start:1, restore:1, restoreCapsule:1, Diagnostics.derive:1` |
-| `Resident` | 20 | `publish:1, beginAdvance:1, pump:1, checkpoint:1, residentRealization:1, residentRuntime:1, runtimeBinding:1, runtimeObservation:1, publishCapsule:1, realize:1, resolveRealization:1, takeCheckpoint:1, transferCheckpoint:1, transferCapsule:1, close:1, releaseResident:1, discardResident:1, Diagnostics.realization:1, Diagnostics.observeStatistics:1, Diagnostics.statistics:1` |
+| `Prepared` | 13 | `derive:1, releasePrepared:1, hooksEnabled:1, retainRuntime:1, inspect:1, inspectDetailed:1, inspectOuter:1, start:1, restore:1, restoreCapsule:1, Diagnostics.derive:1, Diagnostics.deriveBase:1, Diagnostics.selection:1` |
+| `Resident` | 21 | `publish:1, beginAdvance:1, pump:1, checkpoint:1, residentRealization:1, residentRuntime:1, runtimeBinding:1, runtimeObservation:1, publishCapsule:1, realize:1, resolveRealization:1, takeCheckpoint:1, transferCheckpoint:1, transferCapsule:1, close:1, releaseResident:1, discardResident:1, Diagnostics.realization:1, Diagnostics.physical:1, Diagnostics.observeStatistics:1, Diagnostics.statistics:1` |
 | `RuntimeArtifact` | 15 | `copyRuntime:1, releaseRuntime:1, artifactIdentity:1, approvedRootIdentity:1, encodeRuntime:1, runtimeManifest:1, runtimeImage:1, validateRuntime:1, validateRuntimeAgainst:1, validateRuntimeAgainst:2, deriveRecord:1, prepareWithRuntime:3, realize:3, startExperiment:1, restoreExperiment:1` |
 | `Experiment` | 6 | `beginExperiment:1, pumpExperiment:1, experimentSegment:1, checkpointExperiment:1, experimentStatus:1, releaseExperiment:1` |
 
@@ -320,3 +324,9 @@ public name. A host names them through the declaration that reaches them.
 | Type | Kind | Fields |
 |---|---|---|
 | `interpreter_v2.store.Statistics` | struct | `{ added_nodes: u64 = 0, copied_blob_bytes: u64 = 0, traced_nodes: u64 = 0, traced_edges: u64 = 0, swept_slots: u64 = 0, journal_nodes: u64 = 0, journal_blobs: u64 = 0, aggregate_field_copies: u64 = 0, owned_blob_bytes: u64 = 0, collection_index_checks: u64 = 0, collection_range_checks: u64 = 0, retirement_table_entries: u64 = 0, blob_retirements: u64 = 0, base_field_evaluations: u64 = 0, base_move_slot_reads: u64 = 0, field_projection_hits: u64 = 0, field_projection_scans: u64 = 0, element_projection_hits: u64 = 0 }` |
+| `semantic.session.Selection` | union | `(enum(u2)) { base: void = 0, pending: void = 1, compiled: void = 2, refused: compiled.code.Refusal = 3 }` |
+| `compiled.session.Deopts` | struct | `{ fuel: u64 = 0, depth: u64 = 0, allocation: u64 = 0, reopts: u64 = 0, blocked: u64 = 0 }` |
+| `compiled.code.Refusal` | union | `(enum(u3)) { unsupported_target: void = 0, allocation: void = 1, reference_limit: void = 2, lowering: struct { image: compiled.code.Image, reason: error{Capacity, DuplicateDestination, InvalidBridge, InvalidBuffers, InvalidEffect, InvalidFamily, InvalidFlags, InvalidLength, InvalidOwnership, InvalidProgram, InvalidReference, InvalidScalar, InvalidSchema, InvalidState, InvalidTag, InvalidUtf8, InvalidValue, LimitExceeded, LivenessShape, NonCanonical, NotInteger, OutOfMemory, OverwrittenOwner, RelationLimit, Truncated, TypeMismatch, UnavailableSlot, UnsupportedBaseDeclaration, UnsupportedBaseOperation, UnsupportedBaseSchema, UnsupportedFamily, UnsupportedInstruction, UnsupportedProfile, UnsupportedVersion, ValueWorkLimit}, block: ?u64 } = 3, validation: struct { image: compiled.code.Image, at: compiled.verify.Diagnostic } = 4 }` |
+| `compiled.code.Image` | enum | `(u1) { main = 0, projector = 1 }` |
+| `compiled.verify.Diagnostic` | struct | `{ function: u32 = 0, block: u32 = 0, position: u32 = 0, reason: compiled.verify.Reason = .image }` |
+| `compiled.verify.Reason` | enum | `(u5) { image = 0, bounds = 1, summary = 2, charge = 3, guard = 4, code = 5, source = 6, refund = 7, operand = 8, owned = 9, drop = 10, destination = 11, dead = 12, ownership = 13, terminator = 14, edge = 15, move = 16, dup = 17, spill = 18, effect = 19, released = 20, class = 21, immediate = 22 }` |

@@ -35,7 +35,8 @@ pub fn replay(
     segment: Segment,
 ) Verdict!Certificate {
     try qualification.check(prepared);
-    var session = core.Session.restore(allocator, prepared, segment.start) catch |err|
+    const reference = prepared.baseReference();
+    var session = core.Session.restore(allocator, &reference, segment.start) catch |err|
         return disagreement(err);
     defer session.deinit();
     for (segment.steps) |step| {

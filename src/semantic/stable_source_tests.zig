@@ -1605,7 +1605,8 @@ test "behavior: PST3 restore rejects aliased unique packages after graph renumbe
 
 test "behavior: imported storage avoids payload copies and releases a large dead backing" {
     const data = horos.data;
-    const Store = @FieldType(@FieldType(@FieldType(Session, "driver"), "outer"), "store");
+    const Outer = @FieldType(@FieldType(Session, "driver"), "outer");
+    const Store = @FieldType(@FieldType(Outer, "base"), "store");
     const big = try testing.allocator.alloc(u8, 128 * 1024);
     defer testing.allocator.free(big);
     @memset(big, 0x5a);
@@ -1654,7 +1655,8 @@ test "behavior: imported storage avoids payload copies and releases a large dead
 }
 
 test "ownership: private index churn retains projections and allocation-free reclamation" {
-    const Store = @FieldType(@FieldType(@FieldType(Session, "driver"), "outer"), "store");
+    const Outer = @FieldType(@FieldType(Session, "driver"), "outer");
+    const Store = @FieldType(@FieldType(Outer, "base"), "store");
     var failing = testing.FailingAllocator.init(testing.allocator, .{});
     var store: Store = .{ .allocator = failing.allocator() };
     defer store.deinit();
@@ -2852,10 +2854,8 @@ fn argumentStoreFailure(
     input: []const u8,
 ) !void {
     const admitted = try prepared.guest.admitted();
-    var store: @FieldType(@FieldType(
-        @FieldType(Session, "driver"),
-        "outer",
-    ), "store") = .{ .allocator = allocator };
+    const Outer = @FieldType(@FieldType(Session, "driver"), "outer");
+    var store: @FieldType(@FieldType(Outer, "base"), "store") = .{ .allocator = allocator };
     defer store.deinit();
     var temporary = std.heap.ArenaAllocator.init(allocator);
     defer temporary.deinit();
@@ -3965,15 +3965,18 @@ fn expectResidentTransactionCopies(
     );
     defer engine_storage.deinit();
     const engine = &engine_storage;
-    const copies = engine.driver.outer.frames.slots.statistics.value_copies;
-    const custody_copies = engine.driver.outer.frames.custody.nodes.statistics.value_copies;
+    const copies = engine.driver.outer.base.frames.slots.statistics.value_copies;
+    const custody_copies = engine.driver.outer.base.frames.custody.nodes.statistics.value_copies;
     {
         var transaction = try engine.begin();
         defer transaction.rollback();
-        try testing.expectEqual(copies, engine.driver.outer.frames.slots.statistics.value_copies);
+        try testing.expectEqual(
+            copies,
+            engine.driver.outer.base.frames.slots.statistics.value_copies,
+        );
         try testing.expectEqual(
             custody_copies,
-            engine.driver.outer.frames.custody.nodes.statistics.value_copies,
+            engine.driver.outer.base.frames.custody.nodes.statistics.value_copies,
         );
     }
 }
@@ -4756,7 +4759,7 @@ fn logicalRetentionWitness(retain: bool, count: u64) !LogicalRetentionMetrics {
         .live_bytes = budget.live,
         .peak_bytes = budget.peak,
         .guest_work = session.transitions,
-        .base_work = session.driver.outer.transitions,
+        .base_work = session.driver.outer.transitions(),
     };
     std.debug.print(
         "logical retention: history={} count={d} metrics={any}\n",
