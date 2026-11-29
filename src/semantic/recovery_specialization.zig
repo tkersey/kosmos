@@ -150,9 +150,7 @@ fn projectedBytes(
         block.* = rows;
     }
     program.live = live;
-    if (format == .public) return projection.encode(projection.Program, a, program);
-    const selected = try projection.plan(scratch, program, &work);
-    return projection.encode(projection.PlannedProgram, a, selected);
+    return projection.encodeForFormat(a, scratch, program, format, &work);
 }
 
 pub fn validate(
@@ -460,7 +458,9 @@ pub fn validateForFormat(
 ) !void {
     var physical = storage_bytes;
     var cap: data.AllocationBudget = .{ .parent = a, .remaining = &physical, .accounting = .live };
+    const Release = projection.ReleaseProgram(data);
     const result = switch (format) {
+        .release_9_3 => checkGuest(Release, cap.allocator(), guest, bytes, work),
         .public => checkGuest(PublicGuest, cap.allocator(), guest, bytes, work),
         .planned => checkGuest(GuestProjection, cap.allocator(), guest, bytes, work),
     };
@@ -484,13 +484,13 @@ fn checkGuest(
     if (!std.mem.eql(u8, &value.identity, &guest)) return error.InvalidRealization;
     var checked = try data.program_image.identityWithFlow(a, .{
         .program = value.code,
-        .hints = value.hints,
+        .hints = if (@hasField(T, "hints")) value.hints else &.{},
     }, work);
     defer checked.deinit();
     if (!std.mem.eql(u8, &checked.identity, &guest)) return error.InvalidRealization;
     try checkSchemaFacts(a, value.code.schemas, value.schemas, value.uses, work);
     try checkLive(a, checked.facts.pool, checked.facts.live, value.live, work);
-    if (T == PublicGuest) return;
+    if (!@hasField(T, "kill")) return;
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const kill = try projection.killRows(scratch.allocator(), value.code, value.live, work);

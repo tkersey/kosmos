@@ -4,8 +4,8 @@
 const std = @import("std");
 pub const bytes = @embedFile("semantic-core.kar");
 pub const horos_package = "horos-9.0.0-flclaEyQXQC1Xl3LsbpDwp8G7h-vSIyo9go1MyiARTZz";
-pub const source_sha256 = "14fe637641a369967e5d4e5c98a72d7477307a17eed77991ad418cda6a55f2e9";
-pub const artifact_sha256 = "e601351904e6f536064e71712df89d45eafb927aed59e5178e1f5118a57b7c1e";
+pub const source_sha256 = "ebe436843cdb67c54fc56509c695ce7576565b71be580ef2ff673ed218bc3c4e";
+pub const artifact_sha256 = "71669b0bb0ec12433a41b482f2801cc02aaf5ed968cd6ce718f570427e6daf33";
 
 pub fn check(selected_horos: []const u8) !void {
     if (!std.mem.eql(u8, selected_horos, horos_package) or

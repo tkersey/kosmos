@@ -30,7 +30,6 @@ pub const Options = struct {
 };
 
 const Shapes = struct {
-    program: []const u8,
     initial: []const u8,
     state: []const u8,
     command: []const u8,
@@ -81,7 +80,6 @@ fn shapes(a: std.mem.Allocator) !Shapes {
     var b = source.Builder.init(a);
     defer b.deinit();
     return .{
-        .program = try shape(a, &b, try projection.schema(projection.Program, &b)),
         .initial = try shape(a, &b, try projection.schema(service.Initial, &b)),
         .state = try shape(a, &b, try projection.schema(projection.State, &b)),
         .command = try shape(a, &b, try projection.schema(service.Command, &b)),
@@ -123,8 +121,10 @@ fn entrySchemas(
     const entry = try signature(a, module, module.entry) orelse return error.InvalidEntry;
     if (value.entries.service != module.entry or entry.parameters.len != 2 or
         !std.mem.eql(Id, entry.effects, &.{0}) or
-        !try conforms(a, module, entry.parameters[0], expected.program) or
         !try conforms(a, module, entry.parameters[1], expected.initial)) return error.InvalidEntry;
+    const format = projection.format(module.schemas, entry.parameters[0], null) catch
+        return error.InvalidEntry;
+    if (format == .release_9_3) return error.InvalidEntry;
     if (module.effects.len != 1) return error.InvalidBridge;
     const bridge = module.effects[0];
     if (!std.mem.eql(u8, bridge.identity, service.identity) or

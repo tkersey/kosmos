@@ -636,17 +636,18 @@ const EvaluationBuilder = struct {
     fn emitScalarDispatch(self: *EvaluationBuilder) Error!void {
         const b = self.b;
         const e = self.e;
-        self.routes[@backingInt(Slot.binary)] = try e.when(
+        const binary = try e.when(
             self.virtualize,
             self.raw_binary,
             self.binary,
         );
+        self.routes[@backingInt(Slot.binary)] = binary;
         const tag = try b.primitive(e.integer, .variant_tag, &.{self.left_schema}, 0);
         const array = try b.constant(u64, @backingInt(data.program.SchemaTag.array));
         self.routes[@backingInt(Slot.equal)] = try e.when(
             try e.binary(.equal, tag, array),
             try self.arrayEqual(),
-            self.routes[@backingInt(Slot.binary)],
+            binary,
         );
         self.routes[@backingInt(Slot.unary)] = try e.when(
             self.virtualize,

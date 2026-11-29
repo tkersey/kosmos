@@ -799,10 +799,7 @@ fn unprofiledImage() ![]u8 {
             .terminator = .{ .return_value = 0 },
         }},
     };
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(program));
-    errdefer a.free(bytes);
-    _ = try data.program_image.encode(a, program, bytes);
-    return bytes;
+    return data.program_image.encodeAlloc(a, .unhinted(program));
 }
 
 fn expectAdmissionClauses(root: *const artifact.Admitted) !void {
@@ -827,9 +824,11 @@ fn expectAdmissionClauses(root: *const artifact.Admitted) !void {
         break;
     }
     program.constants = constants;
-    const image = try a.alloc(u8, try data.program_image.encodedLength(program));
+    const image = try data.program_image.encodeAlloc(a, .{
+        .program = program,
+        .hints = root.program.image().hints,
+    });
     defer a.free(image);
-    _ = try data.program_image.encode(a, program, image);
     const checked = try data.program_image.Admitted.decode(a, image);
     defer checked.deinit();
     changed = bundle;

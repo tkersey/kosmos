@@ -885,24 +885,28 @@ fn validateGuest(
         d.request.arguments[0].known.schema != program) return error.InvalidRealization;
     const bytes = d.request.arguments[0].known.bytes;
     switch (try projection.format(schemas, program, null)) {
-        .public => try checkProjection(projection.Program, scratch, bundle, bytes),
-        .planned => try checkProjection(projection.PlannedProgram, scratch, bundle, bytes),
+        inline else => |format| try checkProjection(format, scratch, bundle, bytes),
     }
 }
 
 fn checkProjection(
-    comptime T: type,
+    comptime format: projection.Format,
     scratch: std.mem.Allocator,
     bundle: artifact.Bundle,
     bytes: []const u8,
 ) !void {
+    const T = switch (format) {
+        .release_9_3 => projection.ReleaseProgram(data),
+        .public => projection.Program,
+        .planned => projection.PlannedProgram,
+    };
     var known = try projection.decode(T, scratch, bytes);
     defer known.deinit();
     const guest = try data.program_image.Admitted.decode(
         scratch,
         try data.program_image.encodeAlloc(scratch, .{
             .program = known.value.code,
-            .hints = known.value.hints,
+            .hints = if (@hasField(T, "hints")) known.value.hints else &.{},
         }),
     );
     defer guest.deinit();
@@ -913,10 +917,7 @@ fn checkProjection(
     ) or
         !std.mem.eql(
             u8,
-            if (T == projection.Program)
-                try projection.programBytes(scratch, guest)
-            else
-                try projection.plannedBytes(scratch, guest),
+            try projection.encodeProgram(scratch, guest, format),
             bytes,
         )) return error.InvalidRealization;
 }

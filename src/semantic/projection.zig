@@ -19,6 +19,16 @@ pub const Program = struct {
 };
 pub const Rows = []const []const []const data.program.Id;
 
+pub fn ReleaseProgram(comptime horos: type) type {
+    return struct {
+        identity: [32]u8,
+        code: horos.activation.Program,
+        schemas: horos.admission.SchemaFacts,
+        uses: horos.traits.Facts,
+        live: Rows,
+    };
+}
+
 pub const PlannedProgram = struct {
     identity: [32]u8,
     code: data.activation.Program,
@@ -35,19 +45,19 @@ pub fn bytesForSchema(
     schemas: []const data.program.Schema,
     input_schema: data.program.Id,
 ) ![]u8 {
-    return switch (try format(schemas, input_schema, null)) {
-        .public => programBytes(a, guest),
-        .planned => plannedBytes(a, guest),
-    };
+    return encodeProgram(a, guest, try format(schemas, input_schema, null));
 }
 
-pub const Format = enum { public, planned };
+pub const Format = enum { release_9_3, public, planned };
 
 pub fn format(schemas: anytype, root: u64, work: ?*u64) !Format {
     @setEvalBranchQuota(100_000);
     if (root >= schemas.len) return error.InvalidValue;
     const record = schemas[@intCast(root)];
     if (record != .product) return error.InvalidValue;
+    const Release = ReleaseProgram(data);
+    if (record.product.len == @typeInfo(Release).@"struct".field_names.len and
+        try Shape(native.info(Release)).matches(schemas, root, work)) return .release_9_3;
     if (record.product.len == @typeInfo(Program).@"struct".field_names.len and
         try Shape(native.info(Program)).matches(schemas, root, work)) return .public;
     if (record.product.len == @typeInfo(PlannedProgram).@"struct".field_names.len and
@@ -116,17 +126,17 @@ pub fn schema(comptime T: type, builder: *source.Builder) source.Error!data.prog
 }
 
 pub fn programBytes(a: std.mem.Allocator, admitted: *const data.program_image.Admitted) ![]u8 {
-    return encodeProgram(a, admitted, false);
+    return encodeProgram(a, admitted, .public);
 }
 
 pub fn plannedBytes(a: std.mem.Allocator, admitted: *const data.program_image.Admitted) ![]u8 {
-    return encodeProgram(a, admitted, true);
+    return encodeProgram(a, admitted, .planned);
 }
 
-fn encodeProgram(
+pub fn encodeProgram(
     a: std.mem.Allocator,
     admitted: *const data.program_image.Admitted,
-    comptime planned: bool,
+    selected: Format,
 ) ![]u8 {
     var analysis = try admitted.analysis(a);
     defer analysis.deinit();
@@ -152,9 +162,28 @@ fn encodeProgram(
         .live = live,
         .hints = admitted.image().hints,
     };
-    if (!planned) return encode(Program, a, program);
     var work: u64 = std.math.maxInt(u64);
-    return encode(PlannedProgram, a, try plan(scratch, program, &work));
+    return encodeForFormat(a, scratch, program, selected, &work);
+}
+
+pub fn encodeForFormat(
+    a: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    program: Program,
+    selected: Format,
+    work: *u64,
+) ![]u8 {
+    return switch (selected) {
+        .release_9_3 => if (program.hints.len == 0) encode(ReleaseProgram(data), a, .{
+            .identity = program.identity,
+            .code = program.code,
+            .schemas = program.schemas,
+            .uses = program.uses,
+            .live = program.live,
+        }) else error.InvalidValue,
+        .public => encode(Program, a, program),
+        .planned => encode(PlannedProgram, a, try plan(scratch, program, work)),
+    };
 }
 
 pub fn plan(a: std.mem.Allocator, program: Program, work: *u64) !PlannedProgram {

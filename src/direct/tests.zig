@@ -2306,34 +2306,62 @@ test "a switch replaces the source realization only on commitment" {
 }
 
 const release_9_3_0 = struct {
-    const artifact_sha256 = "07f2541d7237f57c684f7654eebba77339831ecc39ba8ae4b3a9142bd4c4e761";
+    const digest: artifact.Digest = expected: {
+        var bytes: artifact.Digest = undefined;
+        _ = std.fmt.hexToBytes(
+            &bytes,
+            "07f2541d7237f57c684f7654eebba77339831ecc39ba8ae4b3a9142bd4c4e761",
+        ) catch |err| @compileError(@errorName(err));
+        break :expected bytes;
+    };
     const runtime = @embedFile("../../test/direct/release-9.3.0/semantic-core.kar");
     const image = @embedFile("../../test/direct/release-9.3.0/loop.bpi3");
-    const bytes = @embedFile("../../test/direct/release-9.3.0/semantic-core.kar");
     const capsule = @embedFile("../../test/direct/release-9.3.0/outer-execution.capsule");
     const outcome = @embedFile("../../test/direct/release-9.3.0/outcome.bin");
     const receipt = @embedFile("../../test/direct/release-9.3.0/receipt.pst3");
     const cut_work = 256;
 
     fn admit() !trusted.Artifact {
-        return trusted.Artifact.init(a, runtime, qualification.artifact_sha256);
+        return trusted.Artifact.init(a, runtime, digest);
+    }
+
+    fn expectPublication(resident: *Resident) !void {
+        var published = try resident.publish(.{ .encoded = a }, .none, .{
+            .quantum = 0,
+            .checkpoint = .receipt,
+        });
+        defer published.deinit();
+        try std.testing.expectEqualSlices(u8, outcome, published.outcome.encoded);
+        try std.testing.expectEqualSlices(u8, receipt, published.checkpoint.?.bytes());
+        try resident.transferCheckpoint(published.checkpoint.?);
     }
 };
 
-test "the 9.3.0 outer capsule binds its historical core and refuses before claim" {
+test "the shipped semantic core breaks Kosmos 9.3.0 artifact byte identity" {
+    const shipped = @import("packaged_runtime").bytes;
+    var candidate = try core.Prepared.initRealization(a, release_9_3_0.image, .direct);
+    defer candidate.deinit();
+    try qualification.check(&candidate);
+    const executed = try candidate.runtime.identity();
+    try std.testing.expectEqualSlices(u8, &artifact.digest(shipped), &executed);
+    try std.testing.expect(!std.mem.eql(u8, shipped, release_9_3_0.runtime));
+    const previous = artifact.digest(release_9_3_0.runtime);
+    try std.testing.expectEqualSlices(u8, &release_9_3_0.digest, &previous);
+    try std.testing.expect(!std.mem.eql(u8, &previous, &executed));
+}
+
+test "a Protean 9.2.0 outer capsule refuses the new interpreter before its claim" {
+    var archived = try release_9_3_0.admit();
+    defer archived.deinit();
     const capsule = release_9_3_0.capsule;
     var envelope = try capsules.read(a, capsule);
     defer envelope.deinit();
-    const origin = std.fmt.bytesToHex(envelope.value.record.artifact.digest, .lower);
-    try std.testing.expectEqualStrings(release_9_3_0.artifact_sha256, &origin);
+    try std.testing.expectEqual(.outer_execution, envelope.value.record.kind);
+    const origin = capsules.reference(release_9_3_0.runtime);
+    try std.testing.expectEqual(origin, envelope.value.record.artifact);
     for ([_]core.Realization{ .core, .direct, .lockstep }) |selected| {
         var prepared = try core.Prepared.initRealization(a, release_9_3_0.image, selected);
         defer prepared.deinit();
-        try std.testing.expect(!std.mem.eql(
-            u8,
-            &envelope.value.record.artifact.digest,
-            &try prepared.runtime.identity(),
-        ));
         var custody: Custody = .{ .capsule = capsules.reference(capsule) };
         try std.testing.expectError(error.InvalidCapsule, Resident.restoreCapsule(
             a,
@@ -2342,42 +2370,80 @@ test "the 9.3.0 outer capsule binds its historical core and refuses before claim
             custody.verifier(),
         ));
         try std.testing.expect(!custody.consumed);
+        try std.testing.expectError(error.IncompatibleRuntime, Resident.restoreCapsuleSelected(
+            a,
+            &prepared,
+            &archived,
+            capsule,
+            custody.verifier(),
+        ));
+        try std.testing.expect(!custody.consumed);
     }
+}
+
+test "a Protean 9.2.0 outer capsule resumes on the archived Kosmos 9.3.0 core" {
+    var archived = try release_9_3_0.admit();
+    defer archived.deinit();
+    var prepared = try core.Prepared.initWithRuntime(a, release_9_3_0.image, &archived);
+    defer prepared.deinit();
+    const capsule = release_9_3_0.capsule;
+    var custody: Custody = .{ .capsule = capsules.reference(capsule) };
+    var resident = try Resident.restoreCapsule(a, &prepared, capsule, custody.verifier());
+    defer if (resident.live) resident.discard();
+    try std.testing.expect(custody.consumed);
+    try std.testing.expectEqual(.core, try resident.realization());
+    try std.testing.expectEqual(release_9_3_0.cut_work, try pumpToCut(&resident, base_bulk));
+    try release_9_3_0.expectPublication(&resident);
 }
 
 test "the unchanged 9.3.0 loop guest cut retains its publication bytes" {
     for ([_]core.Realization{ .core, .direct, .lockstep }) |selected| {
         var prepared = try core.Prepared.initRealization(a, release_9_3_0.image, selected);
         defer prepared.deinit();
-        var resident = try Resident.restore(a, &prepared, release_9_3_0.receipt);
+        var resident = try Resident.start(a, &prepared, &workloads.integerBytes(1000));
         defer if (resident.live) resident.discard();
-        var publication = try resident.publish(.{ .encoded = a }, .none, .{
-            .quantum = 0,
-            .checkpoint = .receipt,
+        var advanced = try resident.publish(.{ .encoded = a }, .none, .{
+            .quantum = release_9_3_0.cut_work,
         });
-        defer publication.deinit();
-        try std.testing.expectEqualSlices(u8, release_9_3_0.outcome, publication.outcome.encoded);
-        try std.testing.expectEqualSlices(
-            u8,
-            release_9_3_0.receipt,
-            publication.checkpoint.?.bytes(),
-        );
-        try resident.transferCheckpoint(publication.checkpoint.?);
+        defer advanced.deinit();
+        try std.testing.expectEqual(release_9_3_0.cut_work, advanced.guest_work);
+        try release_9_3_0.expectPublication(&resident);
     }
 }
 
-test "the candidate refuses a Kosmos 9.3.0 outer capsule before its claim" {
-    var prepared = try core.Prepared.initRealization(a, release_9_3_0.image, .core);
-    defer prepared.deinit();
-    var custody: Custody = .{ .capsule = capsules.reference(release_9_3_0.capsule) };
-    try std.testing.expectError(error.InvalidCapsule, capsules.restore(
-        a,
-        &prepared.guest,
-        &prepared.runtime,
-        release_9_3_0.capsule,
-        custody.verifier(),
-    ));
-    try std.testing.expect(!custody.consumed);
+test "current projections preserve the guest hints that Kosmos 9.3.0 cannot represent" {
+    const plain = try data.program_image.Admitted.decode(a, release_9_3_0.image);
+    defer plain.deinit();
+    const image = try data.program_image.encodeAlloc(a, .{
+        .program = plain.program(),
+        .hints = &.{.{ .function = 0, .slot = 0, .kind = .residual }},
+    });
+    defer a.free(image);
+    const hinted = try data.program_image.Admitted.decode(a, image);
+    defer hinted.deinit();
+    try std.testing.expect(!std.mem.eql(u8, &plain.identity(), &hinted.identity()));
+    const projections = @import("../semantic/projection.zig");
+    inline for (.{ projections.Program, projections.PlannedProgram }) |T| {
+        const encoded = if (T == projections.Program)
+            try projections.programBytes(a, hinted)
+        else
+            try projections.plannedBytes(a, hinted);
+        defer a.free(encoded);
+        var projected = try projections.decode(T, a, encoded);
+        defer projected.deinit();
+        try std.testing.expectEqual(hinted.identity(), projected.value.identity);
+        try std.testing.expectEqualSlices(
+            data.binding_time.Hint,
+            hinted.image().hints,
+            projected.value.hints,
+        );
+    }
+    var archived = try release_9_3_0.admit();
+    defer archived.deinit();
+    var old = try core.Prepared.initWithRuntime(a, image, &archived);
+    defer old.deinit();
+    const input = workloads.integerBytes(1000);
+    try std.testing.expectError(error.InvalidValue, Resident.start(a, &old, &input));
 }
 
 test "a realization never switches under an open transaction on any arm" {
