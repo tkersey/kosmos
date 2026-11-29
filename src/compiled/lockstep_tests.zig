@@ -315,9 +315,10 @@ fn replyFor(request: []const u8, captured: bool, index: usize) ![]u8 {
     return reply;
 }
 
-fn residents(image: []const u8, input: ?[]const u8, quantum: u64) !void {
+fn residents(image: []const u8, input: ?[]const u8, quantum: u64, sha256: []const u8) !void {
     const expected = try publishAll(image, .base, input, quantum);
     defer a.free(expected);
+    try std.testing.expectEqualStrings(sha256, &std.fmt.bytesToHex(w6.sha256(expected), .lower));
     for ([_]w6.Lane{ .compiled, .direct }) |lane| {
         const actual = try publishAll(image, lane, input, quantum);
         defer a.free(actual);
@@ -330,8 +331,18 @@ test "multi-shot and W6 resident publication bytes agree across the three realiz
     defer a.free(image);
     const input = try workloads.arguments(a, .multi_shot, 0);
     defer a.free(input);
-    try residents(image, input, 5);
-    try residents(w6.image, null, w6.quantum);
+    try residents(
+        image,
+        input,
+        5,
+        "f8df7eae0208ae8a64dfa2a96f8c6c91fef1a346e49417a3658b431790107ef6",
+    );
+    try residents(
+        w6.image,
+        null,
+        w6.quantum,
+        "b4eebfda04d404a7beddc3047b6ef86f9dc052d50ef3e78e7902dc8a699cbca8",
+    );
 }
 
 const Scalar = union(enum) { value: [8]u8, failed: [8]u8, refused };
