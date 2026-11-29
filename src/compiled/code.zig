@@ -26,11 +26,11 @@ pub const Refusal = union(enum) {
     unsupported_target,
     allocation,
     reference_limit,
+    lowering: struct { image: Role, reason: Error, block: ?data.program.Id },
+    validation: struct { image: Role, at: verify.Diagnostic },
     literal_extent: struct { image: Role, index: data.program.Id, extent: literals.Extent },
     capacity: struct { image: Role, required_bytes: u64 },
     guest_extent: struct { guest: [32]u8, extent: literals.Extent },
-    lowering: struct { image: Role, reason: Error, block: ?data.program.Id },
-    validation: struct { image: Role, at: verify.Diagnostic },
 };
 
 const Attempt = struct {

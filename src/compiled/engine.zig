@@ -130,7 +130,8 @@ pub const Engine = struct {
     }
 
     fn moveWidth(image: *const kci.Image) u32 {
-        const marks = std.math.divCeil(u32, image.slots_max, @sizeOf(Word)) catch unreachable;
+        const whole = image.slots_max / @sizeOf(Word);
+        const marks = whole + @intFromBool(image.slots_max % @sizeOf(Word) != 0);
         return @max(marks, image.moves_max);
     }
 
