@@ -1493,7 +1493,11 @@ fn configureWasmModules(
             .{ .name = "packaged_runtime", .module = wasm_runtime },
         },
     });
-    current_module.addOptions("compiler_options", dependencies.compiler.kernel);
+    const fixed_core = if (realization) |name| std.mem.eql(u8, name, "core") else false;
+    current_module.addOptions("compiler_options", if (fixed_core)
+        dependencies.compiler.kernel_core
+    else
+        dependencies.compiler.kernel);
     current_module.addOptions("kernel_options", current_options);
     current_module.addOptions("kosmos_selection", dependencies.selection);
 
@@ -2347,6 +2351,7 @@ const CompilerOptions = struct {
     strict: *std.Build.Step.Options,
     comparison: *std.Build.Step.Options,
     kernel_comparison: *std.Build.Step.Options,
+    kernel_core: *std.Build.Step.Options,
     host: *std.Build.Step.Options,
     kernel: *std.Build.Step.Options,
     source_paths: []const []const u8,
@@ -2397,6 +2402,7 @@ fn compilerOptions(b: *std.Build, options: Options) CompilerOptions {
         .{ &result.strict, options.target, true },
         .{ &result.comparison, options.host, false },
         .{ &result.kernel_comparison, kernelTarget(b, options.profile), false },
+        .{ &result.kernel_core, kernelTarget(b, options.profile), false },
         .{ &result.host, options.host, false },
         .{ &result.kernel, kernelTarget(b, options.profile), false },
     }) |selected| {
@@ -2414,6 +2420,7 @@ fn compilerOptions(b: *std.Build, options: Options) CompilerOptions {
         const compare = selected[0] == &result.comparison or
             selected[0] == &result.kernel_comparison;
         item.addOption(bool, "compare_candidate", compare);
+        item.addOption(bool, "fixed_core", selected[0] == &result.kernel_core);
         selected[0].* = item;
     }
     return result;

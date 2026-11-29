@@ -29,6 +29,8 @@ try {
   assert.equal(kosmos.packageVersion, manifest.version);
   const kernelPath = join(root, "kosmos-kernel.wasm");
   const bytes = new Uint8Array(await readFile(kernelPath));
+  const baselineKernelBytes = 1_634_189;
+  assert.ok(4 * bytes.length <= 5 * baselineKernelBytes, "shipping kernel is " + bytes.length + " bytes");
   const expectedSha256 = createHash("sha256").update(bytes).digest("hex");
   const image = new Uint8Array(execFileSync(fixtures, ["image", "install"]));
   const input = kosmos.encodeInput({ image, initialArgs: new Uint8Array() });
@@ -62,5 +64,5 @@ try {
   assert.notEqual(nonfile.status, 0); assert.equal(nonfile.stdout.length, 0);
   assert.match(nonfile.stderr.toString(), /WORLD_FILE_NOT_REGULAR/);
   await checkCompanion({ root, scratch, fixtures, kernelPath, expectedSha256, kosmos });
-  console.log(JSON.stringify({ check: "extracted current runtime and CLI", version: manifest.version, kernelSha256: expectedSha256, files: packed.files.length, packageBytes: packed.size }));
+  console.log(JSON.stringify({ check: "extracted current runtime and CLI", version: manifest.version, kernelSha256: expectedSha256, kernelBytes: bytes.length, files: packed.files.length, packageBytes: packed.size }));
 } finally { await rm(scratch, { recursive: true, force: true }); }

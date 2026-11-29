@@ -138,6 +138,7 @@ const schema_count = count: {
 
 const Protocol = struct {
     schemas: [schema_count]p.Schema = undefined,
+    keys: [schema_count]type = undefined,
     length: usize = 0,
     initial: Id = 0,
     state: Id = 0,
@@ -145,6 +146,8 @@ const Protocol = struct {
     command: Id = 0,
 
     inline fn add(self: *Protocol, comptime description: data.schema.native.Info) Id {
+        const key = ShapeSize(description);
+        for (self.keys[0..self.length], 0..) |prior, id| if (prior == key) return id;
         const shape: p.Schema = switch (description) {
             .unit => .unit,
             .boolean => .boolean,
@@ -172,6 +175,7 @@ const Protocol = struct {
             },
         };
         const id = self.length;
+        self.keys[id] = key;
         self.schemas[id] = shape;
         self.length += 1;
         return id;
@@ -185,9 +189,16 @@ const protocol = blk: {
     types.state = types.add(native.info(projection.State));
     types.event = types.add(native.info(service.Event));
     types.command = types.add(native.info(service.Command));
-    std.debug.assert(types.length == schema_count);
-    break :blk types;
+    break :blk .{
+        .schemas = types.schemas[0..types.length].*,
+        .initial = types.initial,
+        .state = types.state,
+        .event = types.event,
+        .command = types.command,
+    };
 };
+
+const protocol_schemas: [protocol.schemas.len]p.Schema = protocol.schemas;
 
 pub fn check(a: Allocator, core: *const artifact.Core, role: Role) Error!void {
     const owner = image(core, role);
@@ -214,7 +225,7 @@ fn checkMain(a: Allocator, core: *const artifact.Core) Error!void {
     const arity: usize = if (has_program) 2 else 1;
     if (function.inputs.len != arity or !std.mem.eql(Id, function.effects, &.{0}) or
         program.effects.len != 1) return error.InvalidCallingConvention;
-    var fixed = try Match.init(a, program.schemas, &protocol.schemas);
+    var fixed = try Match.init(a, program.schemas, &protocol_schemas);
     defer fixed.deinit();
     const layout = bundle.recovery.layout;
     const machine = try machineSchema(core);
@@ -259,7 +270,7 @@ fn checkHelper(a: Allocator, core: *const artifact.Core, role: Role) Error!void 
     if (function.inputs.len != arity or function.effects.len != 0 or program.effects.len != 0)
         return error.InvalidCallingConvention;
     if (role == .projector) {
-        var fixed = try Match.init(a, program.schemas, &protocol.schemas);
+        var fixed = try Match.init(a, program.schemas, &protocol_schemas);
         defer fixed.deinit();
         try fixed.require(function.result, protocol.state);
     } else if (program.schemas[@intCast(function.result)] != .boolean)

@@ -13,6 +13,7 @@ const trusted = @import("../semantic/trusted.zig");
 const capsules = @import("../semantic/capsule.zig");
 const lineage_root = @import("../semantic/lineage_root.zig");
 const Fuel = lineage_root.Fuel;
+const fixed_core = @import("compiler_options").fixed_core;
 pub const Realization = runtime_types.Realization;
 pub const Observation = runtime_types.Observation;
 pub const ExpectedReply = runtime_types.ExpectedReply;
@@ -74,6 +75,10 @@ pub const Execution = struct {
     };
 
     pub fn admit(prepared: *const core.Prepared) Error!Realization {
+        if (fixed_core) {
+            if (prepared.realization != .core) return error.RealizationUnqualified;
+            return .core;
+        }
         if (prepared.realization != .core) try qualification.check(prepared);
         return prepared.realization;
     }
@@ -211,6 +216,7 @@ pub const Execution = struct {
     };
 
     fn engine(self: *Execution) Engine {
+        if (fixed_core) return .{ .core = &self.realized.core };
         return switch (self.realized) {
             .core => |*session| .{ .core = session },
             .direct => |*session| .{ .direct = session },
@@ -369,9 +375,8 @@ pub const Execution = struct {
     }
 
     pub fn deinit(self: *Execution) void {
-        switch (self.realized) {
-            .core => |*session| session.deinit(),
-            .direct => |*session| session.deinit(),
+        switch (self.engine()) {
+            inline .core, .direct => |session| session.deinit(),
             .lockstep => |pair| {
                 pair.deinit();
                 self.allocator.destroy(pair);
