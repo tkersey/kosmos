@@ -2583,6 +2583,7 @@ fn rejectDisposalParent(
     original: horos.data.process_state.State,
     frame: usize,
     schema: u64,
+    kind: ReturnPathKind,
 ) !void {
     const data = horos.data;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -2599,10 +2600,12 @@ fn rejectDisposalParent(
     state.nodes = nodes;
     const encoded = try data.state_image.emit(testing.allocator, state);
     defer testing.allocator.free(encoded);
-    try testing.expectError(
-        error.InvalidState,
-        Session.restoreImage(testing.allocator, image, encoded),
-    );
+    const expected = switch (kind) {
+        .normal_exit => error.CapturedExitOnLiveChain,
+        else => error.InvalidState,
+    };
+    errdefer std.debug.print("disposal parent on {t}\n", .{kind});
+    try testing.expectError(expected, Session.restoreImage(testing.allocator, image, encoded));
 }
 
 fn checkReturnPaths(
@@ -2650,7 +2653,7 @@ fn checkReturnPaths(
     };
     for (std.enums.values(ReturnPathKind)) |kind| if (!seen.contains(kind)) {
         if (selected.get(kind)) |frame| {
-            try rejectDisposalParent(image, state, frame, schema);
+            try rejectDisposalParent(image, state, frame, schema, kind);
             seen.insert(kind);
         }
     };

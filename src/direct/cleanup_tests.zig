@@ -325,6 +325,13 @@ fn rejectSpuriousMarker(
     return error.MissingCleanup;
 }
 
+fn compareLanes(case: Case) !Result {
+    const expected = try run(case, .base, false);
+    for ([_]w6.Lane{ .compiled, .direct }) |lane|
+        try std.testing.expectEqual(expected, try run(case, lane, true));
+    return expected;
+}
+
 test "running cleanup transfers its owned result and settles its oracle outcome at every cut" {
     const cases = [_]Case{
         .{ .image = owned, .result = .completed },
@@ -347,14 +354,15 @@ test "running cleanup transfers its owned result and settles its oracle outcome 
             .failure_reason = "stop",
         },
     };
+    var failures: usize = 0;
     for (cases, 0..) |case, index| {
-        errdefer std.debug.print("cleanup fixture {d}\n", .{index});
-        const expected = try run(case, .base, false);
-        for ([_]w6.Lane{ .compiled, .direct }) |lane| {
-            const actual = try run(case, lane, true);
-            try std.testing.expectEqual(expected, actual);
-        }
+        _ = compareLanes(case) catch |err| {
+            std.debug.print("cleanup fixture {d}: {t}\n", .{ index, err });
+            failures += 1;
+            continue;
+        };
     }
+    try std.testing.expectEqual(0, failures);
 }
 
 test "8.1.0 captured cleanup on the live exit chain is invalid input to restore" {
@@ -459,6 +467,7 @@ test "generated running cleanups settle resume injection reinstall and request a
         .{ .action = .reinstall, .pause = .yields, .cancel_at = 1 },
         .{ .action = .reinstall, .pause = .yields, .cancel_at = 2 },
     };
+    var failures: usize = 0;
     var captures: usize = 0;
     var outcomes = std.enums.EnumArray(@FieldType(Case, "result"), usize).initFill(0);
     for (rows) |row| {
@@ -472,25 +481,29 @@ test "generated running cleanups settle resume injection reinstall and request a
             .fail, .shallow_fail => .failed,
             else => .completed,
         };
-        const yields = if (row.pause != .yields) 0 else row.cancel_at orelse @as(usize, 2);
+        const yields = if (row.pause == .yields) row.cancel_at orelse @as(usize, 2) else 0;
+        const after_resume: usize = @intFromBool(row.action == .resume_value and !cancelled);
         const case: Case = .{
             .image = image,
             .result = if (cancelled) .cancelled else settled,
             .value = if (row.action == .dispose) &completed else &resumed,
             .requests = @intFromBool(row.pause == .request),
-            .yields = if (row.cancel_on_capture) 0 else yields,
+            .yields = if (row.cancel_on_capture) 0 else yields + after_resume,
             .cancel_at = row.cancel_at,
             .cancel_on_capture = row.cancel_on_capture,
         };
-        const expected = try run(case, .base, false);
+        const expected = compareLanes(case) catch |err| {
+            std.debug.print("generated cleanup {t}/{t}: {t}\n", .{ row.action, row.pause, err });
+            failures += 1;
+            continue;
+        };
         captures += expected.captured_cuts;
         outcomes.getPtr(case.result).* += 1;
-        for ([_]w6.Lane{ .compiled, .direct }) |lane|
-            try std.testing.expectEqual(expected, try run(case, lane, true));
     }
     std.debug.print("generated cleanup programs {d}, captured cuts {d}, outcomes {any}\n", .{
         rows.len,
         captures,
         outcomes.values,
     });
+    try std.testing.expectEqual(0, failures);
 }

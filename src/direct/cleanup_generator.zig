@@ -37,7 +37,8 @@ pub fn generate(a: std.mem.Allocator, action: Action, pause: Pause) ![]u8 {
     var replacement = switch (action) {
         .dispose => branch.when_true,
         .fail, .shallow_fail => try b.term(.{ .fail = try b.constant(void, {}) }),
-        .resume_value, .reinstall => continuation,
+        .resume_value => try yieldAfterResume(&b, writer.answer, continuation),
+        .reinstall => continuation,
         .inject => try injection(&b, resume_value.resumption),
     };
     replacement = switch (pause) {
@@ -56,6 +57,12 @@ pub fn generate(a: std.mem.Allocator, action: Action, pause: Pause) ![]u8 {
     var compiled = try source.lower(a, b.module(baseline.entry, baseline.failure));
     defer compiled.deinit();
     return compiled.encode(a);
+}
+
+fn yieldAfterResume(b: *source.Builder, schema: Id, resume_term: Id) !Id {
+    const answer = try b.variable(schema);
+    const result = try b.pure(try b.reference(answer));
+    return b.bind(answer, resume_term, try b.term(.{ .yield_then = result }));
 }
 
 fn injection(b: *source.Builder, token: Id) !Id {
