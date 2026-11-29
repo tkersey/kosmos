@@ -61,7 +61,7 @@ pub const Lockstep = struct {
         fuel: *Fuel,
     ) Error!Lockstep {
         var result: Lockstep = undefined;
-        try result.initialize(allocator, prepared, arguments, null, fuel);
+        try result.initialize(allocator, prepared, arguments, {}, fuel);
         return result;
     }
 
@@ -97,7 +97,7 @@ pub const Lockstep = struct {
         allocator: std.mem.Allocator,
         prepared: *const core.Prepared,
         input: []const u8,
-        root: ?core.Root,
+        root: anytype,
         fuel: *Fuel,
     ) Error!void {
         try qualification.check(prepared);
@@ -116,11 +116,11 @@ pub const Lockstep = struct {
         allocator: std.mem.Allocator,
         prepared: *const core.Prepared,
         input: []const u8,
-        root: ?core.Root,
+        root: anytype,
         fuel: *Fuel,
     ) Error!void {
-        self.reference = if (root) |origin|
-            try core.Session.restoreWithFuel(allocator, prepared, input, origin, fuel)
+        self.reference = if (@TypeOf(root) != void)
+            try core.Session.restoreWithFuel(allocator, prepared, input, root, fuel)
         else
             try core.Session.startWithFuel(allocator, prepared, input, fuel);
     }
@@ -130,9 +130,9 @@ pub const Lockstep = struct {
         allocator: std.mem.Allocator,
         prepared: *const core.Prepared,
         input: []const u8,
-        root: ?core.Root,
+        root: anytype,
     ) Error!void {
-        self.candidate = if (root != null)
+        self.candidate = if (@TypeOf(root) != void)
             try direct.Session.restore(allocator, prepared, input)
         else
             try direct.Session.start(allocator, prepared, input);

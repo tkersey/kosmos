@@ -93,7 +93,7 @@ pub const Execution = struct {
         arguments: []const u8,
         fuel: *Fuel,
     ) Error!Execution {
-        return open(allocator, prepared, arguments, null, fuel);
+        return open(allocator, prepared, arguments, {}, fuel);
     }
 
     pub fn restore(
@@ -120,21 +120,22 @@ pub const Execution = struct {
         allocator: std.mem.Allocator,
         prepared: *const core.Prepared,
         input: []const u8,
-        root: ?core.Root,
+        root: anytype,
         fuel: *Fuel,
     ) Error!Execution {
         const selected = try admit(prepared);
-        if (root) |origin| if (!lineage_root.same(origin, prepared.root)) return error.RootMismatch;
+        if (@TypeOf(root) != void and !lineage_root.same(root, prepared.root))
+            return error.RootMismatch;
         switch (selected) {
             .core => return .{
                 .allocator = allocator,
-                .realized = .{ .core = if (root) |origin|
-                    try core.Session.restoreWithFuel(allocator, prepared, input, origin, fuel)
+                .realized = .{ .core = if (@TypeOf(root) != void)
+                    try core.Session.restoreWithFuel(allocator, prepared, input, root, fuel)
                 else
                     try core.Session.startWithFuel(allocator, prepared, input, fuel) },
             },
             .direct => {
-                var session = if (root != null)
+                var session = if (@TypeOf(root) != void)
                     try direct.Session.restore(allocator, prepared, input)
                 else
                     try direct.Session.start(allocator, prepared, input);
