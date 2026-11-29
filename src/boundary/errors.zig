@@ -50,6 +50,11 @@ const classes = [_]Class{
         InvalidCorrespondence,
         InvalidDeadArguments,
         InvalidDeadComputation,
+        FuelRequired,
+        InvalidEntry,
+        InvalidHelper,
+        InvalidHooks,
+        UnapprovedRoot,
         InvalidEffect,
         InvalidEqualityProof,
         InvalidEvidenceForwarding,
@@ -119,6 +124,7 @@ const classes = [_]Class{
         ContificationLimit,
         EqualityWorkLimit,
         EvidenceWorkLimit,
+        BaseAllowanceExhausted,
         ExpressionWorkLimit,
         HandleExhausted,
         HandlerWorkLimit,
@@ -177,6 +183,7 @@ const classes = [_]Class{
         NoOperation,
         OperationInProgress,
         RealizationUnqualified,
+        RootMismatch,
         StaleRuntimeBinding,
         UnfinishedSession,
         UnprojectableCut,
@@ -216,7 +223,7 @@ fn classify(comptime name: []const u8) Error {
         @setEvalBranchQuota(20_000);
         for (classes) |class| {
             for (@typeInfo(class.reasons).error_set.error_names.?) |entry| {
-                if (std.mem.eql(u8, entry, name)) return class.result;
+                if (@field(anyerror, entry) == @field(anyerror, name)) return class.result;
             }
         }
         @compileError("unclassified internal error: " ++ name);

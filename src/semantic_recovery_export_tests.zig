@@ -12,7 +12,11 @@ comptime {
     _ = @import("semantic/recovery_backend.zig");
 }
 
-fn checkSource(exported: anytype, candidate: *const trusted.Artifact) !void {
+fn checkSource(
+    exported: anytype,
+    definition: *const legacy.SourceDefinition,
+    candidate: *const trusted.Artifact,
+) !void {
     const v = exported.value;
     const bundle = try candidate.bundle();
     const retained = try trusted.kept(&exported.retained);
@@ -24,16 +28,16 @@ fn checkSource(exported: anytype, candidate: *const trusted.Artifact) !void {
     try std.testing.expectEqual(v.selected.module.entry, v.selected_entries.service);
     try std.testing.expectEqual(v.generic.module.entry, v.generic_entries.service);
     try std.testing.expectEqual(
-        (try compiler.sourceModule(exported.definition.module())).digest,
+        (try compiler.sourceModule(definition.module())).digest,
         v.generic.digest,
     );
-    for (v.helpers, try candidate.helpers(), exported.definition.helpers) |helper, image, entry| {
+    for (v.helpers, try candidate.helpers(), definition.helpers) |helper, image, entry| {
         try std.testing.expectEqual(image.identity(), helper.image);
         try std.testing.expectEqual(entry, helper.source.module.entry);
         try std.testing.expectEqual(
-            (try compiler.sourceModule(exported.definition.builder.module(
+            (try compiler.sourceModule(definition.builder.module(
                 entry,
-                exported.definition.failure,
+                definition.failure,
             ))).digest,
             helper.source.digest,
         );
@@ -62,7 +66,7 @@ fn checkSource(exported: anytype, candidate: *const trusted.Artifact) !void {
 fn checkRecoveryExport(candidate: *const trusted.Artifact) !trusted.Artifact {
     var exported: compiler.ExportedRecoverySource = try compiler.exportRecoverySource(a, candidate);
     defer exported.deinit();
-    try checkSource(&exported, candidate);
+    try checkSource(&exported, &exported.definition, candidate);
     if (exported.value.evidence.derivation) |d| {
         try std.testing.expect(data.record.overlaps(
             []const u8,
@@ -105,13 +109,13 @@ fn checkLegacyExport(exported: *const compiler.ExportedSource) !void {
     defer arena.deinit();
     const protected = try roles.selected(
         arena.allocator(),
-        roles.roots(&exported.definition),
+        roles.roots(&exported.definition.?),
         @as([]const Function, &.{}),
         &work,
     );
     try std.testing.expect(data.record.equal(
         []const legacy.SourceRole,
-        &bundle.generic_roles,
+        bundle.generic_roles,
         protected,
     ));
     const bindings = try horos.source.recovery.parameters(
@@ -140,7 +144,7 @@ test "public checked source export preserves ordinary compiler types and lowerin
     inline for (.{ compiler.exportSource, compiler.exportBuiltinSource }) |exporter| {
         var result: compiler.ExportedSource = try exporter(a, &ordinary);
         defer result.deinit();
-        try checkSource(&result, &ordinary);
+        try checkSource(&result, &result.definition.?, &ordinary);
         try checkLegacyExport(&result);
     }
 }
@@ -226,8 +230,12 @@ fn expectOrdinaryRoots(
     defer admitted.deinit();
     var ordinary = try legacy.exportBuiltinSource(a, &(try trusted.view(&admitted)).borrow());
     defer ordinary.deinit();
-    const roots = @import("semantic/recovery_roles.zig").roots(&ordinary.definition);
-    try std.testing.expect(data.record.equal(@TypeOf(roots), ordinary.value.generic_roles, roots));
+    const roots = @import("semantic/recovery_roles.zig").roots(&ordinary.definition.?);
+    try std.testing.expect(data.record.equal(
+        []const legacy.SourceRole,
+        ordinary.value.generic_roles,
+        &roots,
+    ));
 }
 
 test "admitted guest program records transfer within explicit work and storage allowances" {

@@ -25,11 +25,11 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Host.encodeRuntime` | fn | `fn (*Host, RuntimeArtifact, Allocator) Error![]u8` |
 | `kosmos.Host.runtimeManifest` | fn | `fn (*Host, RuntimeArtifact, Allocator) Error!Manifest` |
 | `kosmos.Host.runtimeImage` | fn | `fn (*Host, RuntimeArtifact, Allocator) Error![]u8` |
-| `kosmos.Host.validateRuntime` | fn | `fn (*Host, RuntimeArtifact, Allocator) Error!void` |
-| `kosmos.Host.validateRuntimeAgainst` | fn | `fn (*Host, RuntimeArtifact, RuntimeArtifact, Allocator) Error!void` |
-| `kosmos.Host.deriveRecord` | fn | `fn (*Host, RuntimeArtifact, Allocator, []const u8, Compiler.RecordProposal) Error![]u8` |
+| `kosmos.Host.validateRuntime` | fn | `fn (*Host, RuntimeArtifact, Allocator, Compiler.ValidationPolicy) Error!void` |
+| `kosmos.Host.validateRuntimeAgainst` | fn | `fn (*Host, RuntimeArtifact, RuntimeArtifact, Allocator, Compiler.ValidationPolicy) Error!void` |
+| `kosmos.Host.deriveRecord` | fn | `fn (*Host, RuntimeArtifact, Allocator, []const u8, Compiler.RecordProposal, Compiler.ValidationPolicy) Error![]u8` |
 | `kosmos.Host.prepare` | fn | `fn (*Host, Allocator, []const u8, Realization) Error!Prepared` |
-| `kosmos.Host.prepareWithRuntime` | fn | `fn (*Host, Allocator, []const u8, RuntimeArtifact) Error!Prepared` |
+| `kosmos.Host.prepareWithRuntime` | fn | `fn (*Host, Allocator, []const u8, RuntimeArtifact, Compiler.ValidationPolicy) Error!Prepared` |
 | `kosmos.Host.derive` | fn | `fn (*Host, Prepared, Realization) Error!Prepared` |
 | `kosmos.Host.releasePrepared` | fn | `fn (*Host, Prepared) error{Busy, InvalidHandle}!void` |
 | `kosmos.Host.hooksEnabled` | fn | `fn (*Host, Prepared) Error!bool` |
@@ -37,30 +37,30 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Host.inspect` | fn | `fn (*Host, Prepared, Allocator, []const u8, Views.Scope, ?[]const bool) Error![]u8` |
 | `kosmos.Host.inspectDetailed` | fn | `fn (*Host, Prepared, Allocator, []const u8, Views.Scope, Views.Disclosure) Error![]u8` |
 | `kosmos.Host.inspectOuter` | fn | `fn (*Host, Prepared, Allocator, []const u8, Views.Disclosure, Digest) Error![]u8` |
-| `kosmos.Host.start` | fn | `fn (*Host, Prepared, Allocator, []const u8) Error!Resident` |
-| `kosmos.Host.restore` | fn | `fn (*Host, Prepared, Allocator, []const u8) Error!Resident` |
-| `kosmos.Host.restoreCapsule` | fn | `fn (*Host, Prepared, Allocator, []const u8, Capsule.Verifier) Error!Resident` |
-| `kosmos.Host.publish` | fn | `fn (*Host, Resident, Destination, Control, Publish) Error!Publication` |
-| `kosmos.Host.beginAdvance` | fn | `fn (*Host, Resident, Control, u64) Error!void` |
-| `kosmos.Host.pump` | fn | `fn (*Host, Resident, u64) Error!Pump` |
-| `kosmos.Host.checkpoint` | fn | `fn (*Host, Resident, Allocator) Error![]u8` |
+| `kosmos.Host.start` | fn | `fn (*Host, Prepared, Allocator, []const u8, ?u64) struct { result: Error!Resident, remaining: ?u64 }` |
+| `kosmos.Host.restore` | fn | `fn (*Host, Prepared, Allocator, []const u8, ProducingRoot, ?u64) struct { result: Error!Resident, remaining: ?u64 }` |
+| `kosmos.Host.restoreCapsule` | fn | `fn (*Host, Prepared, Allocator, []const u8, Capsule.Verifier, ?RuntimeArtifact, Compiler.ValidationPolicy, ?u64) struct { result: Error!Resident, remaining: ?u64 }` |
+| `kosmos.Host.publish` | fn | `fn (*Host, Resident, Destination, Control, Publish) struct { result: Error!Publication, remaining: ?u64 }` |
+| `kosmos.Host.beginAdvance` | fn | `fn (*Host, Resident, Control, u64, ?u64) struct { result: Error!void, remaining: ?u64 }` |
+| `kosmos.Host.pump` | fn | `fn (*Host, Resident, u64) struct { result: Error!Pump, remaining: ?u64 }` |
+| `kosmos.Host.checkpoint` | fn | `fn (*Host, Resident, Allocator, ?u64) struct { result: Error!RootedCheckpoint, remaining: ?u64 }` |
 | `kosmos.Host.residentRealization` | fn | `fn (*Host, Resident) Error!Realization` |
 | `kosmos.Host.residentRuntime` | fn | `fn (*Host, Resident) Error!RuntimeArtifact` |
-| `kosmos.Host.runtimeBinding` | fn | `fn (*Host, Resident) Error!Capsule.Binding` |
-| `kosmos.Host.runtimeObservation` | fn | `fn (*Host, Resident, Allocator) Error!RuntimeObservation` |
-| `kosmos.Host.publishCapsule` | fn | `fn (*Host, Resident, Allocator, Capsule.Kind, Capsule.Provenance) Error!CapsuleReceipt` |
-| `kosmos.Host.realize` | fn | `fn (*Host, Resident, Capsule.Binding, RuntimeArtifact, Capsule.Provenance, Capsule.SwitchOwner) Error!Capsule.SwitchDecision` |
+| `kosmos.Host.runtimeBinding` | fn | `fn (*Host, Resident, ?u64) struct { result: Error!Capsule.Binding, remaining: ?u64 }` |
+| `kosmos.Host.runtimeObservation` | fn | `fn (*Host, Resident, Allocator, ?u64) struct { result: Error!RuntimeObservation, remaining: ?u64 }` |
+| `kosmos.Host.publishCapsule` | fn | `fn (*Host, Resident, Allocator, Capsule.Kind, Capsule.Provenance, ?u64) struct { result: Error!CapsuleReceipt, remaining: ?u64 }` |
+| `kosmos.Host.realize` | fn | `fn (*Host, Resident, Capsule.Binding, RuntimeArtifact, Capsule.Provenance, Capsule.SwitchOwner, Compiler.ValidationPolicy, ?u64) struct { result: Error!Capsule.SwitchDecision, remaining: ?u64 }` |
 | `kosmos.Host.resolveRealization` | fn | `fn (*Host, Resident, Capsule.SwitchOwner) Error!Capsule.SwitchDecision` |
-| `kosmos.Host.takeCheckpoint` | fn | `fn (*Host, Resident, Allocator) Error![]u8` |
+| `kosmos.Host.takeCheckpoint` | fn | `fn (*Host, Resident, Allocator, ?u64) struct { result: Error!RootedCheckpoint, remaining: ?u64 }` |
 | `kosmos.Host.transferCheckpoint` | fn | `fn (*Host, Resident, Checkpoint) Error!void` |
 | `kosmos.Host.transferCapsule` | fn | `fn (*Host, Resident, CapsuleReceipt, Capsule.Kind) Error!void` |
 | `kosmos.Host.close` | fn | `fn (*Host, Resident) Error!void` |
 | `kosmos.Host.releaseResident` | fn | `fn (*Host, Resident) Error!void` |
 | `kosmos.Host.discardResident` | fn | `fn (*Host, Resident) error{Busy, InvalidHandle}!void` |
-| `kosmos.Host.startExperiment` | fn | `fn (*Host, RuntimeArtifact, Allocator, []const u8, []const u8) Error!Experiment` |
+| `kosmos.Host.startExperiment` | fn | `fn (*Host, RuntimeArtifact, Allocator, []const u8, []const u8, ProducingRoot) Error!Experiment` |
 | `kosmos.Host.restoreExperiment` | fn | `fn (*Host, RuntimeArtifact, Allocator, []const u8, []const u8) Error!Experiment` |
-| `kosmos.Host.beginExperiment` | fn | `fn (*Host, Experiment, ExperimentControl, u64) Error!void` |
-| `kosmos.Host.pumpExperiment` | fn | `fn (*Host, Experiment, u64) Error!ExperimentPump` |
+| `kosmos.Host.beginExperiment` | fn | `fn (*Host, Experiment, ExperimentControl, u64, ?u64) struct { result: Error!void, remaining: ?u64 }` |
+| `kosmos.Host.pumpExperiment` | fn | `fn (*Host, Experiment, u64) struct { result: Error!ExperimentPump, remaining: ?u64 }` |
 | `kosmos.Host.experimentSegment` | fn | `fn (*Host, Experiment, Allocator) Error!ExperimentSegment` |
 | `kosmos.Host.checkpointExperiment` | fn | `fn (*Host, Experiment, Allocator) Error![]u8` |
 | `kosmos.Host.experimentStatus` | fn | `fn (*Host, Experiment) error{Busy, InvalidHandle}!ExperimentStatus` |
@@ -73,12 +73,15 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.default_realization` | value | `Realization = .direct` |
 | `kosmos.Control` | union | `(invocation.ControlTag) { none: void, reply: []const u8, resume_yield: void, cancel: Reason }` |
 | `kosmos.Reason` | union | `(invocation.ReasonTag) { text: []const u8, bytes: []const u8 }` |
-| `kosmos.Publish` | struct | `{ quantum: ?u64 = null, checkpoint: CheckpointMode = .none, trace_buffer: ?[]u8 = null }` |
+| `kosmos.Publish` | struct | `{ quantum: ?u64 = null, checkpoint: CheckpointMode = .none, trace_buffer: ?[]u8 = null, base_transitions: ?u64 = null }` |
 | `kosmos.Destination` | union | `(enum(u1)) { encoded: Allocator = 0, buffer: []u8 = 1 }` |
+| `kosmos.ProducingRoot` | union | `(enum(u1)) { build: Digest = 0, authored: semantic.lineage_root.Approved = 1 }` |
+| `kosmos.RootedCheckpoint` | struct | `{ state: []u8, producer: ProducingRoot }` |
+| `kosmos.packaged_root` | value | `ProducingRoot = .{ .build = { 197, 40, 233, 51, 179, 64, 133, 108, 99, 66, 211, 40, 86, 216, 61, 84, 185, 70, 57, 137, 157, 143, 227, 19, 28, 115, 93, 41, 239, 14, 6, 34 } }` |
 | `kosmos.CheckpointMode` | enum | `(u2) { none = 0, inline_state = 1, receipt = 2 }` |
-| `kosmos.Publication` | struct | `{ outcome: Published, checkpoint: ?Checkpoint, trace: ?Instrumentation.Output, guest_work: u64 }` |
+| `kosmos.Publication` | struct | `{ producer: ProducingRoot, outcome: Published, checkpoint: ?Checkpoint, trace: ?Instrumentation.Output, guest_work: u64 }` |
 | `kosmos.Published` | union | `(enum(u1)) { encoded: []u8 = 0, buffer: usize = 1 }` |
-| `kosmos.Checkpoint` | struct | `{ state: []u8, pending_digest: ?Digest, ticket: Ticket }` |
+| `kosmos.Checkpoint` | struct | `{ state: []u8, producer: ProducingRoot, pending_digest: ?Digest, ticket: Ticket }` |
 | `kosmos.CapsuleReceipt` | struct | `{ capsule: []u8, ticket: Ticket }` |
 | `kosmos.Ticket` | struct | `{ issuer: u64, generation: u64, outer_revision: ?u64, kind: ?Capsule.Kind }` |
 | `kosmos.RuntimeObservation` | struct | `{ observation: []u8, guest_work: u64, binding: Capsule.Binding }` |
@@ -91,7 +94,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Manifest.Lineage` | struct | `{ root: Digest, parent: Digest, generic_source: Digest, selected_source: Digest, checker: []u8, input: enum (u1) { program_and_initial = 0, initial = 1 } }` |
 | `kosmos.Requirements` | struct | `{ base: []const u8, admission: []const u8, bridge: []const u8 }` |
 | `kosmos.ExperimentControl` | union | `(enum(u2)) { none: void = 0, answer: []const u8 = 1, resume_yield: void = 2, cancel: Reason = 3 }` |
-| `kosmos.ExperimentSegment` | struct | `{ checkpoint: []u8, observation: []u8, guest_work: u64, stage: ExperimentStatus.Stage }` |
+| `kosmos.ExperimentSegment` | struct | `{ producer: ProducingRoot, checkpoint: []u8, observation: []u8, guest_work: u64, stage: ExperimentStatus.Stage }` |
 | `kosmos.ExperimentPump` | union | `(enum(u1)) { suspended: void = 0, complete: ExperimentSegment = 1 }` |
 | `kosmos.ExperimentStatus` | struct | `{ phase: ExperimentStatus.Phase, stage: ExperimentStatus.Stage, guest_work: u64 }` |
 | `kosmos.ExperimentStatus.Phase` | enum | `(u3) { initializing = 0, advancing = 1, observing = 2, projecting = 3, ready = 4 }` |
@@ -100,6 +103,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Error` | error set | `error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}` |
 | `kosmos.Capsule` | namespace |  |
 | `kosmos.Capsule.identity` | value | `*const [24:0]u8 = "kosmos.runtime-capsule/1"` |
+| `kosmos.Capsule.rooted_identity` | value | `*const [24:0]u8 = "kosmos.runtime-capsule/2"` |
 | `kosmos.Capsule.Kind` | enum | `(u1) { guest_cut = 0, outer_execution = 1 }` |
 | `kosmos.Capsule.Reference` | struct | `{ digest: Digest, bytes: u64 }` |
 | `kosmos.Capsule.Record` | struct | `{ contract: []const u8 = "kosmos.runtime-capsule/1", kind: Capsule.Kind, source: Digest, artifact: Capsule.Reference, realization: struct { image: Capsule.Reference, identity: Digest }, guest: struct { image: Capsule.Reference, identity: Digest }, checkpoint: Capsule.Reference, initial: Capsule.Reference, command: Capsule.Reference, requirements: Requirements, last_cut: ?Cut, guest_revision: u64, outer_revision: u64, operation: ?Capsule.Operation, disposition: Capsule.Disposition, dependencies: []const Capsule.Reference, provenance: Capsule.Provenance }` |
@@ -115,6 +119,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Capsule.Command` | union | `(enum(u2)) { advance: struct { control: ExperimentControl, quantum: u64 } = 0, observe: void = 1, project: void = 2, finish: void = 3 }` |
 | `kosmos.Capsule.OuterView` | struct | `{ contract: []const u8 = "kosmos.outer-view/1", capsule: Capsule.Record, state: Views.DetailedView }` |
 | `kosmos.Capsule.read` | fn | `fn (Allocator, []const u8) Error!Capsule.Envelope` |
+| `kosmos.Capsule.producingRoot` | fn | `fn (Capsule.Record) Error!?Capsule.Reference` |
 | `kosmos.Capsule.readCommand` | fn | `fn (Allocator, []const u8) Error!Capsule.Command` |
 | `kosmos.Capsule.outerViewSchema` | fn | `fn (Allocator) Error![]u8` |
 | `kosmos.Views` | namespace |  |
@@ -153,6 +158,8 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Compiler` | namespace |  |
 | `kosmos.Compiler.checker_identity` | value | `*const [24:0]u8 = "kosmos.source-relation/1"` |
 | `kosmos.Compiler.Policy` | struct | `{ work: u64 = 8000000, keys_per_function: usize = 128, depth: usize = 1024 }` |
+| `kosmos.Compiler.ValidationPolicy` | struct | `{ work: u64 = 64000000, approved_roots: []const Digest = &.{} }` |
+| `kosmos.Compiler.RootSource` | struct | `{ module: source.ast.Module, roles: []const Compiler.SourceRole, entries: Compiler.SourceEntries, helpers: [4]u64, hooks: semantic.authored_root.Hooks = .{ .control = null, .storage = null } }` |
 | `kosmos.Compiler.Options` | struct | `{ hooks: Instrumentation.Hooks = .{ .control = false, .storage = false }, policy: Compiler.Policy = .{ .work = 8000000, .keys_per_function = 128, .depth = 1024 } }` |
 | `kosmos.Compiler.horos_package` | value | `*const [56:0]u8 = "horos-8.1.0-flclaFUyWwCl9i01zOWnYBP9dkda_CL0XC7trjnM4E_O"` |
 | `kosmos.Compiler.RecordProposal` | struct | `{ selected: source.ast.Module, steps: []const source.relation_record.Step, interfaces: ?Compiler.Interfaces = null }` |
@@ -160,7 +167,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Compiler.Interfaces` | struct | `{ roles: []const Compiler.SourceRole, entries: Compiler.SourceEntries, helpers: [4]u64, layout: Compiler.Layout, input: enum (u1) { program_and_initial = 0, initial = 1 } }` |
 | `kosmos.Compiler.Source` | union | `(enum(u1)) { lowering: Compiler.Lowering = 0, transport: Compiler.Transport = 1 }` |
 | `kosmos.Compiler.ExportedSource` | struct | `{ approved_root: Digest, source: Compiler.Source }` |
-| `kosmos.Compiler.Lowering` | struct | `{ realization: Digest, image: Digest, emitter: Digest, guest: ?Digest, requirements: Requirements, bridge: program.Effect, generic: Compiler.SourceModule, selected: Compiler.SourceModule, helpers: [4]Compiler.SourceHelper, generic_entries: Compiler.SourceEntries, selected_entries: Compiler.SourceEntries, generic_roles: [9]Compiler.SourceRole, selected_roles: []const Compiler.SourceRole, generic_pure_entries: [6]Compiler.PureEntry, parameters: []const source.activation_lower.RecoveryBinding, anchors: []const Compiler.Anchor, branch_returns: []const u64, template_entries: []const u64, evidence: Compiler.Evidence, construction: ?Compiler.Construction = null, lineage: ?Compiler.Lineage = null }` |
+| `kosmos.Compiler.Lowering` | struct | `{ realization: Digest, image: Digest, emitter: Digest, guest: ?Digest, requirements: Requirements, bridge: program.Effect, generic: Compiler.SourceModule, selected: Compiler.SourceModule, helpers: [4]Compiler.SourceHelper, generic_entries: Compiler.SourceEntries, selected_entries: Compiler.SourceEntries, generic_roles: []const Compiler.SourceRole, selected_roles: []const Compiler.SourceRole, generic_pure_entries: []const Compiler.PureEntry, parameters: []const source.activation_lower.RecoveryBinding, anchors: []const Compiler.Anchor, branch_returns: []const u64, template_entries: []const u64, evidence: Compiler.Evidence, construction: ?Compiler.Construction = null, lineage: ?Compiler.Lineage = null }` |
 | `kosmos.Compiler.Transport` | struct | `{ realization: Digest, image: Digest, emitter: Digest, guest: ?Digest, requirements: Requirements, bridge: program.Effect, generic: Compiler.SourceModule, selected: Compiler.SourceModule, helpers: [4]Compiler.SourceHelper, generic_entries: Compiler.SourceEntries, selected_entries: Compiler.SourceEntries, generic_roles: [9]Compiler.SourceRole, selected_roles: []const Compiler.SourceRole, generic_pure_entries: [6]Compiler.PureEntry, parameters: []const source.activation_lower.RecoveryBinding, anchors: []const Compiler.Anchor, branch_returns: []const u64, template_entries: []const u64, evidence: struct { transport: []const u8, derivation: ?Compiler.Derivation } }` |
 | `kosmos.Compiler.SourceModule` | struct | `{ module: source.ast.Module, digest: Digest }` |
 | `kosmos.Compiler.SourceHelper` | struct | `{ role: enum (u2) { projector = 0, storage = 1, clone_context = 2, clone_rebase = 3 }, source: Compiler.SourceModule, image: Digest }` |
@@ -177,7 +184,8 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Compiler.Parameter` | struct | `{ ordinal: u64, slot: u64, schema: u64 }` |
 | `kosmos.Compiler.compile` | fn | `fn (Allocator, ?[]const u8, Compiler.Options) Error![]u8` |
 | `kosmos.Compiler.sourceReferences` | fn | `fn (Allocator, source.ast.Module) Error!Compiler.SourceReferences` |
-| `kosmos.Compiler.exportSource` | fn | `fn (Allocator, []const u8, Digest) Error!Compiler.ExportedSource` |
+| `kosmos.Compiler.compileRoot` | fn | `fn (Allocator, Compiler.RootSource, Instrumentation.Hooks) Error![]u8` |
+| `kosmos.Compiler.exportSource` | fn | `fn (Allocator, []const u8, Digest, Compiler.ValidationPolicy) Error!Compiler.ExportedSource` |
 
 ## kosmos.Diagnostics: unstable
 
@@ -304,7 +312,7 @@ these declarations reachable through stable types and signatures stay unchanged.
 ## Handle positions
 
 Every parameter of a Host operation (a function whose first parameter is `*Host`) whose
-type is a handle, as `operation:parameter` with the Host at 0. Each simulated misuse event
+type is a handle or optional handle, as `operation:parameter` with the Host at 0. Each simulated misuse event
 passes an invalid handle of every kind in every one of these positions
 (`src/boundary/sites.zig`, `src/direct/simulation.zig`), and each call must be refused with
 `InvalidHandle` without changing a live object.
@@ -313,7 +321,7 @@ passes an invalid handle of every kind in every one of these positions
 |---|---|---|
 | `Prepared` | 13 | `derive:1, releasePrepared:1, hooksEnabled:1, retainRuntime:1, inspect:1, inspectDetailed:1, inspectOuter:1, start:1, restore:1, restoreCapsule:1, Diagnostics.derive:1, Diagnostics.deriveBase:1, Diagnostics.selection:1` |
 | `Resident` | 21 | `publish:1, beginAdvance:1, pump:1, checkpoint:1, residentRealization:1, residentRuntime:1, runtimeBinding:1, runtimeObservation:1, publishCapsule:1, realize:1, resolveRealization:1, takeCheckpoint:1, transferCheckpoint:1, transferCapsule:1, close:1, releaseResident:1, discardResident:1, Diagnostics.realization:1, Diagnostics.physical:1, Diagnostics.observeStatistics:1, Diagnostics.statistics:1` |
-| `RuntimeArtifact` | 15 | `copyRuntime:1, releaseRuntime:1, artifactIdentity:1, approvedRootIdentity:1, encodeRuntime:1, runtimeManifest:1, runtimeImage:1, validateRuntime:1, validateRuntimeAgainst:1, validateRuntimeAgainst:2, deriveRecord:1, prepareWithRuntime:3, realize:3, startExperiment:1, restoreExperiment:1` |
+| `RuntimeArtifact` | 16 | `copyRuntime:1, releaseRuntime:1, artifactIdentity:1, approvedRootIdentity:1, encodeRuntime:1, runtimeManifest:1, runtimeImage:1, validateRuntime:1, validateRuntimeAgainst:1, validateRuntimeAgainst:2, deriveRecord:1, prepareWithRuntime:3, restoreCapsule:5, realize:3, startExperiment:1, restoreExperiment:1` |
 | `Experiment` | 6 | `beginExperiment:1, pumpExperiment:1, experimentSegment:1, checkpointExperiment:1, experimentStatus:1, releaseExperiment:1` |
 
 ## Types reached without a public name
@@ -323,6 +331,18 @@ public name. A host names them through the declaration that reaches them.
 
 | Type | Kind | Fields |
 |---|---|---|
+| `boundary.host.Metered(boundary.registry.Handle(boundary.host.Running))` | struct | `{ result: Error!Resident, remaining: ?u64 }` |
+| `boundary.host.Metered(boundary.host.Publication)` | struct | `{ result: Error!Publication, remaining: ?u64 }` |
+| `boundary.host.Metered(void)` | struct | `{ result: Error!void, remaining: ?u64 }` |
+| `boundary.host.Metered(boundary.host.Pump)` | struct | `{ result: Error!Pump, remaining: ?u64 }` |
+| `boundary.host.Metered(boundary.host.RootedCheckpoint)` | struct | `{ result: Error!RootedCheckpoint, remaining: ?u64 }` |
+| `boundary.host.Metered(semantic.capsule.Binding)` | struct | `{ result: Error!Capsule.Binding, remaining: ?u64 }` |
+| `boundary.host.Metered(boundary.host.RuntimeObservation)` | struct | `{ result: Error!RuntimeObservation, remaining: ?u64 }` |
+| `boundary.host.Metered(boundary.host.CapsuleReceipt)` | struct | `{ result: Error!CapsuleReceipt, remaining: ?u64 }` |
+| `boundary.host.Metered(semantic.capsule.SwitchDecision)` | struct | `{ result: Error!Capsule.SwitchDecision, remaining: ?u64 }` |
+| `boundary.host.Metered(boundary.host.ExperimentPump)` | struct | `{ result: Error!ExperimentPump, remaining: ?u64 }` |
+| `semantic.lineage_root.Approved` | struct | `{ identity: Digest, bytes: u64, source: Digest }` |
+| `semantic.authored_root.Hooks` | struct | `{ control: ?u64 = null, storage: ?u64 = null }` |
 | `interpreter_v2.store.Statistics` | struct | `{ added_nodes: u64 = 0, copied_blob_bytes: u64 = 0, traced_nodes: u64 = 0, traced_edges: u64 = 0, swept_slots: u64 = 0, journal_nodes: u64 = 0, journal_blobs: u64 = 0, aggregate_field_copies: u64 = 0, owned_blob_bytes: u64 = 0, collection_index_checks: u64 = 0, collection_range_checks: u64 = 0, retirement_table_entries: u64 = 0, blob_retirements: u64 = 0, base_field_evaluations: u64 = 0, base_move_slot_reads: u64 = 0, field_projection_hits: u64 = 0, field_projection_scans: u64 = 0, element_projection_hits: u64 = 0 }` |
 | `semantic.session.Selection` | union | `(enum(u2)) { base: void = 0, pending: void = 1, compiled: void = 2, refused: compiled.code.Refusal = 3 }` |
 | `compiled.session.Deopts` | struct | `{ fuel: u64 = 0, depth: u64 = 0, allocation: u64 = 0, reopts: u64 = 0, blocked: u64 = 0 }` |

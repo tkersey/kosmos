@@ -1588,7 +1588,11 @@ const Handles = struct {
         };
         inline for (order) |Object| {
             if (Object == contract.Experiment and self.state.len == 0)
-                self.state = try host.checkpoint(self.owned(host, contract.Resident), allocator);
+                self.state = (try host.checkpoint(
+                    self.owned(host, contract.Resident),
+                    allocator,
+                    null,
+                ).result).state;
             live[kindOf(Object)] = @backingInt(try self.create(allocator, host, Object));
         }
     }
@@ -1621,13 +1625,15 @@ const Handles = struct {
                 self.owned(host, contract.Prepared),
                 allocator,
                 self.arguments,
-            ),
+                null,
+            ).result,
             contract.RuntimeArtifact => host.retainRuntime(self.owned(host, contract.Prepared)),
             contract.Experiment => host.startExperiment(
                 self.owned(host, contract.RuntimeArtifact),
                 allocator,
                 self.image,
                 self.state,
+                contract.packaged_root,
             ),
             else => @compileError("no misuse fixture creates " ++ @typeName(Object)),
         };
@@ -1637,7 +1643,11 @@ const Handles = struct {
         const host = self.host;
         switch (@TypeOf(handle)) {
             contract.Prepared => try host.releasePrepared(handle),
-            contract.Resident => allocator.free(try host.takeCheckpoint(handle, allocator)),
+            contract.Resident => allocator.free((try host.takeCheckpoint(
+                handle,
+                allocator,
+                null,
+            ).result).state),
             contract.RuntimeArtifact => try host.releaseRuntime(handle),
             contract.Experiment => try host.releaseExperiment(handle),
             else => @compileError("no misuse fixture consumes " ++ @typeName(@TypeOf(handle))),
@@ -1691,7 +1701,12 @@ const Handles = struct {
                 else
                     self.fill(@TypeOf(argument.*), allocator);
             }
-            if (@call(.auto, operation, arguments)) |_| {
+            const returned = @call(.auto, operation, arguments);
+            const result = if (@typeInfo(@TypeOf(returned)) == .error_union)
+                returned
+            else
+                returned.result;
+            if (result) |_| {
                 return error.HandleAccepted;
             } else |err| if (err != error.InvalidHandle) return err;
         }
@@ -1710,6 +1725,13 @@ const Handles = struct {
             contract.Destination => .{ .encoded = allocator },
             contract.Control, contract.ExperimentControl => .none,
             contract.Views.Disclosure => .{},
+            contract.ProducingRoot => contract.packaged_root,
+            contract.Checkpoint => .{
+                .state = &.{},
+                .producer = contract.packaged_root,
+                .pending_digest = null,
+                .ticket = std.mem.zeroes(contract.Ticket),
+            },
             contract.Capsule.Provenance => provenance,
             contract.Capsule.Verifier => .{ .context = self, .claim = Unused.claim },
             contract.Capsule.SwitchOwner => .{ .context = self, .publish = Unused.publish },
@@ -1723,7 +1745,11 @@ const Handles = struct {
         const residents_at = kindOf(contract.Resident);
         const holders = [_]?u64{ self.live[residents_at], self.spare[residents_at] };
         for (holders, &observed.states) |resident, *state| if (resident) |bits| {
-            state.* = try self.host.checkpoint(@fromBackingInt(bits), allocator);
+            state.* = (try self.host.checkpoint(
+                @fromBackingInt(bits),
+                allocator,
+                null,
+            ).result).state;
         };
         const trials_at = kindOf(contract.Experiment);
         const trials = [_]?u64{ self.live[trials_at], self.spare[trials_at] };

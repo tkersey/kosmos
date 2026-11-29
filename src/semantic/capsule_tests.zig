@@ -126,6 +126,7 @@ fn checkProjectionCacheCapsule(
     };
     const original = try capsule.publish(a, &owner, .outer_execution, provenance);
     defer a.free(original);
+    if (!sequence) try rejectForgedProducer(&prepared, selected, original);
     const corrupted = try shiftedCacheCapsule(&owner, original);
     defer a.free(corrupted);
     for ([_]capsule.Kind{ .guest_cut, .outer_execution }) |kind| try std.testing.expectError(
@@ -152,6 +153,36 @@ fn checkProjectionCacheCapsule(
     defer restored.deinit();
     try std.testing.expect(accepted.consumed);
     try finishProjectionCacheCapsule(&restored, &prepared, selected, provenance, image, input);
+}
+
+fn rejectForgedProducer(
+    prepared: *base.Prepared,
+    selected: *const trusted.Artifact,
+    original: []const u8,
+) !void {
+    var envelope = try capsule.read(a, original);
+    defer envelope.deinit();
+    const record = &envelope.value.record;
+    const paired = [_]capsule.Reference{ record.artifact, record.guest.image, record.artifact };
+    record.contract = capsule.rooted_identity;
+    try std.testing.expectError(error.InvalidCapsule, capsule.producingRoot(record.*));
+    record.dependencies = &paired;
+    try std.testing.expectEqualDeep(record.artifact, (try capsule.producingRoot(record.*)).?);
+    const bytes = try projection.encode(capsule.Envelope, a, envelope.value);
+    defer a.free(bytes);
+    var custody: Custody = .{
+        .expected = capsule.reference(bytes),
+        .execution = record.provenance.execution,
+    };
+    try std.testing.expectError(
+        error.InvalidCapsule,
+        capsule.restore(a, prepared, selected, bytes, custody.verifier()),
+    );
+    try std.testing.expect(!custody.consumed);
+    record.contract = capsule.identity;
+    try std.testing.expectError(error.InvalidCapsule, capsule.producingRoot(record.*));
+    record.contract = "kosmos.runtime-capsule/3";
+    try std.testing.expectError(error.InvalidCapsule, capsule.producingRoot(record.*));
 }
 
 fn finishProjectionCacheCapsule(
@@ -228,6 +259,13 @@ test "quarantined runtime preserves bounded phase progress without guest custody
     defer oracle.deinit();
     const before = try oracle.checkpoint(a);
     defer a.free(before);
+    try std.testing.expectError(error.RootMismatch, experiment.Experiment.initFromRoot(
+        a,
+        image,
+        &runtime,
+        before,
+        .{ .build = @splat(0) },
+    ));
     var candidate = try experiment.Experiment.init(a, image, &runtime, before);
     defer candidate.deinit();
     try checkExperimentCommands(&candidate, image, &runtime);
@@ -323,15 +361,15 @@ fn failingRecoveryCandidate(image: []const u8) !trusted.Artifact {
     defer exported.deinit();
     const guest = try data.program_image.Admitted.decode(a, image);
     defer guest.deinit();
-    const b = &exported.definition.builder;
-    var helpers = exported.definition.helpers;
+    const b = &exported.definition.?.builder;
+    var helpers = exported.definition.?.helpers;
     const projector = b.functions.items[@intCast(helpers[0])];
     try std.testing.expectEqual(@as(usize, 1), projector.parameters.len);
     const input = b.variables.items[@intCast(projector.parameters[0])];
     helpers[0] = try b.declare(&.{input}, projector.result, &.{}, &.{});
     try b.define(helpers[0], try b.term(.{ .fail = try b.constant(void, {}) }));
     const bytes = try compiler.deriveRecord(a, &root, guest, .{
-        .selected = exported.definition.module(),
+        .selected = exported.definition.?.module(),
         .steps = &.{},
         .interfaces = .{
             .roles = exported.value.selected_roles,
@@ -1372,7 +1410,7 @@ const CloneRegion = struct {
 };
 
 fn cloneRegions(exported: *const ExportedSource) ![]CloneRegion {
-    const frames = exported.definition.machine.frames;
+    const frames = exported.definition.?.machine.frames;
     var regions: std.ArrayList(CloneRegion) = .empty;
     errdefer regions.deinit(a);
     for ([_]data.program.Id{ frames.walk_references, frames.rebase_references }, 0..) |root, kind| {
@@ -1814,7 +1852,7 @@ const CloneCursor = struct {
 fn cloneCursorBindings(exported: *const ExportedSource) ![]CloneCursor {
     var cursors: std.ArrayList(CloneCursor) = .empty;
     errdefer cursors.deinit(a);
-    const original = exported.definition.clone.rebase;
+    const original = exported.definition.?.clone.rebase;
     const dynamic: [4]source.specialize.Knowledge = @splat(.dynamic);
     try appendCloneCursor(exported, original, &dynamic, &cursors);
     if (exported.value.evidence.derivation) |derivation| {

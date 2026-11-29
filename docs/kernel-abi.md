@@ -47,9 +47,9 @@ when supplied.
 
 The rows from `world_prepare` on are the operations listed in `src/kernel/abi.zig`,
 exported under their snake-case names. `wire.Operations` in `src/kernel/wire.zig`
-binds each name to a function whose first parameter is the `*Host`: the Host's own
-`releasePrepared`, `start`, `restore`, `checkpoint`, `takeCheckpoint` and `close`.
-`discard` binds to `Host.discardResident`. `drive` calls `Host.publish` with an
+binds each name to a function whose first parameter is `*Host`.
+`releasePrepared` and `close` call the corresponding Host operations, and
+`discard` calls `Host.discardResident`. `drive` calls `Host.publish` with an
 encoded outcome and an optional inline checkpoint. `prepare` prepares in the
 kernel's selected realization in one preparation slot.
 `src/kernel/wire.zig` derives each one's parameters from the native signature: a handle is i64, a
@@ -104,6 +104,14 @@ PST3. Both issue a resident handle. Drive payloads follow the leaf numbers
 above; the empty leaves take an empty payload. Quantum-present/checkpoint are
 exactly 0 or 1; absent quantum requires a zero quantum argument. Resident drive
 publishes PKO3 with optional checkpoints.
+
+ABI 5 runs the packaged interpreter. For both `world_restore` and a PKI3
+restore through `world_invoke`, the caller must authenticate that the raw PST3
+came from this kernel's build family, identified by its semantic source and
+Horos package. The kernel supplies that family as the producing root.
+A raw PST3 omits the producer, so the caller must refuse unknown or mismatched
+origins before staging it. Preserve the family alongside checkpoint bytes when
+transferring them between instances or to native execution.
 
 Quanta count evaluator work units. On 64-bit native storage, a final reusable,
 capture-free callable construction and its immediate handler installation may

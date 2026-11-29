@@ -65,7 +65,7 @@ const sites_header =
     \\## Handle positions
     \\
     \\Every parameter of a Host operation (a function whose first parameter is `*Host`) whose
-    \\type is a handle, as `operation:parameter` with the Host at 0. Each simulated misuse event
+    \\type is a handle or optional handle, as `operation:parameter` with the Host at 0. Each simulated misuse event
     \\passes an invalid handle of every kind in every one of these positions
     \\(`src/boundary/sites.zig`, `src/direct/simulation.zig`), and each call must be refused with
     \\`InvalidHandle` without changing a live object.
@@ -152,7 +152,7 @@ comptime {
             }
         }
     }
-    const expected: u128 = 0xead285e940a0af5cdcc39db9e357239d;
+    const expected: u128 = 0xecd1c4ce8528f9598553e511d6b40231;
     if (digest.final() != expected)
         @compileError(std.fmt.comptimePrint("stable host API changed: 0x{x}", .{digest.final()}));
 }
@@ -322,7 +322,7 @@ fn Reference(comptime Root: type, comptime shared: []const Entry, comptime stabl
                 @setEvalBranchQuota(1_000_000);
                 if (T == std.mem.Allocator) return "Allocator";
                 if (publicName(T)) |path| return path["kosmos.".len..];
-                if (anonymous(T)) return structure(T);
+                if (anonymous(T) or meteredResult(T)) return structure(T);
                 return switch (@typeInfo(T)) {
                     .@"struct", .@"union", .@"enum", .@"opaque" => @typeName(T),
                     else => structure(T),
@@ -557,6 +557,13 @@ fn container(comptime T: type) bool {
 
 fn native(comptime T: type) bool {
     return values.native(T) and container(T);
+}
+
+fn meteredResult(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct" or !@hasField(T, "remaining") or !@hasField(T, "result"))
+        return false;
+    return @FieldType(T, "remaining") == ?u64 and
+        @typeInfo(@FieldType(T, "result")) == .error_union;
 }
 
 fn anonymous(comptime T: type) bool {

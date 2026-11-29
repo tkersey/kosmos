@@ -102,11 +102,22 @@ pub fn Owned(comptime T: type) type {
 }
 
 pub fn decode(comptime T: type, a: std.mem.Allocator, bytes: []const u8) Error!Owned(T) {
+    var input: wire.Reader = .{ .input = bytes };
+    var owned = try decodeFrom(T, a, &input);
+    errdefer owned.deinit();
+    try input.finish();
+    return owned;
+}
+
+pub fn decodePrefix(comptime T: type, a: std.mem.Allocator, bytes: []const u8) Error!Owned(T) {
+    var input: wire.Reader = .{ .input = bytes };
+    return decodeFrom(T, a, &input);
+}
+
+fn decodeFrom(comptime T: type, a: std.mem.Allocator, input: *wire.Reader) Error!Owned(T) {
     var arena = std.heap.ArenaAllocator.init(a);
     errdefer arena.deinit();
-    var input: wire.Reader = .{ .input = bytes };
-    const value = try Reader(T).read(arena.allocator(), &input);
-    try input.finish();
+    const value = try Reader(T).read(arena.allocator(), input);
     return .{ .arena = arena, .value = value };
 }
 

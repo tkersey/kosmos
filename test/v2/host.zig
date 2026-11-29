@@ -23,25 +23,28 @@ test "host handles refuse stale, forged, cross-type and foreign use" {
     try std.testing.expectError(error.InvalidHandle, host.releasePrepared(punned));
     try std.testing.expectEqualStrings("InvalidHandle", Diagnostics.refusal());
     const crossed: kosmos.Resident = @fromBackingInt(@backingInt(fixture.prepared));
-    try std.testing.expectError(error.InvalidHandle, host.checkpoint(crossed, a));
+    try std.testing.expectError(error.InvalidHandle, host.checkpoint(crossed, a, null).result);
     for ([_]u64{ 1 << 20, 1 << 63, 0xffff, std.math.maxInt(u64) }) |bits| {
         const forged: kosmos.Resident = @fromBackingInt(@backingInt(first) ^ bits);
-        try std.testing.expectError(error.InvalidHandle, host.checkpoint(forged, a));
+        try std.testing.expectError(error.InvalidHandle, host.checkpoint(forged, a, null).result);
     }
-    try std.testing.expectError(error.InvalidHandle, host.checkpoint(@fromBackingInt(0), a));
+    try std.testing.expectError(
+        error.InvalidHandle,
+        host.checkpoint(@fromBackingInt(0), a, null).result,
+    );
     var other: Fixture = try .init(false, kosmos.default_realization);
     defer other.deinit();
     const foreign = try other.start();
-    try std.testing.expectError(error.InvalidHandle, other.host.checkpoint(first, a));
-    try std.testing.expectError(error.InvalidHandle, host.checkpoint(foreign, a));
-    const state = try host.takeCheckpoint(first, a);
+    try std.testing.expectError(error.InvalidHandle, other.host.checkpoint(first, a, null).result);
+    try std.testing.expectError(error.InvalidHandle, host.checkpoint(foreign, a, null).result);
+    const state = (try host.takeCheckpoint(first, a, null).result).state;
     defer a.free(state);
-    try std.testing.expectError(error.InvalidHandle, host.checkpoint(copy, a));
-    try std.testing.expectError(error.InvalidHandle, host.takeCheckpoint(copy, a));
+    try std.testing.expectError(error.InvalidHandle, host.checkpoint(copy, a, null).result);
+    try std.testing.expectError(error.InvalidHandle, host.takeCheckpoint(copy, a, null).result);
     try std.testing.expectError(error.InvalidHandle, host.close(copy));
     const successor = try fixture.restore(state);
-    try std.testing.expectError(error.InvalidHandle, host.checkpoint(copy, a));
-    const resumed = try host.checkpoint(successor, a);
+    try std.testing.expectError(error.InvalidHandle, host.checkpoint(copy, a, null).result);
+    const resumed = (try host.checkpoint(successor, a, null).result).state;
     defer a.free(resumed);
     try std.testing.expectEqualSlices(u8, state, resumed);
     try std.testing.expectEqual(1, (try Diagnostics.census(host)).resident);
@@ -87,18 +90,34 @@ test "a host releases a resident that has committed nothing since the host creat
     try std.testing.expectError(error.InvalidState, host.releaseResident(resident));
     const restored = try fixture.restore(yielded.receipt().state);
     try host.releaseResident(restored);
-    const cut = try host.publishCapsule(resident, a, .guest_cut, provenance);
+    const cut = try host.publishCapsule(resident, a, .guest_cut, provenance, null).result;
     defer a.free(cut.capsule);
     try host.transferCapsule(resident, cut, .guest_cut);
     var probe: Probe = .{ .host = host, .resident = resident };
-    const resumed = try host.restoreCapsule(fixture.prepared, a, cut.capsule, probe.verifier());
-    try host.beginAdvance(resumed, .resume_yield, 0);
+    const resumed = try host.restoreCapsule(
+        fixture.prepared,
+        a,
+        cut.capsule,
+        probe.verifier(),
+        null,
+        .{},
+        null,
+    ).result;
+    try host.beginAdvance(resumed, .resume_yield, 0, null).result;
     try std.testing.expectError(error.InvalidState, host.releaseResident(resumed));
     for (0..64) |_| {
-        if (try host.pump(resumed, 1 << 16) == .cut) break;
+        if (try host.pump(resumed, 1 << 16).result == .cut) break;
     } else return error.TestCutUnreached;
-    a.free(try host.takeCheckpoint(resumed, a));
-    const again = try host.restoreCapsule(fixture.prepared, a, cut.capsule, probe.verifier());
+    a.free((try host.takeCheckpoint(resumed, a, null).result).state);
+    const again = try host.restoreCapsule(
+        fixture.prepared,
+        a,
+        cut.capsule,
+        probe.verifier(),
+        null,
+        .{},
+        null,
+    ).result;
     try host.releaseResident(again);
     try std.testing.expectEqual(0, (try Diagnostics.census(host)).resident);
 }
@@ -115,7 +134,7 @@ test "a host discards an advanced candidate after checkpoint allocation fails" {
         defer yielded.deinit();
         try std.testing.expectError(error.InvalidState, host.releaseResident(candidate));
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-        const retired = host.takeCheckpoint(candidate, failing.allocator());
+        const retired = host.takeCheckpoint(candidate, failing.allocator(), null).result;
         try std.testing.expectError(error.OutOfMemory, retired);
         try std.testing.expectEqual(1, (try Diagnostics.census(host)).resident);
     }
@@ -130,11 +149,16 @@ test "a host refuses a full table and a failed creation leaves no object" {
     for (&residents) |*resident| resident.* = try fixture.start();
     try std.testing.expectError(error.RegistryFull, fixture.start());
     try std.testing.expectEqualStrings("RegistryFull", Diagnostics.refusal());
-    a.free(try host.takeCheckpoint(residents[0], a));
+    a.free((try host.takeCheckpoint(residents[0], a, null).result).state);
     const live = (try Diagnostics.census(host)).resident;
     for (0..std.math.maxInt(usize)) |fail_index| {
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
-        const started = host.start(fixture.prepared, failing.allocator(), &fixtures.argument);
+        const started = host.start(
+            fixture.prepared,
+            failing.allocator(),
+            &fixtures.argument,
+            null,
+        ).result;
         const resident = started catch |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
             try std.testing.expectEqual(live, (try Diagnostics.census(host)).resident);
@@ -142,7 +166,7 @@ test "a host refuses a full table and a failed creation leaves no object" {
         };
         failing.fail_index = std.math.maxInt(usize);
         try std.testing.expect(fail_index > 0);
-        a.free(try host.takeCheckpoint(resident, a));
+        a.free((try host.takeCheckpoint(resident, a, null).result).state);
         break;
     } else return error.AllocationSweepExhausted;
     try std.testing.expectEqual(live, (try Diagnostics.census(host)).resident);
@@ -198,20 +222,36 @@ test "a host refuses re-entry from the callbacks it runs" {
     const resident = try fixture.start();
     var yielded = try fixture.publish(resident, .none, null);
     defer yielded.deinit();
-    const binding = try host.runtimeBinding(resident);
+    const binding = try host.runtimeBinding(resident, null).result;
     const runtime = try host.retainRuntime(fixture.prepared);
     var probe: Probe = .{ .host = host, .resident = resident };
-    const decision = try host.realize(resident, binding, runtime, provenance, probe.owner());
+    const decision = try host.realize(
+        resident,
+        binding,
+        runtime,
+        provenance,
+        probe.owner(),
+        .{},
+        null,
+    ).result;
     try std.testing.expectEqual(.rejected, decision);
     try std.testing.expectEqual(1, probe.calls);
     try std.testing.expectEqual(error.Busy, probe.observed.?);
-    try std.testing.expectEqual(binding, try host.runtimeBinding(resident));
-    const cut = try host.publishCapsule(resident, a, .guest_cut, provenance);
+    try std.testing.expectEqual(binding, try host.runtimeBinding(resident, null).result);
+    const cut = try host.publishCapsule(resident, a, .guest_cut, provenance, null).result;
     defer a.free(cut.capsule);
     try std.testing.expectEqual(.guest_cut, cut.ticket.kind.?);
     try host.transferCapsule(resident, cut, .guest_cut);
     probe.observed = null;
-    const resumed = try host.restoreCapsule(fixture.prepared, a, cut.capsule, probe.verifier());
+    const resumed = try host.restoreCapsule(
+        fixture.prepared,
+        a,
+        cut.capsule,
+        probe.verifier(),
+        null,
+        .{},
+        null,
+    ).result;
     try std.testing.expectEqual(2, probe.calls);
     try std.testing.expectEqual(error.Busy, probe.observed.?);
     try std.testing.expectEqual(.core, try host.residentRealization(resumed));
@@ -237,8 +277,8 @@ const Reentry = struct {
         const self: *Reentry = @ptrCast(@alignCast(pointer));
         if (self.host != null and !self.attempted) {
             self.attempted = true;
-            if (self.host.?.checkpoint(self.resident, self.child)) |bytes| {
-                self.child.free(bytes);
+            if (self.host.?.checkpoint(self.resident, self.child, null).result) |bytes| {
+                self.child.free(bytes.state);
                 self.observed = error.AcceptedReentrancy;
             } else |err| self.observed = err;
         }
@@ -258,7 +298,8 @@ test "a host refuses re-entry from the resident's allocator" {
         fixture.prepared,
         reentry.allocator(),
         &fixtures.argument,
-    );
+        null,
+    ).result;
     reentry.host = fixture.host;
     var published = try fixture.publish(reentry.resident, .none, 1);
     defer published.deinit();
@@ -275,12 +316,12 @@ test "a host derives preparations and runtimes as handles and reads them as valu
     try std.testing.expectEqual(try host.hooksEnabled(prepared), try host.hooksEnabled(derived));
     const runtime = try host.retainRuntime(prepared);
     const identity = try host.artifactIdentity(runtime);
-    const hosted = try host.prepareWithRuntime(a, fixture.program, runtime);
+    const hosted = try host.prepareWithRuntime(a, fixture.program, runtime, .{});
     const lockstep = try Diagnostics.derive(host, hosted, .lockstep);
     try std.testing.expectError(error.RegistryFull, host.derive(prepared, .core));
-    const resident = try host.start(derived, a, &fixtures.argument);
+    const resident = try host.start(derived, a, &fixtures.argument, null).result;
     try std.testing.expectEqual(.direct, try host.residentRealization(resident));
-    const paired = try host.start(lockstep, a, &fixtures.argument);
+    const paired = try host.start(lockstep, a, &fixtures.argument, null).result;
     try std.testing.expectEqual(.lockstep, try Diagnostics.realization(host, paired));
     try std.testing.expectEqual(.direct, try host.residentRealization(paired));
     try host.releaseResident(paired);
@@ -312,8 +353,16 @@ test "a host reads the runtime a resident runs without moving it onto the core" 
     var requested = try fixture.publish(resident, .none, null);
     defer requested.deinit();
     var probe: Probe = .{ .host = host, .resident = resident, .decision = .uncertain };
-    const binding = try host.runtimeBinding(resident);
-    const decision = try host.realize(resident, binding, prepared, provenance, probe.owner());
+    const binding = try host.runtimeBinding(resident, null).result;
+    const decision = try host.realize(
+        resident,
+        binding,
+        prepared,
+        provenance,
+        probe.owner(),
+        .{},
+        null,
+    ).result;
     try std.testing.expectEqual(.uncertain, decision);
     try std.testing.expectError(error.PublicationUncertain, host.residentRuntime(resident));
     probe.decision = .committed;
@@ -322,8 +371,16 @@ test "a host reads the runtime a resident runs without moving it onto the core" 
     try std.testing.expectEqual(identity, try host.artifactIdentity(switched));
     try std.testing.expectError(error.RegistryFull, host.residentRuntime(resident));
     probe.decision = .uncertain;
-    const next = try host.runtimeBinding(resident);
-    const uncertain = try host.realize(resident, next, prepared, provenance, probe.owner());
+    const next = try host.runtimeBinding(resident, null).result;
+    const uncertain = try host.realize(
+        resident,
+        next,
+        prepared,
+        provenance,
+        probe.owner(),
+        .{},
+        null,
+    ).result;
     try std.testing.expectEqual(.uncertain, uncertain);
     try host.discardResident(resident);
     const stale = host.resolveRealization(resident, probe.owner());
@@ -361,7 +418,7 @@ test "a diagnostic preparation holds one preparation slot in every realization" 
         const prepared = try Diagnostics.prepare(host, a, program, realization);
         const refused = Diagnostics.prepare(host, a, program, realization);
         try std.testing.expectError(error.RegistryFull, refused);
-        const resident = try host.start(prepared, a, &fixtures.argument);
+        const resident = try host.start(prepared, a, &fixtures.argument, null).result;
         try std.testing.expectEqual(realization, try Diagnostics.realization(host, resident));
         try host.releaseResident(resident);
         try host.releasePrepared(prepared);
@@ -394,20 +451,23 @@ test "destroying a host discards every live object, including an uncertain switc
     defer a.free(program);
     const prepared = try host.prepare(a, program, .core);
     const runtime = try host.retainRuntime(prepared);
-    const resident = try host.start(prepared, a, &fixtures.argument);
-    const yielded = try host.publish(resident, .{ .encoded = a }, .none, .{});
+    const resident = try host.start(prepared, a, &fixtures.argument, null).result;
+    const yielded = try host.publish(resident, .{ .encoded = a }, .none, .{}).result;
     defer fixtures.releasePublication(yielded);
     const bytes = try host.encodeRuntime(runtime, a);
     defer a.free(bytes);
     _ = try host.admitRuntime(a, bytes, try host.artifactIdentity(runtime));
     var probe: Probe = .{ .host = host, .resident = resident, .decision = .uncertain };
-    const binding = try host.runtimeBinding(resident);
+    const binding = try host.runtimeBinding(resident, null).result;
     try std.testing.expectEqual(
         .uncertain,
-        try host.realize(resident, binding, runtime, provenance, probe.owner()),
+        try host.realize(resident, binding, runtime, provenance, probe.owner(), .{}, null).result,
     );
-    try std.testing.expectError(error.PublicationUncertain, host.checkpoint(resident, a));
-    _ = try host.start(prepared, a, &fixtures.argument);
+    try std.testing.expectError(
+        error.PublicationUncertain,
+        host.checkpoint(resident, a, null).result,
+    );
+    _ = try host.start(prepared, a, &fixtures.argument, null).result;
     const census: Diagnostics.Census = .{ .prepared = 1, .resident = 2, .runtime = 2 };
     try std.testing.expectEqual(census, try Diagnostics.census(host));
 }
@@ -473,10 +533,18 @@ test "a host refuses destroy inside a call and every call while it destroys" {
     const resident = try fixture.start();
     var yielded = try fixture.publish(resident, .none, null);
     defer yielded.deinit();
-    const binding = try host.runtimeBinding(resident);
+    const binding = try host.runtimeBinding(resident, null).result;
     const runtime = try host.retainRuntime(fixture.prepared);
     var probe: Probe = .{ .host = host, .resident = resident, .destroys = true };
-    const decision = try host.realize(resident, binding, runtime, provenance, probe.owner());
+    const decision = try host.realize(
+        resident,
+        binding,
+        runtime,
+        provenance,
+        probe.owner(),
+        .{},
+        null,
+    ).result;
     try std.testing.expectEqual(.rejected, decision);
     try std.testing.expectEqual(error.Busy, probe.observed.?);
     const census: Diagnostics.Census = .{ .prepared = 1, .resident = 1, .runtime = 1 };
@@ -484,8 +552,8 @@ test "a host refuses destroy inside a call and every call while it destroys" {
     const owned = try Host.create(a, fixtures.capacities);
     var teardown: Teardown = .{ .child = a };
     const prepared = try owned.prepare(a, fixture.program, .core);
-    _ = try owned.start(prepared, teardown.allocator(), &fixtures.argument);
-    teardown.other = try owned.start(prepared, a, &fixtures.argument);
+    _ = try owned.start(prepared, teardown.allocator(), &fixtures.argument, null).result;
+    teardown.other = try owned.start(prepared, a, &fixtures.argument, null).result;
     teardown.host = owned;
     try owned.destroy();
     try std.testing.expect(teardown.refusals > 0);
@@ -502,21 +570,17 @@ test "a host with zero capacities refuses creation and every handle" {
     for ([_]u64{ 0, 1 << 16, std.math.maxInt(u64) }) |bits| {
         const prepared: kosmos.Prepared = @fromBackingInt(bits);
         const resident: kosmos.Resident = @fromBackingInt(bits);
-        try std.testing.expectError(error.InvalidHandle, host.start(prepared, a, &.{}));
-        try std.testing.expectError(error.InvalidHandle, host.checkpoint(resident, a));
+        try std.testing.expectError(
+            error.InvalidHandle,
+            host.start(prepared, a, &.{}, null).result,
+        );
+        try std.testing.expectError(error.InvalidHandle, host.checkpoint(resident, a, null).result);
     }
     const census: Diagnostics.Census = .{ .prepared = 0, .resident = 0, .runtime = 0 };
     try std.testing.expectEqual(census, try Diagnostics.census(host));
 }
 
-test "a host serves runtime, view, capsule and experiment values" {
-    var fixture: Fixture = try .init(false, .core);
-    defer fixture.deinit();
-    const host = fixture.host;
-    const resident = try fixture.start();
-    var yielded = try fixture.publish(resident, .none, null);
-    defer yielded.deinit();
-    const runtime = try host.retainRuntime(fixture.prepared);
+fn expectRuntimeCopy(host: *Host, runtime: kosmos.RuntimeArtifact) !void {
     const copy = try host.copyRuntime(runtime);
     const identity = try host.artifactIdentity(runtime);
     try std.testing.expectEqual(identity, try host.artifactIdentity(copy));
@@ -538,7 +602,18 @@ test "a host serves runtime, view, capsule and experiment values" {
         manifest.requirements.bridge.len;
     try std.testing.expectEqual(owned, manifest.text.len);
     try host.releaseRuntime(copy);
-    const state = try host.checkpoint(resident, a);
+}
+
+test "a host serves runtime, view, capsule and experiment values" {
+    var fixture: Fixture = try .init(false, .core);
+    defer fixture.deinit();
+    const host = fixture.host;
+    const resident = try fixture.start();
+    var yielded = try fixture.publish(resident, .none, null);
+    defer yielded.deinit();
+    const runtime = try host.retainRuntime(fixture.prepared);
+    try expectRuntimeCopy(host, runtime);
+    const state = (try host.checkpoint(resident, a, null).result).state;
     defer a.free(state);
     const scope: kosmos.Views.Scope = .{
         .checkpoint = digestOf(state),
@@ -550,7 +625,7 @@ test "a host serves runtime, view, capsule and experiment values" {
     const view = try host.inspect(fixture.prepared, a, state, scope, null);
     defer a.free(view);
     try std.testing.expect(view.len > 0);
-    const cut = try host.publishCapsule(resident, a, .guest_cut, provenance);
+    const cut = try host.publishCapsule(resident, a, .guest_cut, provenance, null).result;
     defer a.free(cut.capsule);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -559,8 +634,14 @@ test "a host serves runtime, view, capsule and experiment values" {
     try std.testing.expectEqualSlices(u8, state, envelope.checkpoint);
     const analysis = try kosmos.Analysis.interpretation(arena.allocator(), fixture.program, null);
     try std.testing.expect(analysis.functions.len > 0);
-    const experiment = try host.startExperiment(runtime, a, fixture.program, state);
-    const segment = for (0..1024) |_| switch (try host.pumpExperiment(experiment, 31)) {
+    const experiment = try host.startExperiment(
+        runtime,
+        a,
+        fixture.program,
+        state,
+        kosmos.packaged_root,
+    );
+    const segment = for (0..1024) |_| switch (try host.pumpExperiment(experiment, 31).result) {
         .suspended => {},
         .complete => |done| break done,
     } else return error.TestExperimentIncomplete;
@@ -582,11 +663,11 @@ test "the compiler, view and analysis functions return values the caller owns" {
     const host = try Host.create(a, fixtures.capacities);
     defer fixtures.release(host);
     const runtime = try host.admitRuntime(a, bytes, digest);
-    try host.validateRuntime(runtime, a);
-    try host.validateRuntimeAgainst(runtime, runtime, a);
+    try host.validateRuntime(runtime, a, .{});
+    try host.validateRuntimeAgainst(runtime, runtime, a, .{});
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const exported = try kosmos.Compiler.exportSource(arena.allocator(), bytes, digest);
+    const exported = try kosmos.Compiler.exportSource(arena.allocator(), bytes, digest, .{});
     const source = exported.source.lowering;
     try std.testing.expectEqual(digest, source.realization);
     try std.testing.expect(source.guest == null and source.lineage == null);
@@ -615,20 +696,26 @@ test "finite core pumps retain the same outer capsule as the base" {
     const host = fixture.host;
     const reference = try Diagnostics.deriveBase(host, fixture.prepared);
     const candidate = try fixture.start();
-    const base = try host.start(reference, a, &fixtures.argument);
+    const base = try host.start(reference, a, &fixtures.argument, null).result;
     try std.testing.expectEqual(.core, try host.residentRealization(candidate));
     try std.testing.expect((try Diagnostics.physical(host, candidate)).executor == .compiled);
     try std.testing.expect((try Diagnostics.physical(host, base)).executor == .base);
     try host.releasePrepared(fixture.prepared);
     try host.releasePrepared(reference);
-    try host.beginAdvance(candidate, .none, 256);
-    try host.beginAdvance(base, .none, 256);
+    try host.beginAdvance(candidate, .none, 256, null).result;
+    try host.beginAdvance(base, .none, 256, null).result;
     for ([_]u64{ 0, 1, 31 }) |budget| {
-        const expected = try host.pump(base, budget);
-        try std.testing.expectEqualDeep(expected, try host.pump(candidate, budget));
-        const first = try host.publishCapsule(base, a, .outer_execution, provenance);
+        const expected = try host.pump(base, budget).result;
+        try std.testing.expectEqualDeep(expected, try host.pump(candidate, budget).result);
+        const first = try host.publishCapsule(base, a, .outer_execution, provenance, null).result;
         defer a.free(first.capsule);
-        const second = try host.publishCapsule(candidate, a, .outer_execution, provenance);
+        const second = try host.publishCapsule(
+            candidate,
+            a,
+            .outer_execution,
+            provenance,
+            null,
+        ).result;
         defer a.free(second.capsule);
         try std.testing.expectEqualSlices(u8, first.capsule, second.capsule);
     }
@@ -644,16 +731,16 @@ test "a derived preparation retries a refused compilation and shares its result"
     const derived = try host.derive(prepared, .core);
     try std.testing.expect((try Diagnostics.selection(host, prepared)) == .pending);
     code.fail_index = code.alloc_index;
-    const first = try host.start(prepared, a, &fixtures.argument);
+    const first = try host.start(prepared, a, &fixtures.argument, null).result;
     try std.testing.expect((try Diagnostics.physical(host, first)).executor == .base);
     const refusal = try Diagnostics.selection(host, derived);
     try std.testing.expect(refusal == .refused and refusal.refused == .allocation);
     code.fail_index = std.math.maxInt(usize);
-    const second = try host.start(derived, a, &fixtures.argument);
+    const second = try host.start(derived, a, &fixtures.argument, null).result;
     try std.testing.expect((try Diagnostics.physical(host, second)).executor == .compiled);
     try std.testing.expect((try Diagnostics.selection(host, prepared)) == .compiled);
     const requests = code.alloc_index;
-    const third = try host.start(prepared, a, &fixtures.argument);
+    const third = try host.start(prepared, a, &fixtures.argument, null).result;
     try std.testing.expectEqual(requests, code.alloc_index);
     try std.testing.expectEqual(.core, try host.residentRealization(third));
 }

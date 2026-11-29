@@ -129,15 +129,15 @@ fn measureMembership(a: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !voi
             const variant = (slot + sample) % 2;
             const begin = now(io);
             const prepared = if (variant == 0) try host.prepare(a, image, .direct) else composed: {
-                const core = try host.prepareWithRuntime(a, image, runtime);
+                const core = try host.prepareWithRuntime(a, image, runtime, .{});
                 const direct = try host.derive(core, .direct);
                 try host.releasePrepared(core);
                 break :composed direct;
             };
             times[variant] = begin.durationTo(now(io)).nanoseconds;
-            const resident = try host.start(prepared, a, &.{0});
+            const resident = try host.start(prepared, a, &.{0}, null).result;
             if (try host.residentRealization(resident) != .direct) return error.RealizationChanged;
-            const checkpoint = try host.takeCheckpoint(resident, a);
+            const checkpoint = (try host.takeCheckpoint(resident, a, null).result).state;
             if (original) |bytes| {
                 defer a.free(checkpoint);
                 if (!std.mem.eql(u8, bytes, checkpoint)) return error.CheckpointChanged;
@@ -201,7 +201,7 @@ fn measureSample(
     var resident_meter = budget(a);
     var output_meter = budget(a);
     const start = now(io);
-    const resident = try host.start(prepared, resident_meter.allocator(), argument);
+    const resident = try host.start(prepared, resident_meter.allocator(), argument, null).result;
     result.start_ns = start.durationTo(now(io)).nanoseconds;
     result.start_peak = resident_meter.peak;
     result.start_live = resident_meter.live;
@@ -210,7 +210,7 @@ fn measureSample(
     const publish_start = now(io);
     const publication = try host.publish(resident, .{
         .encoded = output_meter.allocator(),
-    }, .none, .{ .checkpoint = .receipt });
+    }, .none, .{ .checkpoint = .receipt }).result;
     result.publish_ns = publish_start.durationTo(now(io)).nanoseconds;
     result.publish_peak = resident_meter.peak;
     result.publish_output_peak = output_meter.peak;
@@ -251,7 +251,7 @@ fn measureSnapshot(
     resident_meter.resetObservation();
     output_meter.resetObservation();
     const start = now(io);
-    const snapshot = try host.checkpoint(resident, output_meter.allocator());
+    const snapshot = (try host.checkpoint(resident, output_meter.allocator(), null).result).state;
     result.snapshot_ns = start.durationTo(now(io)).nanoseconds;
     result.snapshot_peak = resident_meter.peak;
     result.snapshot_output_peak = output_meter.peak;
@@ -270,7 +270,13 @@ fn measureRestore(
 ) !void {
     var restore_meter = budget(a);
     const restore_start = now(io);
-    const restored = try host.restore(prepared, restore_meter.allocator(), checkpoint);
+    const restored = try host.restore(
+        prepared,
+        restore_meter.allocator(),
+        checkpoint,
+        kosmos.packaged_root,
+        null,
+    ).result;
     result.restore_ns = restore_start.durationTo(now(io)).nanoseconds;
     result.restore_peak = restore_meter.peak;
     result.restore_live = restore_meter.live;
@@ -310,5 +316,10 @@ fn drive(
     quantum: ?u64,
 ) ![]u8 {
     const options: kosmos.Publish = .{ .quantum = quantum };
-    return (try host.publish(resident, .{ .encoded = output }, control, options)).outcome.encoded;
+    return (try host.publish(
+        resident,
+        .{ .encoded = output },
+        control,
+        options,
+    ).result).outcome.encoded;
 }

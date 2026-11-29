@@ -13,10 +13,6 @@ pub const Error = error{InvalidControl};
 
 pub const Operations = struct {
     pub const releasePrepared = Host.releasePrepared;
-    pub const start = Host.start;
-    pub const restore = Host.restore;
-    pub const checkpoint = Host.checkpoint;
-    pub const takeCheckpoint = Host.takeCheckpoint;
     pub const close = Host.close;
     pub const discard = Host.discardResident;
     pub fn prepare(
@@ -35,6 +31,40 @@ pub const Operations = struct {
         };
     }
 
+    pub fn start(
+        host: *Host,
+        prepared: kosmos.Prepared,
+        allocator: std.mem.Allocator,
+        input: []const u8,
+    ) kosmos.Error!kosmos.Resident {
+        return host.start(prepared, allocator, input, null).result;
+    }
+
+    pub fn restore(
+        host: *Host,
+        prepared: kosmos.Prepared,
+        allocator: std.mem.Allocator,
+        state: []const u8,
+    ) kosmos.Error!kosmos.Resident {
+        return host.restore(prepared, allocator, state, kosmos.packaged_root, null).result;
+    }
+
+    pub fn checkpoint(
+        host: *Host,
+        resident: kosmos.Resident,
+        output: std.mem.Allocator,
+    ) kosmos.Error![]u8 {
+        return (try host.checkpoint(resident, output, null).result).state;
+    }
+
+    pub fn takeCheckpoint(
+        host: *Host,
+        resident: kosmos.Resident,
+        output: std.mem.Allocator,
+    ) kosmos.Error![]u8 {
+        return (try host.takeCheckpoint(resident, output, null).result).state;
+    }
+
     pub fn drive(
         host: *Host,
         resident: kosmos.Resident,
@@ -45,7 +75,7 @@ pub const Operations = struct {
         const published = try host.publish(resident, .{ .encoded = output }, control, .{
             .quantum = options.quantum,
             .checkpoint = if (options.checkpoint) .inline_state else .none,
-        });
+        }).result;
         return published.outcome.encoded;
     }
 };

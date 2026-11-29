@@ -7,6 +7,7 @@ const heap = @import("store.zig");
 const runtime = @import("../semantic/session.zig");
 const execution = @import("execution.zig");
 const runtime_types = @import("runtime_types.zig");
+const Fuel = @import("../semantic/lineage_root.zig").Fuel;
 const Execution = execution.Execution;
 pub const Realization = runtime_types.Realization;
 pub const Error = execution.Error;
@@ -68,13 +69,27 @@ pub fn advance(
     control: protocol.Control,
     quantum: ?u64,
 ) Error!runtime.Observation {
+    var fuel: Fuel = .unbounded;
+    return advanceWithFuel(session, control, quantum, &fuel);
+}
+
+pub fn advanceWithFuel(
+    session: anytype,
+    control: protocol.Control,
+    quantum: ?u64,
+    fuel: *Fuel,
+) Error!runtime.Observation {
+    var transaction = try session.beginFueled(fuel);
+    errdefer if (transaction) |*active| active.rollback();
     switch (control) {
         .none => {},
-        .reply => |bytes| try session.answer(bytes),
-        .resume_yield => try session.resumeYield(),
-        .cancel => |reason| try session.cancel(reason),
+        .reply => |bytes| try session.answerWithFuel(bytes, fuel),
+        .resume_yield => try session.resumeYieldWithFuel(fuel),
+        .cancel => |reason| try session.cancelWithFuel(reason, fuel),
     }
-    return session.run(quantum);
+    const observed = try session.runWithFuel(quantum, fuel);
+    if (transaction) |*active| active.commit();
+    return observed;
 }
 
 pub fn finish(
@@ -116,7 +131,32 @@ pub fn finishPublication(
     mode: CheckpointMode,
     binding: ?*?runtime.ExpectedReply,
 ) Error!Finished {
-    const observation = try session.observe();
+    var fuel: Fuel = .unbounded;
+    return finishPublicationWithFuel(allocator, session, mode, binding, &fuel);
+}
+
+pub fn finishPublicationWithFuel(
+    allocator: std.mem.Allocator,
+    session: anytype,
+    mode: CheckpointMode,
+    binding: ?*?runtime.ExpectedReply,
+    fuel: *Fuel,
+) Error!Finished {
+    var transaction = try session.beginFueled(fuel);
+    errdefer if (transaction) |*active| active.rollback();
+    const finished = try publication(allocator, session, mode, binding, fuel);
+    if (transaction) |*active| active.commit();
+    return finished;
+}
+
+fn publication(
+    allocator: std.mem.Allocator,
+    session: anytype,
+    mode: CheckpointMode,
+    binding: ?*?runtime.ExpectedReply,
+    fuel: *Fuel,
+) Error!Finished {
+    const observation = try session.observeWithFuel(fuel);
     if (binding) |output| output.* = null;
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
@@ -124,19 +164,25 @@ pub fn finishPublication(
     var sidecar: ?[]u8 = null;
     errdefer if (sidecar) |bytes| session.allocator.free(bytes);
     var pending_digest: ?[32]u8 = null;
-    if (mode == .receipt and observation != .requested) sidecar = try session.checkpoint(
+    if (mode == .receipt and observation != .requested) sidecar = try session.checkpointWithFuel(
         session.allocator,
+        fuel,
     );
+    const inline_state = mode == .inline_state;
     const result: protocol.Outcome = switch (observation) {
         .progressed => .{
-            .progressed = if (mode == .inline_state) try session.checkpoint(a) else null,
+            .progressed = if (inline_state) try session.checkpointWithFuel(a, fuel) else null,
         },
         .yielded => .{
-            .yielded = if (mode == .inline_state) try session.checkpoint(a) else null,
+            .yielded = if (inline_state) try session.checkpointWithFuel(a, fuel) else null,
         },
         .requested => blk: {
             const pending_allocator = if (mode == .inline_state) a else session.allocator;
-            var pending = try session.pendingBinding(pending_allocator, mode != .none);
+            var pending = try session.pendingBindingWithFuel(
+                pending_allocator,
+                mode != .none,
+                fuel,
+            );
             defer pending.deinit();
             if (binding) |output| output.* = runtime.ExpectedReply.fromRequest(pending.request);
             pending_digest = pending.request.binding.pending_state_digest;
@@ -149,15 +195,15 @@ pub fn finishPublication(
         .completed => |value| .{ .completed = try a.dupe(u8, try session.bytes(&value)) },
         .failed => |value| .{ .failed = .{
             .value = try a.dupe(u8, try session.bytes(&value)),
-            .cleanup_failures = try failures(a, session),
-            .cancellation = if ((try session.terminalExit()).cancellation) |reason|
+            .cleanup_failures = try failures(a, session, fuel),
+            .cancellation = if ((try session.terminalExitWithFuel(fuel)).cancellation) |reason|
                 try heap.duplicate(protocol.Reason, a, reason)
             else
                 null,
         } },
         .cancelled => |reason| .{ .cancelled = .{
             .reason = try heap.duplicate(protocol.Reason, a, reason),
-            .cleanup_failures = try failures(a, session),
+            .cleanup_failures = try failures(a, session, fuel),
         } },
     };
     return .{
@@ -167,8 +213,8 @@ pub fn finishPublication(
     };
 }
 
-fn failures(allocator: std.mem.Allocator, session: anytype) Error![]const u8 {
-    const values = (try session.terminalExit()).cleanup_failures;
+fn failures(allocator: std.mem.Allocator, session: anytype, fuel: *Fuel) Error![]const u8 {
+    const values = (try session.terminalExitWithFuel(fuel)).cleanup_failures;
     var measure: data.wire.Writer = .{};
     try measure.natural(values.len);
     for (values) |value| try measure.bytes(try session.bytes(&value));

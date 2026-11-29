@@ -14,7 +14,7 @@ const Function = source.specialize.FunctionProof;
 const Binding = source.RecoveryBinding;
 const spend = @import("horos_recovery").data.admission.spend;
 
-pub const Roots = @FieldType(compiler.SourceBundle, "generic_roles");
+pub const Roots = [9]SourceRole;
 
 pub fn roots(definition: *const compiler.SourceDefinition) Roots {
     return sourceRoles(definition.service, definition.clone);

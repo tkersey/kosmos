@@ -71,7 +71,7 @@ pub const Session = struct {
     status: g.Status = .active,
     terminal: ?g.NodeRef = null,
     poisoned: bool = false,
-    transitions: usize = 0,
+    transitions: u64 = 0,
     collection_remaining: usize = 256,
     // Scratch contains no continuation state. Keep a small reusable block;
     // larger temporary operations still use the ordinary fallible allocator.
@@ -89,7 +89,7 @@ pub const Session = struct {
         status: g.Status,
         terminal: ?g.NodeRef,
         poisoned: bool,
-        transitions: usize,
+        transitions: u64,
         collection_remaining: usize,
 
         pub fn commit(self: *Transaction) void {

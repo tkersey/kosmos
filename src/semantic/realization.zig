@@ -11,6 +11,8 @@ const compiled = @import("../compiled/session.zig");
 const repr = @import("../compiled/repr.zig");
 const Code = @import("../compiled/code.zig").Code;
 const Values = @import("../interpreter_v2/values.zig").Values;
+const lineage_root = @import("lineage_root.zig");
+const Fuel = lineage_root.Fuel;
 const g = data.graph;
 
 pub const Inspection = struct {
@@ -25,10 +27,22 @@ pub fn inspect(
     selected: trusted.View,
     guest: *const data.program_image.Admitted,
 ) !Inspection {
-    if (outer.baseSession()) |session| return inspectBase(a, session, selected, guest);
+    var fuel: Fuel = .unbounded;
+    return inspectWithFuel(a, outer, selected, guest, &fuel);
+}
+
+pub fn inspectWithFuel(
+    a: std.mem.Allocator,
+    outer: *driver.Outer,
+    selected: trusted.View,
+    guest: *const data.program_image.Admitted,
+    fuel: *Fuel,
+) !Inspection {
+    try fuel.admit(try lineage_root.of(a, selected));
+    if (outer.baseSession()) |session| return inspectBase(a, session, selected, guest, fuel);
     var view = try outer.baseView();
     defer view.deinit();
-    return inspectBase(a, &view, selected, guest);
+    return inspectBase(a, &view, selected, guest, fuel);
 }
 
 fn inspectBase(
@@ -36,6 +50,7 @@ fn inspectBase(
     session: *base.Session,
     selected: trusted.View,
     guest: *const data.program_image.Admitted,
+    fuel: *Fuel,
 ) !Inspection {
     var result: Inspection = .{};
     var frames = session.frames.entries.iterator();
@@ -73,6 +88,7 @@ fn inspectBase(
                 anchor,
                 parameters,
                 &result,
+                fuel,
             );
         }
     }
@@ -87,12 +103,24 @@ pub fn guestCut(
     selected: trusted.View,
     guest: *const data.program_image.Admitted,
 ) !data.state_image.Owned {
-    if (outer.baseSession()) |session| return baseCut(a, session, selected, guest);
-    if (try served(a, outer, selected, guest)) |cut| return cut;
+    var fuel: Fuel = .unbounded;
+    return guestCutWithFuel(a, outer, selected, guest, &fuel);
+}
+
+pub fn guestCutWithFuel(
+    a: std.mem.Allocator,
+    outer: *driver.Outer,
+    selected: trusted.View,
+    guest: *const data.program_image.Admitted,
+    fuel: *Fuel,
+) !data.state_image.Owned {
+    try fuel.admit(try lineage_root.of(a, selected));
+    if (outer.baseSession()) |session| return baseCutWithFuel(a, session, selected, guest, fuel);
+    if (!fuel.bounded()) if (try served(a, outer, selected, guest)) |cut| return cut;
     if (!outer.viewable()) return error.GuestCutUnavailable;
     var view = try outer.baseView();
     defer view.deinit();
-    return baseCut(a, &view, selected, guest);
+    return baseCutWithFuel(a, &view, selected, guest, fuel);
 }
 
 fn served(
@@ -173,6 +201,18 @@ pub fn baseCut(
     selected: trusted.View,
     guest: *const data.program_image.Admitted,
 ) !data.state_image.Owned {
+    var fuel: Fuel = .unbounded;
+    return baseCutWithFuel(a, session, selected, guest, &fuel);
+}
+
+pub fn baseCutWithFuel(
+    a: std.mem.Allocator,
+    session: *base.Session,
+    selected: trusted.View,
+    guest: *const data.program_image.Admitted,
+    fuel: *Fuel,
+) !data.state_image.Owned {
+    try fuel.admit(try lineage_root.of(a, selected));
     if (!session.parked()) return error.GuestCutUnavailable;
     const pending = try session.request();
     const frame = try session.frames.get(pending.continuation.id);
@@ -196,7 +236,7 @@ pub fn baseCut(
             saved,
             selected.bundle().recovery.layout.service_machine,
         );
-        return reify(a, session, selected, guest, &values, machine);
+        return reify(a, session, selected, guest, &values, machine, fuel);
     }
     return error.MissingRecoveryAnchor;
 }
@@ -208,6 +248,7 @@ fn reify(
     guest: *const data.program_image.Admitted,
     values: *Values,
     machine: g.Value,
+    fuel: *Fuel,
 ) !data.state_image.Owned {
     try bindGuest(
         a,
@@ -226,7 +267,7 @@ fn reify(
     defer a.free(input);
     var helper = try base.Session.start(a, selected.helperExecutable(0), input, .{});
     defer helper.deinit();
-    const outcome = try helper.run(null);
+    const outcome = try lineage_root.run(&helper, fuel);
     if (outcome != .completed) return error.InvalidRecovery;
     return admitProjection(a, guest, try helper.bytes(&outcome.completed));
 }
@@ -300,6 +341,7 @@ fn inspectAnchor(
     anchor: artifact.Anchor,
     parameters: []const g.Value,
     result: *Inspection,
+    fuel: *Fuel,
 ) !void {
     switch (anchor.role) {
         .published_service, .committed_service, .committed_machine => {
@@ -318,6 +360,7 @@ fn inspectAnchor(
                 guest,
                 values,
                 machine,
+                fuel,
             );
             recovered.deinit();
             result.committed += 1;
@@ -344,7 +387,7 @@ fn inspectAnchor(
                 .{},
             );
             defer validator.deinit();
-            const outcome = try validator.run(null);
+            const outcome = try lineage_root.run(&validator, fuel);
             if (outcome != .completed) return error.InvalidRecovery;
             var valid = try projection.decode(
                 bool,

@@ -1063,6 +1063,9 @@ fn configureRecoveryDriver(
     public_module.addAnonymousImport("ordinary", .{ .root_source_file = b.path(
         "src/semantic-core.kar",
     ) });
+    public_module.addAnonymousImport("guest", .{ .root_source_file = b.path(
+        "test/direct/release-9.3.0/loop.bpi3",
+    ) });
     const native = buildsForHost(host.target, ordinary.resolved_target.?);
     const module_types = if (native)
         b.addTest(.{ .name = "kosmos-public-compiler", .root_module = public_module })
@@ -1799,10 +1802,12 @@ const LockstepInputs = struct {
 };
 
 fn configureLockstep(b: *std.Build, inputs: LockstepInputs) void {
+    var dependencies = inputs.dependencies;
+    dependencies.compiler.ordinary = dependencies.compiler.comparison;
     const wasm_modules = configureWasmModules(
         b,
         inputs.options,
-        inputs.dependencies,
+        dependencies,
         inputs.runtime_modules,
         "lockstep",
     );
@@ -1810,9 +1815,11 @@ fn configureLockstep(b: *std.Build, inputs: LockstepInputs) void {
     const fixture_options = b.addOptions();
     fixture_options.addOption(bool, "prepared_only", false);
     fixture_options.addOption([]const u8, "realization", "lockstep");
+    var publication = inputs.publication;
+    publication.compiler = dependencies.compiler.comparison;
     const fixture = b.addExecutable(.{
         .name = "lockstep-fixtures",
-        .root_module = inputs.publication.sources(b, "current_fixtures.zig"),
+        .root_module = publication.sources(b, "current_fixtures.zig"),
     });
     fixture.root_module.addImport("diagnostic_fixture", inputs.host_modules.diagnostic_fixture);
     fixture.root_module.addOptions("fixture_options", fixture_options);
@@ -2224,20 +2231,23 @@ const closure_modules = [_][]const u8{
 const CompilerOptions = struct {
     ordinary: *std.Build.Step.Options,
     strict: *std.Build.Step.Options,
+    comparison: *std.Build.Step.Options,
 };
 
 fn compilerOptions(b: *std.Build, options: Options) CompilerOptions {
     var closure: Closure = .{ .b = b };
     closure.derive() catch |err| std.debug.panic("compiler source closure: {t}", .{err});
-    var result: [2]*std.Build.Step.Options = undefined;
-    for (&result, [_]bool{ false, true }) |*item, strict| {
+    var result: CompilerOptions = undefined;
+    inline for (.{ "ordinary", "strict", "comparison" }) |mode| {
+        const item = &@field(result, mode);
         item.* = b.addOptions();
         item.*.addOption([]const []const u8, "sources", closure.sources.items);
         item.*.addOption([]const []const u8, "compiled_path", closure.compiled_path.items);
         item.*.addOption([]const u8, "horos_package", options.package.dependencies.horos.hash);
-        item.*.addOption(bool, "strict_decisions", strict);
+        item.*.addOption(bool, "strict_decisions", comptime std.mem.eql(u8, mode, "strict"));
+        item.*.addOption(bool, "compare_candidate", comptime std.mem.eql(u8, mode, "comparison"));
     }
-    return .{ .ordinary = result[0], .strict = result[1] };
+    return result;
 }
 
 const Source = struct {

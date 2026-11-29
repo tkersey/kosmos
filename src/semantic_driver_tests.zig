@@ -1139,7 +1139,7 @@ fn expectSpecializedChain(
     const request: source.specialize.Request = .{
         .function = exported.value.selected.module.entry,
         .arguments = &.{ .{ .known = .{
-            .schema = exported.definition.machine.program,
+            .schema = exported.definition.?.machine.program,
             .bytes = try projection.programBytes(scratch, guest),
         } }, .dynamic },
         .context = compiler.contextWithHooks(guest.identity(), (try parent.bundle()).hooks),
@@ -1318,7 +1318,7 @@ fn expectLayoutChain(
     var exported = try compiler.exportSource(a, parent);
     defer exported.deinit();
     var proposed = try generatedProposal(exported.value.selected.module, .{
-        .schema = exported.definition.service.state,
+        .schema = exported.definition.?.service.state,
         .coordinates = &.{ 1, 0 },
     }, 1);
     defer proposed.deinit();
@@ -1336,7 +1336,7 @@ fn expectLayoutChain(
     try expectCompactEvidence(&candidate);
     try expectSourceExport(&candidate);
     try switchRealizations(image, &candidate);
-    try expectRejectedLayout(exported.value.selected.module, exported.definition.machine.schema);
+    try expectRejectedLayout(exported.value.selected.module, exported.definition.?.machine.schema);
 }
 
 fn expectCompactEvidence(candidate: *const trusted.Artifact) !void {

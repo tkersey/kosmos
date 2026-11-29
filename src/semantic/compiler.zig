@@ -13,6 +13,7 @@ const profile = @import("../base/profile.zig");
 const Id = data.program.Id;
 
 const construction = @import("construction.zig");
+const authored = @import("authored_root.zig");
 pub const checker_identity = artifact.derived_policy;
 pub const Proposal = construction.Proposal;
 pub const RecordProposal = construction.RecordProposal;
@@ -22,7 +23,18 @@ pub const ValidationPolicy = construction.ValidationPolicy;
 pub const derive = construction.derive;
 pub const deriveRecord = construction.deriveRecord;
 pub const validateAgainst = construction.validateAgainst;
+pub const validateAgainstWithPolicy = construction.validateAgainstWithPolicy;
 pub const approvedRootIdentity = construction.approvedRootIdentity;
+pub const root_policy = authored.policy;
+pub const RootSource = authored.Source;
+pub const RootEvidence = authored.Evidence;
+pub const RootOptions = authored.Options;
+pub const compileRoot = authored.compile;
+pub const rootContract = authored.contract;
+pub const rootSourceDigest = authored.sourceDigest;
+pub const encodeRootEvidence = authored.encodeEvidence;
+pub const decodeRootEvidence = authored.decodeEvidence;
+pub const InterfaceSchemas = struct { private: [3]Id, fixed: [4]Id };
 
 pub const Options = struct {
     horos_package: []const u8,
@@ -133,9 +145,9 @@ pub const SourceBundle = struct {
     helpers: [4]SourceHelper,
     generic_entries: SourceEntries,
     selected_entries: SourceEntries,
-    generic_roles: [9]SourceRole,
+    generic_roles: []const SourceRole,
     selected_roles: []const SourceRole,
-    generic_pure_entries: [6]PureEntry,
+    generic_pure_entries: []const PureEntry,
     parameters: []const source.RecoveryBinding,
     anchors: []const artifact.Anchor,
     branch_returns: []const Id,
@@ -149,11 +161,12 @@ pub const ExportedSource = struct {
     value: SourceBundle,
     retained: artifact.Admitted,
     derived: ?artifact.Admitted = null,
-    definition: SourceDefinition,
+    definition: ?SourceDefinition,
+    schemas: InterfaceSchemas,
 
     pub fn deinit(self: *ExportedSource) void {
         if (self.derived) |*derived| derived.deinit();
-        self.definition.deinit();
+        if (self.definition) |*definition| definition.deinit();
         self.retained.deinit();
         const parent = self.arena.child_allocator;
         self.arena.deinit();
@@ -163,8 +176,28 @@ pub const ExportedSource = struct {
 };
 
 pub fn exportSource(a: std.mem.Allocator, admitted: *const artifact.Admitted) !ExportedSource {
-    if (admitted.content.value.lineage != null) return construction.exportSource(a, admitted);
-    return exportBuiltinSource(a, admitted);
+    return exportSourceWithPolicy(a, admitted, .{});
+}
+
+pub fn exportSourceWithPolicy(
+    a: std.mem.Allocator,
+    admitted: *const artifact.Admitted,
+    policy: ValidationPolicy,
+) !ExportedSource {
+    try policy.checkCompiler(admitted.content.value.manifest);
+    if (admitted.content.value.lineage != null)
+        return construction.exportSource(a, admitted, policy);
+    return exportRoot(a, admitted, policy);
+}
+
+pub fn exportRoot(
+    a: std.mem.Allocator,
+    root: *const artifact.Admitted,
+    policy: ValidationPolicy,
+) !ExportedSource {
+    try policy.checkCompiler(root.content.value.manifest);
+    if (authored.declares(root.content.value)) return authored.exportSource(a, root, policy);
+    return exportBuiltinSource(a, root);
 }
 
 pub fn exportBuiltinSource(
@@ -193,6 +226,49 @@ pub fn exportBuiltinSource(
         &definition,
         evidence,
     ));
+    const value = try builtinBundle(scratch, &retained, &definition, .{
+        .evidence = evidence,
+        .parameters = parameters,
+        .pure_entries = pure_entries,
+    });
+    return .{
+        .arena = arena,
+        .retained = retained,
+        .definition = definition,
+        .schemas = definitionSchemas(&definition),
+        .value = value,
+    };
+}
+
+fn definitionSchemas(definition: *const SourceDefinition) InterfaceSchemas {
+    return .{
+        .private = .{
+            definition.service.state,
+            definition.machine.schema,
+            definition.clone.context,
+        },
+        .fixed = .{
+            definition.machine.program,
+            definition.machine.state,
+            definition.service.command,
+            definition.service.event,
+        },
+    };
+}
+
+const Checked = struct {
+    evidence: Evidence,
+    parameters: []const source.RecoveryBinding,
+    pure_entries: [6]PureEntry,
+};
+
+fn builtinBundle(
+    scratch: std.mem.Allocator,
+    retained: *const artifact.Admitted,
+    definition: *const SourceDefinition,
+    checked: Checked,
+) !SourceBundle {
+    const evidence = checked.evidence;
     const original = definition.module();
     const selected = if (evidence.derivation) |d| d.residual else original;
     const bundle = retained.content.value;
@@ -205,7 +281,7 @@ pub fn exportBuiltinSource(
         };
     }
     const roles = sourceRoles(definition.service, definition.clone);
-    return .{ .arena = arena, .retained = retained, .definition = definition, .value = .{
+    return .{
         .realization = retained.identity,
         .image = bundle.manifest.image,
         .emitter = bundle.manifest.source,
@@ -215,17 +291,17 @@ pub fn exportBuiltinSource(
         .generic = try sourceModule(original),
         .selected = try sourceModule(selected),
         .helpers = helpers,
-        .generic_entries = try sourceEntries(scratch, &definition, null),
-        .selected_entries = try sourceEntries(scratch, &definition, evidence.derivation),
-        .generic_roles = roles,
-        .selected_roles = try selectedRoles(scratch, roles, evidence.derivation),
-        .generic_pure_entries = pure_entries,
-        .parameters = parameters,
+        .generic_entries = try sourceEntries(scratch, definition, null),
+        .selected_entries = try sourceEntries(scratch, definition, evidence.derivation),
+        .generic_roles = try scratch.dupe(SourceRole, &roles),
+        .selected_roles = try selectedRoles(scratch, &roles, evidence.derivation),
+        .generic_pure_entries = try scratch.dupe(PureEntry, &checked.pure_entries),
+        .parameters = checked.parameters,
         .anchors = bundle.recovery.anchors,
         .branch_returns = bundle.branch_returns,
         .template_entries = bundle.template_entries,
         .evidence = evidence,
-    } };
+    };
 }
 
 pub fn sourceModule(module: source.ast.Module) !SourceModule {
@@ -276,11 +352,11 @@ fn sourceFunctions(a: std.mem.Allocator, original: Id, derivation: ?Derivation) 
 
 fn selectedRoles(
     a: std.mem.Allocator,
-    roles: [9]SourceRole,
+    roles: []const SourceRole,
     derivation: ?Derivation,
 ) ![]const SourceRole {
     var result: std.ArrayList(SourceRole) = .empty;
-    try result.appendSlice(a, &roles);
+    try result.appendSlice(a, roles);
     if (derivation) |d| for (d.functions) |f| {
         for (roles) |role| {
             if (f.before != role.function) continue;
@@ -491,11 +567,19 @@ pub fn contextWithHooks(
     guest: artifact.Digest,
     hooks: service.instrumentation.Hooks,
 ) source.specialize.Context {
+    return rootContext(@import("source_identity.zig").digest(), guest, hooks);
+}
+
+pub fn rootContext(
+    core: artifact.Digest,
+    guest: artifact.Digest,
+    hooks: service.instrumentation.Hooks,
+) source.specialize.Context {
     var observation = std.crypto.hash.sha2.Sha256.init(.{});
     observation.update("kosmos.canonical-pst3/3;cut-observation/1");
     observation.update(&.{ @intFromBool(hooks.control), @intFromBool(hooks.storage) });
     return .{
-        .core = @import("source_identity.zig").digest(),
+        .core = core,
         .guest = guest,
         .observation = observation.finalResult(),
         .base_profile = artifact.digest(profile.identity),
@@ -658,14 +742,7 @@ fn encodeEvidence(a: std.mem.Allocator, evidence: Evidence) ![]u8 {
 /// Independent derivation/relocation checks over carried evidence. A caller
 /// still approves the exact source/compiler policy before activating it.
 pub fn validate(a: std.mem.Allocator, admitted: *const artifact.Admitted) !void {
-    if (admitted.content.value.lineage != null) return construction.validate(a, admitted, .{});
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const scratch = arena.allocator();
-    var definition = try sourceDefinition(scratch, admitted);
-    defer definition.deinit();
-    const evidence = try readEvidence(scratch, admitted);
-    _ = try validateDefined(scratch, admitted, &definition, evidence);
+    return validateWithPolicy(a, admitted, .{});
 }
 
 pub fn validateWithPolicy(
@@ -673,8 +750,17 @@ pub fn validateWithPolicy(
     admitted: *const artifact.Admitted,
     policy: ValidationPolicy,
 ) !void {
-    if (admitted.content.value.lineage != null) return construction.validate(a, admitted, policy);
-    return validate(a, admitted);
+    const bundle = admitted.content.value;
+    try policy.checkCompiler(bundle.manifest);
+    if (bundle.lineage != null) return construction.validate(a, admitted, policy);
+    if (authored.declares(bundle)) return authored.validate(a, admitted, policy);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var definition = try sourceDefinition(scratch, admitted);
+    defer definition.deinit();
+    const evidence = try readEvidence(scratch, admitted);
+    _ = try validateDefined(scratch, admitted, &definition, evidence);
 }
 
 fn sourceDefinition(a: std.mem.Allocator, admitted: *const artifact.Admitted) !SourceDefinition {

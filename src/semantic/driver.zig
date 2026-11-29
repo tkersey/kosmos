@@ -11,6 +11,8 @@ const trusted = @import("trusted.zig");
 const service = @import("service.zig");
 const projection = @import("projection.zig");
 const results = @import("results.zig");
+const lineage_root = @import("lineage_root.zig");
+const Fuel = lineage_root.Fuel;
 const protocol = data.invocation;
 
 pub const Operation = enum { initialize, advance, observe, project, finish };
@@ -97,7 +99,7 @@ pub const Outer = union(enum) {
             inline else => |*session| session.program,
         };
     }
-    pub fn transitions(self: *const Outer) usize {
+    pub fn transitions(self: *const Outer) u64 {
         return switch (self.*) {
             .base => |*session| session.transitions,
             .compiled => |*session| session.transitions,
@@ -164,6 +166,7 @@ pub const Driver = struct {
     guest: preparation.Prepared,
     selected: trusted.Artifact,
     outer: Outer,
+    root: lineage_root.Root,
     operation: ?Operation = .initialize,
     /// Retained until the next command, so an outer publication can name the
     /// exact operation whose control has already been consumed once.
@@ -250,6 +253,17 @@ pub const Driver = struct {
         initial: service.Initial,
         code: ?*CompiledCode,
     ) !Driver {
+        const origin: ?lineage_root.Root = if (initial == .state) lineage_root.packaged() else null;
+        return startOuterRooted(a, guest, selected, initial, origin, code);
+    }
+    pub fn startOuterRooted(
+        a: std.mem.Allocator,
+        guest: *const preparation.Prepared,
+        selected: *const trusted.Artifact,
+        initial: service.Initial,
+        origin: ?lineage_root.Root,
+        code: ?*CompiledCode,
+    ) !Driver {
         var lease = try guest.clone();
         errdefer lease.deinit();
         const admitted = try lease.admitted();
@@ -261,6 +275,9 @@ pub const Driver = struct {
             &identity,
             &admitted.identity(),
         )) return error.GuestIdentityMismatch;
+        const root = try lineage_root.of(a, executed);
+        if (initial == .state and !lineage_root.same(origin orelse return error.RootMismatch, root))
+            return error.RootMismatch;
         try admitInitial(a, admitted, initial);
         const program = if (artifact.hasProgramArgument(executed.bundle()))
             try projection.programBytes(
@@ -282,6 +299,7 @@ pub const Driver = struct {
             .guest = lease,
             .selected = retained,
             .initial = input,
+            .root = root,
             .outer = try startExecutor(a, executed, arguments, code),
         };
     }
@@ -357,9 +375,15 @@ pub const Driver = struct {
     /// Submit exactly once. Pumping after suspension never re-applies this
     /// command. A failed submission leaves the previous event retryable.
     pub fn submit(self: *Driver, command: service.Command) !void {
+        var fuel: Fuel = .unbounded;
+        return self.submitWithFuel(command, &fuel);
+    }
+
+    pub fn submitWithFuel(self: *Driver, command: service.Command, fuel: *Fuel) !void {
+        try fuel.admit(self.root);
         if (self.closed or self.operation != null) return error.OperationInProgress;
         if (command == .advance and command.advance.control == .answer)
-            try self.admitAnswer(command.advance.control.answer);
+            try self.admitAnswer(command.advance.control.answer, fuel);
         const revision = try std.math.add(u64, self.revision, 1);
         const bytes = try projection.encode(service.Command, self.allocator, command);
         errdefer self.allocator.free(bytes);
@@ -384,6 +408,12 @@ pub const Driver = struct {
 
     /// The budget counts base transitions. It is never reported as guest work.
     pub fn pump(self: *Driver, budget: ?u64) !Pump {
+        var fuel: Fuel = .{ .remaining = budget };
+        return self.pumpWithFuel(&fuel);
+    }
+
+    pub fn pumpWithFuel(self: *Driver, fuel: *Fuel) !Pump {
+        try fuel.admit(self.root);
         if (self.closed) return .closed;
         const operation = self.operation orelse return error.NoOperation;
         const revision = try std.math.add(u64, self.revision, 1);
@@ -394,7 +424,9 @@ pub const Driver = struct {
             if (command.value.advance.quantum != 0 or command.value.advance.control != .none)
                 guest_revision = try std.math.add(u64, guest_revision, 1);
         }
-        const result = try self.outer.run(budget);
+        const before = self.outer.transitions();
+        defer fuel.burn(self.outer.transitions() -% before);
+        const result = try self.outer.run(fuel.remaining);
         self.revision = revision;
         switch (result) {
             .progressed => return .suspended,
@@ -460,37 +492,75 @@ pub const Driver = struct {
         self.last_cut = event.cut;
     }
 
-    pub fn exchange(self: *Driver, command: service.Command) !Event {
-        try self.submit(command);
-        return switch (try self.pump(null)) {
-            .event => |event| event,
-            else => error.InvalidServiceEvent,
-        };
+    pub fn runOperation(self: *Driver, fuel: *Fuel) !Pump {
+        const result = try self.pumpWithFuel(fuel);
+        if (result == .suspended) return error.BaseAllowanceExhausted;
+        return result;
     }
 
-    /// Demanded reconstruction, never a complete shadow on each guest step.
+    pub fn exchange(self: *Driver, command: service.Command) !Event {
+        var fuel: Fuel = .unbounded;
+        return self.exchangeWithFuel(command, &fuel);
+    }
+
+    pub fn exchangeWithFuel(
+        self: *Driver,
+        command: service.Command,
+        fuel: *Fuel,
+    ) !Event {
+        try fuel.admit(self.root);
+        var transaction: ?Transaction = if (fuel.bounded() and !self.transaction_active)
+            try self.begin()
+        else
+            null;
+        errdefer if (transaction) |*active| active.rollback();
+        try self.submitWithFuel(command, fuel);
+        const event = switch (try self.runOperation(fuel)) {
+            .event => |event| event,
+            else => return error.InvalidServiceEvent,
+        };
+        if (transaction) |*active| active.commit();
+        return event;
+    }
+
     pub fn checkpoint(self: *Driver, a: std.mem.Allocator) ![]u8 {
-        var canonical = try self.projectState();
+        var fuel: Fuel = .unbounded;
+        return self.checkpointWithFuel(a, &fuel);
+    }
+
+    pub fn checkpointWithFuel(self: *Driver, a: std.mem.Allocator, fuel: *Fuel) ![]u8 {
+        var canonical = try self.projectState(fuel);
         defer canonical.deinit();
         return data.state_image.emitWith(self.allocator, canonical.state, a);
     }
 
-    fn projectState(self: *Driver) !data.state_image.Owned {
+    fn projectState(self: *Driver, fuel: *Fuel) !data.state_image.Owned {
         if (self.operation != null) return error.GuestCutUnavailable;
-        return @import("realization.zig").guestCut(
+        return @import("realization.zig").guestCutWithFuel(
             self.allocator,
             &self.outer,
             try runtime(self),
             try self.guest.admitted(),
+            fuel,
         );
     }
 
     pub fn pendingBinding(self: *Driver, a: std.mem.Allocator, materialize: bool) !base.Pending {
+        var fuel: Fuel = .unbounded;
+        return self.pendingBindingWithFuel(a, materialize, &fuel);
+    }
+
+    pub fn pendingBindingWithFuel(
+        self: *Driver,
+        a: std.mem.Allocator,
+        materialize: bool,
+        fuel: *Fuel,
+    ) !base.Pending {
         if (self.statistics) |statistics| {
             statistics.state_projections +|= 1;
             statistics.pending_bindings +|= 1;
         }
-        var projected = try self.projectState();
+        var projected = try self.projectState(fuel);
         defer projected.deinit();
         return self.pendingFromState(a, projected.state, materialize);
     }
@@ -574,17 +644,17 @@ pub const Driver = struct {
         return .{ .allocator = a, .state = state, .request = request };
     }
 
-    fn currentExpected(self: *Driver) !ExpectedReply {
+    fn currentExpected(self: *Driver, fuel: *Fuel) !ExpectedReply {
         if (self.closed or self.last_cut == null or
             self.last_cut.?.status != .parked) return error.InvalidState;
         if (self.expected_reply) |expected| return expected;
-        var pending = try self.pendingBinding(self.allocator, false);
+        var pending = try self.pendingBindingWithFuel(self.allocator, false, fuel);
         defer pending.deinit();
         return ExpectedReply.fromRequest(pending.request);
     }
 
-    fn admitAnswer(self: *Driver, bytes: []const u8) !void {
-        const expected = try self.currentExpected();
+    fn admitAnswer(self: *Driver, bytes: []const u8, fuel: *Fuel) !void {
+        const expected = try self.currentExpected(fuel);
         const admitted = try self.guest.admitted();
         const program = admitted.program();
         if (expected.effect >= program.effects.len) return error.InvalidResult;
@@ -598,8 +668,13 @@ pub const Driver = struct {
     /// ERS3 is checked against the real guest request and result schema before
     /// the value enters the private source service. The bridge has no grant.
     pub fn reply(self: *Driver, bytes: []const u8, quantum: u64) !void {
+        var fuel: Fuel = .unbounded;
+        return self.replyWithFuel(bytes, quantum, &fuel);
+    }
+
+    pub fn replyWithFuel(self: *Driver, bytes: []const u8, quantum: u64, fuel: *Fuel) !void {
         if (self.operation != null) return error.OperationInProgress;
-        try self.replyExpected(bytes, try self.currentExpected(), quantum);
+        try self.replyExpectedWithFuel(bytes, try self.currentExpected(fuel), quantum, fuel);
     }
 
     pub fn replyExpected(
@@ -608,21 +683,32 @@ pub const Driver = struct {
         expected: ExpectedReply,
         quantum: u64,
     ) !void {
+        var fuel: Fuel = .unbounded;
+        return self.replyExpectedWithFuel(bytes, expected, quantum, &fuel);
+    }
+
+    pub fn replyExpectedWithFuel(
+        self: *Driver,
+        bytes: []const u8,
+        expected: ExpectedReply,
+        quantum: u64,
+        fuel: *Fuel,
+    ) !void {
         if (self.operation != null) return error.OperationInProgress;
         var response = try protocol.decode(protocol.Result, self.allocator, bytes);
         defer response.deinit();
         if (self.statistics) |statistics| statistics.expected_binding_checks +|= 1;
-        const actual = try self.currentExpected();
+        const actual = try self.currentExpected(fuel);
         if (!std.meta.eql(actual, expected)) return error.InvalidResult;
         if (!std.mem.eql(
             u8,
             &response.value.request_identity,
             &expected.identity,
         )) return error.InvalidResult;
-        try self.submit(.{ .advance = .{
+        try self.submitWithFuel(.{ .advance = .{
             .control = .{ .answer = response.value.value },
             .quantum = quantum,
-        } });
+        } }, fuel);
     }
 };
 

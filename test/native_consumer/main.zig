@@ -14,9 +14,10 @@ pub fn main(init: std.process.Init) !void {
     const interpretation = try kosmos.Analysis.interpretation(arena.allocator(), image, null);
     var lowered = try horos.program.compile(init.gpa, interpretation);
     defer lowered.deinit();
-    const prepared = try host.prepare(init.gpa, image, kosmos.default_realization);
-    const resident = try host.start(prepared, init.gpa, &.{});
-    const published = try host.publish(resident, .{ .encoded = init.gpa }, .none, .{});
+    const selected = if (@import("selection").candidate_core) .core else kosmos.default_realization;
+    const prepared = try host.prepare(init.gpa, image, selected);
+    const resident = try host.start(prepared, init.gpa, &.{}, null).result;
+    const published = try host.publish(resident, .{ .encoded = init.gpa }, .none, .{}).result;
     const outcome = published.outcome.encoded;
     defer init.gpa.free(outcome);
     try host.close(resident);

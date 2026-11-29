@@ -131,7 +131,16 @@ test "base transaction rolls back and retries recursive execution at every alloc
 fn runTransaction(subject: *Session) !void {
     var transaction = try subject.begin();
     errdefer transaction.rollback();
-    try std.testing.expect(try subject.run(null) == .completed);
+    const lineage = @import("../semantic/lineage_root.zig");
+    const allowance = std.math.maxInt(u64);
+    var fuel = lineage.Fuel.init(allowance);
+    const before = subject.transitions;
+    const observation = lineage.run(subject, &fuel) catch |err| {
+        try std.testing.expectEqual(subject.transitions - before, allowance - fuel.remaining.?);
+        return err;
+    };
+    try std.testing.expect(observation == .completed);
+    try std.testing.expectEqual(subject.transitions - before, allowance - fuel.remaining.?);
     transaction.commit();
 }
 

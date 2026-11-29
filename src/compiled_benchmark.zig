@@ -202,10 +202,22 @@ pub fn residentRunOn(
     const host = try w6.Public.Host.create(a, .{ .prepared = 2, .resident = 1, .runtime = 0 });
     defer host.destroy() catch @panic("busy W6 host");
     const prepared = try w6.prepareLane(host, a, capture.image, lane);
-    const warm = try host.restore(prepared, storage, capture.initial);
+    const warm = try host.restore(
+        prepared,
+        storage,
+        capture.initial,
+        boundary.packaged_root,
+        null,
+    ).result;
     try host.discardResident(warm);
     const restore_started = std.Io.Clock.awake.now(io);
-    const resident = try host.restore(prepared, storage, capture.initial);
+    const resident = try host.restore(
+        prepared,
+        storage,
+        capture.initial,
+        boundary.packaged_root,
+        null,
+    ).result;
     const restore_ns = since(io, restore_started);
     try host.releasePrepared(prepared);
     var result = try publishAll(io, a, storage, capture, host, resident, restore_ns, published);
@@ -261,7 +273,7 @@ fn publishAll(
             .{ .encoded = a },
             control,
             .{ .quantum = quantum, .checkpoint = .receipt },
-        );
+        ).result;
         result.drive_ns += since(io, started);
         result.cpu_ns += cpuSince(io, cpu_started);
         defer a.free(publication.outcome.encoded);

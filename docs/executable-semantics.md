@@ -683,6 +683,13 @@ with each other, and persist the guest work of a publication or of the cut event
 of the same advance. A host that compares these counters between two runs must
 drive both in one form. The driving-mode matrix pins both forms' counters.
 
+Authored execution requires a finite base-transition allowance for each executing
+Host call. The guest quantum can be unbounded. Metered calls return `result` and
+`remaining` together, including on failure. A caller can pass the remainder to the
+next call. A failed transactional publication retains its predecessor and charges
+the base transitions already executed. `pump` and `pumpExperiment` can suspend
+at a finite prefix and resume under a new allowance.
+
 ## Two checkpoint levels
 
 `Host.beginAdvance` selects one guest command; `Host.pump` bounds base
@@ -710,6 +717,14 @@ Both retain guest/outer revisions, exact dependencies and host provenance.
 Initialization input is released after its first committed cut; rollback retains
 it until that commit. Later capsules use the committed evaluator state and omit
 the dead input. Older capsules that carry it are admitted without retaining it.
+
+Raw guest state travels with its authenticated `ProducingRoot`. A build family
+binds the producing source and Horos package. Authored families bind the source
+record under the authored-root policy. Both authored capsule kinds use
+`kosmos.runtime-capsule/2` and carry ordered artifact, guest and producing-root
+references. Build capsules keep the two-reference v1 encoding. For a guest
+capsule restored on a variant, the owner supplies its exact origin and a prepared
+target from the same family. Reconstruction precedes the single custody claim.
 
 Restore checks canonical content, identities, command shape, guest admission and
 the available mapped source phases before calling the trusted custody verifier.
@@ -791,8 +806,12 @@ executables used by the driver. For a separately owned ancestor,
 executables. Source export admits its own copy under the same 1 GiB limit so
 the exported artifact can outlive the input.
 
-A fixed work limit bounds validation of `kosmos.source-relation/1` lineage.
-Source roots use the limits of their compiler policy. Neither limit is public.
+`Compiler.compileRoot` emits a `kosmos.source-root/1` artifact from the declared
+source, entries, helpers, roles and hook sites. The operator supplies exact root
+artifact digests in `Compiler.ValidationPolicy.approved_roots` when validating,
+exporting, deriving or preparing authored code. `admitRuntime` checks the digest
+of the supplied bytes. The validation policy defaults to an empty approval list
+and 64 million work units. Specialization has its own 8-million-unit default.
 
 The checked compiler gives Horos specialization a 1 GiB live allocation
 budget. Horos releases its construction scratch before validating the

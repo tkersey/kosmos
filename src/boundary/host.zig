@@ -17,11 +17,36 @@ const runtime_types = @import("../interpreter_v2/runtime_types.zig");
 const artifact = @import("../semantic/artifact.zig");
 const errors = @import("errors.zig");
 const boundary = @This();
+const lineage_root = @import("../semantic/lineage_root.zig");
+const Fuel = lineage_root.Fuel;
 
 pub const Realization = enum { core, direct };
 pub const default_realization = @field(Realization, @tagName(runtime_types.default_realization));
 pub const Control = protocol.Control;
-pub const Publish = residents.Publish;
+pub const Publish = struct {
+    quantum: ?u64 = null,
+    checkpoint: @FieldType(residents.Publish, "checkpoint") = .none,
+    trace_buffer: ?[]u8 = null,
+    base_transitions: ?u64 = null,
+};
+pub const ProducingRoot = lineage_root.Root;
+pub const packaged_root = lineage_root.packaged();
+pub const RootedCheckpoint = struct { state: []u8, producer: ProducingRoot };
+
+fn Metered(comptime T: type) type {
+    return struct { result: errors.Error!T, remaining: ?u64 };
+}
+
+fn metered(
+    comptime operation: anytype,
+    arguments: anytype,
+    limit: ?u64,
+) Metered(@typeInfo(@typeInfo(@TypeOf(operation)).@"fn".return_type.?).error_union.payload) {
+    var fuel: Fuel = .{ .remaining = limit };
+    const result = @call(.auto, operation, arguments ++ .{&fuel});
+    return .{ .result = result, .remaining = fuel.remaining };
+}
+
 pub const CheckpointMode = @FieldType(Publish, "checkpoint");
 pub const Ticket = residents.Ticket;
 pub const Digest = trusted.Artifact.Digest;
@@ -45,9 +70,15 @@ const TraceOutput = instrumentation.Output;
 
 pub const Destination = union(enum) { encoded: std.mem.Allocator, buffer: []u8 };
 pub const Published = union(enum) { encoded: []u8, buffer: usize };
-pub const Checkpoint = struct { state: []u8, pending_digest: ?[32]u8, ticket: Ticket };
+pub const Checkpoint = struct {
+    state: []u8,
+    producer: ProducingRoot,
+    pending_digest: ?[32]u8,
+    ticket: Ticket,
+};
 pub const CapsuleReceipt = struct { capsule: []u8, ticket: Ticket };
 pub const Publication = struct {
+    producer: ProducingRoot,
     outcome: Published,
     checkpoint: ?Checkpoint,
     trace: ?TraceOutput,
@@ -90,6 +121,7 @@ pub const Views = functions.Views;
 
 pub const ExperimentControl = experiments.Control;
 pub const ExperimentSegment = struct {
+    producer: ProducingRoot,
     checkpoint: []u8,
     observation: []u8,
     guest_work: u64,
@@ -113,27 +145,42 @@ pub const Running = struct {
         allocator: std.mem.Allocator,
         prepared: *const session.Prepared,
         arguments: []const u8,
+        fuel: *Fuel,
     ) !Running {
-        return .{ .resident = try .start(allocator, prepared, arguments), .counters = .{} };
+        const resident = try residents.Resident.startWithFuel(allocator, prepared, arguments, fuel);
+        return .{ .resident = resident, .counters = .{} };
     }
     fn restore(
         allocator: std.mem.Allocator,
         prepared: *const session.Prepared,
         state: []const u8,
+        producer: ProducingRoot,
+        fuel: *Fuel,
     ) !Running {
-        return .{ .resident = try .restore(allocator, prepared, state), .counters = .{} };
+        const r = try residents.Resident.restoreWithFuel(
+            allocator,
+            prepared,
+            state,
+            producer,
+            fuel,
+        );
+        return .{ .resident = r, .counters = .{} };
     }
     fn restoreCapsule(
         allocator: std.mem.Allocator,
         prepared: *const session.Prepared,
+        origin: *const trusted.Artifact,
         bytes: []const u8,
         verifier: Capsule.Verifier,
+        fuel: *Fuel,
     ) !Running {
-        const resident: residents.Resident = try .restoreCapsule(
+        const resident = try residents.Resident.restoreCapsuleSelectedWithFuel(
             allocator,
             prepared,
+            origin,
             bytes,
             verifier,
+            fuel,
         );
         return .{ .resident = resident, .counters = .{} };
     }
@@ -153,8 +200,16 @@ pub const Trial = struct {
         image: []const u8,
         runtime: *const trusted.Artifact,
         checkpoint: []const u8,
+        producer: ProducingRoot,
     ) !Trial {
-        return .{ .experiment = try .init(allocator, image, runtime, checkpoint) };
+        const exp = try experiments.Experiment.initFromRoot(
+            allocator,
+            image,
+            runtime,
+            checkpoint,
+            producer,
+        );
+        return .{ .experiment = exp };
     }
     fn restore(
         allocator: std.mem.Allocator,
@@ -186,7 +241,7 @@ const State = struct {
         allocator: std.mem.Allocator,
         image: []const u8,
         selected: runtime_types.Realization,
-    ) session.Error!session.Prepared {
+    ) (session.Error || @import("../direct/qualification.zig").Error)!session.Prepared {
         assert(self.objects.busy);
         var runtime = self.builtin orelse try session.builtin(self.builtin_allocator);
         errdefer if (self.builtin == null) runtime.deinit();
@@ -201,10 +256,11 @@ fn prepareRuntime(
     image: []const u8,
     runtime: *const trusted.Artifact,
     selected: runtime_types.Realization,
-) session.Error!session.Prepared {
+) (session.Error || @import("../direct/qualification.zig").Error)!session.Prepared {
+    if (selected != .core) try @import("../direct/qualification.zig").checkRuntime(runtime);
     var prepared = try session.Prepared.initWithRuntime(a, image, runtime);
     prepared.realization = selected;
-    prepared.force_base = false;
+    prepared.force_base = prepared.root == .authored;
     return prepared;
 }
 
@@ -311,23 +367,26 @@ pub fn HostOf(comptime compiler: type) type {
             self: *Self,
             runtime: RuntimeArtifact,
             scratch: std.mem.Allocator,
+            policy: functions.ValidationPolicy,
         ) errors.Error!void {
             const held = try self.objects().lease(trusted.Artifact, runtime);
             defer held.leave();
-            return functions.compilerCall(compiler, "validate", .{ scratch, held.object });
+            const args = .{ scratch, held.object, functions.validation(policy) };
+            return functions.compilerCall(compiler, "validateWithPolicy", args);
         }
         pub fn validateRuntimeAgainst(
             self: *Self,
             candidate: RuntimeArtifact,
             ancestor: RuntimeArtifact,
             scratch: std.mem.Allocator,
+            policy: functions.ValidationPolicy,
         ) errors.Error!void {
             const table = self.objects();
             const held = try table.lease(trusted.Artifact, candidate);
             defer held.leave();
             const parent = try table.resolve(trusted.Artifact, ancestor);
-            const args = .{ scratch, held.object, parent };
-            return functions.compilerCall(compiler, "validateAgainst", args);
+            const args = .{ scratch, held.object, parent, functions.validation(policy) };
+            return functions.compilerCall(compiler, "validateAgainstWithPolicy", args);
         }
         pub fn deriveRecord(
             self: *Self,
@@ -335,6 +394,7 @@ pub fn HostOf(comptime compiler: type) type {
             output: std.mem.Allocator,
             guest: []const u8,
             proposal: functions.RecordProposal,
+            policy: functions.ValidationPolicy,
         ) errors.Error![]u8 {
             const held = try self.objects().lease(trusted.Artifact, ancestor);
             defer held.leave();
@@ -343,6 +403,8 @@ pub fn HostOf(comptime compiler: type) type {
             const admitted = try held.run(program.admitted());
             const selected: compiler.DeriveOptions = .{
                 .horos_package = functions.Compiler(compiler).horos_package,
+                .approved_roots = policy.approved_roots,
+                .work = policy.work,
             };
             const result = compiler.deriveRecord(output, held.object, admitted, proposal, selected);
             return held.run(result);
@@ -361,10 +423,12 @@ pub fn HostOf(comptime compiler: type) type {
             allocator: std.mem.Allocator,
             image: []const u8,
             runtime: RuntimeArtifact,
+            policy: functions.ValidationPolicy,
         ) errors.Error!Prepared {
             const table = self.objects();
             const held = try table.lease(trusted.Artifact, runtime);
             defer held.leave();
+            try functions.authorize(compiler, allocator, held.object, policy);
             return held.create(
                 session.Prepared,
                 prepareRuntime,
@@ -376,7 +440,7 @@ pub fn HostOf(comptime compiler: type) type {
             prepared: Prepared,
             selected: Realization,
         ) errors.Error!Prepared {
-            return self.deriveSelected(prepared, selection(selected));
+            return self.deriveOuter(prepared, selection(selected), null);
         }
         pub fn releasePrepared(self: *Self, prepared: Prepared) errors.Handle!void {
             const discard = session.Prepared.discard;
@@ -454,22 +518,51 @@ pub fn HostOf(comptime compiler: type) type {
             prepared: Prepared,
             allocator: std.mem.Allocator,
             arguments: []const u8,
+            base_transitions: ?u64,
+        ) Metered(Resident) {
+            const args = .{ self, prepared, allocator, arguments };
+            return metered(startMetered, args, base_transitions);
+        }
+        fn startMetered(
+            self: *Self,
+            prepared: Prepared,
+            allocator: std.mem.Allocator,
+            arguments: []const u8,
+            fuel: *Fuel,
         ) errors.Error!Resident {
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
             defer held.leave();
-            return held.create(Running, Running.start, .{ allocator, held.object, arguments });
+            return held.create(
+                Running,
+                Running.start,
+                .{ allocator, held.object, arguments, fuel },
+            );
         }
         pub fn restore(
             self: *Self,
             prepared: Prepared,
             allocator: std.mem.Allocator,
             state: []const u8,
+            producer: ProducingRoot,
+            base_transitions: ?u64,
+        ) Metered(Resident) {
+            const args = .{ self, prepared, allocator, state, producer };
+            return metered(restoreMetered, args, base_transitions);
+        }
+        fn restoreMetered(
+            self: *Self,
+            prepared: Prepared,
+            allocator: std.mem.Allocator,
+            state: []const u8,
+            producer: ProducingRoot,
+            fuel: *Fuel,
         ) errors.Error!Resident {
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
             defer held.leave();
-            return held.create(Running, Running.restore, .{ allocator, held.object, state });
+            const args = .{ allocator, held.object, state, producer, fuel };
+            return held.create(Running, Running.restore, args);
         }
         pub fn restoreCapsule(
             self: *Self,
@@ -477,11 +570,37 @@ pub fn HostOf(comptime compiler: type) type {
             allocator: std.mem.Allocator,
             bytes: []const u8,
             verifier: Capsule.Verifier,
+            origin: ?RuntimeArtifact,
+            policy: functions.ValidationPolicy,
+            base_transitions: ?u64,
+        ) Metered(Resident) {
+            const args = .{ self, prepared, allocator, bytes, verifier, origin, policy };
+            return metered(restoreCapsuleMetered, args, base_transitions);
+        }
+        fn restoreCapsuleMetered(
+            self: *Self,
+            prepared: Prepared,
+            allocator: std.mem.Allocator,
+            bytes: []const u8,
+            verifier: Capsule.Verifier,
+            origin: ?RuntimeArtifact,
+            policy: functions.ValidationPolicy,
+            fuel: *Fuel,
         ) errors.Error!Resident {
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
             defer held.leave();
-            const arguments = .{ allocator, held.object, bytes, verifier };
+            const source = if (origin) |id|
+                try table.resolve(trusted.Artifact, id)
+            else
+                &held.object.runtime;
+            const prepared_root = held.object.root;
+            if (prepared_root == .authored and !@import("../semantic/authored_root.zig").approved(
+                policy.approved_roots,
+                prepared_root.authored.identity,
+            )) return errors.checked(error.UnapprovedRoot);
+            if (origin != null) try functions.authorize(compiler, allocator, source, policy);
+            const arguments = .{ allocator, held.object, source, bytes, verifier, fuel };
             return held.create(Running, Running.restoreCapsule, arguments);
         }
 
@@ -491,6 +610,17 @@ pub fn HostOf(comptime compiler: type) type {
             destination: Destination,
             control: Control,
             options: Publish,
+        ) Metered(Publication) {
+            const args = .{ self, resident, destination, control, options };
+            return metered(publishMetered, args, options.base_transitions);
+        }
+        fn publishMetered(
+            self: *Self,
+            resident: Resident,
+            destination: Destination,
+            control: Control,
+            options: Publish,
+            fuel: *Fuel,
         ) errors.Error!Publication {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
@@ -499,8 +629,19 @@ pub fn HostOf(comptime compiler: type) type {
                 .buffer => |buffer| .{ .buffer = buffer },
             };
             const resident_held = &held.object.resident;
-            const published = try held.run(resident_held.publish(selected, control, options));
+            const physical: residents.Publish = .{
+                .quantum = options.quantum,
+                .checkpoint = options.checkpoint,
+                .trace_buffer = options.trace_buffer,
+            };
+            const published = try held.run(resident_held.publishWithFuel(
+                selected,
+                control,
+                physical,
+                fuel,
+            ));
             return .{
+                .producer = published.producer,
                 .outcome = switch (published.outcome) {
                     .encoded => |bytes| .{ .encoded = bytes },
                     .buffer => |bytes| .{ .buffer = bytes.len },
@@ -516,15 +657,33 @@ pub fn HostOf(comptime compiler: type) type {
             resident: Resident,
             control: Control,
             guest_quantum: u64,
+            base_transitions: ?u64,
+        ) Metered(void) {
+            const args = .{ self, resident, control, guest_quantum };
+            return metered(beginAdvanceMetered, args, base_transitions);
+        }
+        fn beginAdvanceMetered(
+            self: *Self,
+            resident: Resident,
+            control: Control,
+            guest_quantum: u64,
+            fuel: *Fuel,
         ) errors.Error!void {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            return held.run(held.object.resident.beginAdvance(control, guest_quantum));
+            return held.run(held.object.resident.beginAdvanceWithFuel(
+                control,
+                guest_quantum,
+                fuel,
+            ));
         }
-        pub fn pump(self: *Self, resident: Resident, base_quantum: u64) errors.Error!Pump {
+        pub fn pump(self: *Self, resident: Resident, base_quantum: u64) Metered(Pump) {
+            return metered(pumpResident, .{ self, resident }, base_quantum);
+        }
+        fn pumpResident(self: *Self, resident: Resident, fuel: *Fuel) errors.Error!Pump {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            var progress = try held.run(held.object.resident.pump(base_quantum));
+            var progress = try held.run(held.object.resident.pumpWithFuel(fuel));
             defer progress.deinit();
             return switch (progress) {
                 .suspended => .suspended,
@@ -540,10 +699,22 @@ pub fn HostOf(comptime compiler: type) type {
             self: *Self,
             resident: Resident,
             output: std.mem.Allocator,
-        ) errors.Error![]u8 {
+            base_transitions: ?u64,
+        ) Metered(RootedCheckpoint) {
+            return metered(checkpointMetered, .{ self, resident, output }, base_transitions);
+        }
+        fn checkpointMetered(
+            self: *Self,
+            resident: Resident,
+            output: std.mem.Allocator,
+            fuel: *Fuel,
+        ) errors.Error!RootedCheckpoint {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            return held.run(held.object.resident.checkpoint(output));
+            const resident_held = &held.object.resident;
+            const producer = try held.run(resident_held.producingRoot());
+            const state = try held.run(resident_held.checkpointWithFuel(output, fuel));
+            return .{ .state = state, .producer = producer };
         }
         pub fn residentRealization(self: *Self, resident: Resident) errors.Error!Realization {
             return switch (try self.readRealization(resident)) {
@@ -561,19 +732,43 @@ pub fn HostOf(comptime compiler: type) type {
             const retain = residents.Resident.retainRuntime;
             return held.create(trusted.Artifact, retain, .{&held.object.resident});
         }
-        pub fn runtimeBinding(self: *Self, resident: Resident) errors.Error!Capsule.Binding {
+        pub fn runtimeBinding(
+            self: *Self,
+            resident: Resident,
+            base_transitions: ?u64,
+        ) Metered(Capsule.Binding) {
+            return metered(runtimeBindingMetered, .{ self, resident }, base_transitions);
+        }
+        fn runtimeBindingMetered(
+            self: *Self,
+            resident: Resident,
+            fuel: *Fuel,
+        ) errors.Error!Capsule.Binding {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            return held.run(held.object.resident.runtimeBinding());
+            return held.run(held.object.resident.runtimeBindingWithFuel(fuel));
         }
         pub fn runtimeObservation(
             self: *Self,
             resident: Resident,
             output: std.mem.Allocator,
+            base_transitions: ?u64,
+        ) Metered(RuntimeObservation) {
+            const args = .{ self, resident, output };
+            return metered(runtimeObservationMetered, args, base_transitions);
+        }
+        fn runtimeObservationMetered(
+            self: *Self,
+            resident: Resident,
+            output: std.mem.Allocator,
+            fuel: *Fuel,
         ) errors.Error!RuntimeObservation {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            const observed = try held.run(held.object.resident.runtimeObservation(output));
+            const observed = try held.run(held.object.resident.runtimeObservationWithFuel(
+                output,
+                fuel,
+            ));
             return .{
                 .observation = observed.observation,
                 .guest_work = observed.guest_work,
@@ -586,11 +781,28 @@ pub fn HostOf(comptime compiler: type) type {
             output: std.mem.Allocator,
             kind: Capsule.Kind,
             provenance: Capsule.Provenance,
+            base_transitions: ?u64,
+        ) Metered(CapsuleReceipt) {
+            const args = .{ self, resident, output, kind, provenance };
+            return metered(publishCapsuleMetered, args, base_transitions);
+        }
+        fn publishCapsuleMetered(
+            self: *Self,
+            resident: Resident,
+            output: std.mem.Allocator,
+            kind: Capsule.Kind,
+            provenance: Capsule.Provenance,
+            fuel: *Fuel,
         ) errors.Error!CapsuleReceipt {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
             const resident_held = &held.object.resident;
-            const receipt = try held.run(resident_held.publishCapsule(output, kind, provenance));
+            const receipt = try held.run(resident_held.publishCapsuleWithFuel(
+                output,
+                kind,
+                provenance,
+                fuel,
+            ));
             return .{ .capsule = receipt.capsule, .ticket = receipt.ticket };
         }
         pub fn realize(
@@ -600,13 +812,40 @@ pub fn HostOf(comptime compiler: type) type {
             target: RuntimeArtifact,
             provenance: Capsule.Provenance,
             publisher: Capsule.SwitchOwner,
+            policy: functions.ValidationPolicy,
+            base_transitions: ?u64,
+        ) Metered(Capsule.SwitchDecision) {
+            const args = .{ self, resident, expected, target, provenance, publisher, policy };
+            return metered(realizeMetered, args, base_transitions);
+        }
+        fn realizeMetered(
+            self: *Self,
+            resident: Resident,
+            expected: Capsule.Binding,
+            target: RuntimeArtifact,
+            provenance: Capsule.Provenance,
+            publisher: Capsule.SwitchOwner,
+            policy: functions.ValidationPolicy,
+            fuel: *Fuel,
         ) errors.Error!Capsule.SwitchDecision {
             const table = self.objects();
             const held = try table.lease(Running, resident);
             defer held.leave();
             const selected = try table.resolve(trusted.Artifact, target);
             const resident_held = &held.object.resident;
-            return held.run(resident_held.realize(expected, selected, provenance, publisher));
+            try functions.authorize(
+                compiler,
+                self.ownerState().registry_allocator,
+                selected,
+                policy,
+            );
+            return held.run(resident_held.realizeWithFuel(
+                expected,
+                selected,
+                provenance,
+                publisher,
+                fuel,
+            ));
         }
         pub fn resolveRealization(
             self: *Self,
@@ -621,12 +860,23 @@ pub fn HostOf(comptime compiler: type) type {
             self: *Self,
             resident: Resident,
             output: std.mem.Allocator,
-        ) errors.Error![]u8 {
+            base_transitions: ?u64,
+        ) Metered(RootedCheckpoint) {
+            return metered(takeCheckpointMetered, .{ self, resident, output }, base_transitions);
+        }
+        fn takeCheckpointMetered(
+            self: *Self,
+            resident: Resident,
+            output: std.mem.Allocator,
+            fuel: *Fuel,
+        ) errors.Error!RootedCheckpoint {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            const state = try held.run(held.object.resident.takeCheckpoint(output));
+            const resident_held = &held.object.resident;
+            const producer = try held.run(resident_held.producingRoot());
+            const state = try held.run(resident_held.takeCheckpointWithFuel(output, fuel));
             held.retire();
-            return state;
+            return .{ .state = state, .producer = producer };
         }
         pub fn transferCheckpoint(
             self: *Self,
@@ -635,7 +885,7 @@ pub fn HostOf(comptime compiler: type) type {
         ) errors.Error!void {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            try held.run(held.object.resident.transfer(receipt.ticket, null));
+            try held.run(held.object.resident.transferRooted(receipt.ticket, receipt.producer));
             held.retire();
         }
         pub fn transferCapsule(
@@ -670,11 +920,12 @@ pub fn HostOf(comptime compiler: type) type {
             allocator: std.mem.Allocator,
             image: []const u8,
             checkpoint_bytes: []const u8,
+            producer: ProducingRoot,
         ) errors.Error!Experiment {
             const table = self.objects();
             const held = try table.lease(trusted.Artifact, runtime);
             defer held.leave();
-            const arguments = .{ allocator, image, held.object, checkpoint_bytes };
+            const arguments = .{ allocator, image, held.object, checkpoint_bytes, producer };
             return held.create(Trial, Trial.start, arguments);
         }
         pub fn restoreExperiment(
@@ -694,19 +945,33 @@ pub fn HostOf(comptime compiler: type) type {
             experiment: Experiment,
             control: ExperimentControl,
             guest_quantum: u64,
+            base_transitions: ?u64,
+        ) Metered(void) {
+            const args = .{ self, experiment, control, guest_quantum };
+            return metered(beginExperimentMetered, args, base_transitions);
+        }
+        fn beginExperimentMetered(
+            self: *Self,
+            experiment: Experiment,
+            control: ExperimentControl,
+            guest_quantum: u64,
+            fuel: *Fuel,
         ) errors.Error!void {
             const held = try self.objects().lease(Trial, experiment);
             defer held.leave();
-            return held.run(held.object.experiment.begin(control, guest_quantum));
+            return held.run(held.object.experiment.beginWithFuel(control, guest_quantum, fuel));
         }
         pub fn pumpExperiment(
             self: *Self,
             experiment: Experiment,
             base_quantum: u64,
-        ) errors.Error!ExperimentPump {
+        ) Metered(ExperimentPump) {
+            return metered(pumpTrial, .{ self, experiment }, base_quantum);
+        }
+        fn pumpTrial(self: *Self, experiment: Experiment, fuel: *Fuel) errors.Error!ExperimentPump {
             const held = try self.objects().lease(Trial, experiment);
             defer held.leave();
-            return switch (try held.run(held.object.experiment.pump(base_quantum))) {
+            return switch (try held.run(held.object.experiment.pumpWithFuel(fuel))) {
                 .suspended => .suspended,
                 .complete => |segment| .{ .complete = segmentOf(segment) },
             };
@@ -762,7 +1027,7 @@ pub fn HostOf(comptime compiler: type) type {
             self: *Self,
             prepared: Prepared,
             selected: runtime_types.Realization,
-            force_base: bool,
+            force_base: ?bool,
         ) !Prepared {
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
@@ -797,12 +1062,14 @@ fn selection(selected: Realization) runtime_types.Realization {
 fn checkpointOf(receipt: residents.Checkpoint) Checkpoint {
     return .{
         .state = receipt.state,
+        .producer = receipt.producer,
         .pending_digest = receipt.pending_digest,
         .ticket = receipt.ticket,
     };
 }
 fn segmentOf(segment: experiments.Segment) ExperimentSegment {
     return .{
+        .producer = segment.producer,
         .checkpoint = segment.checkpoint,
         .observation = segment.observation,
         .guest_work = segment.guest_work,
@@ -828,10 +1095,11 @@ fn viewBinding(
 fn deriveFrom(
     source: *const session.Prepared,
     selected: runtime_types.Realization,
-    force_base: bool,
-) session.Error!session.Prepared {
+    force_base: ?bool,
+) (session.Error || @import("../direct/qualification.zig").Error)!session.Prepared {
+    if (selected != .core) try @import("../direct/qualification.zig").check(source);
     var copy = try source.clone();
-    copy.force_base = force_base;
+    copy.force_base = force_base orelse (source.root == .authored);
     copy.realization = selected;
     return copy;
 }

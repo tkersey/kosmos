@@ -27,6 +27,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = imports,
     });
+    const selection = b.addOptions();
+    selection.addOption(bool, "candidate_core", b.option(
+        bool,
+        "candidate-core",
+        "Run the intermediate evaluator on core",
+    ) orelse false);
+    module.addOptions("selection", selection);
     const example = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = dependency.path("examples/host.zig"),
         .target = target,

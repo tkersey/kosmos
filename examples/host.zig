@@ -74,7 +74,7 @@ fn publish(
     quantum: ?u64,
 ) !Published {
     const options: kosmos.Publish = .{ .quantum = quantum, .checkpoint = .receipt };
-    return .read(try host.publish(resident, .{ .encoded = a }, control, options));
+    return .read(try host.publish(resident, .{ .encoded = a }, control, options).result);
 }
 
 fn reply(request: []const u8, value: u64) ![]u8 {
@@ -93,7 +93,7 @@ fn expectSum(published: Published, expected: u64) !void {
 }
 
 fn pumpToCut(host: *Host, resident: kosmos.Resident) !kosmos.Cut {
-    for (0..1024) |_| switch (try host.pump(resident, 1 << 10)) {
+    for (0..1024) |_| switch (try host.pump(resident, 1 << 10).result) {
         .cut => |cut| return cut,
         .suspended => {},
         else => return error.UnexpectedPump,
@@ -154,15 +154,20 @@ const Example = struct {
         self.identity = try self.host.artifactIdentity(self.runtime);
         self.encoded = try self.host.encodeRuntime(self.runtime, a);
         try expectEqual(self.identity, digestOf(self.encoded));
-        try self.host.releaseResident(try self.host.start(self.prepared, a, &number(40)));
-        const resident = try self.host.start(self.prepared, a, &number(40));
+        try self.host.releaseResident(try self.host.start(
+            self.prepared,
+            a,
+            &number(40),
+            null,
+        ).result);
+        const resident = try self.host.start(self.prepared, a, &number(40), null).result;
         const running = try self.host.residentRuntime(resident);
         try expectEqual(self.identity, try self.host.artifactIdentity(running));
         try self.host.releaseRuntime(running);
         try expectEqual(.direct, try self.host.residentRealization(resident));
         self.requested = try publish(self.host, resident, .none, null);
         self.answer = try reply(self.requested.outcome.value.requested.request, 2);
-        const held = try self.host.checkpoint(resident, a);
+        const held = (try self.host.checkpoint(resident, a, null).result).state;
         defer a.free(held);
         try std.testing.expectEqualSlices(u8, self.state(), held);
         try self.host.transferCheckpoint(resident, self.requested.receipt.?);
@@ -175,6 +180,10 @@ const Example = struct {
         a.free(self.image);
         self.host.destroy() catch |err| std.debug.panic("{s}", .{@errorName(err)});
     }
+    fn producer(self: *const @This()) kosmos.ProducingRoot {
+        return self.requested.receipt.?.producer;
+    }
+
     fn state(self: *const Example) []const u8 {
         return self.requested.receipt.?.state;
     }
@@ -191,8 +200,8 @@ const Example = struct {
         defer a.free(program);
         try expectEqual(manifest.code_bytes, program.len);
         const copy = try host.copyRuntime(self.runtime);
-        try host.validateRuntime(copy, a);
-        try host.validateRuntimeAgainst(copy, self.runtime, a);
+        try host.validateRuntime(copy, a, .{});
+        try host.validateRuntimeAgainst(copy, self.runtime, a, .{});
         try host.releaseRuntime(copy);
         const compiled = try kosmos.Compiler.compile(a, null, .{});
         defer a.free(compiled);
@@ -201,7 +210,14 @@ const Example = struct {
 
     fn views(self: *Example) !void {
         const host = self.host;
-        const taken = try host.takeCheckpoint(try host.restore(self.prepared, a, self.state()), a);
+        const restored = try host.restore(
+            self.prepared,
+            a,
+            self.state(),
+            self.producer(),
+            null,
+        ).result;
+        const taken = (try host.takeCheckpoint(restored, a, null).result).state;
         defer a.free(taken);
         try std.testing.expectEqualSlices(u8, self.state(), taken);
         const scope: kosmos.Views.Scope = .{
@@ -222,19 +238,27 @@ const Example = struct {
 
     fn switching(self: *Example) !void {
         const host = self.host;
-        const restored = try host.restore(self.core, a, self.state());
-        const observed = try host.runtimeObservation(restored, a);
+        const restored = try host.restore(self.core, a, self.state(), self.producer(), null).result;
+        const observed = try host.runtimeObservation(restored, a, null).result;
         a.free(observed.observation);
-        const binding = try host.runtimeBinding(restored);
+        const binding = try host.runtimeBinding(restored, null).result;
         try expectEqual(binding.guest_revision, observed.binding.guest_revision);
         var uncertain: Owner = .{ .decision = .uncertain };
         const runtime = self.runtime;
         const owner = uncertain.owner();
-        const switched = try host.realize(restored, binding, runtime, provenance, owner);
+        const switched = try host.realize(
+            restored,
+            binding,
+            runtime,
+            provenance,
+            owner,
+            .{},
+            null,
+        ).result;
         try expectEqual(.uncertain, switched);
         var committed: Owner = .{ .decision = .committed };
         try expectEqual(.committed, try host.resolveRealization(restored, committed.owner()));
-        try host.beginAdvance(restored, .{ .reply = self.answer }, 1 << 20);
+        try host.beginAdvance(restored, .{ .reply = self.answer }, 1 << 20, null).result;
         try expectEqual(.completed, (try pumpToCut(host, restored)).status);
         var completed = try publish(host, restored, .none, 0);
         defer completed.deinit();
@@ -244,16 +268,24 @@ const Example = struct {
 
     fn capsules(self: *Example) !void {
         const host = self.host;
-        const holder = try host.restore(self.core, a, self.state());
-        const cut = try host.publishCapsule(holder, a, .guest_cut, provenance);
+        const holder = try host.restore(self.core, a, self.state(), self.producer(), null).result;
+        const cut = try host.publishCapsule(holder, a, .guest_cut, provenance, null).result;
         defer a.free(cut.capsule);
         try host.transferCapsule(holder, cut, .guest_cut);
         const envelope = try Capsule.read(self.arena.allocator(), cut.capsule);
         try std.testing.expectEqualSlices(u8, self.state(), envelope.checkpoint);
-        const moved = try host.restoreCapsule(self.core, a, cut.capsule, self.verifier());
-        try host.beginAdvance(moved, .{ .reply = self.answer }, 1 << 20);
-        try expect(try host.pump(moved, 1) == .suspended);
-        const outer = try host.publishCapsule(moved, a, .outer_execution, provenance);
+        const moved = try host.restoreCapsule(
+            self.core,
+            a,
+            cut.capsule,
+            self.verifier(),
+            null,
+            .{},
+            null,
+        ).result;
+        try host.beginAdvance(moved, .{ .reply = self.answer }, 1 << 20, null).result;
+        try expect(try host.pump(moved, 1).result == .suspended);
+        const outer = try host.publishCapsule(moved, a, .outer_execution, provenance, null).result;
         defer a.free(outer.capsule);
         const pending_command = (try Capsule.read(self.arena.allocator(), outer.capsule)).command;
         const command = try Capsule.readCommand(self.arena.allocator(), pending_command);
@@ -263,7 +295,15 @@ const Example = struct {
         const outer_schema = try Capsule.outerViewSchema(a);
         defer a.free(outer_schema);
         try expect(outer_view.len > 0 and outer_schema.len > 0);
-        const copy = try host.restoreCapsule(self.core, a, outer.capsule, self.verifier());
+        const copy = try host.restoreCapsule(
+            self.core,
+            a,
+            outer.capsule,
+            self.verifier(),
+            null,
+            .{},
+            null,
+        ).result;
         try host.releaseResident(copy);
         _ = try pumpToCut(host, moved);
         var resumed = try publish(host, moved, .none, 0);
@@ -274,9 +314,15 @@ const Example = struct {
 
     fn experiments(self: *Example) !void {
         const host = self.host;
-        const experiment = try host.startExperiment(self.runtime, a, self.image, self.state());
+        const experiment = try host.startExperiment(
+            self.runtime,
+            a,
+            self.image,
+            self.state(),
+            self.producer(),
+        );
         try finish(host, experiment);
-        try host.beginExperiment(experiment, .{ .answer = &number(2) }, 1 << 20);
+        try host.beginExperiment(experiment, .{ .answer = &number(2) }, 1 << 20, null).result;
         try finish(host, experiment);
         const segment = try host.experimentSegment(experiment, a);
         defer for ([_][]u8{ segment.checkpoint, segment.observation }) |bytes| a.free(bytes);
@@ -285,13 +331,19 @@ const Example = struct {
         defer a.free(recorded);
         try host.releaseExperiment(experiment);
         const runtime = self.runtime;
-        try host.releaseExperiment(try host.restoreExperiment(runtime, a, self.image, recorded));
+        try host.releaseExperiment(try host.restoreExperiment(
+            runtime,
+            a,
+            self.image,
+            recorded,
+        ));
     }
 
     fn construction(self: *Example) !void {
         const host = self.host;
         const arena = self.arena.allocator();
-        const exported = try kosmos.Compiler.exportSource(arena, self.encoded, self.identity);
+        const exported = try kosmos.Compiler.exportSource(arena, self.encoded, self.identity, .{});
+        try self.authored(exported.source.lowering);
         const proposal: kosmos.Compiler.RecordProposal = .{
             .selected = exported.source.lowering.selected.module,
             .steps = &.{},
@@ -299,18 +351,18 @@ const Example = struct {
         const references = try kosmos.Compiler.sourceReferences(arena, proposal.selected);
         try expectEqual(exported.source.lowering.selected.digest, references.source);
         const runtime = self.runtime;
-        const derived = try host.deriveRecord(runtime, a, self.image, proposal);
+        const derived = try host.deriveRecord(runtime, a, self.image, proposal, .{});
         defer a.free(derived);
         const candidate = try host.admitRuntime(a, derived, digestOf(derived));
-        try host.validateRuntimeAgainst(candidate, self.runtime, a);
-        const successor = try kosmos.Compiler.exportSource(arena, derived, digestOf(derived));
+        try host.validateRuntimeAgainst(candidate, self.runtime, a, .{});
+        const successor = try kosmos.Compiler.exportSource(arena, derived, digestOf(derived), .{});
         try expect(successor.source.lowering.lineage != null);
         try expectEqual(self.identity, successor.approved_root);
         try expectEqual(successor.approved_root, try host.approvedRootIdentity(candidate));
         try expectEqual(self.identity, try host.approvedRootIdentity(runtime));
         try self.residentSwitches(candidate, digestOf(derived));
-        const rewritten = try host.prepareWithRuntime(a, self.image, candidate);
-        const trial = try host.start(rewritten, a, &number(40));
+        const rewritten = try host.prepareWithRuntime(a, self.image, candidate, .{});
+        const trial = try host.start(rewritten, a, &number(40), null).result;
         var pending = try publish(host, trial, .none, null);
         defer pending.deinit();
         const answer = try reply(pending.outcome.value.requested.request, 2);
@@ -326,18 +378,51 @@ const Example = struct {
         lowered.deinit();
     }
 
+    fn authored(self: *Example, source: kosmos.Compiler.Lowering) !void {
+        const host = self.host;
+        var helpers: [4]u64 = undefined;
+        for (source.helpers, &helpers) |helper, *entry| entry.* = helper.source.module.entry;
+        const bytes = try kosmos.Compiler.compileRoot(a, .{
+            .module = source.generic.module,
+            .entries = source.generic_entries,
+            .roles = source.generic_roles,
+            .helpers = helpers,
+        }, .{});
+        defer a.free(bytes);
+        const root = try host.admitRuntime(a, bytes, digestOf(bytes));
+        defer host.releaseRuntime(root) catch |err| std.debug.panic("{s}", .{@errorName(err)});
+        try std.testing.expectError(error.InvalidInput, host.prepareWithRuntime(
+            a,
+            self.image,
+            root,
+            .{},
+        ));
+        const approved = try host.approvedRootIdentity(root);
+        const policy: kosmos.Compiler.ValidationPolicy = .{ .approved_roots = &.{approved} };
+        const prepared = try host.prepareWithRuntime(a, self.image, root, policy);
+        try host.releasePrepared(prepared);
+    }
+
     fn residentSwitches(
         self: *Example,
         candidate: kosmos.RuntimeArtifact,
         target: kosmos.Digest,
     ) !void {
         const host = self.host;
-        const resident = try host.restore(self.core, a, self.state());
+        const resident = try host.restore(self.core, a, self.state(), self.producer(), null).result;
         for ([_]Capsule.SwitchDecision{ .rejected, .committed }) |decision| {
             var decided: Owner = .{ .decision = decision };
-            const binding = try host.runtimeBinding(resident);
+            const binding = try host.runtimeBinding(resident, null).result;
             const owner = decided.owner();
-            const switched = try host.realize(resident, binding, candidate, provenance, owner);
+            const switched = try host.realize(
+                resident,
+                binding,
+                candidate,
+                provenance,
+                owner,
+                .{},
+                null,
+            ).result;
             try expectEqual(decision, switched);
             const running = try host.residentRuntime(resident);
             const expected = if (decision == .committed) target else self.identity;
@@ -355,7 +440,7 @@ const Example = struct {
 };
 
 fn finish(host: *Host, experiment: kosmos.Experiment) !void {
-    for (0..1024) |_| switch (try host.pumpExperiment(experiment, 1 << 10)) {
+    for (0..1024) |_| switch (try host.pumpExperiment(experiment, 1 << 10).result) {
         .suspended => {},
         .complete => |segment| {
             a.free(segment.observation);

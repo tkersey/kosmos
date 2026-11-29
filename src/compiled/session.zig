@@ -56,7 +56,7 @@ const Snapshot = struct {
     words: []Word = &.{},
     command: []u8 = &.{},
     event: []u8 = &.{},
-    transitions: usize,
+    transitions: u64,
 
     fn native(self: *const Snapshot) bool {
         return self.stored == null and self.suspension.frames.len != 0;
@@ -96,7 +96,7 @@ pub const Session = struct {
     pinned: ?Snapshot = null,
     tainted: bool = false,
     poisoned: bool = false,
-    transitions: usize = 0,
+    transitions: u64 = 0,
     deopts: Deopts = .{},
     segments: u64 = 0,
     cuts: u64 = 0,
@@ -109,7 +109,7 @@ pub const Session = struct {
         issuer: *Session,
         fallback: ?base.Session.Transaction,
         poisoned: bool,
-        transitions: usize,
+        transitions: u64,
 
         pub fn commit(self: *Transaction) void {
             const session = self.issuer;
@@ -399,6 +399,52 @@ pub const Session = struct {
         return self.observe();
     }
 
+    fn fundedEntry(self: *Session, steps: u64) bool {
+        const image = &self.code.main.image;
+        const entry = image.functions[image.entry];
+        if (self.limits.main.frames == 0 or entry.slots > self.limits.main.registers) return false;
+        const block = image.blocks[entry.entry];
+        if (block.charge > steps) return false;
+        const end = block.terminator();
+        switch (image.ops[end].code) {
+            .perform, .return_value, .fail, .yield_value => {},
+            else => return false,
+        }
+        for (image.ops[block.ip..end]) |op| switch (op.code) {
+            .constant => if (op.class != .plain) return false,
+            .move => {},
+            .field => if (op.class != .counted and op.class != .plain) return false,
+            else => return false,
+        };
+        return true;
+    }
+
+    fn startFundedEntry(self: *Session) Error!void {
+        const executor = try self.executorFor();
+        var inputs: [kci.operands_max]Native = undefined;
+        const machine_ = &executor.main;
+        machine_.entries = .{ .functions = if (self.entry_counter) |c| c.functions else &.{} };
+        machine_.returns = .{ .functions = if (self.return_counter) |c| c.functions else &.{} };
+        try machine_.start(self.code.main.image.entry, try self.decodeArguments(&inputs));
+    }
+
+    fn runFundedEntry(self: *Session, steps: u64) Error!?base.Observation {
+        if (!self.fundedEntry(steps)) return null;
+        switch (try repr.decide(.admission, startFundedEntry, .{self})) {
+            .refused => return null,
+            .done => {},
+        }
+        const machine_ = self.machine();
+        defer self.transitions = machine_.transitions;
+        const outcome = try machine_.run(steps);
+        try self.settle(outcome);
+        self.segments += 1;
+        if (self.entry_counter) |counter| counter.count.* +|= machine_.entries.count;
+        if (self.return_counter) |counter| counter.count.* +|= machine_.returns.count;
+        self.releaseArguments();
+        return try self.observe();
+    }
+
     pub fn runBounded(self: *Session, steps: u64) Error!base.Observation {
         if (self.poisoned) return error.InvalidState;
         if (steps == 0) return self.observe();
@@ -409,6 +455,7 @@ pub const Session = struct {
             .initial, .replied => {},
         }
         errdefer self.poisoned = true;
+        if (self.phase == .initial) if (try self.runFundedEntry(steps)) |result| return result;
         if (self.phase == .replied) try self.store();
         try self.fallBack();
         return self.runFallback(steps);

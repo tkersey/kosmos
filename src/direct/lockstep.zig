@@ -3,6 +3,7 @@ const std = @import("std");
 const data = @import("horos_data");
 const g = data.graph;
 const protocol = data.invocation;
+const Fuel = @import("../semantic/lineage_root.zig").Fuel;
 const core = @import("../semantic/session.zig");
 const direct = @import("session.zig");
 const qualification = @import("qualification.zig");
@@ -48,11 +49,22 @@ pub const Lockstep = struct {
         prepared: *const core.Prepared,
         arguments: []const u8,
     ) Error!Lockstep {
+        var fuel: Fuel = .unbounded;
+        return startWithFuel(allocator, prepared, arguments, &fuel);
+    }
+
+    pub fn startWithFuel(
+        allocator: std.mem.Allocator,
+        prepared: *const core.Prepared,
+        arguments: []const u8,
+        fuel: *Fuel,
+    ) Error!Lockstep {
         try qualification.check(prepared);
         return pair(
             allocator,
-            core.Session.start(allocator, &prepared.baseReference(), arguments),
+            core.Session.startWithFuel(allocator, &prepared.baseReference(), arguments, fuel),
             direct.Session.start(allocator, prepared, arguments),
+            fuel,
         );
     }
 
@@ -61,11 +73,35 @@ pub const Lockstep = struct {
         prepared: *const core.Prepared,
         checkpoint_bytes: []const u8,
     ) Error!Lockstep {
+        var fuel: Fuel = .unbounded;
+        return restoreWithFuel(
+            allocator,
+            prepared,
+            checkpoint_bytes,
+            @import("../semantic/lineage_root.zig").packaged(),
+            &fuel,
+        );
+    }
+
+    pub fn restoreWithFuel(
+        allocator: std.mem.Allocator,
+        prepared: *const core.Prepared,
+        checkpoint_bytes: []const u8,
+        root: core.Root,
+        fuel: *Fuel,
+    ) Error!Lockstep {
         try qualification.check(prepared);
         return pair(
             allocator,
-            core.Session.restore(allocator, &prepared.baseReference(), checkpoint_bytes),
+            core.Session.restoreWithFuel(
+                allocator,
+                &prepared.baseReference(),
+                checkpoint_bytes,
+                root,
+                fuel,
+            ),
             direct.Session.restore(allocator, prepared, checkpoint_bytes),
+            fuel,
         );
     }
 
@@ -73,10 +109,11 @@ pub const Lockstep = struct {
         allocator: std.mem.Allocator,
         reference_result: core.Error!core.Session,
         candidate_result: direct.Error!direct.Session,
+        fuel: *Fuel,
     ) Error!Lockstep {
         var result = try own(allocator, reference_result, candidate_result);
         errdefer result.deinit();
-        try result.compareCut();
+        try result.compareCut(fuel);
         return result;
     }
 
@@ -149,8 +186,16 @@ pub const Lockstep = struct {
     }
 
     pub fn observe(self: *Lockstep) Error!Observation {
+        var fuel: Fuel = .unbounded;
+        return self.observeWithFuel(&fuel);
+    }
+
+    pub fn observeWithFuel(
+        self: *Lockstep,
+        fuel: *Fuel,
+    ) Error!Observation {
         try self.usable();
-        return self.reference.observe();
+        return self.reference.observeWithFuel(fuel);
     }
 
     pub fn bytes(self: *Lockstep, value: *const g.Value) Error![]const u8 {
@@ -158,25 +203,48 @@ pub const Lockstep = struct {
     }
 
     pub fn terminalExit(self: *Lockstep) Error!g.Exit {
+        var fuel: Fuel = .unbounded;
+        return self.terminalExitWithFuel(&fuel);
+    }
+
+    pub fn terminalExitWithFuel(
+        self: *Lockstep,
+        fuel: *Fuel,
+    ) Error!g.Exit {
         try self.usable();
-        return self.reference.terminalExit();
+        return self.reference.terminalExitWithFuel(fuel);
     }
 
     pub fn run(self: *Lockstep, quantum: ?u64) Error!Observation {
-        try self.usable();
-        return self.advanced(self.runPaired(quantum));
+        var fuel: Fuel = .unbounded;
+        return self.runWithFuel(quantum, &fuel);
     }
 
-    fn runPaired(self: *Lockstep, quantum: ?u64) Error!Observation {
+    pub fn runWithFuel(
+        self: *Lockstep,
+        quantum: ?u64,
+        fuel: *Fuel,
+    ) Error!Observation {
+        try self.usable();
+        var transaction: ?Transaction = if (fuel.bounded() and
+            !self.reference.driver.transaction_active) try self.begin() else null;
+        errdefer if (transaction) |*active| active.rollback();
+        const observed = try self.advanced(self.runPaired(quantum, fuel));
+        if (transaction) |*active| active.commit();
+        return observed;
+    }
+
+    fn runPaired(self: *Lockstep, quantum: ?u64, fuel: *Fuel) Error!Observation {
         const before = self.work();
-        const reference = self.reference.run(quantum);
+        const reference = self.reference.runWithFuel(quantum, fuel);
+        if (reference) |_| {} else |err| if (err == error.BaseAllowanceExhausted) return err;
         const candidate = self.candidate.run(quantum);
         try self.agree(reference, candidate);
         const after = self.work();
         if (after.reference -% before.reference != after.candidate -% before.candidate)
             return self.fail(.work, null);
-        try self.compareCut();
-        return self.reference.observe();
+        try self.compareCut(fuel);
+        return self.reference.observeWithFuel(fuel);
     }
 
     pub fn step(self: *Lockstep) Error!void {
@@ -184,35 +252,67 @@ pub const Lockstep = struct {
     }
 
     pub fn resumeYield(self: *Lockstep) Error!void {
+        var fuel: Fuel = .unbounded;
+        return self.resumeYieldWithFuel(&fuel);
+    }
+
+    pub fn resumeYieldWithFuel(
+        self: *Lockstep,
+        fuel: *Fuel,
+    ) Error!void {
         try self.usable();
-        return self.advanced(self.agree(
-            self.reference.resumeYield(),
-            self.candidate.resumeYield(),
-        ));
+        const reference = self.reference.resumeYieldWithFuel(fuel);
+        if (reference) |_| {} else |err| if (err == error.BaseAllowanceExhausted) return err;
+        return self.advanced(self.agree(reference, self.candidate.resumeYield()));
     }
 
     pub fn cancel(self: *Lockstep, reason: protocol.Reason) Error!void {
+        var fuel: Fuel = .unbounded;
+        return self.cancelWithFuel(reason, &fuel);
+    }
+
+    pub fn cancelWithFuel(
+        self: *Lockstep,
+        reason: protocol.Reason,
+        fuel: *Fuel,
+    ) Error!void {
         try self.usable();
-        return self.advanced(self.agree(
-            self.reference.cancel(reason),
-            self.candidate.cancel(reason),
-        ));
+        const reference = self.reference.cancelWithFuel(reason, fuel);
+        if (reference) |_| {} else |err| if (err == error.BaseAllowanceExhausted) return err;
+        return self.advanced(self.agree(reference, self.candidate.cancel(reason)));
     }
 
     pub fn answer(self: *Lockstep, input: []const u8) Error!void {
+        var fuel: Fuel = .unbounded;
+        return self.answerWithFuel(input, &fuel);
+    }
+
+    pub fn answerWithFuel(
+        self: *Lockstep,
+        input: []const u8,
+        fuel: *Fuel,
+    ) Error!void {
         try self.usable();
-        return self.advanced(self.agree(
-            self.reference.answer(input),
-            self.candidate.answer(input),
-        ));
+        const reference = self.reference.answerWithFuel(input, fuel);
+        if (reference) |_| {} else |err| if (err == error.BaseAllowanceExhausted) return err;
+        return self.advanced(self.agree(reference, self.candidate.answer(input)));
     }
 
     pub fn answerExpected(self: *Lockstep, input: []const u8, expected: ExpectedReply) Error!void {
+        var fuel: Fuel = .unbounded;
+        return self.answerExpectedWithFuel(input, expected, &fuel);
+    }
+
+    pub fn answerExpectedWithFuel(
+        self: *Lockstep,
+        input: []const u8,
+        expected: ExpectedReply,
+        fuel: *Fuel,
+    ) Error!void {
         try self.usable();
-        return self.advanced(self.agree(
-            self.reference.answerExpected(input, expected),
-            self.candidate.answerExpected(input, expected),
-        ));
+        const reference = self.reference.answerExpectedWithFuel(input, expected, fuel);
+        if (reference) |_| {} else |err| if (err == error.BaseAllowanceExhausted) return err;
+        return self.advanced(self.agree(reference, self.candidate.answerExpected(input, expected)));
     }
 
     pub fn pendingRequest(self: *Lockstep, allocator: std.mem.Allocator) Error!core.Pending {
@@ -224,8 +324,18 @@ pub const Lockstep = struct {
         allocator: std.mem.Allocator,
         materialize: bool,
     ) Error!core.Pending {
+        var fuel: Fuel = .unbounded;
+        return self.pendingBindingWithFuel(allocator, materialize, &fuel);
+    }
+
+    pub fn pendingBindingWithFuel(
+        self: *Lockstep,
+        allocator: std.mem.Allocator,
+        materialize: bool,
+        fuel: *Fuel,
+    ) Error!core.Pending {
         try self.usable();
-        var reference_result = self.reference.pendingBinding(allocator, materialize);
+        var reference_result = self.reference.pendingBindingWithFuel(allocator, materialize, fuel);
         errdefer if (reference_result) |*owned| owned.deinit() else |_| {};
         var candidate_result = self.candidate.pendingBinding(allocator, materialize);
         defer if (candidate_result) |*owned| owned.deinit() else |_| {};
@@ -239,8 +349,17 @@ pub const Lockstep = struct {
     }
 
     pub fn checkpoint(self: *Lockstep, allocator: std.mem.Allocator) Error![]u8 {
+        var fuel: Fuel = .unbounded;
+        return self.checkpointWithFuel(allocator, &fuel);
+    }
+
+    pub fn checkpointWithFuel(
+        self: *Lockstep,
+        allocator: std.mem.Allocator,
+        fuel: *Fuel,
+    ) Error![]u8 {
         try self.usable();
-        const reference_result = self.reference.checkpoint(allocator);
+        const reference_result = self.reference.checkpointWithFuel(allocator, fuel);
         errdefer if (reference_result) |owned| allocator.free(owned) else |_| {};
         const candidate_result = self.candidate.checkpoint(allocator);
         defer if (candidate_result) |owned| allocator.free(owned) else |_| {};
@@ -298,24 +417,28 @@ pub const Lockstep = struct {
         return self.fail(.rejection, candidate_error);
     }
 
-    fn compareCut(self: *Lockstep) Error!void {
+    fn compareCut(self: *Lockstep, fuel: *Fuel) Error!void {
         const reference = &self.reference;
         if (reference.driver.operation != null) return;
         const counted = reference.statistics;
         reference.setStatistics(null);
         defer reference.setStatistics(counted);
         try self.usable();
-        if (self.checkpoint(self.allocator)) |saved| {
+        if (self.checkpointWithFuel(self.allocator, fuel)) |saved| {
             self.allocator.free(saved);
         } else |err| switch (err) {
-            error.RealizationDiverged, error.OutOfMemory, error.Capacity => return err,
+            error.RealizationDiverged,
+            error.OutOfMemory,
+            error.Capacity,
+            error.BaseAllowanceExhausted,
+            => return err,
             else => {},
         }
-        try self.compareOutcome();
+        try self.compareOutcome(fuel);
     }
 
-    fn compareOutcome(self: *Lockstep) Error!void {
-        const reference_result = self.reference.observe();
+    fn compareOutcome(self: *Lockstep, fuel: *Fuel) Error!void {
+        const reference_result = self.reference.observeWithFuel(fuel);
         const candidate_result = self.candidate.observe();
         try self.agree(reference_result, candidate_result);
         const reference = try reference_result;
@@ -332,7 +455,7 @@ pub const Lockstep = struct {
         };
         if (!same) return self.fail(.outcome, null);
         if (reference == .requested) {
-            var pending = try self.pendingBinding(self.allocator, false);
+            var pending = try self.pendingBindingWithFuel(self.allocator, false, fuel);
             pending.deinit();
         }
     }
@@ -345,7 +468,10 @@ pub const Lockstep = struct {
     }
 };
 
-fn resourceFailure(failure: anyerror) runtime_types.ResourceError!void {
+const ResourceError = runtime_types.ResourceError || error{BaseAllowanceExhausted};
+
+fn resourceFailure(failure: anyerror) ResourceError!void {
+    if (failure == error.BaseAllowanceExhausted) return error.BaseAllowanceExhausted;
     if (runtime_types.resourceFailure(failure)) |resource| return resource;
 }
 

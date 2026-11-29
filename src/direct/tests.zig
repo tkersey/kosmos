@@ -89,6 +89,46 @@ test "residents publish identical outcomes and receipts on every realization" {
     try std.testing.expectEqualSlices(u8, outcomes[0], outcomes[2]);
 }
 
+test "lockstep publication returns its remaining base allowance and rolls back on exhaustion" {
+    const image = try workloads.image(a, .dynamic_loop);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .dynamic_loop, 0);
+    defer a.free(input);
+    var prepared = try core.Prepared.initRealization(a, image, .lockstep);
+    defer prepared.deinit();
+    var original = try Resident.start(a, &prepared, input);
+    defer original.discard();
+    var subject = try Resident.start(a, &prepared, input);
+    defer subject.discard();
+    a.free(try original.checkpoint(a));
+    const pre = try subject.checkpoint(a);
+    defer a.free(pre);
+    const Fuel = @import("../semantic/lineage_root.zig").Fuel;
+    var measured = Fuel.init(1 << 30);
+    const options: resident_types.Publish = .{ .quantum = 1, .checkpoint = .receipt };
+    var expected = try original.publishWithFuel(.{ .encoded = a }, .none, options, &measured);
+    defer expected.deinit();
+    const spent = (1 << 30) - measured.remaining.?;
+    try std.testing.expect(spent > 0);
+    var short = Fuel.init(spent - 1);
+    try std.testing.expectError(error.BaseAllowanceExhausted, subject.publishWithFuel(
+        .{ .encoded = a },
+        .none,
+        options,
+        &short,
+    ));
+    try std.testing.expectEqual(@as(u64, 0), short.remaining.?);
+    const after = try subject.checkpoint(a);
+    defer a.free(after);
+    try std.testing.expectEqualSlices(u8, pre, after);
+    var exact = Fuel.init(spent);
+    var retry = try subject.publishWithFuel(.{ .encoded = a }, .none, options, &exact);
+    defer retry.deinit();
+    try std.testing.expectEqual(@as(u64, 0), exact.remaining.?);
+    try std.testing.expectEqualSlices(u8, expected.outcome.encoded, retry.outcome.encoded);
+    try std.testing.expectEqualSlices(u8, expected.checkpoint.?.state, retry.checkpoint.?.state);
+}
+
 fn publishAll(
     prepared: *const core.Prepared,
     input: []const u8,
@@ -475,12 +515,12 @@ test "a shared admitted guest obeys realization admission under either construct
     }
 }
 
-test "the direct engine pins the packaged semantic core it is qualified against" {
+test "the comparison exercises the exact candidate semantic core" {
     const image = try workloads.image(a, .scalar);
     defer a.free(image);
     var prepared = try core.Prepared.init(a, image);
     defer prepared.deinit();
-    const pinned = &qualification.artifact_sha256;
+    const pinned = &qualification.test_artifact_sha256;
     try std.testing.expectEqualSlices(u8, pinned, &try prepared.runtime.identity());
     const executed = try trusted.view(&prepared.runtime);
     try std.testing.expectEqualSlices(u8, pinned, &executed.core.identity);
@@ -2463,23 +2503,30 @@ test "only a direct resident refuses core-only operations at a cut no engine pro
 }
 
 const release_9_3_0 = struct {
-    const artifact_sha256 = "07f2541d7237f57c684f7654eebba77339831ecc39ba8ae4b3a9142bd4c4e761";
+    const runtime = @embedFile("../../test/direct/release-9.3.0/semantic-core.kar");
     const image = @embedFile("../../test/direct/release-9.3.0/loop.bpi3");
     const capsule = @embedFile("../../test/direct/release-9.3.0/outer-execution.capsule");
     const outcome = @embedFile("../../test/direct/release-9.3.0/outcome.bin");
     const receipt = @embedFile("../../test/direct/release-9.3.0/receipt.pst3");
     const cut_work = 256;
+
+    fn admit() !trusted.Artifact {
+        return trusted.Artifact.init(a, runtime, qualification.artifact_sha256);
+    }
 };
 
-test "the packaged semantic core keeps the Kosmos 9.3.0 artifact identity" {
-    const builtin = @import("packaged_runtime").bytes;
-    const identity = std.fmt.bytesToHex(artifact.digest(builtin), .lower);
-    try std.testing.expectEqualStrings(release_9_3_0.artifact_sha256, &identity);
+test "the candidate changes only the source digest in the Kosmos 9.3.0 artifact" {
+    var previous = try release_9_3_0.admit();
+    defer previous.deinit();
     var prepared = try core.Prepared.init(a, release_9_3_0.image);
     defer prepared.deinit();
-    const view = try trusted.view(&prepared.runtime);
-    const executed = std.fmt.bytesToHex(view.core.identity, .lower);
-    try std.testing.expectEqualStrings(release_9_3_0.artifact_sha256, &executed);
+    var candidate = try prepared.runtime.bundle();
+    const source = (try previous.bundle()).manifest.source;
+    try std.testing.expect(!std.mem.eql(u8, &candidate.manifest.source, &source));
+    candidate.manifest.source = source;
+    const normalized = try artifact.encode(a, candidate);
+    defer a.free(normalized);
+    try std.testing.expectEqualSlices(u8, release_9_3_0.runtime, normalized);
 }
 
 fn resumeReleaseCapsule(prepared: *const core.Prepared) !void {
@@ -2501,9 +2548,12 @@ fn resumeReleaseCapsule(prepared: *const core.Prepared) !void {
 }
 
 test "an outer execution capsule written by Protean 9.2.0 restores and continues" {
+    var previous = try release_9_3_0.admit();
+    defer previous.deinit();
     for ([_]core.Realization{ .core, .direct, .lockstep }) |selected| {
-        var prepared = try core.Prepared.initRealization(a, release_9_3_0.image, selected);
+        var prepared = try core.Prepared.initWithRuntime(a, release_9_3_0.image, &previous);
         defer prepared.deinit();
+        prepared.realization = selected;
         var custody: Custody = .{ .capsule = capsules.reference(release_9_3_0.capsule) };
         var restored = try capsules.restore(
             a,
@@ -2516,6 +2566,20 @@ test "an outer execution capsule written by Protean 9.2.0 restores and continues
         try std.testing.expect(custody.consumed);
         try resumeReleaseCapsule(&prepared);
     }
+}
+
+test "the candidate refuses a Kosmos 9.3.0 outer capsule before its claim" {
+    var prepared = try core.Prepared.initRealization(a, release_9_3_0.image, .core);
+    defer prepared.deinit();
+    var custody: Custody = .{ .capsule = capsules.reference(release_9_3_0.capsule) };
+    try std.testing.expectError(error.InvalidCapsule, capsules.restore(
+        a,
+        &prepared.guest,
+        &prepared.runtime,
+        release_9_3_0.capsule,
+        custody.verifier(),
+    ));
+    try std.testing.expect(!custody.consumed);
 }
 
 test "a realization never switches under an open transaction on any arm" {
@@ -2605,6 +2669,7 @@ fn expectTicketsRefused(resident: *Resident, cut: CapsuleReceipt) !void {
     try std.testing.expectError(error.InvalidState, resident.transferCheckpoint(.{
         .allocator = a,
         .state = cut.capsule,
+        .producer = try resident.producingRoot(),
         .pending_digest = null,
         .ticket = cut.ticket,
     }));

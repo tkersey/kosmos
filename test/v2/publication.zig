@@ -14,11 +14,11 @@ test "encoded publication charges only final bytes to an exact output budget" {
         const host = fixture.host;
         for ([_]kosmos.CheckpointMode{ .none, .inline_state, .receipt }) |mode| {
             const reference = try fixture.start();
-            const original = try host.checkpoint(reference, a);
+            const original = (try host.checkpoint(reference, a, null).result).state;
             defer a.free(original);
             const expected = try host.publish(reference, .{ .encoded = a }, .none, .{
                 .checkpoint = mode,
-            });
+            }).result;
             defer fixtures.releasePublication(expected);
             const output = try a.alloc(u8, expected.outcome.encoded.len);
             defer a.free(output);
@@ -26,21 +26,21 @@ test "encoded publication charges only final bytes to an exact output budget" {
             var short = std.heap.FixedBufferAllocator.init(output[0 .. output.len - 1]);
             try std.testing.expectError(error.OutOfMemory, host.publish(resident, .{
                 .encoded = short.allocator(),
-            }, .none, .{ .checkpoint = mode }));
-            const unchanged = try host.checkpoint(resident, a);
+            }, .none, .{ .checkpoint = mode }).result);
+            const unchanged = (try host.checkpoint(resident, a, null).result).state;
             defer a.free(unchanged);
             try std.testing.expectEqualSlices(u8, original, unchanged);
             var exact = std.heap.FixedBufferAllocator.init(output);
             const actual = try host.publish(resident, .{ .encoded = exact.allocator() }, .none, .{
                 .checkpoint = mode,
-            });
+            }).result;
             defer if (actual.checkpoint) |receipt| a.free(receipt.state);
             try std.testing.expectEqualSlices(u8, expected.outcome.encoded, actual.outcome.encoded);
             if (expected.checkpoint) |checkpoint| {
                 try std.testing.expectEqualSlices(u8, checkpoint.state, actual.checkpoint.?.state);
             }
-            a.free(try host.takeCheckpoint(reference, a));
-            a.free(try host.takeCheckpoint(resident, a));
+            a.free((try host.takeCheckpoint(reference, a, null).result).state);
+            a.free((try host.takeCheckpoint(resident, a, null).result).state);
         }
     }
 }
@@ -53,7 +53,7 @@ test "one receipt publication binds exact pending bytes and transfer performs no
     try kosmos.Diagnostics.observeStatistics(host, resident);
     const publication = try host.publish(resident, .{ .encoded = a }, .none, .{
         .checkpoint = .receipt,
-    });
+    }).result;
     defer a.free(publication.outcome.encoded);
     const counted = try kosmos.Diagnostics.statistics(host, resident);
     try std.testing.expectEqual(1, counted.state_projections);
@@ -73,7 +73,7 @@ test "one receipt publication binds exact pending bytes and transfer performs no
     const digest = data.invocation.stateDigest(receipt.state);
     try std.testing.expectEqualSlices(u8, &digest, &request.value.binding.pending_state_digest);
     try std.testing.expectEqualSlices(u8, &digest, &receipt.pending_digest.?);
-    const ordinary = try host.checkpoint(resident, a);
+    const ordinary = (try host.checkpoint(resident, a, null).result).state;
     defer a.free(ordinary);
     try std.testing.expectEqualSlices(u8, ordinary, receipt.state);
     try host.transferCheckpoint(resident, receipt);
@@ -97,7 +97,7 @@ test "one receipt publication binds exact pending bytes and transfer performs no
     var terminal = try fixture.publish(restored, .{ .reply = reply }, null);
     defer terminal.deinit();
     try std.testing.expectEqualSlices(u8, &argument, terminal.outcome.value.completed);
-    const terminal_bytes = try host.checkpoint(restored, a);
+    const terminal_bytes = (try host.checkpoint(restored, a, null).result).state;
     defer a.free(terminal_bytes);
     try std.testing.expectEqualSlices(u8, terminal_bytes, terminal.receipt().state);
     try host.close(restored);
@@ -126,7 +126,7 @@ test "equal content cannot transfer a foreign stale consumed or prior-incarnatio
         error.InvalidState,
         host.transferCheckpoint(resident, first.receipt()),
     );
-    const fallback = try host.takeCheckpoint(resident, a);
+    const fallback = (try host.takeCheckpoint(resident, a, null).result).state;
     defer a.free(fallback);
     const successor = try fixture.restore(fallback);
     try std.testing.expectError(
@@ -158,8 +158,8 @@ test "buffer failure after receipt construction preserves state and prior receip
         .{ .buffer = &buffer },
         .resume_yield,
         .{ .checkpoint = .receipt },
-    ));
-    const unchanged = try host.checkpoint(resident, a);
+    ).result);
+    const unchanged = (try host.checkpoint(resident, a, null).result).state;
     defer a.free(unchanged);
     try std.testing.expectEqualSlices(u8, before.receipt().state, unchanged);
     try host.transferCheckpoint(resident, before.receipt());
@@ -175,12 +175,12 @@ test "polling yielded state without a checkpoint performs no projection" {
     const host = fixture.host;
     const resident = try fixture.start();
     try kosmos.Diagnostics.observeStatistics(host, resident);
-    const published = try host.publish(resident, .{ .encoded = a }, .none, .{});
+    const published = try host.publish(resident, .{ .encoded = a }, .none, .{}).result;
     var yielded = try fixtures.Published.read(published);
     defer yielded.deinit();
     try std.testing.expect(yielded.outcome.value == .yielded);
     try std.testing.expectEqual(0, (try statistics(host, resident)).state_projections);
-    const poll = try host.publish(resident, .{ .encoded = a }, .none, .{ .quantum = 0 });
+    const poll = try host.publish(resident, .{ .encoded = a }, .none, .{ .quantum = 0 }).result;
     defer fixtures.releasePublication(poll);
     try std.testing.expectEqual(0, (try statistics(host, resident)).state_projections);
 }
@@ -196,7 +196,7 @@ test "moved receipt outlives a temporary publication output allocator" {
         const destination: kosmos.Destination = .{ .encoded = temporary.allocator() };
         const publication = try host.publish(resident, destination, .none, .{
             .checkpoint = .receipt,
-        });
+        }).result;
         break :blk publication.checkpoint.?;
     };
     defer a.free(receipt.state);
@@ -213,7 +213,12 @@ test "receipt publication allocation failure rolls back and allows exact retry" 
     const host = fixture.host;
     for (0..std.math.maxInt(usize)) |failures| {
         var failing = std.testing.FailingAllocator.init(a, .{});
-        const resident = try host.start(fixture.prepared, failing.allocator(), &argument);
+        const resident = try host.start(
+            fixture.prepared,
+            failing.allocator(),
+            &argument,
+            null,
+        ).result;
         var before = try fixture.publish(resident, .none, null);
         defer before.deinit();
         failing.fail_index = failing.alloc_index + failures;
@@ -221,11 +226,11 @@ test "receipt publication allocation failure rolls back and allows exact retry" 
         const destination: kosmos.Destination = .{ .encoded = failing.allocator() };
         const publication = host.publish(resident, destination, .resume_yield, .{
             .checkpoint = .receipt,
-        }) catch |err| {
+        }).result catch |err| {
             failing.fail_index = std.math.maxInt(usize);
             failing.resize_fail_index = std.math.maxInt(usize);
             try std.testing.expectEqual(error.OutOfMemory, err);
-            const unchanged = try host.checkpoint(resident, a);
+            const unchanged = (try host.checkpoint(resident, a, null).result).state;
             defer a.free(unchanged);
             try std.testing.expectEqualSlices(u8, before.receipt().state, unchanged);
             var retry = try fixture.publish(resident, .resume_yield, null);

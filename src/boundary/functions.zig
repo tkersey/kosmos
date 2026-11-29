@@ -24,6 +24,7 @@ const Digest = trusted.Artifact.Digest;
 
 pub const Capsule = struct {
     pub const identity = capsules.identity;
+    pub const rooted_identity = capsules.rooted_identity;
     pub const Kind = capsules.Kind;
     pub const Reference = capsules.Reference;
     pub const Record = capsules.Record;
@@ -46,6 +47,9 @@ pub const Capsule = struct {
 
     pub fn read(arena: Allocator, bytes: []const u8) errors.Error!Envelope {
         return (try errors.stable(capsules.read(arena, bytes))).value;
+    }
+    pub fn producingRoot(record: Record) errors.Error!?Reference {
+        return errors.stable(capsules.producingRoot(record));
     }
     pub fn readCommand(arena: Allocator, bytes: []const u8) errors.Error!Command {
         return (try errors.stable(capsules.readCommand(arena, bytes))).value;
@@ -140,6 +144,36 @@ pub const Policy = struct {
     depth: usize = defaults.policy.depth,
 };
 
+pub const ValidationPolicy = struct {
+    work: u64 = (legacy.ValidationPolicy{}).work,
+    approved_roots: []const Digest = &.{},
+};
+
+pub fn validation(policy: ValidationPolicy) legacy.ValidationPolicy {
+    return .{
+        .work = policy.work,
+        .approved_roots = policy.approved_roots,
+        .horos_package = packaged.horos_package,
+    };
+}
+
+pub fn authorize(
+    comptime backend: type,
+    scratch: Allocator,
+    runtime: *const trusted.Artifact,
+    policy: ValidationPolicy,
+) errors.Error!void {
+    const identity = try errors.stable(runtime.identity());
+    const pinned: Digest = comptime pinned: {
+        var decoded: Digest = undefined;
+        _ = std.fmt.hexToBytes(&decoded, packaged.artifact_sha256) catch |err|
+            @compileError(@errorName(err));
+        break :pinned decoded;
+    };
+    if (std.mem.eql(u8, &identity, &pinned)) return;
+    return compilerCall(backend, "validateWithPolicy", .{ scratch, runtime, validation(policy) });
+}
+
 const StableOptions = struct {
     hooks: Instrumentation.Hooks = defaults.hooks,
     policy: Policy = .{},
@@ -169,6 +203,8 @@ pub fn Compiler(comptime backend: type) type {
     return struct {
         pub const checker_identity = legacy.checker_identity;
         pub const Policy = functions.Policy;
+        pub const ValidationPolicy = functions.ValidationPolicy;
+        pub const RootSource = legacy.RootSource;
         pub const Options = if (isChecked(backend)) RecoveryOptions else StableOptions;
         pub const horos_package = packaged.horos_package;
         pub const RecordProposal = functions.RecordProposal;
@@ -218,15 +254,27 @@ pub fn Compiler(comptime backend: type) type {
         ) errors.Error!SourceReferences {
             return (try errors.stable(legacy.sourceReferences(arena, module))).value;
         }
+        pub fn compileRoot(
+            output: Allocator,
+            root: RootSource,
+            hooks: Instrumentation.Hooks,
+        ) errors.Error![]u8 {
+            const options: legacy.RootOptions = .{ .horos_package = horos_package, .hooks = hooks };
+            return compilerCall(backend, "compileRoot", .{ output, root, options });
+        }
         pub fn exportSource(
             arena: Allocator,
             runtime: []const u8,
             identity: Digest,
+            policy: functions.ValidationPolicy,
         ) errors.Error!ExportedSource {
             var admitted = try errors.stable(trusted.Artifact.init(arena, runtime, identity));
+            defer admitted.deinit();
             return .{
                 .approved_root = try errors.stable(admitted.approvedRoot()),
-                .source = try compilerCall(backend, "source", .{ arena, &admitted }),
+                .source = try compilerCall(backend, "source", .{
+                    arena, &admitted, validation(policy),
+                }),
             };
         }
     };

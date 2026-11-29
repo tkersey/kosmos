@@ -112,7 +112,7 @@ fn checkHostEvidenceLimit(bundle: artifact.Bundle) !void {
     const host = try api.Host.create(a, .{ .prepared = 0, .resident = 0, .runtime = 1 });
     defer host.destroy() catch |err| std.debug.panic("{s}", .{@errorName(err)});
     const handle = try host.admitRuntime(a, bytes, artifact.digest(bytes));
-    try std.testing.expectError(error.Limit, host.validateRuntime(handle, a));
+    try std.testing.expectError(error.Limit, host.validateRuntime(handle, a, .{}));
     try std.testing.expectEqualStrings("ScalarFieldLimit", api.Diagnostics.refusal());
 }
 

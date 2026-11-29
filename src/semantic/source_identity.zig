@@ -8,6 +8,7 @@ pub fn digest() [32]u8 {
         .{ "aggregate.zig", @embedFile("aggregate.zig") },
         .{ "artifact.zig", @embedFile("artifact.zig") },
         .{ "author.zig", @embedFile("author.zig") },
+        .{ "authored_root.zig", @embedFile("authored_root.zig") },
         .{ "blob_instructions.zig", @embedFile("blob_instructions.zig") },
         .{ "captures.zig", @embedFile("captures.zig") },
         .{ "cleanup.zig", @embedFile("cleanup.zig") },

@@ -65,10 +65,10 @@ pub const Fixture = struct {
         a.free(self.program);
     }
     pub fn start(self: *Fixture) !kosmos.Resident {
-        return self.host.start(self.prepared, a, &argument);
+        return self.host.start(self.prepared, a, &argument, null).result;
     }
     pub fn restore(self: *Fixture, state: []const u8) !kosmos.Resident {
-        return self.host.restore(self.prepared, a, state);
+        return self.host.restore(self.prepared, a, state, kosmos.packaged_root, null).result;
     }
     pub fn publish(
         self: *Fixture,
@@ -79,7 +79,7 @@ pub const Fixture = struct {
         return .read(try self.host.publish(resident, .{ .encoded = a }, control, .{
             .quantum = quantum,
             .checkpoint = .receipt,
-        }));
+        }).result);
     }
 };
 

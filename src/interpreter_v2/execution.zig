@@ -11,6 +11,8 @@ const qualification = @import("../direct/qualification.zig");
 const artifact = @import("../semantic/artifact.zig");
 const trusted = @import("../semantic/trusted.zig");
 const capsules = @import("../semantic/capsule.zig");
+const lineage_root = @import("../semantic/lineage_root.zig");
+const Fuel = lineage_root.Fuel;
 pub const Realization = runtime_types.Realization;
 pub const Observation = runtime_types.Observation;
 pub const ExpectedReply = runtime_types.ExpectedReply;
@@ -81,12 +83,27 @@ pub const Execution = struct {
         prepared: *const core.Prepared,
         arguments: []const u8,
     ) Error!Execution {
+        var fuel: Fuel = .unbounded;
+        return startWithFuel(allocator, prepared, arguments, &fuel);
+    }
+
+    pub fn startWithFuel(
+        allocator: std.mem.Allocator,
+        prepared: *const core.Prepared,
+        arguments: []const u8,
+        fuel: *Fuel,
+    ) Error!Execution {
         return adopt(allocator, prepared, switch (try admit(prepared)) {
-            .core => .{ .core = try core.Session.start(allocator, prepared, arguments) },
+            .core => .{ .core = try core.Session.startWithFuel(
+                allocator,
+                prepared,
+                arguments,
+                fuel,
+            ) },
             .direct => .{ .direct = try direct.Session.start(allocator, prepared, arguments) },
             .lockstep => .{ .lockstep = try paired(
                 allocator,
-                lockstep.Lockstep.start(allocator, prepared, arguments),
+                lockstep.Lockstep.startWithFuel(allocator, prepared, arguments, fuel),
             ) },
         });
     }
@@ -96,8 +113,28 @@ pub const Execution = struct {
         prepared: *const core.Prepared,
         checkpoint_bytes: []const u8,
     ) Error!Execution {
-        return adopt(allocator, prepared, switch (try admit(prepared)) {
-            .core => .{ .core = try core.Session.restore(allocator, prepared, checkpoint_bytes) },
+        var fuel: Fuel = .unbounded;
+        const root = lineage_root.packaged();
+        return restoreWithFuel(allocator, prepared, checkpoint_bytes, root, &fuel);
+    }
+
+    pub fn restoreWithFuel(
+        allocator: std.mem.Allocator,
+        prepared: *const core.Prepared,
+        checkpoint_bytes: []const u8,
+        root: core.Root,
+        fuel: *Fuel,
+    ) Error!Execution {
+        const selected = try admit(prepared);
+        if (!lineage_root.same(root, prepared.root)) return error.RootMismatch;
+        return adopt(allocator, prepared, switch (selected) {
+            .core => .{ .core = try core.Session.restoreWithFuel(
+                allocator,
+                prepared,
+                checkpoint_bytes,
+                root,
+                fuel,
+            ) },
             .direct => .{ .direct = try direct.Session.restore(
                 allocator,
                 prepared,
@@ -105,7 +142,13 @@ pub const Execution = struct {
             ) },
             .lockstep => .{ .lockstep = try paired(
                 allocator,
-                lockstep.Lockstep.restore(allocator, prepared, checkpoint_bytes),
+                lockstep.Lockstep.restoreWithFuel(
+                    allocator,
+                    prepared,
+                    checkpoint_bytes,
+                    root,
+                    fuel,
+                ),
             ) },
         });
     }
@@ -157,15 +200,26 @@ pub const Execution = struct {
         prepared: *const core.Prepared,
         capsule: Capsule,
     ) !Execution {
+        var fuel: Fuel = .unbounded;
+        return resumeCapsuleWithFuel(allocator, prepared, capsule, &fuel);
+    }
+
+    pub fn resumeCapsuleWithFuel(
+        allocator: std.mem.Allocator,
+        prepared: *const core.Prepared,
+        capsule: Capsule,
+        fuel: *Fuel,
+    ) !Execution {
         _ = try admit(prepared);
-        const restored = try capsules.restoreWithCode(
+        const restored = try capsules.restoreWithCodeAndFuel(
             allocator,
             &prepared.guest,
             capsule.origin,
             &prepared.runtime,
             capsule.bytes,
             capsule.verifier,
-            try prepared.code(),
+            if (fuel.bounded()) null else try prepared.code(),
+            fuel,
         );
         return .{
             .allocator = allocator,
@@ -208,6 +262,14 @@ pub const Execution = struct {
             .core => |*session| &session.driver.selected,
             .lockstep => |pair| &pair.reference.driver.selected,
             .direct => &(self.fallback orelse return error.RealizationUnsupported).runtime,
+        };
+    }
+
+    pub fn producingRoot(self: *Execution) error{InvalidState}!core.Root {
+        return switch (self.engine()) {
+            .core => |session| session.driver.root,
+            .lockstep => |pair| pair.reference.driver.root,
+            .direct => (self.fallback orelse return error.InvalidState).root,
         };
     }
 
@@ -257,12 +319,20 @@ pub const Execution = struct {
     };
 
     pub fn stageCore(self: *Execution) Error!CoreAccess {
+        var fuel: Fuel = .unbounded;
+        return self.stageCoreWithFuel(&fuel);
+    }
+
+    pub fn stageCoreWithFuel(self: *Execution, fuel: *Fuel) Error!CoreAccess {
         const selected = self.engine();
         if (selected != .core and transacting(selected)) return error.InvalidState;
         if (selected == .lockstep) try selected.lockstep.usable();
         return .{
             .owner = self,
-            .projection = if (selected == .direct) try self.projectCore(selected.direct) else null,
+            .projection = if (selected == .direct)
+                try self.projectCore(selected.direct, fuel)
+            else
+                null,
         };
     }
 
@@ -281,12 +351,19 @@ pub const Execution = struct {
         };
     }
 
-    fn projectCore(self: *Execution, session: *direct.Session) Error!core.Session {
+    fn projectCore(self: *Execution, session: *direct.Session, fuel: *Fuel) Error!core.Session {
         const prepared = self.fallback orelse return error.RealizationUnsupported;
+        try qualification.check(prepared);
         const saved = session.checkpoint(self.allocator) catch |refused|
             return unprojectable(refused);
         defer self.allocator.free(saved);
-        var reference = try core.Session.restore(self.allocator, prepared, saved);
+        var reference = try core.Session.restoreWithFuel(
+            self.allocator,
+            prepared,
+            saved,
+            prepared.root,
+            fuel,
+        );
         reference.setStatistics(session.statistics);
         reference.transitions = session.transitions;
         reference.driver.guest_revision = session.cut.guest_revision;
@@ -313,6 +390,12 @@ pub const Execution = struct {
         }
         release(self.allocator, self.fallback);
         self.* = undefined;
+    }
+
+    pub fn beginFueled(self: *Execution, fuel: *const Fuel) Error!?Transaction {
+        try fuel.admit(try self.producingRoot());
+        if (!fuel.bounded() or transacting(self.engine())) return null;
+        return try self.begin();
     }
 
     pub fn begin(self: *Execution) Error!Transaction {
@@ -357,14 +440,33 @@ pub const Execution = struct {
     }
 
     pub fn observe(self: *Execution) Error!Observation {
+        var fuel: Fuel = .unbounded;
+        return self.observeWithFuel(&fuel);
+    }
+
+    pub fn observeWithFuel(
+        self: *Execution,
+        fuel: *Fuel,
+    ) Error!Observation {
         return switch (self.engine()) {
-            inline else => |session| session.observe(),
+            inline .core, .lockstep => |session| session.observeWithFuel(fuel),
+            .direct => |session| session.observe(),
         };
     }
 
     pub fn run(self: *Execution, quantum: ?u64) Error!Observation {
+        var fuel: Fuel = .unbounded;
+        return self.runWithFuel(quantum, &fuel);
+    }
+
+    pub fn runWithFuel(
+        self: *Execution,
+        quantum: ?u64,
+        fuel: *Fuel,
+    ) Error!Observation {
         return switch (self.engine()) {
-            inline else => |session| session.run(quantum),
+            inline .core, .lockstep => |session| session.runWithFuel(quantum, fuel),
+            .direct => |session| session.run(quantum),
         };
     }
 
@@ -375,26 +477,70 @@ pub const Execution = struct {
     }
 
     pub fn resumeYield(self: *Execution) Error!void {
+        var fuel: Fuel = .unbounded;
+        return self.resumeYieldWithFuel(&fuel);
+    }
+
+    pub fn resumeYieldWithFuel(
+        self: *Execution,
+        fuel: *Fuel,
+    ) Error!void {
         return switch (self.engine()) {
-            inline else => |session| session.resumeYield(),
+            inline .core, .lockstep => |session| session.resumeYieldWithFuel(fuel),
+            .direct => |session| session.resumeYield(),
         };
     }
 
     pub fn cancel(self: *Execution, reason: protocol.Reason) Error!void {
+        var fuel: Fuel = .unbounded;
+        return self.cancelWithFuel(reason, &fuel);
+    }
+
+    pub fn cancelWithFuel(
+        self: *Execution,
+        reason: protocol.Reason,
+        fuel: *Fuel,
+    ) Error!void {
         return switch (self.engine()) {
-            inline else => |session| session.cancel(reason),
+            inline .core, .lockstep => |session| session.cancelWithFuel(reason, fuel),
+            .direct => |session| session.cancel(reason),
         };
     }
 
     pub fn answer(self: *Execution, input: []const u8) Error!void {
+        var fuel: Fuel = .unbounded;
+        return self.answerWithFuel(input, &fuel);
+    }
+
+    pub fn answerWithFuel(
+        self: *Execution,
+        input: []const u8,
+        fuel: *Fuel,
+    ) Error!void {
         return switch (self.engine()) {
-            inline else => |session| session.answer(input),
+            inline .core, .lockstep => |session| session.answerWithFuel(input, fuel),
+            .direct => |session| session.answer(input),
         };
     }
 
     pub fn answerExpected(self: *Execution, input: []const u8, expected: ExpectedReply) Error!void {
+        var fuel: Fuel = .unbounded;
+        return self.answerExpectedWithFuel(input, expected, &fuel);
+    }
+
+    pub fn answerExpectedWithFuel(
+        self: *Execution,
+        input: []const u8,
+        expected: ExpectedReply,
+        fuel: *Fuel,
+    ) Error!void {
         return switch (self.engine()) {
-            inline else => |session| session.answerExpected(input, expected),
+            inline .core, .lockstep => |session| session.answerExpectedWithFuel(
+                input,
+                expected,
+                fuel,
+            ),
+            .direct => |session| session.answerExpected(input, expected),
         };
     }
 
@@ -403,8 +549,23 @@ pub const Execution = struct {
         allocator: std.mem.Allocator,
         materialize: bool,
     ) Error!core.Pending {
+        var fuel: Fuel = .unbounded;
+        return self.pendingBindingWithFuel(allocator, materialize, &fuel);
+    }
+
+    pub fn pendingBindingWithFuel(
+        self: *Execution,
+        allocator: std.mem.Allocator,
+        materialize: bool,
+        fuel: *Fuel,
+    ) Error!core.Pending {
         return switch (self.engine()) {
-            inline else => |session| session.pendingBinding(allocator, materialize),
+            inline .core, .lockstep => |session| session.pendingBindingWithFuel(
+                allocator,
+                materialize,
+                fuel,
+            ),
+            .direct => |session| session.pendingBinding(allocator, materialize),
         };
     }
 
@@ -413,8 +574,18 @@ pub const Execution = struct {
     }
 
     pub fn checkpoint(self: *Execution, allocator: std.mem.Allocator) Error![]u8 {
+        var fuel: Fuel = .unbounded;
+        return self.checkpointWithFuel(allocator, &fuel);
+    }
+
+    pub fn checkpointWithFuel(
+        self: *Execution,
+        allocator: std.mem.Allocator,
+        fuel: *Fuel,
+    ) Error![]u8 {
         return switch (self.engine()) {
-            inline else => |session| session.checkpoint(allocator),
+            inline .core, .lockstep => |session| session.checkpointWithFuel(allocator, fuel),
+            .direct => |session| session.checkpoint(allocator),
         };
     }
 
@@ -425,8 +596,14 @@ pub const Execution = struct {
     }
 
     pub fn terminalExit(self: *Execution) Error!g.Exit {
+        var fuel: Fuel = .unbounded;
+        return self.terminalExitWithFuel(&fuel);
+    }
+
+    pub fn terminalExitWithFuel(self: *Execution, fuel: *Fuel) Error!g.Exit {
         return switch (self.engine()) {
-            inline else => |session| session.terminalExit(),
+            inline .core, .lockstep => |session| session.terminalExitWithFuel(fuel),
+            .direct => |session| session.terminalExit(),
         };
     }
 };

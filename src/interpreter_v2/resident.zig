@@ -9,6 +9,8 @@ const capsules = @import("../semantic/capsule.zig");
 const runtime = @import("../semantic/session.zig");
 const drivers = @import("../semantic/driver.zig");
 const serials = @import("../boundary/serials.zig");
+const lineage_root = @import("../semantic/lineage_root.zig");
+const Fuel = lineage_root.Fuel;
 const Execution = @import("execution.zig").Execution;
 const invocation = runtime.invocation;
 pub const Drive = struct { quantum: ?u64 = null, checkpoint: bool = false };
@@ -51,6 +53,7 @@ pub const Ticket = struct {
 pub const Checkpoint = struct {
     allocator: std.mem.Allocator,
     state: []u8,
+    producer: runtime.Root,
     pending_digest: ?[32]u8,
     ticket: Ticket,
 
@@ -83,6 +86,7 @@ pub const CapsuleReceipt = struct {
 
 pub const Publication = struct {
     outcome: Published,
+    producer: runtime.Root,
     checkpoint: ?Checkpoint = null,
     allocator: ?std.mem.Allocator,
     trace: ?@import("../semantic/instrumentation.zig").Output = null,
@@ -158,7 +162,7 @@ pub const Diagnostics = struct {
     level: enum { guest, outer } = .guest,
     frames: usize,
     nodes: usize,
-    transitions: usize,
+    transitions: u64,
     collection_cursors: usize,
     pending_blob_collection: bool,
     imported_backing: bool,
@@ -188,14 +192,35 @@ pub const Resident = struct {
         prepared: *const runtime.Prepared,
         arguments: []const u8,
     ) !Resident {
-        return construct(allocator, prepared, Execution.start, arguments);
+        var fuel: Fuel = .unbounded;
+        return startWithFuel(allocator, prepared, arguments, &fuel);
+    }
+    pub fn startWithFuel(
+        allocator: std.mem.Allocator,
+        prepared: *const runtime.Prepared,
+        arguments: []const u8,
+        fuel: *Fuel,
+    ) !Resident {
+        return construct(allocator, prepared, Execution.startWithFuel, .{ arguments, fuel });
     }
     pub fn restore(
         allocator: std.mem.Allocator,
         prepared: *const runtime.Prepared,
         checkpoint_bytes: []const u8,
     ) !Resident {
-        return construct(allocator, prepared, Execution.restore, checkpoint_bytes);
+        var fuel: Fuel = .unbounded;
+        const producer = lineage_root.packaged();
+        return restoreWithFuel(allocator, prepared, checkpoint_bytes, producer, &fuel);
+    }
+    pub fn restoreWithFuel(
+        allocator: std.mem.Allocator,
+        prepared: *const runtime.Prepared,
+        checkpoint_bytes: []const u8,
+        root: runtime.Root,
+        fuel: *Fuel,
+    ) !Resident {
+        const args = .{ checkpoint_bytes, root, fuel };
+        return construct(allocator, prepared, Execution.restoreWithFuel, args);
     }
     pub fn restoreCapsule(
         allocator: std.mem.Allocator,
@@ -212,11 +237,33 @@ pub const Resident = struct {
         bytes: []const u8,
         verifier: capsules.Verifier,
     ) !Resident {
-        return construct(allocator, prepared, Execution.resumeCapsule, Execution.Capsule{
+        var fuel: Fuel = .unbounded;
+        return restoreCapsuleSelectedWithFuel(allocator, prepared, origin, bytes, verifier, &fuel);
+    }
+    pub fn restoreCapsuleWithFuel(
+        allocator: std.mem.Allocator,
+        prepared: *const runtime.Prepared,
+        bytes: []const u8,
+        verifier: capsules.Verifier,
+        fuel: *Fuel,
+    ) !Resident {
+        const origin = &prepared.runtime;
+        return restoreCapsuleSelectedWithFuel(allocator, prepared, origin, bytes, verifier, fuel);
+    }
+    pub fn restoreCapsuleSelectedWithFuel(
+        allocator: std.mem.Allocator,
+        prepared: *const runtime.Prepared,
+        origin: *const @import("../semantic/trusted.zig").Artifact,
+        bytes: []const u8,
+        verifier: capsules.Verifier,
+        fuel: *Fuel,
+    ) !Resident {
+        const capsule: Execution.Capsule = .{
             .origin = origin,
             .bytes = bytes,
             .verifier = verifier,
-        });
+        };
+        return construct(allocator, prepared, Execution.resumeCapsuleWithFuel, .{ capsule, fuel });
     }
     fn construct(
         allocator: std.mem.Allocator,
@@ -227,7 +274,7 @@ pub const Resident = struct {
         _ = try Execution.admit(prepared);
         const issuer = try serials.reserve();
         errdefer issuer.cancel();
-        const session = try entrance(allocator, prepared, input);
+        const session = try @call(.auto, entrance, .{ allocator, prepared } ++ input);
         // No fallible work follows successful custody consumption.
         var result: Resident = .{};
         result.owner().* = .{ .session = session, .issuer = issuer.issue() };
@@ -263,16 +310,28 @@ pub const Resident = struct {
         control: protocol.Control,
         options: Publish,
     ) !Publication {
+        var fuel: Fuel = .unbounded;
+        return self.publishWithFuel(destination, control, options, &fuel);
+    }
+    pub fn publishWithFuel(
+        self: *Resident,
+        destination: Destination,
+        control: protocol.Control,
+        options: Publish,
+        fuel: *Fuel,
+    ) !Publication {
         const state = try self.enter();
         defer self.leave();
         const session = &state.session;
+        const producer = try session.producingRoot();
+        try fuel.admit(producer);
         const generation = std.math.add(u64, state.generation, 1) catch return error.InvalidState;
         var input = std.heap.ArenaAllocator.init(session.allocator);
         defer input.deinit();
         const owned = try heap.duplicate(protocol.Control, input.allocator(), control);
         // Restoration starts without private metadata. Establish it from the
         // admitted parked state once; a rejected reply may keep this exact fact.
-        if (owned == .reply) try establishExpected(state);
+        if (owned == .reply) try establishExpected(state, fuel);
         const expected = state.expected;
         errdefer state.expected = expected;
         var transaction = try session.begin();
@@ -280,29 +339,50 @@ pub const Resident = struct {
         const transitions_before = session.transitions();
         if (owned == .reply) {
             if (session.statistics()) |statistics| statistics.reused_expected_bindings +|= 1;
-            try session.answerExpected(owned.reply, state.expected.?);
+            try session.answerExpectedWithFuel(owned.reply, state.expected.?, fuel);
             state.expected = null;
-            _ = try session.run(options.quantum);
+            _ = try session.runWithFuel(options.quantum, fuel);
         } else {
             if (owned != .none) state.expected = null;
-            _ = try invocation.advance(session, owned, options.quantum);
+            _ = try invocation.advanceWithFuel(session, owned, options.quantum, fuel);
         }
         const staging_allocator = switch (destination) {
             .record => |allocator| allocator,
             .encoded, .buffer => session.allocator,
         };
-        var finished = try invocation.finishPublication(
+        var finished = try invocation.finishPublicationWithFuel(
             staging_allocator,
             session,
             options.checkpoint,
             &state.expected,
+            fuel,
         );
         errdefer finished.outcome.deinit();
         errdefer if (finished.checkpoint) |bytes| session.allocator.free(bytes);
-        const receipt = makeReceipt(state, &finished, generation);
+        const receipt = makeReceipt(state, &finished, generation, producer);
         errdefer if (receipt) |checkpoint_receipt| checkpoint_receipt.deinit();
         const trace = if (session.currentCore()) |selected| selected.trace() else null;
-        if (trace) |observation| if (options.trace_buffer) |buffer| {
+        try writeTrace(trace, options.trace_buffer);
+        const published = try encodePublication(destination, session.allocator, finished.outcome);
+        if (destination != .record) finished.outcome.deinit();
+        state.generation = generation;
+        transaction.commit();
+        compactCommitted(session);
+        return .{
+            .outcome = published,
+            .producer = producer,
+            .checkpoint = receipt,
+            .allocator = if (destination == .encoded) destination.encoded else null,
+            .trace = trace,
+            .guest_work = @intCast(session.transitions() -% transitions_before),
+        };
+    }
+
+    fn writeTrace(
+        trace: ?@import("../semantic/instrumentation.zig").Output,
+        trace_buffer: ?[]u8,
+    ) !void {
+        if (trace) |observation| if (trace_buffer) |buffer| {
             _ = @import("../semantic/projection.zig").encodeInto(
                 @TypeOf(observation),
                 buffer,
@@ -311,18 +391,6 @@ pub const Resident = struct {
                 error.Capacity => error.TracePublicationBlocked,
                 else => err,
             };
-        };
-        const published = try encodePublication(destination, session.allocator, finished.outcome);
-        if (destination != .record) finished.outcome.deinit();
-        state.generation = generation;
-        transaction.commit();
-        compactCommitted(session);
-        return .{
-            .outcome = published,
-            .checkpoint = receipt,
-            .allocator = if (destination == .encoded) destination.encoded else null,
-            .trace = trace,
-            .guest_work = @intCast(session.transitions() -% transitions_before),
         };
     }
 
@@ -389,12 +457,18 @@ pub const Resident = struct {
         };
     }
 
-    fn makeReceipt(state: *State, finished: *invocation.Finished, generation: u64) ?Checkpoint {
+    fn makeReceipt(
+        state: *State,
+        finished: *invocation.Finished,
+        generation: u64,
+        producer: runtime.Root,
+    ) ?Checkpoint {
         const bytes = finished.checkpoint orelse return null;
         finished.checkpoint = null;
         return .{
             .allocator = state.session.allocator,
             .state = bytes,
+            .producer = producer,
             .pending_digest = finished.pending_digest,
             .ticket = .{
                 .issuer = state.issuer,
@@ -459,9 +533,17 @@ pub const Resident = struct {
     }
 
     pub fn checkpoint(self: *Resident, output: std.mem.Allocator) ![]u8 {
+        var fuel: Fuel = .unbounded;
+        return self.checkpointWithFuel(output, &fuel);
+    }
+    pub fn checkpointWithFuel(
+        self: *Resident,
+        output: std.mem.Allocator,
+        fuel: *Fuel,
+    ) ![]u8 {
         const state = try self.enter();
         defer self.leave();
-        return state.session.checkpoint(output);
+        return state.session.checkpointWithFuel(output, fuel);
     }
     fn binding(session: *runtime.Session, generation: u64) !capsules.Binding {
         const driver = &session.driver;
@@ -475,6 +557,11 @@ pub const Resident = struct {
             .outer_revision = driver.revision,
             .generation = generation,
         };
+    }
+    pub fn producingRoot(self: *Resident) !runtime.Root {
+        const state = try self.enter();
+        defer self.leave();
+        return state.session.producingRoot();
     }
     pub fn realization(self: *Resident) Refusal!@import("execution.zig").Realization {
         const state = try self.enter();
@@ -511,9 +598,16 @@ pub const Resident = struct {
         return (try state.session.runtime()).clone();
     }
     pub fn runtimeBinding(self: *Resident) !capsules.Binding {
+        var fuel: Fuel = .unbounded;
+        return self.runtimeBindingWithFuel(&fuel);
+    }
+    pub fn runtimeBindingWithFuel(
+        self: *Resident,
+        fuel: *Fuel,
+    ) !capsules.Binding {
         const state = try self.enter();
         defer self.leave();
-        var access = try state.session.stageCore();
+        var access = try state.session.stageCoreWithFuel(fuel);
         errdefer access.cancel();
         const result = try binding(access.session(), state.generation);
         access.commit();
@@ -529,9 +623,17 @@ pub const Resident = struct {
         return bytes;
     }
     pub fn runtimeObservation(self: *Resident, a: std.mem.Allocator) !RuntimeObservation {
+        var fuel: Fuel = .unbounded;
+        return self.runtimeObservationWithFuel(a, &fuel);
+    }
+    pub fn runtimeObservationWithFuel(
+        self: *Resident,
+        a: std.mem.Allocator,
+        fuel: *Fuel,
+    ) !RuntimeObservation {
         const state = try self.enter();
         defer self.leave();
-        var access = try state.session.stageCore();
+        var access = try state.session.stageCoreWithFuel(fuel);
         errdefer access.cancel();
         const session = access.session();
         const uncached = session.driver.operation == null and session.view == null and
@@ -544,7 +646,7 @@ pub const Resident = struct {
         else
             null;
         errdefer if (transaction) |*active| active.rollback();
-        _ = try session.observe();
+        _ = try session.observeWithFuel(fuel);
         const observation: @import("../semantic/observe.zig").Observation =
             if (session.view) |view| view.event.value.observation else .progressed;
         const bound = try binding(session, state.generation);
@@ -570,20 +672,43 @@ pub const Resident = struct {
         provenance: capsules.Provenance,
         publisher: capsules.SwitchOwner,
     ) !capsules.SwitchDecision {
+        var fuel: Fuel = .unbounded;
+        return self.realizeWithFuel(expected, target, provenance, publisher, &fuel);
+    }
+    pub fn realizeWithFuel(
+        self: *Resident,
+        expected: capsules.Binding,
+        target: *const @import("../semantic/trusted.zig").Artifact,
+        provenance: capsules.Provenance,
+        publisher: capsules.SwitchOwner,
+        fuel: *Fuel,
+    ) !capsules.SwitchDecision {
         const state = try self.enter();
         defer self.leave();
-        var access = try state.session.stageCore();
+        var access = try state.session.stageCoreWithFuel(fuel);
         defer access.cancel();
         const current = access.session();
         if (!std.meta.eql(expected, try binding(current, state.generation)))
             return error.StaleRuntimeBinding;
         const generation = try std.math.add(u64, state.generation, 1);
         const a = state.session.allocator;
-        var candidate = try current.rehydrate(target);
+        var candidate = try current.rehydrateWithFuel(target, fuel);
         errdefer candidate.deinit();
-        const source = try capsules.publish(a, &current.driver, .guest_cut, provenance);
+        const source = try capsules.publishWithFuel(
+            a,
+            &current.driver,
+            .guest_cut,
+            provenance,
+            fuel,
+        );
         errdefer a.free(source);
-        const next = try capsules.publish(a, &candidate.driver, .guest_cut, provenance);
+        const next = try capsules.publishWithFuel(
+            a,
+            &candidate.driver,
+            .guest_cut,
+            provenance,
+            fuel,
+        );
         errdefer a.free(next);
         const pending = try a.create(SwitchStorage);
         pending.* = .{
@@ -636,41 +761,55 @@ pub const Resident = struct {
         }
         return decision;
     }
-    fn establishExpected(state: *State) !void {
+    fn establishExpected(state: *State, fuel: *Fuel) !void {
         if (state.expected != null) return;
-        var pending = try state.session.pendingBinding(state.session.allocator, false);
+        const allocator = state.session.allocator;
+        var pending = try state.session.pendingBindingWithFuel(allocator, false, fuel);
         defer pending.deinit();
         state.expected = runtime.ExpectedReply.fromRequest(pending.request);
     }
     pub fn beginAdvance(self: *Resident, control: protocol.Control, guest_quantum: u64) !void {
+        var fuel: Fuel = .unbounded;
+        return self.beginAdvanceWithFuel(control, guest_quantum, &fuel);
+    }
+    pub fn beginAdvanceWithFuel(
+        self: *Resident,
+        control: protocol.Control,
+        guest_quantum: u64,
+        fuel: *Fuel,
+    ) !void {
         const state = try self.enter();
         defer self.leave();
         const generation = std.math.add(u64, state.generation, 1) catch return error.InvalidState;
-        var access = try state.session.stageCore();
+        var access = try state.session.stageCoreWithFuel(fuel);
         errdefer access.cancel();
         const session = access.session();
-        if (control == .reply) try establishExpected(state);
+        if (control == .reply) try establishExpected(state, fuel);
         var transaction = try session.begin();
         errdefer transaction.rollback();
         if (control == .reply) if (session.statistics) |statistics| {
             statistics.reused_expected_bindings +|= 1;
         };
-        try session.submitAdvance(control, guest_quantum, state.expected);
+        try session.submitAdvanceWithFuel(control, guest_quantum, state.expected, fuel);
         transaction.commit();
         access.commit();
         state.expected = null;
         state.generation = generation;
     }
     pub fn pump(self: *Resident, base_quantum: u64) !runtime.Session.Pump {
+        var fuel = Fuel.init(base_quantum);
+        return self.pumpWithFuel(&fuel);
+    }
+    pub fn pumpWithFuel(self: *Resident, fuel: *Fuel) !runtime.Session.Pump {
         const state = try self.enter();
         defer self.leave();
         const generation = std.math.add(u64, state.generation, 1) catch return error.InvalidState;
-        var access = try state.session.stageCore();
+        var access = try state.session.stageCoreWithFuel(fuel);
         errdefer access.cancel();
         const session = access.session();
         var transaction = try session.begin();
         errdefer transaction.rollback();
-        const result = try session.pump(base_quantum);
+        const result = try session.pumpWithFuel(fuel);
         transaction.commit();
         access.commit();
         state.generation = generation;
@@ -682,11 +821,27 @@ pub const Resident = struct {
         kind: capsules.Kind,
         provenance: capsules.Provenance,
     ) !CapsuleReceipt {
+        var fuel: Fuel = .unbounded;
+        return self.publishCapsuleWithFuel(output, kind, provenance, &fuel);
+    }
+    pub fn publishCapsuleWithFuel(
+        self: *Resident,
+        output: std.mem.Allocator,
+        kind: capsules.Kind,
+        provenance: capsules.Provenance,
+        fuel: *Fuel,
+    ) !CapsuleReceipt {
         const state = try self.enter();
         defer self.leave();
-        var access = try state.session.stageCore();
+        var access = try state.session.stageCoreWithFuel(fuel);
         errdefer access.cancel();
-        const bytes = try capsules.publish(output, &access.session().driver, kind, provenance);
+        const bytes = try capsules.publishWithFuel(
+            output,
+            &access.session().driver,
+            kind,
+            provenance,
+            fuel,
+        );
         access.commit();
         return .{ .allocator = output, .capsule = bytes, .ticket = issued(state, kind) };
     }
@@ -698,14 +853,29 @@ pub const Resident = struct {
         return self.transfer(receipt.ticket, expected_kind);
     }
     pub fn takeCheckpoint(self: *Resident, output: std.mem.Allocator) ![]u8 {
+        var fuel: Fuel = .unbounded;
+        return self.takeCheckpointWithFuel(output, &fuel);
+    }
+    pub fn takeCheckpointWithFuel(
+        self: *Resident,
+        output: std.mem.Allocator,
+        fuel: *Fuel,
+    ) ![]u8 {
         const state = try self.enter();
         defer self.leave();
-        const bytes = try state.session.checkpoint(output);
+        const bytes = try state.session.checkpointWithFuel(output, fuel);
         self.retire();
         return bytes;
     }
     pub fn transferCheckpoint(self: *Resident, receipt: Checkpoint) Refusal!void {
-        return self.transfer(receipt.ticket, null);
+        return self.transferRooted(receipt.ticket, receipt.producer);
+    }
+    pub fn transferRooted(self: *Resident, ticket: Ticket, producer: runtime.Root) Refusal!void {
+        const state = try self.enter();
+        defer self.leave();
+        if (!std.meta.eql(producer, try state.session.producingRoot())) return error.InvalidState;
+        if (!names(ticket, null, state)) return error.InvalidState;
+        self.retire();
     }
     pub fn transfer(self: *Resident, ticket: ?Ticket, kind: ?capsules.Kind) Refusal!void {
         const state = try self.enter();
@@ -716,6 +886,7 @@ pub const Resident = struct {
     pub fn certify(self: *Resident, segment: Segment) Error!Certificate {
         const state = try self.enter();
         defer self.leave();
+        try @import("../direct/qualification.zig").checkRuntime(try state.session.runtime());
         const allocator = state.session.allocator;
         const current = try state.session.checkpoint(allocator);
         defer allocator.free(current);

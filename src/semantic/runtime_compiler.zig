@@ -24,6 +24,7 @@ pub const SourceBundle = legacy.SourceBundle;
 pub const Source = @import("exported_source.zig").Source;
 pub const sourceModule = legacy.sourceModule;
 pub const compile = legacy.compile;
+pub const compileRoot = legacy.compileRoot;
 pub const context = legacy.context;
 pub const contextWithHooks = legacy.contextWithHooks;
 pub const SourceRole = legacy.SourceRole;
@@ -34,11 +35,11 @@ pub const ExportedSource = struct {
     value: SourceBundle,
     retained: trusted.Retained,
     derived: trusted.Retained,
-    definition: legacy.SourceDefinition,
+    definition: ?legacy.SourceDefinition,
 
     pub fn deinit(self: *ExportedSource) void {
         trusted.release(&self.derived);
-        self.definition.deinit();
+        if (self.definition) |*definition| definition.deinit();
         trusted.release(&self.retained);
         const parent = self.arena.child_allocator;
         self.arena.deinit();
@@ -84,9 +85,20 @@ pub fn validateAgainst(
     candidate: *const trusted.Artifact,
     ancestor: *const trusted.Artifact,
 ) !void {
+    return validateAgainstWithPolicy(a, candidate, ancestor, .{});
+}
+
+pub fn validateAgainstWithPolicy(
+    a: std.mem.Allocator,
+    candidate: *const trusted.Artifact,
+    ancestor: *const trusted.Artifact,
+    policy: ValidationPolicy,
+) !void {
     const executed = (try trusted.view(candidate)).borrow();
     const parent = (try trusted.view(ancestor)).borrow();
-    return legacy.validateAgainst(a, &executed, &parent);
+    try policy.checkCompiler(executed.content.value.manifest);
+    try policy.checkCompiler(parent.content.value.manifest);
+    return legacy.validateAgainstWithPolicy(a, &executed, &parent, policy);
 }
 
 pub fn approvedRootIdentity(candidate: *const trusted.Artifact) trusted.Error!artifact.Digest {
@@ -108,12 +120,24 @@ pub fn validateWithPolicy(
 }
 
 pub fn exportSource(a: std.mem.Allocator, admitted: *const trusted.Artifact) !ExportedSource {
-    const executed = (try trusted.view(admitted)).borrow();
-    return exported(try legacy.exportSource(a, &executed));
+    return exportSourceWithPolicy(a, admitted, .{});
 }
 
-pub fn source(arena: std.mem.Allocator, admitted: *const trusted.Artifact) !Source {
-    return .{ .lowering = (try exportSource(arena, admitted)).value };
+pub fn exportSourceWithPolicy(
+    a: std.mem.Allocator,
+    admitted: *const trusted.Artifact,
+    policy: ValidationPolicy,
+) !ExportedSource {
+    const executed = (try trusted.view(admitted)).borrow();
+    return exported(try legacy.exportSourceWithPolicy(a, &executed, policy));
+}
+
+pub fn source(
+    arena: std.mem.Allocator,
+    admitted: *const trusted.Artifact,
+    policy: ValidationPolicy,
+) !Source {
+    return .{ .lowering = (try exportSourceWithPolicy(arena, admitted, policy)).value };
 }
 
 pub fn exportBuiltinSource(

@@ -56,7 +56,17 @@ pub fn validateAgainst(
     candidate: *const trusted.Artifact,
     ancestor: *const trusted.Artifact,
 ) !void {
-    if (!try recovers(candidate)) return ordinary.validateAgainst(a, candidate, ancestor);
+    return validateAgainstWithPolicy(a, candidate, ancestor, .{});
+}
+
+pub fn validateAgainstWithPolicy(
+    a: std.mem.Allocator,
+    candidate: *const trusted.Artifact,
+    ancestor: *const trusted.Artifact,
+    policy: ValidationPolicy,
+) !void {
+    if (!try recovers(candidate))
+        return ordinary.validateAgainstWithPolicy(a, candidate, ancestor, policy);
     const view = try trusted.view(candidate);
     const parent = try trusted.view(ancestor);
     if (!std.mem.eql(u8, &view.identity(), &parent.identity())) return error.InvalidAncestor;
@@ -81,6 +91,7 @@ pub const ProposedInterfaces = legacy.ProposedInterfaces;
 pub const DeriveOptions = legacy.DeriveOptions;
 pub const ValidationPolicy = legacy.ValidationPolicy;
 pub const derive = ordinary.derive;
+pub const compileRoot = legacy.compileRoot;
 pub const deriveRecord = ordinary.deriveRecord;
 pub const approvedRootIdentity = ordinary.approvedRootIdentity;
 pub const Derivation = legacy.Derivation;
@@ -95,14 +106,19 @@ pub const SourceEntries = legacy.SourceEntries;
 pub const SourceBundle = legacy.SourceBundle;
 pub const ExportedSource = ordinary.ExportedSource;
 pub const exportSource = ordinary.exportSource;
+pub const exportSourceWithPolicy = ordinary.exportSourceWithPolicy;
 pub const exportBuiltinSource = ordinary.exportBuiltinSource;
 pub const RecoverySourceBundle = export_source.RecoverySourceBundle;
 pub const ExportedRecoverySource = export_source.ExportedRecoverySource;
 pub const exportRecoverySource = export_source.exportRecoverySource;
 pub const Source = ordinary.Source;
 
-pub fn source(arena: std.mem.Allocator, admitted: *const trusted.Artifact) !Source {
-    if (!try recovers(admitted)) return ordinary.source(arena, admitted);
+pub fn source(
+    arena: std.mem.Allocator,
+    admitted: *const trusted.Artifact,
+    policy: ValidationPolicy,
+) !Source {
+    if (!try recovers(admitted)) return ordinary.source(arena, admitted, policy);
     return .{ .transport = (try exportRecoverySource(arena, admitted)).value };
 }
 pub const sourceModule = legacy.sourceModule;
