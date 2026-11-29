@@ -119,7 +119,7 @@ export function wasmOffset(value, label) {
   return unsigned;
 }
 
-export function wasmLength(value, label) {
+function checkedLength(value, label) {
   if (typeof value === "bigint") {
     if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw kosmosError(
@@ -127,9 +127,13 @@ export function wasmLength(value, label) {
         `${label} cannot be represented exactly by this JavaScript host`,
       );
     }
-    return Number(value);
+    return value;
   }
   return wasmOffset(value, label);
+}
+
+export function wasmLength(value, label) {
+  return Number(checkedLength(value, label));
 }
 
 export function wasmRange(memory, pointerValue, lengthValue, label) {
@@ -140,16 +144,16 @@ export function wasmRange(memory, pointerValue, lengthValue, label) {
     );
   }
   const start = wasmOffset(pointerValue, `${label} pointer`);
-  const length = wasmLength(lengthValue, `${label} length`);
+  const length = checkedLength(lengthValue, `${label} length`);
   const view = new Uint8Array(memory.buffer);
   if (start > view.byteLength || length > view.byteLength - start) {
     throw kosmosError(
       "WORLD_KERNEL_RANGE_INVALID",
       `${label} range is outside exported memory`,
-      { pointer: start, length, memoryByteLength: view.byteLength },
+      { pointer: start, length: Number(length), memoryByteLength: view.byteLength },
     );
   }
-  return view.subarray(start, start + length);
+  return view.subarray(start, start + Number(length));
 }
 
 function inspectValidated(bytes) {

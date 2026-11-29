@@ -5,11 +5,13 @@ const kosmos = @import("../root.zig");
 const abi = @import("abi.zig");
 
 const Host = kosmos.Host;
+const access = @import("../boundary/host.zig").Access(Host);
 const handles = [_]type{ kosmos.Prepared, kosmos.Resident, kosmos.RuntimeArtifact };
 
 pub const Realization = kosmos.Diagnostics.Realization;
 pub const Drive = struct { quantum: ?u64 = null, checkpoint: bool = false };
 pub const Error = error{InvalidControl};
+pub const admitAndPrepare = access.admitAndPrepare;
 
 pub const Operations = struct {
     pub const releasePrepared = Host.releasePrepared;
@@ -21,14 +23,7 @@ pub const Operations = struct {
         image: []const u8,
         selected: Realization,
     ) !kosmos.Prepared {
-        return switch (selected) {
-            .lockstep => kosmos.Diagnostics.prepare(host, allocator, image, .lockstep),
-            inline .core, .direct => |tag| host.prepare(
-                allocator,
-                image,
-                @field(kosmos.Realization, @tagName(tag)),
-            ),
-        };
+        return access.prepareBuiltin(host, allocator, image, selected, true);
     }
 
     pub fn start(

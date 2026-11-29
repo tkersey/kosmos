@@ -334,7 +334,7 @@ pub fn bytes(word: Word) []const u8 {
 }
 
 pub fn blobWords(len: usize) usize {
-    return 1 + (len + @sizeOf(Word) - 1) / @sizeOf(Word);
+    return 1 + len / @sizeOf(Word) + @intFromBool(len % @sizeOf(Word) != 0);
 }
 
 pub const empty: Word = 0;
@@ -421,12 +421,17 @@ pub const Heap = struct {
         return exhaust(.allocation);
     }
 
+    pub fn addExtent(count: usize, extra: usize) error{OutOfMemory}!usize {
+        return std.math.add(usize, count, extra) catch refuse();
+    }
+
     pub fn extent(_: *const Heap, count: u64) error{OutOfMemory}!u32 {
         return std.math.cast(u32, count) orelse refuse();
     }
 
     pub fn allocate(self: *Heap, words: usize) Error!Word {
         std.debug.assert(words >= 2);
+        if (words > std.math.maxInt(usize) / @sizeOf(Word)) return refuse();
         if (words > self.limit_words -| self.live_words) return refuse();
         const cell = self.claim(words) catch return refuse();
         self.live_words += words;
@@ -437,7 +442,10 @@ pub const Heap = struct {
     }
 
     fn claim(self: *Heap, words: usize) error{OutOfMemory}!Word {
-        if (self.mortal) try self.pending.ensureTotalCapacity(self.backing, self.live_cells + 1);
+        if (self.mortal) {
+            const capacity = std.math.cast(usize, self.live_cells + 1) orelse return refuse();
+            try self.pending.ensureTotalCapacity(self.backing, capacity);
+        }
         return if (words <= small_words) self.small(words) else self.big(words);
     }
 
@@ -488,8 +496,10 @@ pub const Heap = struct {
 
     pub fn product(self: *Heap, count: usize) Error!Word {
         std.debug.assert(count != 0);
-        const word = try self.allocate(1 + count);
-        header(word).* = .{ .rc = self.birth(), .len = @intCast(count) };
+        const len = try self.extent(count);
+        const words = try addExtent(count, 1);
+        const word = try self.allocate(words);
+        header(word).* = .{ .rc = self.birth(), .len = len };
         @memset(fields(word)[0..count], 0);
         return word;
     }
@@ -504,7 +514,8 @@ pub const Heap = struct {
     pub fn sequence(self: *Heap, count: usize, capacity: usize) Error!Word {
         std.debug.assert(count <= capacity and capacity != 0);
         const cells = try self.extent(capacity);
-        const word = try self.allocate(2 + capacity);
+        const words = try addExtent(capacity, 2);
+        const word = try self.allocate(words);
         sequenceHeader(word).* = .{
             .rc = self.birth(),
             .len = @intCast(count),
@@ -625,7 +636,7 @@ pub const Parts = struct { tag: p.Id = 0, fields: []const Native };
 pub const Items = struct { schema: p.Id, element: p.Id, word: Word, count: u64, owned: bool };
 
 fn growth(needed: usize) usize {
-    return @max(4, needed + needed / 2);
+    return @max(4, needed +| needed / 2);
 }
 
 pub const Repr = struct {
@@ -783,11 +794,11 @@ pub const Repr = struct {
 
     fn reserve(self: *Repr, items: Items, extra: usize) Error!Word {
         const count: usize = @intCast(items.count);
-        const needed = count + extra;
+        const needed = try Heap.addExtent(count, extra);
         if (items.owned and unique(items.word)) {
             const cell = sequenceHeader(items.word);
             self.heap.statistics.in_place += 1;
-            if (cell.offset + needed <= cell.capacity) return items.word;
+            if (needed <= cell.capacity - cell.offset) return items.word;
             if (needed <= cell.capacity) {
                 const base = storage(items.word);
                 std.mem.copyForwards(Word, base[0..count], base[cell.offset..][0..count]);

@@ -745,8 +745,8 @@ const Drive = struct {
 
     const Parked = struct {
         phase: PhaseTag,
-        transitions: usize,
-        fallback_transitions: usize,
+        transitions: u64,
+        fallback_transitions: u64,
         state: []u8,
         command: []u8,
         event: []u8,

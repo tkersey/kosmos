@@ -270,11 +270,12 @@ const State = struct {
         allocator: std.mem.Allocator,
         image: []const u8,
         selected: runtime_types.Realization,
+        force_base: bool,
     ) (session.Error || @import("../direct/qualification.zig").Error)!session.Prepared {
         assert(self.objects.busy);
         var runtime = self.builtin orelse try session.builtin(self.builtin_allocator);
         errdefer if (self.builtin == null) runtime.deinit();
-        const prepared = try prepareRuntime(self, allocator, image, &runtime, selected);
+        const prepared = try prepareRuntime(self, allocator, image, &runtime, selected, force_base);
         self.builtin = runtime;
         return prepared;
     }
@@ -286,15 +287,31 @@ fn prepareRuntime(
     image: []const u8,
     runtime: *const trusted.Artifact,
     selected: runtime_types.Realization,
+    force_base: bool,
 ) (session.Error || @import("../direct/qualification.zig").Error)!session.Prepared {
     if (selected != .core) try @import("../direct/qualification.zig").checkRuntime(runtime);
     var prepared = try session.Prepared.initWithRuntime(a, image, runtime);
     errdefer prepared.deinit();
     try owner.sharePlan(&prepared);
-    if (selected == .core) try prepared.selectCompiled(owner.registry_allocator);
+    const use_base = force_base or prepared.root == .authored;
+    if (selected == .core and !use_base) try prepared.selectCompiled(owner.registry_allocator);
     prepared.realization = selected;
-    prepared.force_base = prepared.root == .authored;
+    prepared.force_base = use_base;
     return prepared;
+}
+
+fn prepareAdmittedBytes(
+    comptime backend: type,
+    owner: *State,
+    allocator: std.mem.Allocator,
+    image: []const u8,
+    bytes: []const u8,
+    expected: Digest,
+) !session.Prepared {
+    var admitted = try trusted.Artifact.init(allocator, bytes, expected);
+    defer admitted.deinit();
+    try functions.authorize(backend, allocator, &admitted, .{});
+    return prepareRuntime(owner, allocator, image, &admitted, .core, false);
 }
 
 pub fn createHost(
@@ -468,7 +485,7 @@ pub fn HostOf(comptime compiler: type) type {
             return held.create(
                 session.Prepared,
                 prepareRuntime,
-                .{ self.ownerState(), allocator, image, held.object, .core },
+                .{ self.ownerState(), allocator, image, held.object, .core, false },
             );
         }
         pub fn derive(
@@ -1046,11 +1063,34 @@ pub fn HostOf(comptime compiler: type) type {
             image: []const u8,
             selected: runtime_types.Realization,
         ) !Prepared {
+            return self.prepareBuiltin(allocator, image, selected, false);
+        }
+        fn prepareBuiltin(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            image: []const u8,
+            selected: runtime_types.Realization,
+            force_base: bool,
+        ) !Prepared {
             const table = self.objects();
             try table.enter();
             defer table.leave();
-            const arguments = .{ self.ownerState(), allocator, image, selected };
+            const arguments = .{ self.ownerState(), allocator, image, selected, force_base };
             return table.create(session.Prepared, State.prepare, arguments);
+        }
+        fn admitAndPrepare(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            image: []const u8,
+            bytes: []const u8,
+            expected: Digest,
+        ) errors.Error!Prepared {
+            const table = self.objects();
+            try table.enter();
+            defer table.leave();
+            return table.create(session.Prepared, prepareAdmittedBytes, .{
+                compiler, self.ownerState(), allocator, image, bytes, expected,
+            });
         }
         fn deriveSelected(
             self: *Self,
@@ -1083,6 +1123,8 @@ pub fn Access(comptime Host: type) type {
     return struct {
         pub const objects = Host.objects;
         pub const prepare = Host.prepareSelected;
+        pub const prepareBuiltin = Host.prepareBuiltin;
+        pub const admitAndPrepare = Host.admitAndPrepare;
         pub const derive = Host.deriveSelected;
         pub const deriveOuter = Host.deriveOuter;
         pub const realization = Host.readRealization;

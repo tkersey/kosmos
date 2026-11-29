@@ -423,7 +423,7 @@ pub const Execution = struct {
         };
     }
 
-    pub fn transitions(self: *Execution) usize {
+    pub fn transitions(self: *Execution) u64 {
         return switch (self.engine()) {
             .core => |session| session.transitions,
             .direct => |session| session.transitions,

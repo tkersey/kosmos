@@ -83,7 +83,7 @@ pub const Engine = struct {
     transitions: u64 = 0,
     entries: Counter = .{},
     returns: Counter = .{},
-    limit: u64 = 0,
+    fuel: u64 = 0,
     state: State = .idle,
     operand_scratch: Scratch(Native, kci.operands_max),
     word_scratch: Scratch(Word, kci.operands_max),
@@ -299,7 +299,7 @@ pub const Engine = struct {
 
     pub fn run(self: *Engine, fuel: u64) Error!Outcome {
         if (self.state != .ready) return error.InvalidState;
-        self.limit = self.transitions +| fuel;
+        self.fuel = fuel;
         errdefer self.state = .poisoned;
         const outcome = try self.dispatch();
         self.state = switch (outcome) {
@@ -335,9 +335,9 @@ pub const Engine = struct {
 
     fn enter(self: *Engine, block: u32) Error!u32 {
         const lowered = self.image.blocks[block];
-        const charged = self.transitions + lowered.charge;
-        if (lowered.guard and charged > self.limit) return outOfFuel();
-        self.transitions = charged;
+        if (lowered.guard and lowered.charge > self.fuel) return outOfFuel();
+        self.fuel -|= lowered.charge;
+        self.transitions +%= lowered.charge;
         return lowered.ip;
     }
 
@@ -688,7 +688,7 @@ pub const Engine = struct {
         );
         switch (outcome) {
             .fault => |fault| {
-                self.transitions -= op.refund;
+                self.transitions -%= op.refund;
                 const source = self.image.sources[op.instruction].*;
                 const id = ops.failure(source, fault) orelse return error.InvalidProgram;
                 return try self.values.constant(id);

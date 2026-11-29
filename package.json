@@ -34,6 +34,8 @@
     "src/embedding/wire.mjs",
     "src/embedding/errors.mjs",
     "src/node/file-input.mjs",
+    "src/node/checkpoint-companion.mjs",
+    "src/node/packaged-family.json",
     "src/node/runtime-bundle.mjs",
     "src/node/runtime-command.mjs",
     "src/node/runtime-smoke.mjs",

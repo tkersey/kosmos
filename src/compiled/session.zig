@@ -909,6 +909,7 @@ pub const Session = struct {
         defer if (self.binding != null) self.allocator.free(joined);
         var result = try base.Session.start(self.allocator, self.executable, joined, self.effects);
         result.bindLiterals(self.code.literalLease(), 0);
+        result.transitions = self.transitions;
         return result;
     }
 
@@ -1027,8 +1028,8 @@ pub const Session = struct {
     fn fits(self: *const Session, fallback: *const base.Session) Error!void {
         const pending = fallback.request() catch return;
         const limits = self.limits.main;
-        var frames: usize = 0;
-        var words: usize = 0;
+        var frames: u64 = 0;
+        var words: u64 = 0;
         var reference: ?g.NodeRef = pending.continuation;
         while (reference) |current| {
             const record = fallback.store.get(current) catch return;

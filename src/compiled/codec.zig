@@ -174,17 +174,19 @@ pub const Encoder = struct {
             return out.appendSlice(self.allocator, bits[0..data.scalar.width(shape).?]);
         }
         const contents = if (layout.kind == .blob) repr.bytes(word) else &.{};
-        try out.ensureUnusedCapacity(self.allocator, 10 + contents.len);
+        const reserve = try repr.Heap.addExtent(contents.len, 10);
+        try out.ensureUnusedCapacity(self.allocator, reserve);
         var writer: data.wire.Writer = .{ .output = out.unusedCapacitySlice() };
         defer out.items.len += writer.position;
         if (layout.kind == .blob) return writer.bytes(contents);
         const tagged = layout.kind == .tag or layout.kind == .sum;
         const tag = if (tagged) repr.discriminant(word, layout.kind) else 0;
+        if (tagged and tag >= layout.children.len) return error.InvalidValue;
         const count = if (layout.kind == .sequence) repr.length(word) else layout.children.len;
         try encoding.prefix(&writer, shape, tag, count);
         switch (layout.kind) {
             .product => try self.push(layout.children, false, repr.fields(word), count),
-            .sum => try self.push(layout.children[tag..][0..1], true, repr.fields(word), 1),
+            .sum => try self.push(layout.children[@intCast(tag)..][0..1], true, repr.fields(word), 1),
             .sequence => if (count != 0 and !repr.repeated(word)) try self.push(
                 (&self.catalog.layouts[@intCast(schema)].element)[0..1],
                 true,

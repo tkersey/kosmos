@@ -18,7 +18,7 @@ pub const Role = contracts.Role;
 pub const Error = lower.Error || verify.Error ||
     error{ InvalidCallingConvention, PreparationCapacity };
 
-pub const supported = !builtin.cpu.arch.isWasm();
+pub const supported = !builtin.cpu.arch.isWasm() or builtin.cpu.arch == .wasm32;
 
 pub const Shared = if (supported) Code else Absent;
 
@@ -81,7 +81,7 @@ pub const Code = struct {
     admission: ?*artifact.Core = null,
     compiler: [32]u8,
     references: std.atomic.Value(usize) = .init(1),
-    projected: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+    projected: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
 
     pub fn create(
         allocator: std.mem.Allocator,
@@ -236,6 +236,7 @@ pub const Code = struct {
     }
 
     pub fn projects(self: *Code, a: std.mem.Allocator, schema: u64) !bool {
+        if (schema >= self.main.program.schemas.len) return false;
         if (self.projected.load(.monotonic) == schema) return true;
         const helper = self.roleImage(.projector) orelse return false;
         const program = helper.program;
@@ -245,7 +246,7 @@ pub const Code = struct {
         _ = try data.admission.schemaAt(self.main.program.schemas, schema);
         if (!try contracts.sameSchema(a, self.main.program.schemas, schema, program.schemas, input))
             return false;
-        self.projected.store(schema, .monotonic);
+        self.projected.store(@intCast(schema), .monotonic);
         return true;
     }
 

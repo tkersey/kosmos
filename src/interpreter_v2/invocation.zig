@@ -55,12 +55,25 @@ pub fn invokePrepared(
     control: protocol.Control,
     quantum: ?u64,
 ) Error!Outcome {
+    return invokeObserved(allocator, prepared, instance, control, quantum, {});
+}
+
+fn invokeObserved(
+    allocator: std.mem.Allocator,
+    prepared: *const runtime.Prepared,
+    instance: protocol.Instance,
+    control: protocol.Control,
+    quantum: ?u64,
+    probe: anytype,
+) Error!Outcome {
     var session = switch (instance) {
         .initial_args => |args| try Execution.start(allocator, prepared, args),
         .state => |state| try Execution.restore(allocator, prepared, state),
     };
     defer session.deinit();
+    if (@TypeOf(probe) != void) try probe.started(&session, prepared);
     _ = try advance(&session, control, quantum);
+    if (@TypeOf(probe) != void) probe.advanced(&session);
     return finish(allocator, &session, true);
 }
 
@@ -248,6 +261,40 @@ pub fn invokeBytesSelected(
     var decoded = try protocol.decode(protocol.Input, allocator, input);
     defer decoded.deinit();
     var result = try execute(allocator, decoded.value, realization);
+    defer result.deinit();
+    return protocol.encodeOwned(protocol.Outcome, output, result.record);
+}
+
+pub fn invokePackaged(
+    allocator: std.mem.Allocator,
+    output: std.mem.Allocator,
+    input: []const u8,
+    selected: Realization,
+    probe: anytype,
+) Error![]u8 {
+    var decoded = try protocol.decode(protocol.Input, allocator, input);
+    defer decoded.deinit();
+    const command = decoded.value;
+    try protocol.validate(protocol.Input, allocator, command);
+    var prepared = try runtime.Prepared.initRealization(allocator, command.image, .core);
+    defer prepared.deinit();
+    if (selected != .core) {
+        const qualification = @import("../direct/qualification.zig");
+        if (qualification.check(&prepared)) {
+            prepared.realization = selected;
+        } else |err| switch (err) {
+            error.RealizationUnqualified => {},
+        }
+    }
+    const base = prepared.baseReference();
+    var result = try invokeObserved(
+        allocator,
+        &base,
+        command.instance,
+        command.control,
+        command.quantum,
+        probe,
+    );
     defer result.deinit();
     return protocol.encodeOwned(protocol.Outcome, output, result.record);
 }

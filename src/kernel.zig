@@ -172,11 +172,14 @@ pub fn kosmos_invoke(identity: u64, length: u64) callconv(.c) u32 {
     if (!enter(identity)) return 2;
     defer busy = false;
     const bytes = takeInput(length) catch |err| return reject(@errorName(err));
-    return publish(errors.stable(invocation.invokeBytesSelected(
+    const root = @import("root");
+    const probing = @hasDecl(root, "one_shot_probe");
+    return publish(errors.stable(invocation.invokePackaged(
         working_budget.allocator(),
         output_budget.allocator(),
         bytes,
-        realization,
+        if (probing) root.one_shot_probe.selected else realization,
+        if (probing) &root.one_shot_probe else {},
     )) catch |err| return refused(err));
 }
 

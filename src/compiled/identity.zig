@@ -17,30 +17,33 @@ pub const embedded = embed: {
     break :embed result;
 };
 
-var cached: [32]u8 = undefined;
-var cache: std.atomic.Value(u8) = .init(0);
-
 pub fn digest() [32]u8 {
-    if (cache.load(.acquire) == 2) return cached;
-    const value = over(source_identity.digest(), &embedded);
-    if (cache.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
-        cached = value;
-        cache.store(2, .release);
+    comptime {
+        if (!std.mem.eql(u8, target, options.target)) @compileError("compiler target mismatch");
     }
-    return value;
+    return options.digest;
 }
 
-pub fn over(core: [32]u8, inputs: []const Source) [32]u8 {
+pub fn original() [32]u8 {
+    return over(source_identity.digest(), &embedded, options.horos_package, target);
+}
+
+pub fn over(
+    core: [32]u8,
+    inputs: []const Source,
+    horos: []const u8,
+    arch_os_abi: []const u8,
+) [32]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     frame(&hash, contract);
     frame(&hash, &core);
-    frame(&hash, options.horos_package);
+    frame(&hash, horos);
     for (inputs) |input| {
         frame(&hash, input.path);
         frame(&hash, input.bytes);
     }
     frame(&hash, tier);
-    frame(&hash, target);
+    frame(&hash, arch_os_abi);
     return hash.finalResult();
 }
 

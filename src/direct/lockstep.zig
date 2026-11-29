@@ -24,6 +24,7 @@ pub const Lockstep = struct {
     divergence: ?Divergence = null,
     rejected: ?anyerror = null,
     poisoned: bool = false,
+    compared_cuts: u64 = 0,
 
     pub const Transaction = struct {
         issuer: *Lockstep,
@@ -169,7 +170,7 @@ pub const Lockstep = struct {
         };
     }
 
-    pub fn transitions(self: *Lockstep) usize {
+    pub fn transitions(self: *Lockstep) u64 {
         return self.reference.transitions;
     }
 
@@ -369,7 +370,7 @@ pub const Lockstep = struct {
         return reference;
     }
 
-    const Work = struct { reference: usize, candidate: usize };
+    const Work = struct { reference: u64, candidate: u64 };
 
     fn work(self: *const Lockstep) Work {
         return .{
@@ -435,6 +436,7 @@ pub const Lockstep = struct {
             else => {},
         }
         try self.compareOutcome(fuel);
+        self.compared_cuts +|= 1;
     }
 
     fn compareOutcome(self: *Lockstep, fuel: *Fuel) Error!void {

@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
+import { checkCompanion } from "./checkpoint_companion.mjs";
 
 const [runtime, fixtures] = process.argv.slice(2).map(value => resolve(value));
 const scratch = await mkdtemp(join(tmpdir(), "kosmos-current-package-"));
@@ -60,5 +61,6 @@ try {
   const nonfile = spawnSync(process.execPath, [...args.slice(0, -1), scratch]);
   assert.notEqual(nonfile.status, 0); assert.equal(nonfile.stdout.length, 0);
   assert.match(nonfile.stderr.toString(), /WORLD_FILE_NOT_REGULAR/);
+  await checkCompanion({ root, scratch, fixtures, kernelPath, expectedSha256, kosmos });
   console.log(JSON.stringify({ check: "extracted current runtime and CLI", version: manifest.version, kernelSha256: expectedSha256, files: packed.files.length, packageBytes: packed.size }));
 } finally { await rm(scratch, { recursive: true, force: true }); }

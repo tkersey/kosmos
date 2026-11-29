@@ -374,7 +374,7 @@ pub const Resident = struct {
             .checkpoint = receipt,
             .allocator = if (destination == .encoded) destination.encoded else null,
             .trace = trace,
-            .guest_work = @intCast(session.transitions() -% transitions_before),
+            .guest_work = session.transitions() -% transitions_before,
         };
     }
 

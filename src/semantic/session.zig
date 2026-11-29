@@ -419,14 +419,14 @@ pub const Session = struct {
     driver: driver.Driver,
     plan: ?*Plan = null,
     view: ?View = null,
-    transitions: usize = 0,
+    transitions: u64 = 0,
     statistics: ?*@import("../interpreter_v2/runtime_types.zig").Statistics = null,
 
     pub const Transaction = struct {
         issuer: *Session,
         driver: driver.Driver.Transaction,
         view: ?View,
-        transitions: usize,
+        transitions: u64,
         pub fn commit(self: *Transaction) void {
             self.driver.commit();
             if (self.view) |*view| view.deinit();
@@ -699,7 +699,7 @@ pub const Session = struct {
         defer event.deinit();
         self.clearView();
         const work = event.value.cut.guest_work;
-        self.transitions +%= @intCast(work);
+        self.transitions +%= work;
         if (self.statistics) |statistics| statistics.transitions +|= work;
     }
     /// Select once, then use pump to make bounded outer progress.
@@ -775,7 +775,7 @@ pub const Session = struct {
         const result = try self.driver.pumpWithFuel(fuel);
         if (result == .event and result.event.value == .cut) {
             self.clearView();
-            self.transitions +%= @intCast(result.event.value.cut.guest_work);
+            self.transitions +%= result.event.value.cut.guest_work;
             if (self.statistics) |statistics|
                 statistics.transitions +|= result.event.value.cut.guest_work;
         }

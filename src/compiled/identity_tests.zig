@@ -36,18 +36,29 @@ test "the listed inclusions and exclusions hold and byte edits change the digest
     }) |excluded| try std.testing.expect(!bound(excluded));
     const core = source_identity.digest();
     var inputs = identity.embedded;
-    const baseline = identity.over(core, &inputs);
+    const horos = @import("compiler_options").horos_package;
+    const target = identity.target;
+    const baseline = identity.original();
     try std.testing.expectEqual(identity.digest(), baseline);
-    try std.testing.expectEqual(identity.digest(), baseline);
+    const other_package = identity.over(core, &inputs, "other", target);
+    const other_target = identity.over(core, &inputs, horos, "other");
+    try std.testing.expect(!std.mem.eql(u8, &other_package, &baseline));
+    try std.testing.expect(!std.mem.eql(u8, &other_target, &baseline));
+    inputs[0].path = "other.zig";
+    const other_path = identity.over(core, &inputs, horos, target);
+    try std.testing.expect(!std.mem.eql(u8, &other_path, &baseline));
+    inputs[0] = identity.embedded[0];
     var other_core = core;
     other_core[0] ^= 1;
-    try std.testing.expect(!std.mem.eql(u8, &identity.over(other_core, &inputs), &baseline));
+    const other_digest = identity.over(other_core, &inputs, horos, target);
+    try std.testing.expect(!std.mem.eql(u8, &other_digest, &baseline));
     for (&inputs, identity.embedded) |*input, original| {
         const edited = try a.dupe(u8, original.bytes);
         defer a.free(edited);
         edited[edited.len / 2] ^= 1;
         input.bytes = edited;
-        try std.testing.expect(!std.mem.eql(u8, &identity.over(core, &inputs), &baseline));
+        const changed = identity.over(core, &inputs, horos, target);
+        try std.testing.expect(!std.mem.eql(u8, &changed, &baseline));
         input.bytes = original.bytes;
     }
 }

@@ -19,11 +19,12 @@ const Profile = struct {
     defaults: struct { input: usize, working: usize, output: usize },
 };
 
+comptime {
+    if (!std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.1"))
+        @compileError("Zig 0.17.1 is required");
+}
+
 pub fn build(b: *std.Build) void {
-    comptime {
-        if (!std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.1"))
-            @compileError("Zig 0.17.1 is required");
-    }
     const options = configureOptions(b);
     const dependencies = configureDependencies(b, options) orelse return;
     configureRecoveryPrefetch(b, options, dependencies);
@@ -62,11 +63,13 @@ pub fn build(b: *std.Build) void {
     );
     const kernel = configureKernel(b, options, wasm_modules);
     const runtime_profile = configureRuntimeProfile(b, options, wasm_modules, kernel);
-    const packages = configurePackages(b, kernel, runtime_profile);
+    const packages = configurePackages(b, kernel, runtime_profile, artifact_images.selected_artifact);
     const fixtures = configureFixtures(b, options, host_modules, publication);
     const signatures = configureKernelSignatures(b, publication);
     configureHostApi(b, host_modules, publication, driver);
     const foreign_checks = configureForeignChecks(b, kernel, packages, fixtures, signatures);
+    const identity = configureIdentityChecks(b, options.host, dependencies, wasm_modules, kernel);
+    foreign_checks.current_check.step.dependOn(identity);
     const source_checks = configureSourceChecks(b, options, dependencies, kernel, fixtures);
     configureLockstep(b, .{
         .options = options,
@@ -615,7 +618,7 @@ fn configureHostModules(b: *std.Build, options: Options, dependencies: Dependenc
         .recovery_options = recovery_options,
         .runtime_bindings = runtimeBindings(b, options, sources) catch |err|
             std.debug.panic("runtime bindings: {t}", .{err}),
-        .compiler_options = dependencies.compiler.ordinary,
+        .compiler_options = dependencies.compiler.host,
         .diagnostic_fixture = diagnostic_fixture,
     };
 }
@@ -805,7 +808,7 @@ fn configurePublication(
         .horos = host_modules.horos,
         .packaged_runtime = runtime_modules.packaged_runtime,
         .selection = dependencies.selection,
-        .compiler = dependencies.compiler.ordinary,
+        .compiler = dependencies.compiler.host,
     };
     const publication_bench = b.addExecutable(.{
         .name = "publication-bench",
@@ -1463,10 +1466,7 @@ fn configureWasmModules(
     runtime_modules: RuntimeModules,
     realization: ?[]const u8,
 ) WasmModules {
-    const wasm_target = b.resolveTargetQuery(std.Target.Query.parse(.{
-        .arch_os_abi = options.profile.target,
-        .cpu_features = options.profile.cpu,
-    }) catch @panic("invalid kernel target"));
+    const wasm_target = kernelTarget(b, options.profile);
     const wasm_data = b.createModule(.{
         .root_source_file = dependencies.source.path(b, "src/data/root.zig"),
         .target = wasm_target,
@@ -1492,7 +1492,7 @@ fn configureWasmModules(
             .{ .name = "packaged_runtime", .module = wasm_runtime },
         },
     });
-    current_module.addOptions("compiler_options", dependencies.compiler.ordinary);
+    current_module.addOptions("compiler_options", dependencies.compiler.kernel);
     current_module.addOptions("kernel_options", current_options);
     current_module.addOptions("kosmos_selection", dependencies.selection);
 
@@ -1523,6 +1523,45 @@ fn configureKernel(b: *std.Build, options: Options, wasm_modules: WasmModules) K
     current_kernel.max_memory = options.maximum_memory;
 
     return .{ .current_kernel = current_kernel };
+}
+
+fn configureIdentityChecks(
+    b: *std.Build,
+    host: std.Build.ResolvedTarget,
+    deps: Dependencies,
+    modules: WasmModules,
+    kernel: Kernel,
+) *std.Build.Step {
+    const check = b.step("check-compiler-identity", "Compare native and wasm compiler identities");
+    inline for (.{ false, true }) |wasm| {
+        const module = b.createModule(.{
+            .root_source_file = b.path("src/compiler_identity_check.zig"),
+            .target = if (wasm) modules.wasm_target else host,
+            .optimize = .safe,
+        });
+        const compiler = if (wasm) deps.compiler.kernel else deps.compiler.host;
+        module.addOptions("compiler_options", compiler);
+        module.addImport("horos_data", if (wasm) modules.wasm_data else deps.host_data);
+        module.addAnonymousImport("width_fixture", .{
+            .root_source_file = b.path("test/direct/release-9.3.0/loop.bpi3"),
+        });
+        const exe = b.addExecutable(.{ .name = "compiler-identity-check", .root_module = module });
+        const run = if (wasm) run: {
+            exe.entry = .disabled;
+            module.export_symbol_names = &.{ "check_identity", "check_width" };
+            exe.use_llvm = true;
+            exe.use_lld = true;
+            const node = b.addSystemCommand(&.{"node"});
+            node.addFileArg2(b.path("test/current/compiler_identity.mjs"), .{});
+            node.addFileArg2(exe.getEmittedBin(), .{});
+            node.addFileArg2(kernel.current_kernel.getEmittedBin(), .{});
+            for (deps.compiler.source_paths) |path| node.addFileArg2(b.path(path), .{});
+            break :run node;
+        } else b.addRunArtifact(exe);
+        run.has_side_effects = true;
+        check.dependOn(&run.step);
+    }
+    return check;
 }
 
 const RuntimeProfile = struct {
@@ -1573,7 +1612,19 @@ const Packages = struct {
     runtime_package: *std.Build.Step,
 };
 
-fn configurePackages(b: *std.Build, kernel: Kernel, runtime_profile: RuntimeProfile) Packages {
+fn configurePackages(
+    b: *std.Build,
+    kernel: Kernel,
+    runtime_profile: RuntimeProfile,
+    artifact: std.Build.LazyPath,
+) Packages {
+    const family = b.addSystemCommand(&.{"node"});
+    family.addFileArg2(b.path("src/node/emit-packaged-family.mjs"), .{});
+    family.addFileInput(b.path("src/embedding/wire.mjs"));
+    family.addFileInput(b.path("src/embedding/errors.mjs"));
+    family.addFileArg2(kernel.current_kernel.getEmittedBin(), .{});
+    family.addFileArg2(artifact, .{});
+    const packaged_family = family.captureStdOut(.{});
     const installed_profile = b.addInstallFileWithDir(
         runtime_profile.build_profile,
         .prefix,
@@ -1599,11 +1650,12 @@ fn configurePackages(b: *std.Build, kernel: Kernel, runtime_profile: RuntimeProf
         .{ .ignore_unknown_fields = true },
     ) catch @panic("invalid package file list");
     for (npm_package.files) |path| {
-        const file = if (std.mem.eql(
-            u8,
-            path,
-            "kosmos-kernel.wasm",
-        )) kernel.current_kernel.getEmittedBin() else b.path(path);
+        const file = if (std.mem.eql(u8, path, "kosmos-kernel.wasm"))
+            kernel.current_kernel.getEmittedBin()
+        else if (std.mem.eql(u8, path, "src/node/packaged-family.json"))
+            packaged_family
+        else
+            b.path(path);
         runtime_package.dependOn(&b.addInstallFileWithDir(
             file,
             .prefix,
@@ -1814,7 +1866,7 @@ const LockstepInputs = struct {
 
 fn configureLockstep(b: *std.Build, inputs: LockstepInputs) void {
     var dependencies = inputs.dependencies;
-    dependencies.compiler.ordinary = dependencies.compiler.comparison;
+    dependencies.compiler.kernel = dependencies.compiler.kernel_comparison;
     const wasm_modules = configureWasmModules(
         b,
         inputs.options,
@@ -1858,10 +1910,36 @@ fn configureLockstep(b: *std.Build, inputs: LockstepInputs) void {
     );
     portable.dependOn(&source.step);
     portable.dependOn(&agreement.step);
+    portable.dependOn(configureOneShotCheck(b, inputs));
     const all = b.step("check-lockstep", "Check the direct realization in lockstep everywhere");
     all.dependOn(portable);
     all.dependOn(inputs.direct_checks);
     configureDirectBenchmark(b, inputs);
+}
+
+fn configureOneShotCheck(b: *std.Build, inputs: LockstepInputs) *std.Build.Step {
+    var dependencies = inputs.dependencies;
+    dependencies.compiler.kernel = dependencies.compiler.kernel_comparison;
+    const modules = configureWasmModules(
+        b,
+        inputs.options,
+        dependencies,
+        inputs.runtime_modules,
+        "lockstep",
+    );
+    modules.current_module.root_source_file = b.path("src/kernel_qualification.zig");
+    const kernel = configureKernel(b, inputs.options, modules).current_kernel;
+    modules.current_module.export_symbol_names = &(kernel_abi.export_names ++ .{
+        "probe_select", "probe_comparisons", "probe_realization",
+    });
+    const run = b.addSystemCommand(&.{"node"});
+    run.addFileArg2(b.path("test/current/one_shot.mjs"), .{});
+    run.addFileArg2(kernel.getEmittedBin(), .{});
+    run.addFileArg2(b.path("test/direct/release-9.3.0/loop.bpi3"), .{});
+    run.has_side_effects = true;
+    const check = b.step("check-one-shot", "Exercise packaged selection and lockstep divergence");
+    check.dependOn(&run.step);
+    return check;
 }
 
 fn configureDirectBenchmark(b: *std.Build, inputs: LockstepInputs) void {
@@ -2267,20 +2345,74 @@ const CompilerOptions = struct {
     ordinary: *std.Build.Step.Options,
     strict: *std.Build.Step.Options,
     comparison: *std.Build.Step.Options,
+    kernel_comparison: *std.Build.Step.Options,
+    host: *std.Build.Step.Options,
+    kernel: *std.Build.Step.Options,
+    source_paths: []const []const u8,
 };
+
+fn kernelTarget(b: *std.Build, profile: Profile) std.Build.ResolvedTarget {
+    return b.resolveTargetQuery(std.Target.Query.parse(.{
+        .arch_os_abi = profile.target,
+        .cpu_features = profile.cpu,
+    }) catch @panic("invalid kernel target"));
+}
+
+const CompilerHash = std.crypto.hash.sha2.Sha256;
+
+fn hashFrame(hash: *CompilerHash, bytes: []const u8) void {
+    var length: [8]u8 = undefined;
+    std.mem.writeInt(u64, &length, bytes.len, .little);
+    hash.update(&length);
+    hash.update(bytes);
+}
+
+fn compilerPrefix(closure: Closure, horos: []const u8) !CompilerHash {
+    const b = closure.b;
+    var hash = CompilerHash.init(.{});
+    hashFrame(&hash, "kosmos.base-compiler/2");
+    hashFrame(&hash, &@import("src/semantic/source_identity.zig").digest());
+    hashFrame(&hash, horos);
+    for (closure.sources.items) |path| {
+        hashFrame(&hash, path);
+        const source = try resolveImport(b.allocator, compiler_directory, path);
+        hashFrame(&hash, try readSource(b, source));
+    }
+    hashFrame(&hash, "T");
+    return hash;
+}
 
 fn compilerOptions(b: *std.Build, options: Options) CompilerOptions {
     var closure: Closure = .{ .b = b };
     closure.derive() catch |err| std.debug.panic("compiler source closure: {t}", .{err});
+    const horos = options.package.dependencies.horos.hash;
+    const prefix = compilerPrefix(closure, horos) catch |err|
+        std.debug.panic("compiler source identity: {t}", .{err});
     var result: CompilerOptions = undefined;
-    inline for (.{ "ordinary", "strict", "comparison" }) |mode| {
-        const item = &@field(result, mode);
-        item.* = b.addOptions();
-        item.*.addOption([]const []const u8, "sources", closure.sources.items);
-        item.*.addOption([]const []const u8, "compiled_path", closure.compiled_path.items);
-        item.*.addOption([]const u8, "horos_package", options.package.dependencies.horos.hash);
-        item.*.addOption(bool, "strict_decisions", comptime std.mem.eql(u8, mode, "strict"));
-        item.*.addOption(bool, "compare_candidate", comptime std.mem.eql(u8, mode, "comparison"));
+    result.source_paths = closure.embeddedPaths() catch |err|
+        std.debug.panic("compiler identity inputs: {t}", .{err});
+    inline for (.{
+        .{ &result.ordinary, options.target, false },
+        .{ &result.strict, options.target, true },
+        .{ &result.comparison, options.host, false },
+        .{ &result.kernel_comparison, kernelTarget(b, options.profile), false },
+        .{ &result.host, options.host, false },
+        .{ &result.kernel, kernelTarget(b, options.profile), false },
+    }) |selected| {
+        const target = selected[1].result;
+        const name = b.fmt("{t}-{t}-{t}", .{ target.cpu.arch, target.os.tag, target.abi });
+        var hash = prefix;
+        hashFrame(&hash, name);
+        const item = b.addOptions();
+        item.addOption([32]u8, "digest", hash.finalResult());
+        item.addOption([]const u8, "target", name);
+        item.addOption([]const []const u8, "sources", closure.sources.items);
+        item.addOption([]const []const u8, "compiled_path", closure.compiled_path.items);
+        item.addOption([]const u8, "horos_package", horos);
+        item.addOption(bool, "strict_decisions", selected[2]);
+        const compare = selected[0] == &result.comparison or selected[0] == &result.kernel_comparison;
+        item.addOption(bool, "compare_candidate", compare);
+        selected[0].* = item;
     }
     return result;
 }
@@ -2296,6 +2428,15 @@ const Closure = struct {
     parsed: std.StringHashMapUnmanaged(Source) = .empty,
     sources: std.ArrayList([]const u8) = .empty,
     compiled_path: std.ArrayList([]const u8) = .empty,
+
+    fn embeddedPaths(self: *Closure) ![]const []const u8 {
+        const arena = self.b.allocator;
+        var paths: std.ArrayList([]const u8) = .empty;
+        try paths.appendSlice(arena, (try self.of(core_closure_list)).embeds);
+        for (self.sources.items) |path|
+            try paths.append(arena, try resolveImport(arena, compiler_directory, path));
+        return paths.items;
+    }
 
     fn derive(self: *Closure) !void {
         const arena = self.b.allocator;
