@@ -51,7 +51,6 @@ pub fn build(b: *std.Build) void {
     const driver = configureDriver(b, host_modules, runtime_modules, baseline);
     configureSemantics(b, storage_checks, host_modules, baseline, sessions, driver);
     const direct_checks = configureDirect(b, options, host_modules, publication);
-    const compiled = configureCompiled(b, options, dependencies, publication, runtime_modules);
     configurePublicTests(b, host_modules, publication, driver);
     configureRegistry(b, options.host, dependencies, publication, driver);
     const wasm_modules = configureWasmModules(
@@ -62,8 +61,7 @@ pub fn build(b: *std.Build) void {
         options.kernel_realization,
     );
     const kernel = configureKernel(b, options, wasm_modules);
-    const handoff = meteredPublicationWasm(b, options, dependencies, wasm_modules, publication);
-    compiled.dependOn(handoff);
+    configureCompiled(b, options, dependencies, publication, runtime_modules, wasm_modules);
     const runtime_profile = configureRuntimeProfile(b, options, wasm_modules, kernel);
     const artifact = artifact_images.selected_artifact;
     const packages = configurePackages(b, kernel, runtime_profile, artifact);
@@ -1253,13 +1251,15 @@ fn configureCompiled(
     dependencies: Dependencies,
     publication: Publication,
     runtime_modules: RuntimeModules,
-) *std.Build.Step {
+    wasm_modules: WasmModules,
+) void {
     configureCompiledBenchmark(b, options, dependencies, runtime_modules);
     const tests = b.addTest(.{ .root_module = publication.sources(b, "test_compiled.zig") });
     const run = b.addRunArtifact(tests);
     run.has_side_effects = true;
     const check = b.step("check-compiled", "Check the compiled base executor against the base");
     check.dependOn(&run.step);
+    check.dependOn(meteredPublicationWasm(b, options, dependencies, wasm_modules, publication));
     const triple = publication.sources(b, "test_compiled_lockstep.zig");
     const lockstep = b.addTest(.{ .root_module = triple });
     const run_lockstep = b.addRunArtifact(lockstep);
@@ -1268,7 +1268,6 @@ fn configureCompiled(
         "check-compiled-lockstep",
         "Check core, compiled and direct in three-way lockstep on the packaged core",
     ).dependOn(&run_lockstep.step);
-    return check;
 }
 
 fn meteredPublicationWasm(

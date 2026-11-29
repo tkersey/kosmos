@@ -74,7 +74,13 @@ fn compareProjection(
     const replayed = w6.Public.Diagnostics.measure(.checkpoint, .{ host, candidate, a, short });
     try requireLimit(a, replayed.result);
     if (base.work != short or replayed.work != short or base.remaining != replayed.remaining or
-        replayed.physical.discarded_transitions == 0) return error.ProjectionFallback;
+        replayed.physical.discarded_transitions == 0 or replayed.physical.conversion_bytes == 0)
+        return error.ProjectionFallback;
+    const retried = host.checkpoint(candidate, a, left.work);
+    const funded = (try retried.result).state;
+    defer a.free(funded);
+    if (retried.work != left.work or retried.remaining != 0 or !std.mem.eql(u8, expected, funded))
+        return error.ProjectionRetry;
 }
 
 fn requireLimit(a: std.mem.Allocator, result: anytype) !void {

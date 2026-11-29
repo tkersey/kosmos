@@ -622,7 +622,7 @@ pub const Session = struct {
     }
 
     fn intervalStart(self: *Session, hard_limit: bool) Error!Snapshot {
-        if (!hard_limit or self.phase != .replied) return self.pin();
+        if (!hard_limit or (self.phase != .replied and self.phase != .parked)) return self.pin();
         const suspended = self.machine().suspension();
         const state = try self.bridgeBytes(self.charged());
         errdefer self.allocator.free(state);
@@ -632,7 +632,7 @@ pub const Session = struct {
             rollback.stored = rollback_state;
         };
         return .{
-            .phase = .replied,
+            .phase = if (self.phase == .replied) .replied else .parked,
             .transitions = self.transitions,
             .stored = state,
             .suspension = .{ .effect = suspended.effect, .payload = suspended.payload },
@@ -825,7 +825,7 @@ pub const Session = struct {
         if (anchor) |pinned| if (pinned.stored) |state| {
             self.phase = .{ .stored = .{
                 .state = state,
-                .replied = true,
+                .replied = pinned.phase == .replied,
                 .effect = pinned.suspension.effect,
                 .schema = pinned.suspension.payload.schema,
             } };
@@ -1115,13 +1115,19 @@ pub const Session = struct {
     pub const ProjectionWork = struct {
         grant: ?u64,
         transitions: u64 = 0,
-    };
+        anchor: ?Snapshot = null,
 
-    pub fn releaseProjection(self: *Session) Error!void {
-        if (!self.tainted or self.phase != .parked) return;
-        try self.store();
-        try self.fallBack();
-    }
+        pub fn release(self: *ProjectionWork, session: *Session) void {
+            if (self.anchor) |*anchor| session.release(anchor);
+        }
+
+        pub fn retry(self: *ProjectionWork, session: *Session, cause: engine.Cause) Error!void {
+            if (self.anchor) |*anchor| {
+                defer self.anchor = null;
+                try session.deopt(anchor, cause);
+            }
+        }
+    };
 
     pub fn project(
         self: *Session,
@@ -1129,11 +1135,12 @@ pub const Session = struct {
         machine_value: Native,
         out: *std.ArrayList(u8),
         work: *ProjectionWork,
-    ) Error!Projection {
+    ) (Error || error{InvalidRecovery})!Projection {
         const helper = self.code.roleImage(.projector) orelse return .rejected;
         const entry = helper.program.functions[@intCast(helper.program.roots.entry)];
         if (entry.inputs.len != 1) return error.InvalidState;
         const input = entry.layout.slots[@intCast(entry.inputs[0])];
+        if (work.grant != null) work.anchor = try self.intervalStart(true);
         const projector = try self.projectorEngine();
         const heap = &self.executor.?.heap;
         projector.reset();
@@ -1167,7 +1174,7 @@ pub const Session = struct {
             .failed, .requested, .yielded => {
                 projector.reset();
                 self.tainted = true;
-                return .rejected;
+                return error.InvalidRecovery;
             },
         }
     }

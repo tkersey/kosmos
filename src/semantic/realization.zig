@@ -148,6 +148,7 @@ fn served(
         .compiled => |*session| session,
     };
     var work: compiled.Session.ProjectionWork = .{ .grant = fuel.remaining };
+    defer work.release(session);
     const args = .{ a, session, selected, guest, &work };
     const physical = outer.physicalWork();
     defer outer.accountPhysical(physical, fuel);
@@ -160,7 +161,7 @@ fn served(
         return cut;
     };
     session.discarded_transitions +|= work.transitions;
-    if (attempt == .refused and fuel.bounded()) try session.releaseProjection();
+    if (attempt == .refused) try work.retry(session, attempt.refused);
     return null;
 }
 
