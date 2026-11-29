@@ -538,7 +538,7 @@ fn expectIdentity(legacy: *const trusted.Artifact, optimized: *const trusted.Art
     try std.testing.expectError(error.UnsupportedSource, compiler.validate(a, &unknown));
     var wrong = try altered(optimized, compiler.recovery_policy, original.evidence);
     defer wrong.deinit();
-    try std.testing.expectError(error.InvalidTag, compiler.validate(a, &wrong));
+    try std.testing.expectError(error.InvalidRealization, compiler.validate(a, &wrong));
 }
 
 fn expectBuildFamily(legacy: *const trusted.Artifact, checked: *const trusted.Artifact) !void {
