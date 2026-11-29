@@ -440,10 +440,9 @@ Kosmos 9.3.0 artifact (`07f2541d…`) and requires that exact origin to resume.
 Restoring it on the changed core fails before the verifier claims custody. The
 unaffected loop guest checkpoint retains its PST3 bytes across the change.
 
-During qualification, `-Dqualify-candidate=true` selects the core as the default.
-Native tests and explicit qualification builds exercise direct and lockstep on the candidate digest. Updating
-the production direct pin requires running the lockstep qualification on the
-final package.
+Native tests and builds with `-Dqualify-candidate=true` exercise direct and
+lockstep on the candidate digest. Updating the production direct pin requires
+running the lockstep qualification on the final package.
 
 Both realizations share one canonical guest representation. The direct engine
 stores the same `graph.Node` records and activation frames that PST3 names,

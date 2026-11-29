@@ -253,7 +253,7 @@ fn restored(c: Context, input: Id, ref: Id) Error!Id {
     return unwind.root(c.e, c.m, input, "exit", try unwind.some(c.e, ref));
 }
 
-fn resumeCancellation(
+fn resumeTerminal(
     c: Context,
     input: Id,
     saved: Id,
@@ -267,19 +267,25 @@ fn resumeCancellation(
     const e = c.e;
     const reason = try e.field(outcome, 0);
     const failure = try e.replace(driver, 0, reason);
-    const local = try c.write(try restored(c, input, ref), ref, failure);
+    const linked = try restored(c, input, ref);
+    const local = try c.write(linked, ref, failure);
+    const inherited = try e.when(try is(e, reason, 1), local, try e.fail());
+    const saved_reason = try e.field(saved, 0);
+    const fallback = try e.when(try is(e, saved_reason, 2), inherited, try c.write(
+        linked,
+        ref,
+        driver,
+    ));
     const index = machines.index(g.Exit, "discarded");
     const values = try unwind.concat(e, try e.field(saved, index), try e.field(outcome, index));
     const reuse = try c.write(input, tail, try e.replace(outcome, index, values));
     const owner = try e.b.variable(e.boolean);
-    const refused = try e.fail();
     const check = try e.b.bind(
         owner,
         try e.call(c.owner, &.{ input, parent, active }),
-        try e.when(try e.b.reference(owner), refused, reuse),
+        try e.when(try e.b.reference(owner), fallback, reuse),
     );
-    const single = try e.when(try c.same(active, tail), check, refused);
-    return e.when(try is(e, reason, 1), local, single);
+    return e.when(try c.same(active, tail), check, fallback);
 }
 
 fn restoreDeferred(c: Context, input: Id, saved: Id, ref: Id, ambient: Id, parent: Id) Error!Id {
@@ -304,7 +310,7 @@ fn restoreDeferred(c: Context, input: Id, saved: Id, ref: Id, ambient: Id, paren
     const result = try e.b.reference(changed);
     const tail_exit = try e.b.reference(outcome);
     const store = try c.write(input, tail_ref, tail_exit);
-    const resumed = try resumeCancellation(
+    const resumed = try resumeTerminal(
         c,
         result,
         saved,
@@ -316,11 +322,9 @@ fn restoreDeferred(c: Context, input: Id, saved: Id, ref: Id, ambient: Id, paren
         transferred,
     );
     const attached = try c.write(try restored(c, result, ref), ref, transferred);
-    var body = try e.b.bind(changed, store, try e.when(
-        try is(e, try e.field(saved, 0), 2),
-        resumed,
-        attached,
-    ));
+    const initial = try e.field(saved, 0);
+    const use = try e.when(try is(e, initial, 2), resumed, attached);
+    var body = try e.b.bind(changed, store, try e.when(try is(e, initial, 1), resumed, use));
     var merged = try e.replace(root, fail_index, try unwind.concat(
         e,
         try e.field(root, fail_index),

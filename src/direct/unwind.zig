@@ -277,21 +277,21 @@ fn resumeSavedExit(session: *Session, frame: anytype, ambient: g.NodeRef) Error!
         } else try session.store.replace(tail, .{ .exit = current });
         exit.cancellation = null;
         exit.cleanup_failures = &.{};
+        if ((exit.reason == .failure or exit.reason == .cancellation) and
+            ambient.id == tail.id and !try ownsExit(session, frame.parent, ambient))
+        {
+            var resumed = (try session.store.get(tail)).exit;
+            const discarded = try std.mem.concat(session.allocator, g.Value, &.{
+                exit.discarded, resumed.discarded,
+            });
+            defer session.allocator.free(discarded);
+            resumed.discarded = discarded;
+            try session.store.replace(tail, .{ .exit = resumed });
+            return ambient;
+        }
         if (exit.reason == .cancellation) {
-            if (current.reason == .failure) {
-                exit.reason = current.reason;
-            } else if (!try ownsExit(session, frame.parent, ambient)) {
-                if (ambient.id != tail.id) return error.InvalidState;
-                const outcome = (try session.store.get(tail)).exit;
-                var resumed = outcome;
-                const discarded = try std.mem.concat(session.allocator, g.Value, &.{
-                    exit.discarded, outcome.discarded,
-                });
-                defer session.allocator.free(discarded);
-                resumed.discarded = discarded;
-                try session.store.replace(tail, .{ .exit = resumed });
-                return ambient;
-            } else return error.InvalidState;
+            if (current.reason != .failure) return error.InvalidState;
+            exit.reason = current.reason;
         }
     }
     exit.outer = ambient;

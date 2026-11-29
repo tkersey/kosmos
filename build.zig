@@ -834,14 +834,30 @@ const Baseline = struct {
 
 fn configureBaseline(b: *std.Build, host_modules: HostModules) Baseline {
     const baseline_hash = "kosmos-8.0.0-vcJNB7_PDwCsxCmIN8VIVZsi9fW8qHX7Y5xesXeS6Kn5";
-    const baseline_fetch = b.addRunFile(.zig_exe);
+    const revision = "62279bce8e916e7fe613fe4575b3bc12e530596f";
+    const baseline_fetch = b.addSystemCommand(&.{
+        "sh",             "-ec",
+        \\archive="p/$2.tar.gz"
+        \\if ! test -f "$archive"; then
+        \\    test "$("$1" fetch "$3")" = "$2"
+        \\fi
+        \\scratch=$(mktemp -d "$5/input.XXXXXXXX")
+        \\trap 'rm -rf "$scratch"' EXIT
+        \\env -i PATH="$PATH" tar -xzf "$archive" --strip-components=1 --no-same-owner -C "$scratch"
+        \\source="$scratch"
+        \\if test -f "$scratch/kosmos-$4/build.zig.zon"; then source="$scratch/kosmos-$4"; fi
+        \\ZIG_GLOBAL_CACHE_DIR="$5" "$1" fetch "$source"
+        ,
+        "fetch-baseline",
+    });
     baseline_fetch.setCwd(b.graph.path(.global_cache, ""));
     baseline_fetch.setEnvironmentVariable("ZIG_GLOBAL_CACHE_DIR", ".");
+    baseline_fetch.addFileArg2(.zig_exe, .{ .make_absolute = true });
     baseline_fetch.addArgs(&.{
-        "fetch",
-        "https://github.com/tkersey/kosmos/archive/62279bce8e916e7fe613fe" ++
-            "4575b3bc12e530596f.tar.gz",
+        baseline_hash, "https://github.com/tkersey/kosmos/archive/" ++ revision ++ ".tar.gz",
+        revision,
     });
+    const verified = baseline_fetch.addOutputDirectoryArg2("verified", .{ .make_absolute = true });
     baseline_fetch.expectStdOutEqual(baseline_hash ++ "\n");
     baseline_fetch.has_side_effects = true;
     const baseline_unpack = b.addSystemCommand(&.{ "tar", "-xzf" });
@@ -849,13 +865,9 @@ fn configureBaseline(b: *std.Build, host_modules: HostModules) Baseline {
     if (b.graph.environ_map.get(
         "PATH",
     )) |path| baseline_unpack.setEnvironmentVariable("PATH", path);
-    baseline_unpack.addFileArg2(b.graph.path(
-        .global_cache,
-        "p/" ++ baseline_hash ++ ".tar.gz",
-    ), .{ .make_absolute = true });
-    baseline_unpack.addArgs(&.{ "--strip-components=2", "--no-same-owner", "-C" });
+    baseline_unpack.addFileArg2(verified.path(b, "p/" ++ baseline_hash ++ ".tar.gz"), .{});
+    baseline_unpack.addArgs(&.{ "--strip-components=1", "--no-same-owner", "-C" });
     const baseline_source = baseline_unpack.addOutputDirectoryArg2("native-baseline", .{});
-    baseline_unpack.step.dependOn(&baseline_fetch.step);
     const native_baseline = b.createModule(.{ .root_source_file = baseline_source.path(
         b,
         "src/interpreter_v2/stable_session.zig",

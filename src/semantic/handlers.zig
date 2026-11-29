@@ -826,7 +826,8 @@ fn generalEffect(
     );
     const captured_machine = try e.b.reference(capture_terms.changed);
     const split = try e.call(ctx.tokens.exits.split, &.{
-        captured_machine, current, try e.b.reference(local_effect.selected),
+        captured_machine,                        current, try e.b.reference(local_effect.selected),
+        try e.field(local_effect.attachment, 2),
     });
     general = try e.b.bind(clause_machine, try e.when(
         try e.b.reference(capture_terms.multi),
