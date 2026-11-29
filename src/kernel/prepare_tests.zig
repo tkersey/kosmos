@@ -6,6 +6,7 @@ const a = std.testing.allocator;
 const guest = @embedFile("../../test/direct/release-9.3.0/loop.bpi3");
 const runtime = @import("packaged_runtime").bytes;
 const digest = @import("../semantic/artifact.zig").digest;
+const protocol = @import("horos_data").invocation;
 
 test "a supplied runtime occupies only its prepared slot and outlives the temporary admission" {
     const host = try kosmos.Host.create(a, .{ .prepared = 16, .resident = 1, .runtime = 0 });
@@ -36,4 +37,93 @@ test "a supplied runtime occupies only its prepared slot and outlives the tempor
     const result = try host.publish(resident, .{ .encoded = a }, .none, .{}).result;
     defer a.free(result.outcome.encoded);
     try host.close(resident);
+}
+
+fn staged(roots: []const [32]u8) ![]u8 {
+    var bytes: std.ArrayList(u8) = .empty;
+    errdefer bytes.deinit(a);
+    for ([_][]const u8{ guest, runtime }) |field| {
+        try bytes.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u64, field.len)));
+        try bytes.appendSlice(a, field);
+    }
+    try bytes.appendSlice(a, &digest(runtime));
+    try bytes.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u64, roots.len)));
+    for (roots) |root| try bytes.appendSlice(a, &root);
+    return bytes.toOwnedSlice(a);
+}
+
+fn describe(host: *kosmos.Host, kind: wire.Info, handle: u64) ![wire.info_bytes]u8 {
+    const bytes = try wire.Operations.runtimeInfo(host, kind, .{ .handle = handle }, a);
+    defer a.free(bytes);
+    try std.testing.expectEqual(wire.info_version, bytes[0]);
+    return bytes[0..wire.info_bytes].*;
+}
+
+test "profile 6 meters calls and certifies a staged runtime through the owner adapter" {
+    const host = try kosmos.Host.create(a, .{ .prepared = 2, .resident = 2, .runtime = 0 });
+    defer host.destroy() catch |err| std.debug.panic("{t}", .{err});
+    const record = try staged(&.{});
+    defer a.free(record);
+    const trailing = try std.mem.concat(a, u8, &.{ record, &.{0} });
+    defer a.free(trailing);
+    try std.testing.expectError(error.InvalidInput, wire.Operations.prepareRuntime(host, a, "x"));
+    const extended = wire.Operations.prepareRuntime(host, a, trailing);
+    try std.testing.expectError(error.InvalidInput, extended);
+    const unowned = try wire.Operations.prepareRuntime(host, a, record);
+    const plain = try describe(host, .prepared, @backingInt(unowned));
+    try std.testing.expectEqual(0, plain[2]);
+    try std.testing.expectEqual(0, plain[3]);
+    try host.releasePrepared(unowned);
+    try wire.Operations.attachOwner(host, .{ .issuer = 9 });
+    const prepared = try wire.Operations.prepareRuntime(host, a, record);
+    defer host.releasePrepared(prepared) catch |err| std.debug.panic("{t}", .{err});
+    const planned = try describe(host, .prepared, @backingInt(prepared));
+    try std.testing.expectEqual(1, planned[2]);
+    try std.testing.expectEqual(0b101, planned[3]);
+    const grant: u64 = 1 << 40;
+    var call: wire.Call = .{ .objects = a, .allowance = grant };
+    const input = std.mem.toBytes(std.mem.nativeToLittle(u64, 37));
+    const resident = try wire.Operations.start(host, prepared, a, &input, &call);
+    try std.testing.expect(call.work != 0 and call.remaining.? == grant - call.work);
+    try std.testing.expectEqual(1, (try describe(host, .resident, @backingInt(resident)))[2]);
+    var compiled: u64 = 0;
+    var finished = false;
+    var sequence: u64 = 1;
+    while (!finished) : (sequence += 1) {
+        if (sequence == 4096) return error.TooManyPublications;
+        const key: wire.Key = .{ .issuer = 9, .sequence = sequence };
+        try wire.Operations.arm(host, resident, key);
+        call = .{ .objects = a, .allowance = grant };
+        const options: wire.Drive = .{ .quantum = 16 };
+        const outcome = try wire.Operations.drive(host, resident, a, .none, options, &call);
+        defer a.free(outcome);
+        try std.testing.expectEqual(grant - call.work, call.remaining.?);
+        var decoded = try protocol.decode(protocol.Outcome, a, outcome);
+        defer decoded.deinit();
+        finished = decoded.value != .progressed;
+        const evidence = try wire.Operations.evidence(host, resident, key, a);
+        defer a.free(evidence);
+        try std.testing.expect(evidence.len != 0);
+        call = .{ .objects = a, .allowance = null };
+        const budget: wire.Budget = .{ .budget = grant };
+        const verdict = try wire.Operations.replay(host, prepared, budget, evidence, a, &call);
+        defer a.free(verdict);
+        try std.testing.expectEqual(wire.verdict_bytes, verdict.len);
+        try std.testing.expectEqual(0, verdict[0]);
+        try std.testing.expectEqual(sequence, std.mem.readInt(u64, verdict[9..17], .little));
+        compiled += std.mem.readInt(u64, verdict[26..34], .little);
+        const absent = try wire.Operations.evidence(host, resident, key, a);
+        defer a.free(absent);
+        try std.testing.expectEqual(0, absent.len);
+    }
+    try std.testing.expect(compiled != 0);
+    try host.close(resident);
+    try std.testing.expectError(error.InvalidInput, wire.Operations.fence(host, "short"));
+    try wire.Operations.fence(host, planned[36..132]);
+    const fenced = try describe(host, .prepared, @backingInt(prepared));
+    try std.testing.expectEqual(0b111, fenced[3]);
+    call = .{ .objects = a, .allowance = null };
+    const later = try wire.Operations.start(host, prepared, a, &input, &call);
+    try std.testing.expectEqual(0, (try describe(host, .resident, @backingInt(later)))[2]);
+    try host.discardResident(later);
 }

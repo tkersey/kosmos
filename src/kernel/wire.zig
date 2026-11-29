@@ -12,6 +12,75 @@ pub const Realization = kosmos.Diagnostics.Realization;
 pub const Drive = struct { quantum: ?u64 = null, checkpoint: bool = false };
 pub const Error = error{InvalidControl};
 pub const admitAndPrepare = access.admitAndPrepare;
+const Certification = kosmos.Diagnostics.Certification;
+pub const Key = Certification.Key;
+pub const Owner = struct { issuer: u64 };
+pub const Budget = struct { budget: u64 };
+pub const Target = struct { handle: u64 };
+pub const Info = union(enum) {
+    prepared,
+    resident,
+
+    pub const role = "kind";
+};
+pub const info_version = 1;
+pub const info_bytes = 4 + 32 * 4;
+pub const verdict_bytes = 1 + 8 + 8 + 1 + 8 + 8 + 32 * 3;
+
+pub const Call = struct {
+    objects: std.mem.Allocator,
+    allowance: ?u64,
+    remaining: ?u64 = null,
+    work: u64 = 0,
+
+    fn take(self: *Call, metered: anytype) @TypeOf(metered.result) {
+        self.remaining = metered.remaining;
+        self.work = metered.work;
+        return metered.result;
+    }
+};
+
+pub const Staged = struct {
+    guest: []const u8,
+    artifact: []const u8,
+    expected: kosmos.Digest,
+    roots: []align(1) const kosmos.Digest,
+
+    pub fn read(bytes: []const u8) error{InvalidInput}!Staged {
+        var at: usize = 0;
+        const guest = try field(bytes, &at);
+        const artifact = try field(bytes, &at);
+        const expected = (try take(bytes, &at, 32))[0..32].*;
+        const count = try length(bytes, &at);
+        if (count > (bytes.len - at) / 32) return error.InvalidInput;
+        const roots = try take(bytes, &at, count * 32);
+        if (at != bytes.len) return error.InvalidInput;
+        return .{
+            .guest = guest,
+            .artifact = artifact,
+            .expected = expected,
+            .roots = std.mem.bytesAsSlice(kosmos.Digest, roots),
+        };
+    }
+
+    fn length(bytes: []const u8, at: *usize) error{InvalidInput}!usize {
+        const word = try take(bytes, at, 8);
+        const value = std.mem.readInt(u64, word[0..8], .little);
+        if (value > bytes.len) return error.InvalidInput;
+        return @intCast(value);
+    }
+
+    fn field(bytes: []const u8, at: *usize) error{InvalidInput}![]const u8 {
+        return take(bytes, at, try length(bytes, at));
+    }
+
+    fn take(bytes: []const u8, at: *usize, count: usize) error{InvalidInput}![]const u8 {
+        if (count > bytes.len - at.*) return error.InvalidInput;
+        const result = bytes[at.*..][0..count];
+        at.* += count;
+        return result;
+    }
+};
 
 pub const Operations = struct {
     pub const releasePrepared = Host.releasePrepared;
@@ -23,7 +92,20 @@ pub const Operations = struct {
         image: []const u8,
         selected: Realization,
     ) !kosmos.Prepared {
-        return access.prepareBuiltin(host, allocator, image, selected, true);
+        const unowned = !Certification.attached(host);
+        return access.prepareBuiltin(host, allocator, image, selected, unowned);
+    }
+
+    pub fn prepareRuntime(
+        host: *Host,
+        allocator: std.mem.Allocator,
+        record: []const u8,
+    ) kosmos.Error!kosmos.Prepared {
+        const input = try Staged.read(record);
+        const guest = input.guest;
+        const artifact = input.artifact;
+        const roots = input.roots;
+        return access.admitAndPrepare(host, allocator, guest, artifact, input.expected, roots);
     }
 
     pub fn start(
@@ -31,8 +113,9 @@ pub const Operations = struct {
         prepared: kosmos.Prepared,
         allocator: std.mem.Allocator,
         input: []const u8,
+        call: *Call,
     ) kosmos.Error!kosmos.Resident {
-        return host.start(prepared, allocator, input, null).result;
+        return call.take(host.start(prepared, allocator, input, call.allowance));
     }
 
     pub fn restore(
@@ -40,24 +123,28 @@ pub const Operations = struct {
         prepared: kosmos.Prepared,
         allocator: std.mem.Allocator,
         state: []const u8,
+        call: *Call,
     ) kosmos.Error!kosmos.Resident {
-        return host.restore(prepared, allocator, state, kosmos.packaged_root, null).result;
+        const producer = kosmos.packaged_root;
+        return call.take(host.restore(prepared, allocator, state, producer, call.allowance));
     }
 
     pub fn checkpoint(
         host: *Host,
         resident: kosmos.Resident,
         output: std.mem.Allocator,
+        call: *Call,
     ) kosmos.Error![]u8 {
-        return (try host.checkpoint(resident, output, null).result).state;
+        return (try call.take(host.checkpoint(resident, output, call.allowance))).state;
     }
 
     pub fn takeCheckpoint(
         host: *Host,
         resident: kosmos.Resident,
         output: std.mem.Allocator,
+        call: *Call,
     ) kosmos.Error![]u8 {
-        return (try host.takeCheckpoint(resident, output, null).result).state;
+        return (try call.take(host.takeCheckpoint(resident, output, call.allowance))).state;
     }
 
     pub fn drive(
@@ -66,25 +153,145 @@ pub const Operations = struct {
         output: std.mem.Allocator,
         control: kosmos.Control,
         options: Drive,
+        call: *Call,
     ) ![]u8 {
-        const published = try host.publish(resident, .{ .encoded = output }, control, .{
+        const published = try call.take(host.publish(resident, .{ .encoded = output }, control, .{
             .quantum = options.quantum,
             .checkpoint = if (options.checkpoint) .inline_state else .none,
-        }).result;
+            .base_transitions = call.allowance,
+        }));
         return published.outcome.encoded;
     }
+
+    pub fn runtimeInfo(
+        host: *Host,
+        kind: Info,
+        target: Target,
+        output: std.mem.Allocator,
+    ) kosmos.Error![]u8 {
+        const described = switch (kind) {
+            .prepared => try Certification.describePrepared(host, @fromBackingInt(target.handle)),
+            .resident => try Certification.describeResident(host, @fromBackingInt(target.handle)),
+        };
+        const bytes = try output.alloc(u8, info_bytes);
+        const pair = described.pair orelse Certification.Pair{
+            .artifact = @splat(0),
+            .compiler = @splat(0),
+            .code = @splat(0),
+        };
+        bytes[0] = info_version;
+        bytes[1] = @backingInt(kind);
+        bytes[2] = @backingInt(described.executor);
+        bytes[3] = @as(u8, @intFromBool(described.pair != null)) |
+            @as(u8, @intFromBool(described.fenced)) << 1 |
+            @as(u8, @intFromBool(described.owner)) << 2;
+        bytes[4..36].* = described.artifact;
+        bytes[36..68].* = pair.artifact;
+        bytes[68..100].* = pair.compiler;
+        bytes[100..132].* = pair.code;
+        return bytes;
+    }
+
+    pub fn attachOwner(host: *Host, owner: Owner) kosmos.Error!void {
+        return Certification.attach(host, owner.issuer);
+    }
+
+    pub fn arm(host: *Host, resident: kosmos.Resident, key: Key) kosmos.Error!void {
+        return Certification.arm(host, resident, key);
+    }
+
+    pub fn evidence(
+        host: *Host,
+        resident: kosmos.Resident,
+        key: Key,
+        output: std.mem.Allocator,
+    ) kosmos.Error![]u8 {
+        return (try Certification.evidence(host, resident, output, key)) orelse
+            try output.alloc(u8, 0);
+    }
+
+    pub fn adopt(host: *Host, resident: kosmos.Resident, record: []const u8) kosmos.Error!void {
+        return Certification.adopt(host, resident, record);
+    }
+
+    pub fn replay(
+        host: *Host,
+        prepared: kosmos.Prepared,
+        budget: Budget,
+        record: []const u8,
+        output: std.mem.Allocator,
+        call: *Call,
+    ) kosmos.Error![]u8 {
+        const objects = call.objects;
+        const replayed = try Certification.replay(host, prepared, objects, record, budget.budget);
+        call.work = replayed.work;
+        return encodeVerdict(output, replayed.verdict);
+    }
+
+    pub fn fence(host: *Host, pair: []const u8) kosmos.Error!void {
+        if (pair.len != 96) return error.InvalidInput;
+        return Certification.importFence(host, .{
+            .artifact = pair[0..32].*,
+            .compiler = pair[32..64].*,
+            .code = pair[64..96].*,
+        });
+    }
 };
+
+pub fn encodeVerdict(
+    output: std.mem.Allocator,
+    verdict: ?Certification.Verdict,
+) error{OutOfMemory}![]u8 {
+    const bytes = try output.alloc(u8, verdict_bytes);
+    @memset(bytes, 0);
+    const known = verdict orelse {
+        bytes[0] = 3;
+        return bytes;
+    };
+    const key = switch (known) {
+        inline else => |value| value.key,
+    };
+    std.mem.writeInt(u64, bytes[1..9], key.issuer, .little);
+    std.mem.writeInt(u64, bytes[9..17], key.sequence, .little);
+    const pair: ?Certification.Pair = switch (known) {
+        .agreement => |agreement| pair: {
+            bytes[0] = 0;
+            std.mem.writeInt(u64, bytes[18..26], agreement.steps, .little);
+            std.mem.writeInt(u64, bytes[26..34], agreement.compiled, .little);
+            break :pair agreement.pair;
+        },
+        .mismatch => |mismatch| pair: {
+            bytes[0] = 1;
+            bytes[17] = @backingInt(mismatch.field);
+            std.mem.writeInt(u64, bytes[18..26], mismatch.step, .little);
+            break :pair mismatch.pair;
+        },
+        .incomplete => |incomplete| pair: {
+            bytes[0] = 2;
+            bytes[17] = @backingInt(incomplete.reason);
+            break :pair null;
+        },
+    };
+    if (pair) |value| {
+        bytes[34..66].* = value.artifact;
+        bytes[66..98].* = value.compiler;
+        bytes[98..130].* = value.code;
+    }
+    return bytes;
+}
 
 pub const Supplied = struct {
     objects: std.mem.Allocator,
     results: std.mem.Allocator,
     realization: Realization,
+    call: *Call,
 };
 
 const Context = struct {
     bytes: []const u8,
     allocator: std.mem.Allocator,
     realization: Realization,
+    call: *Call,
 };
 
 fn Operation(comptime operation: []const u8) type {
@@ -118,7 +325,7 @@ pub fn creates(comptime operation: []const u8) bool {
 }
 
 fn supplied(comptime T: type) bool {
-    return T == std.mem.Allocator or T == Realization;
+    return T == std.mem.Allocator or T == Realization or T == *Call;
 }
 
 const Leaf = struct { outer: [:0]const u8, inner: ?[:0]const u8, Payload: type };
@@ -227,6 +434,7 @@ fn decodeScalar(comptime T: type, wire: anytype, comptime at: usize) Error!T {
 fn decode(comptime T: type, wire: anytype, comptime at: usize, context: Context) Error!T {
     if (T == std.mem.Allocator) return context.allocator;
     if (T == Realization) return context.realization;
+    if (T == *Call) return context.call;
     if (T == []const u8) return context.bytes;
     switch (@typeInfo(T)) {
         .@"union" => return select(T, wire[at], context.bytes),
@@ -260,6 +468,7 @@ pub fn arguments(
         .bytes = bytes,
         .allocator = if (comptime creates(operation)) supply.objects else supply.results,
         .realization = supply.realization,
+        .call = supply.call,
     };
     var result: Arguments(operation) = undefined;
     result[0] = host;
@@ -301,7 +510,9 @@ pub fn roles(comptime operation: []const u8) []const []const u8 {
             if (handle(T)) {
                 result = result ++ &[_][]const u8{handleRole(T)};
             } else switch (@typeInfo(T)) {
-                .@"union" => result = result ++ &[_][]const u8{"control"},
+                .@"union" => result = result ++ &[_][]const u8{
+                    if (@hasDecl(T, "role")) T.role else "control",
+                },
                 .@"struct" => |info| for (info.field_names, info.field_types) |name, Field| {
                     result = result ++ fieldRoles(name, Field);
                 },

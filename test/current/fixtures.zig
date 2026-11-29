@@ -35,6 +35,8 @@ pub fn main(init: std.process.Init) !void {
         );
         defer init.gpa.free(result);
         try output.interface.writeAll(result);
+    } else if (std.mem.eql(u8, mode, "runtime")) {
+        try output.interface.writeAll(runtime.packaged_bytes);
     } else if (std.mem.eql(u8, mode, "image")) {
         const name = arguments.next() orelse return error.MissingName;
         try writeImage(init.gpa, name, &output.interface);

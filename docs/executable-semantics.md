@@ -340,7 +340,7 @@ retained artifact is the core used for lockstep and fallback. Residents follow
 the selection; `Host.residentRealization` reports a lockstep resident as
 `direct` until it falls back, and `kosmos.Diagnostics.realization` reports
 `lockstep`. The internal `session.Session` is always the semantic core. The
-`kernel-realization` build option selects the realization of the ABI 5 kernel and
+`kernel-realization` build option selects the realization of the ABI 6 kernel and
 the native fixture peer.
 
 The first eligible core start or restore compiles the bound runtime’s main and projector.
@@ -495,7 +495,7 @@ it as before. A core resident at the same cut still reports its binding
 and observation and drives in two phases; neither realization can
 publish a capsule of that cut. The difference is unreachable for a host that
 publishes every cut with a checkpoint, because that publication is refused and
-rolled back before the resident reaches the cut, and for the ABI 5 kernel, which
+rolled back before the resident reaches the cut, and for the ABI 6 kernel, which
 has no core-only operation. Closing it needs either a projection per publication
 without a checkpoint or a retained earlier cut, and each conflicts with a
 qualified law (no projection without a checkpoint; bounded cuts reclaim dead
@@ -981,7 +981,7 @@ Changing a fingerprint without rebuilding cannot pass the byte comparison.
 semantic runtime, plus differential comparisons with the immutable native oracle;
 `check-semantic-driver` covers artifact admission, recovery, capsule custody and
 resident switching. `check-publication` retains the historical public byte,
-large-state and allocator-failure obligations. `check-kernel` compares ABI 5 native
+large-state and allocator-failure obligations. `check-kernel` compares ABI 6 native
 and WASM boundaries and includes native-specialized to generic-WASM continuation.
 
 The shipped WASM default and qualification harness allow 128 MiB of working

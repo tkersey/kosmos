@@ -37,6 +37,9 @@ var output: []const u8 = &.{};
 var instance: u64 = 0;
 var host: *Host = undefined;
 var issued: u64 = 0;
+var allowance: ?u64 = null;
+var remainder: u64 = 0;
+var work: u64 = 0;
 var busy = false;
 extern var __heap_base: u8;
 
@@ -75,6 +78,12 @@ pub fn kosmos_working_live() callconv(.c) u64 {
 }
 pub fn kosmos_working_peak() callconv(.c) u64 {
     return if (instance == 0) 0 else working_budget.peak;
+}
+pub fn kosmos_remainder() callconv(.c) u64 {
+    return remainder;
+}
+pub fn kosmos_work() callconv(.c) u64 {
+    return work;
 }
 
 pub fn kosmos_initialize(identity: u64) callconv(.c) u32 {
@@ -168,9 +177,23 @@ pub fn kosmos_prepare_input(identity: u64, length: u64) callconv(.c) u32 {
     input_ready = @intCast(length);
     return 0;
 }
+pub fn kosmos_prepare_allowance(identity: u64, amount: u64) callconv(.c) u32 {
+    if (!enter(identity)) return 2;
+    defer busy = false;
+    allowance = amount;
+    return 0;
+}
+fn meter() ?u64 {
+    const granted = allowance;
+    allowance = null;
+    remainder = granted orelse 0;
+    work = 0;
+    return granted;
+}
 pub fn kosmos_invoke(identity: u64, length: u64) callconv(.c) u32 {
     if (!enter(identity)) return 2;
     defer busy = false;
+    _ = meter();
     const bytes = takeInput(length) catch |err| return reject(@errorName(err));
     const root = @import("root");
     const probing = @hasDecl(root, "one_shot_probe");
@@ -186,6 +209,11 @@ pub fn kosmos_invoke(identity: u64, length: u64) callconv(.c) u32 {
 fn dispatch(comptime operation: []const u8, values: anytype) u32 {
     if (!enter(values[0])) return 2;
     defer busy = false;
+    var metered: wire.Call = .{ .objects = working_budget.allocator(), .allowance = meter() };
+    defer {
+        work = metered.work;
+        if (metered.allowance != null) remainder = metered.remaining orelse remainder;
+    }
     const bytes: []const u8 = if (comptime wire.stages(operation))
         takeInput(values[values.len - 1]) catch |err| return reject(@errorName(err))
     else
@@ -194,6 +222,7 @@ fn dispatch(comptime operation: []const u8, values: anytype) u32 {
         .objects = working_budget.allocator(),
         .results = output_budget.allocator(),
         .realization = realization,
+        .call = &metered,
     })) catch |err| return refused(err);
     const call = @field(wire.Operations, operation);
     return deliver(@call(.auto, call, arguments) catch |err| return refused(err));
@@ -218,6 +247,11 @@ fn Export(comptime operation: []const u8) type {
         3 => struct {
             fn call(a: W[0], b: W[1], c: W[2]) callconv(.c) u32 {
                 return dispatch(operation, .{ a, b, c });
+            }
+        },
+        4 => struct {
+            fn call(a: W[0], b: W[1], c: W[2], d: W[3]) callconv(.c) u32 {
+                return dispatch(operation, .{ a, b, c, d });
             }
         },
         7 => struct {

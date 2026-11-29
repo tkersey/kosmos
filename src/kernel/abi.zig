@@ -1,7 +1,7 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
 
-pub const version: u32 = 5;
+pub const version: u32 = 6;
 
 pub const Fixed = struct { name: []const u8, Signature: type };
 
@@ -22,6 +22,9 @@ pub const fixed = [_]Fixed{
     .{ .name = "world_working_live", .Signature = fn () callconv(.c) u64 },
     .{ .name = "world_working_peak", .Signature = fn () callconv(.c) u64 },
     .{ .name = "world_invoke", .Signature = fn (u64, u64) callconv(.c) u32 },
+    .{ .name = "world_prepare_allowance", .Signature = fn (u64, u64) callconv(.c) u32 },
+    .{ .name = "world_remainder", .Signature = fn () callconv(.c) u64 },
+    .{ .name = "world_work", .Signature = fn () callconv(.c) u64 },
 };
 
 pub const operations = [_][]const u8{
@@ -34,6 +37,14 @@ pub const operations = [_][]const u8{
     "takeCheckpoint",
     "close",
     "discard",
+    "prepareRuntime",
+    "runtimeInfo",
+    "attachOwner",
+    "arm",
+    "evidence",
+    "adopt",
+    "replay",
+    "fence",
 };
 
 pub fn exportName(comptime operation: []const u8) []const u8 {
@@ -57,6 +68,7 @@ pub const export_names: [fixed.len + operations.len][]const u8 = names: {
 };
 
 comptime {
+    @setEvalBranchQuota(10_000);
     for (export_names, 0..) |name, index| {
         for (export_names[index + 1 ..]) |other| {
             if (std.mem.eql(u8, name, other)) @compileError("duplicate export " ++ name);

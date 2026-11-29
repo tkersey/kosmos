@@ -1,4 +1,4 @@
-export const KERNEL_ABI_VERSION = 5;
+export const KERNEL_ABI_VERSION = 6;
 export const KERNEL_EXPORTS = Object.freeze([
   ["world_abi_version", [], ["i32"]],
   ["world_initialize", ["i64"], ["i32"]],
@@ -16,6 +16,9 @@ export const KERNEL_EXPORTS = Object.freeze([
   ["world_working_live", [], ["i64"]],
   ["world_working_peak", [], ["i64"]],
   ["world_invoke", ["i64", "i64"], ["i32"]],
+  ["world_prepare_allowance", ["i64", "i64"], ["i32"]],
+  ["world_remainder", [], ["i64"]],
+  ["world_work", [], ["i64"]],
   ["world_prepare", ["i64", "i64"], ["i32"]],
   ["world_release_prepared", ["i64", "i64"], ["i32"]],
   ["world_start", ["i64", "i64", "i64"], ["i32"]],
@@ -25,6 +28,14 @@ export const KERNEL_EXPORTS = Object.freeze([
   ["world_take_checkpoint", ["i64", "i64"], ["i32"]],
   ["world_close", ["i64", "i64"], ["i32"]],
   ["world_discard", ["i64", "i64"], ["i32"]],
+  ["world_prepare_runtime", ["i64", "i64"], ["i32"]],
+  ["world_runtime_info", ["i64", "i32", "i64"], ["i32"]],
+  ["world_attach_owner", ["i64", "i64"], ["i32"]],
+  ["world_arm", ["i64", "i64", "i64", "i64"], ["i32"]],
+  ["world_evidence", ["i64", "i64", "i64", "i64"], ["i32"]],
+  ["world_adopt", ["i64", "i64", "i64"], ["i32"]],
+  ["world_replay", ["i64", "i64", "i64", "i64"], ["i32"]],
+  ["world_fence", ["i64", "i64"], ["i32"]],
 ]);
 export const KERNEL_ROLES = Object.freeze({
   world_prepare: Object.freeze(["instance", "input"]),
@@ -36,6 +47,14 @@ export const KERNEL_ROLES = Object.freeze({
   world_take_checkpoint: Object.freeze(["instance", "resident"]),
   world_close: Object.freeze(["instance", "resident"]),
   world_discard: Object.freeze(["instance", "resident"]),
+  world_prepare_runtime: Object.freeze(["instance", "input"]),
+  world_runtime_info: Object.freeze(["instance", "kind", "handle"]),
+  world_attach_owner: Object.freeze(["instance", "issuer"]),
+  world_arm: Object.freeze(["instance", "resident", "issuer", "sequence"]),
+  world_evidence: Object.freeze(["instance", "resident", "issuer", "sequence"]),
+  world_adopt: Object.freeze(["instance", "resident", "input"]),
+  world_replay: Object.freeze(["instance", "prepared", "budget", "input"]),
+  world_fence: Object.freeze(["instance", "input"]),
 });
 export const KERNEL_CONTROLS = Object.freeze([
   ["none", false],

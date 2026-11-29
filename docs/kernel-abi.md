@@ -1,4 +1,4 @@
-# Kosmos kernel ABI 5 and byte embedding
+# Kosmos kernel ABI 6 and byte embedding
 
 `src/kernel.zig` compiles one import-free wasm32 module from the stable
 evaluator. The wasm core realization uses the base executor. The kernel defines unshared memory with a declared maximum (256 MiB by default)
@@ -19,7 +19,7 @@ when supplied.
 
 | Export | Parameters | Result |
 | --- | --- | --- |
-| world_abi_version | none | i32 = 5 |
+| world_abi_version | none | i32 = 6 |
 | world_initialize | instance:i64 | status |
 | world_set_limits | instance, input_limit, working_limit, output_limit:i64 | status |
 | world_prepare_input | instance, length:i64 | status |
@@ -35,6 +35,9 @@ when supplied.
 | world_working_live | none | i64 |
 | world_working_peak | none | i64 |
 | world_invoke | instance, length:i64 | status |
+| world_prepare_allowance | instance, amount:i64 | status |
+| world_remainder | none | i64 |
+| world_work | none | i64 |
 | world_prepare | instance, length:i64 | status |
 | world_release_prepared | instance, prepared:i64 | status |
 | world_start | instance, prepared, length:i64 | status |
@@ -44,6 +47,14 @@ when supplied.
 | world_take_checkpoint | instance, resident:i64 | status |
 | world_close | instance, resident:i64 | status |
 | world_discard | instance, resident:i64 | status |
+| world_prepare_runtime | instance, length:i64 | status |
+| world_runtime_info | instance:i64, kind:i32, handle:i64 | status |
+| world_attach_owner | instance, issuer:i64 | status |
+| world_arm | instance, resident, issuer, sequence:i64 | status |
+| world_evidence | instance, resident, issuer, sequence:i64 | status |
+| world_adopt | instance, resident, length:i64 | status |
+| world_replay | instance, prepared, budget, length:i64 | status |
+| world_fence | instance, length:i64 | status |
 
 The rows from `world_prepare` on are the operations listed in `src/kernel/abi.zig`,
 exported under their snake-case names. `wire.Operations` in `src/kernel/wire.zig`
@@ -105,7 +116,7 @@ above; the empty leaves take an empty payload. Quantum-present/checkpoint are
 exactly 0 or 1; absent quantum requires a zero quantum argument. Resident drive
 publishes PKO3 with optional checkpoints.
 
-ABI 5 runs the packaged interpreter. For both `world_restore` and a PKI3
+The kernel runs the packaged interpreter. For both `world_restore` and a PKI3
 restore through `world_invoke`, the caller must authenticate that the raw PST3
 came from this kernel's build family, identified by its semantic source and
 Horos package. The kernel supplies that family as the producing root.
@@ -131,7 +142,52 @@ reentry reject without advancing State.
 
 ABI 4 replaced the singleton handles with `world_handle` and the checkpoint
 transfer flag with `world_take_checkpoint`. ABI 5 replaces `world_abandon`
-with `world_discard` and adds the two refusal accessors.
+with `world_discard` and adds the two refusal accessors. Profile 6 is the
+released 9.4.0 profile. It is numbered above every development profile and has
+no revision export. A loader accepts exactly this export set and version.
+
+## Profile 6 work, runtimes and the publication owner
+
+`world_prepare_allowance` stages a finite base-transition allowance for the next
+operation. The operation consumes it whether or not it succeeds. Without a staged
+allowance the call is unmetered. After every operation `world_work` reads the
+semantic work it charged and `world_remainder` reads the allowance it left,
+including after a refusal or physical capacity; a refusal before execution
+returns the whole allowance. Start, restore, drive, checkpoint and
+take_checkpoint charge base-equivalent work. Replay reports its own verification
+work. Allowance exhaustion rejects with `Limit`.
+
+`world_prepare_runtime` stages one record: a little-endian u64 length and the
+BPI3 guest, a u64 length and the runtime artifact, its expected 32-byte SHA-256,
+and a u64 count of approved artifact digests followed by those digests. Unknown
+lengths, short fields and trailing bytes reject with `InvalidInput` before
+admission. The kernel checks the digest and admits the artifact only when it is
+the packaged pin or one of the approved digests; the owner validates an artifact
+before approving it, and the kernel runs no source validator. The kernel then
+lowers and validates T locally and installs only the Prepared; no runtime slot
+is used.
+`world_runtime_info` copies a 132-byte record for a prepared (kind 0) or
+resident (kind 1) handle: version 1, kind, executor (0 base, 1 compiled,
+2 direct, 3 pending), flags (bit 0 a compiled pair is present, bit 1 the pair is
+fenced, bit 2 an owner is attached), then the artifact digest and the pair's
+artifact, compiler and code digests. A prepared handle reports its planned
+executor and a resident its actual one. It runs no code.
+
+Rewritten execution requires an attached publication owner. Without one, every
+preparation runs on base. `world_attach_owner` installs the owner's nonzero
+issuer once. `world_arm` binds an attempt key to the resident's next executing
+turn, which captures its live start, binding caches and ordered steps.
+`world_evidence` copies and releases the settled attempt record for its key,
+or the open turn when it has not settled, and returns empty output when nothing
+is retained. `world_adopt` resumes an open turn record on a receiving resident.
+`world_replay` replays a record on base from its captured start within `budget`
+base transitions and returns a 130-byte verdict: kind (0 agreement, 1 mismatch,
+2 incomplete, 3 budget exhausted), issuer, sequence, the mismatch field or
+incomplete reason, the step, the T segments it covered and the pair. An
+exhausted budget restarts from the record. `world_fence` imports an
+owner-authenticated 96-byte pair. A fenced pair stops rewritten selection for
+later preparations and moves each live resident of that pair to base at its next
+executing call. Committed output and reply handling are unaffected.
 
 ## Capacity and publication
 
@@ -179,7 +235,7 @@ persistence remain the caller's responsibility.
 
 ## Build and verification
 
-`zig build build-kernel` builds the generic ABI 5 kernel without constructing
+`zig build build-kernel` builds the generic ABI 6 kernel without constructing
 Horos's authoring compiler. The kernel and its native fixture peer select core
 when the packaged evaluator differs from the production direct pin. A matching
 package uses the engine's direct default. `-Dkernel-realization` explicitly

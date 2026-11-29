@@ -362,4 +362,55 @@ assert.equal(raw.world_invoke(999n, 1n), 2);
 assert.equal(raw.world_close(999n, 1n), 2);
 assert.equal(raw.world_prepare_input(999n, 1n << 32n), 2);
 assert.equal(raw.world_set_limits(999n, 1n, 1n << 32n, 1n), 2);
-console.log(JSON.stringify({ check: "ABI 5 native/Node canonical agreement", kernelSha256: expectedSha256, boundaries, transfers, terminal, node: process.version }));
+{
+  const runtimeBytes = new Uint8Array(execFileSync(fixtureTool, ["runtime"], { maxBuffer: 8 << 20 }));
+  const expected = createHash("sha256").update(runtimeBytes).digest("hex");
+  const program = image("recursive");
+  const k = await kernel();
+  assert.throws(() => k.prepareRuntime({ guest: program, artifact: runtimeBytes, expectedSha256: "0".repeat(64) }),
+    err => err.details?.diagnostic === "InvalidInput");
+  const unowned = k.prepareRuntime({ guest: program, artifact: runtimeBytes, expectedSha256: expected });
+  const before = k.runtimeInfo(unowned);
+  assert.deepEqual([before.executor, before.owner, before.pair, before.artifact], ["base", false, null, expected]);
+  k.releasePrepared(unowned);
+  assert.throws(() => k.fence(new Uint8Array(96)), err => err.details?.diagnostic === "InvalidState");
+  k.attachOwner(5n);
+  assert.throws(() => k.attachOwner(6n), err => err.details?.diagnostic === "InvalidState");
+  const prepared = k.prepareRuntime({ guest: program, artifact: runtimeBytes, expectedSha256: expected });
+  const planned = k.runtimeInfo(prepared);
+  assert.deepEqual([planned.executor, planned.owner, planned.fenced], ["compiled", true, false]);
+  const grant = 1n << 40n;
+  const session = k.start(prepared, integer(30), { allowance: grant });
+  let meter = k.metered();
+  assert.equal(meter.remainder, grant - meter.work);
+  assert.equal(k.runtimeInfo(session).executor, "compiled");
+  let compiled = 0n, sequence = 0n, outcome;
+  do {
+    sequence++;
+    assert.ok(sequence < 4096n);
+    const key = { issuer: 5n, sequence };
+    k.arm(session, key);
+    outcome = decodeOutcome(k.drive(session, { quantum: 7, allowance: grant }));
+    meter = k.metered();
+    assert.ok(meter.work > 0n && meter.remainder === grant - meter.work);
+    const record = k.evidence(session, key);
+    assert.ok(record && record.length > 0);
+    assert.equal(k.evidence(session, key), null);
+    const verdict = k.replay(prepared, record);
+    assert.deepEqual([verdict.verdict, verdict.issuer, verdict.sequence], ["agreement", 5n, sequence]);
+    compiled += verdict.compiled;
+  } while (outcome.kind === "progressed");
+  assert.equal(outcome.kind, "completed");
+  assert.ok(compiled > 0n);
+  k.close(session);
+  assert.equal(k.metered().remainder, 0n);
+  const bytes = text => Uint8Array.from(text.match(/../g), pair => parseInt(pair, 16));
+  k.fence(Uint8Array.from([...bytes(planned.pair.artifact), ...bytes(planned.pair.compiler), ...bytes(planned.pair.code)]));
+  assert.equal(k.runtimeInfo(prepared).fenced, true);
+  const later = k.start(prepared, integer(30));
+  assert.equal(k.runtimeInfo(later).executor, "base");
+  k.discard(later);
+  k.releasePrepared(prepared);
+}
+
+console.log(JSON.stringify({ check: "ABI 6 native/Node canonical agreement", kernelSha256: expectedSha256, boundaries, transfers, terminal, node: process.version }));

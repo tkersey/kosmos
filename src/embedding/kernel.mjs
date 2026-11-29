@@ -58,6 +58,10 @@ export class Kernel {
     if (!entry || !entry.live || entry.kind !== kind) throw kosmosError("WORLD_HANDLE_INVALID", "Handle is released or belongs to another kernel");
     return entry;
   }
+  #allow(allowance) {
+    if (allowance === null || allowance === undefined) return;
+    this.#status(this.#guest.world_prepare_allowance(this.#identity, u64(allowance)));
+  }
   #call(name, values) {
     const roles = KERNEL_ROLES[name];
     if (roles.length !== Object.keys(values).length || !roles.every(role => Object.hasOwn(values, role))) throw new TypeError(`${name} roles differ from the ABI table`);
@@ -81,17 +85,90 @@ export class Kernel {
     this.#call("world_release_prepared", { instance: this.#identity, prepared: entry.handle });
     entry.live = false;
   }
-  start(token, args = empty) {
+  start(token, args = empty, { allowance = null } = {}) {
     const entry = this.#handle(token, "prepared"), length = this.#stage(args);
+    this.#allow(allowance);
     this.#call("world_start", { instance: this.#identity, prepared: entry.handle, input: length });
     return this.#token("session", this.#guest.world_handle());
   }
-  restore(token, state) {
+  restore(token, state, { allowance = null } = {}) {
     const entry = this.#handle(token, "prepared"), length = this.#stage(state);
+    this.#allow(allowance);
     this.#call("world_restore", { instance: this.#identity, prepared: entry.handle, input: length });
     return this.#token("session", this.#guest.world_handle());
   }
-  drive(token, { control = "none", value = empty, quantum = null, checkpoint = false } = {}) {
+  prepareRuntime({ guest, artifact, expectedSha256, approvedRoots = [] }) {
+    if (typeof expectedSha256 !== "string" || !/^[0-9a-f]{64}$/.test(expectedSha256)) throw new TypeError("expected runtime SHA-256 is required");
+    const roots = approvedRoots.map(root => { if (typeof root !== "string" || !/^[0-9a-f]{64}$/.test(root)) throw new TypeError("approved roots are SHA-256 digests"); return root; });
+    const ownedGuest = copyBytes(guest), ownedArtifact = copyBytes(artifact);
+    const record = new Uint8Array(8 + ownedGuest.length + 8 + ownedArtifact.length + 32 + 8 + 32 * roots.length);
+    const view = new DataView(record.buffer);
+    let at = 0;
+    const field = bytes => { view.setBigUint64(at, BigInt(bytes.length), true); record.set(bytes, at + 8); at += 8 + bytes.length; };
+    const digest = text => { for (let i = 0; i < 32; i++) record[at + i] = parseInt(text.slice(2 * i, 2 * i + 2), 16); at += 32; };
+    field(ownedGuest); field(ownedArtifact); digest(expectedSha256);
+    view.setBigUint64(at, BigInt(roots.length), true); at += 8;
+    roots.forEach(digest);
+    const length = this.#stage(record);
+    this.#call("world_prepare_runtime", { instance: this.#identity, input: length });
+    return this.#token("prepared", this.#guest.world_handle());
+  }
+  runtimeInfo(token) {
+    const entry = this.#tokens.get(token);
+    if (!entry || !entry.live) throw kosmosError("WORLD_HANDLE_INVALID", "Handle is released or belongs to another kernel");
+    this.#call("world_runtime_info", { instance: this.#identity, kind: entry.kind === "prepared" ? 0 : 1, handle: entry.handle });
+    const bytes = this.#bytes();
+    if (bytes.length !== 132 || bytes[0] !== 1 || bytes[2] > 3) throw kosmosError("WORLD_KERNEL_PROTOCOL_INVALID", "Runtime information has an unknown shape");
+    const hex = (from) => Array.from(bytes.subarray(from, from + 32), byte => byte.toString(16).padStart(2, "0")).join("");
+    return Object.freeze({
+      executor: ["base", "compiled", "direct", "pending"][bytes[2]],
+      artifact: hex(4),
+      pair: bytes[3] & 1 ? Object.freeze({ artifact: hex(36), compiler: hex(68), code: hex(100) }) : null,
+      fenced: Boolean(bytes[3] & 2),
+      owner: Boolean(bytes[3] & 4),
+    });
+  }
+  attachOwner(issuer) {
+    this.#call("world_attach_owner", { instance: this.#identity, issuer: u64(issuer) });
+  }
+  arm(token, { issuer, sequence }) {
+    const entry = this.#handle(token, "session");
+    this.#call("world_arm", { instance: this.#identity, resident: entry.handle, issuer: u64(issuer), sequence: u64(sequence) });
+  }
+  evidence(token, { issuer, sequence }) {
+    const entry = this.#handle(token, "session");
+    this.#call("world_evidence", { instance: this.#identity, resident: entry.handle, issuer: u64(issuer), sequence: u64(sequence) });
+    const bytes = this.#bytes();
+    return bytes.length === 0 ? null : bytes;
+  }
+  adopt(token, record) {
+    const entry = this.#handle(token, "session"), length = this.#stage(record);
+    this.#call("world_adopt", { instance: this.#identity, resident: entry.handle, input: length });
+  }
+  replay(token, record, budget = (1n << 64n) - 1n) {
+    const entry = this.#handle(token, "prepared"), length = this.#stage(record);
+    this.#call("world_replay", { instance: this.#identity, prepared: entry.handle, budget: u64(budget), input: length });
+    const bytes = this.#bytes();
+    if (bytes.length !== 130 || bytes[0] > 3) throw kosmosError("WORLD_KERNEL_PROTOCOL_INVALID", "Verdict has an unknown shape");
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const pair = bytes.subarray(34, 130).slice();
+    return Object.freeze({
+      verdict: ["agreement", "mismatch", "incomplete", "suspended"][bytes[0]],
+      issuer: view.getBigUint64(1, true), sequence: view.getBigUint64(9, true),
+      detail: bytes[17], step: view.getBigUint64(18, true), compiled: view.getBigUint64(26, true),
+      pair: pair.some(byte => byte !== 0) ? pair : null,
+    });
+  }
+  fence(pair) {
+    const owned = copyBytes(pair);
+    if (owned.length !== 96) throw new TypeError("a fence names its 96-byte pair");
+    const length = this.#stage(owned);
+    this.#call("world_fence", { instance: this.#identity, input: length });
+  }
+  metered() {
+    return Object.freeze({ remainder: this.#guest.world_remainder(), work: this.#guest.world_work() });
+  }
+  drive(token, { control = "none", value = empty, quantum = null, checkpoint = false, allowance = null } = {}) {
     const entry = this.#handle(token, "session");
     const tag = KERNEL_CONTROLS.findIndex(([name]) => name === control);
     if (typeof control !== "string" || tag < 0 || typeof checkpoint !== "boolean") throw new TypeError("invalid drive options");
@@ -99,12 +176,14 @@ export class Kernel {
     if (!KERNEL_CONTROLS[tag][1] && bytes.length) throw new TypeError("control takes no payload");
     const limit = quantum === null ? 0n : u64(quantum);
     const length = this.#stage(bytes);
+    this.#allow(allowance);
     this.#call("world_drive", { instance: this.#identity, resident: entry.handle, control: tag, "quantum.present": quantum === null ? 0 : 1, quantum: limit, checkpoint: checkpoint ? 1 : 0, input: length });
     return this.#bytes();
   }
-  checkpoint(token, { transfer = false } = {}) {
+  checkpoint(token, { transfer = false, allowance = null } = {}) {
     if (typeof transfer !== "boolean") throw new TypeError("transfer must be Boolean");
     const entry = this.#handle(token, "session");
+    this.#allow(allowance);
     this.#call(transfer ? "world_take_checkpoint" : "world_checkpoint", { instance: this.#identity, resident: entry.handle });
     const bytes = this.#bytes();
     if (transfer) entry.live = false;

@@ -18,7 +18,7 @@ supplied transcripts as offline ordinary programs and composes scoped views with
 finite runtime comparisons; its program builder is internal.
 
 Kosmos `9.4.0` requires exact Zig `0.17.1`; source builds use published Horos 8.1.0.
-It consumes BPI3 programs and PST3 states through ABI 5. See the
+It consumes BPI3 programs and PST3 states through ABI 6. See the
 [ABI contract](docs/kernel-abi.md) and [verification boundaries](docs/verification.md).
 Current source/package identities are selected by the consuming lock; published
 release bytes remain unchanged.
