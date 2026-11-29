@@ -478,12 +478,14 @@ pub fn specializedProposal(
     context: source.specialize.Context,
 ) !compiler.Proposal {
     const Argument = std.meta.Elem(@FieldType(source.specialize.Request, "arguments"));
+    const schema = exported.schemas.fixed[0];
+    const module = exported.value.selected.module;
     const arguments = try arena.dupe(Argument, &.{ .{ .known = .{
-        .schema = exported.schemas.fixed[0],
-        .bytes = try projection.programBytes(arena, guest),
+        .schema = schema,
+        .bytes = try projection.bytesForSchema(arena, guest, module.schemas, schema),
     } }, .dynamic });
     const request: source.specialize.Request = .{
-        .function = exported.value.selected.module.entry,
+        .function = module.entry,
         .arguments = arguments,
         .context = context,
         .policy = .{ .work = 8_000_000, .keys_per_function = 1, .depth = 1024 },

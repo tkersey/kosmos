@@ -861,14 +861,21 @@ fn expectSameEvent(
 
 fn referenceSession(build: *const artifact.Admitted, guest: *const GuestPrepared) !base.Session {
     const core = build.core.?;
-    const program = try projection.programBytes(a, guest.core.?.admitted());
+    const code = core.program.program();
+    const entry = code.functions[@intCast(code.roots.entry)];
+    const program = try projection.bytesForSchema(
+        a,
+        guest.core.?.admitted(),
+        code.schemas,
+        entry.layout.slots[@intCast(entry.inputs[0])],
+    );
     defer a.free(program);
     const initial = try projection.encode(service.Initial, a, .{ .arguments = &input });
     defer a.free(initial);
     const arguments = try std.mem.concat(a, u8, &.{ program, initial });
     defer a.free(arguments);
     return base.Session.start(a, &core.executable, arguments, .{
-        .effects = core.program.program().effects,
+        .effects = code.effects,
     });
 }
 
