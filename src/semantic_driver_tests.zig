@@ -158,7 +158,10 @@ test "carried recovery binds admitted image and helpers to reconstructed source"
     }
     try std.testing.expect(changed);
     program.constants = constants;
-    const image = try data.program_image.encodeAlloc(a, data.program_image.Image.unhinted(program));
+    const image = try data.program_image.encodeAlloc(a, .{
+        .program = program,
+        .hints = (try admitted.program()).image().hints,
+    });
     defer a.free(image);
 
     const checked = try data.program_image.Admitted.decode(a, image);
@@ -1029,7 +1032,10 @@ fn expectGuestRestriction(
     defer a.free(constants);
     constants[0].bytes = &std.mem.toBytes(@as(u64, 8));
     program.constants = constants;
-    const image = try data.program_image.encodeAlloc(a, data.program_image.Image.unhinted(program));
+    const image = try data.program_image.encodeAlloc(a, .{
+        .program = program,
+        .hints = guest.image().hints,
+    });
     defer a.free(image);
     const other = try data.program_image.Admitted.decode(a, image);
     defer other.deinit();

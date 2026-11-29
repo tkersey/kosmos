@@ -54,7 +54,7 @@ test "current duplicate one-shot custody rejects while distinct tokens still res
     defer b.deinit();
     var compiled = try horos.program.compile(allocator, try horos.source.examples.ownership(&b));
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(allocator);
     defer allocator.free(image);
     var session = try Session.initImage(allocator, image, &.{});
     defer session.deinit();
@@ -105,7 +105,7 @@ test "current cleanup rejects duplicate obligations and a forged running continu
         try horos.source.examples.yieldingCleanup(&b),
     );
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(allocator);
     defer allocator.free(image);
     var session = try Session.initImage(allocator, image, &.{0});
     defer session.deinit();
@@ -173,7 +173,7 @@ test "current yielded cleanup preserves binary and text first cancellation throu
                 try horos.source.examples.yieldingCleanup(&b),
             );
             defer compiled.deinit();
-            const image = try programBytes(compiled.program);
+            const image = try compiled.encode(allocator);
             defer allocator.free(image);
             var session = try Session.initImage(allocator, image, &.{primary});
             defer session.deinit();
@@ -238,7 +238,7 @@ test "current suspended delimiters cannot terminate a live return spine" {
     defer b.deinit();
     var compiled = try horos.program.compile(allocator, try phaseReturnExample(&b));
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(allocator);
     defer allocator.free(image);
     var session = try Session.initImage(allocator, image, &.{});
     defer session.deinit();
@@ -388,7 +388,7 @@ test "current captured delimiters and branch-local region aliases reject corrupt
         defer b.deinit();
         var compiled = try horos.program.compile(allocator, try example(&b));
         defer compiled.deinit();
-        const image = try programBytes(compiled.program);
+        const image = try compiled.encode(allocator);
         defer allocator.free(image);
         var session = try Session.initImage(allocator, image, &.{});
         defer session.deinit();
@@ -480,7 +480,7 @@ test "current successor State and body results retain return-clause borrow const
             try borrow_returns.scenario(&b, from, false, false, delegated),
         );
         defer compiled.deinit();
-        const image = try programBytes(compiled.program);
+        const image = try compiled.encode(allocator);
         defer allocator.free(image);
         var session = try Session.initImage(allocator, image, &.{});
         defer session.deinit();
@@ -753,7 +753,7 @@ fn expectBindingExecution(
 ) !void {
     var compiled = try horos.program.compile(allocator, module);
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(allocator);
     defer allocator.free(image);
     for ([_]?u64{ null, 1 }) |quantum| for ([_]bool{ false, true }) |transfer| {
         var session = try Session.initImage(allocator, image, initial);
@@ -991,7 +991,7 @@ test "saved same-family capability substitution cannot escape through a helper r
         const pair = fixture.pair;
         var compiled = try horos.program.compile(allocator, fixture.module);
         defer compiled.deinit();
-        const image = try programBytes(compiled.program);
+        const image = try compiled.encode(allocator);
         defer allocator.free(image);
         var session = try Session.initImage(allocator, image, &.{});
         defer session.deinit();
@@ -1128,7 +1128,7 @@ test "tail indirect application retains its environment without accumulating ret
         const module = try indirectTailModule(.{ .b = &b, .non_tail = non_tail });
         var compiled = try horos.program.compile(allocator, module);
         defer compiled.deinit();
-        const image = try programBytes(compiled.program);
+        const image = try compiled.encode(allocator);
         defer allocator.free(image);
         try expectIndirectTailInputs(.{ .image = image, .non_tail = non_tail });
     }

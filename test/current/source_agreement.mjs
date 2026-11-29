@@ -12,6 +12,7 @@ const requiredExamples = ["lexical","deep","recursive","choices-all","choices-fi
 const visitedSources = new Set(), visitedImages = new Set();
 requiredExamples.push("stateful-service", "swapped-service-replies", "paired-services");
 requiredExamples.push(...hyperExamples);
+requiredExamples.push("integer-array-equality", "empty-integer-array-equality");
 async function readFile(file, ...options) {
   const match = String(file).match(/\/source-([^/]+)\.(json|bpi3)$/);
   if (match) (match[2] === "json" ? visitedSources : visitedImages).add(match[1]);
@@ -253,6 +254,27 @@ const cleanup = JSON.parse(await readFile(new URL("./cleanup-expectations.json",
         assert.deepEqual(trace, expectedTrace);
         assert.deepEqual(trace, oracle.trace);
       }
+    }
+  }
+  for (const name of ["integer-array-equality", "empty-integer-array-equality"]) {
+    if (!selected(name)) continue;
+    const source = JSON.parse(await readFile(join(fixtures, `source-${name}.json`), "utf8"));
+    const image = new Uint8Array(await readFile(join(fixtures, `source-${name}.bpi3`)));
+    const left = Uint8Array.from({ length: 24 }, (_, i) => 255 - i);
+    const unequal = left.slice();
+    unequal[23] ^= 128;
+    const cases = name === "empty-integer-array-equality" ? [[[], 1]] : [
+      [[...left, ...left], 1], [[...left, ...unequal], 0],
+    ];
+    for (const [input, expected] of cases) {
+      assert.deepEqual(execute(source, input), { kind: "Completed", value: [expected], trace: [] });
+      const initialArgs = Uint8Array.from(input);
+      const afterEqual = await compare("advance", { image, initialArgs });
+      assert.equal(afterEqual.kind, "Progressed");
+      const afterReturn = await compare("advance", { image, state: afterEqual.state });
+      assert.equal(afterReturn.kind, "Completed");
+      assert.deepEqual(afterReturn.value, Uint8Array.of(expected));
+      assert.deepEqual((await compare("run", { image, initialArgs })).bytes, afterReturn.bytes);
     }
   }
   if (selected("scalar-contracts")) {

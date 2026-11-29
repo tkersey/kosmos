@@ -104,6 +104,10 @@ fn binary(
     const left = &(try read(slots, instruction.operands[0]));
     const right = &(try read(slots, instruction.operands[1]));
     const shape = session.program.schemas[@intCast(left.schema)];
+    if (instruction.opcode == .equal and shape == .array) {
+        const same = std.mem.eql(u8, try session.bytes(left), try session.bytes(right));
+        return .{ .value = Values.natural(result_type, @intFromBool(same)) };
+    }
     const a = try data.scalar.fromBytes(shape, try session.bytes(left));
     const b = try data.scalar.fromBytes(shape, try session.bytes(right));
     return switch (try data.scalar.binary(instruction.opcode, shape, a, b)) {

@@ -78,6 +78,7 @@ const Slot = @typeInfo(Route).@"union".tag_type.?;
 const slot_count = @typeInfo(Slot).@"enum".field_names.len;
 const Route = union(enum) {
     binary: void,
+    equal: void,
     unary: void,
     move: void,
     constant: void,
@@ -101,9 +102,9 @@ fn slotOf(opcode: data.program.Opcode) Slot {
         .integer_bit_and,
         .integer_bit_or,
         .integer_bit_xor,
-        .equal,
         .less,
         => .binary,
+        .equal => .equal,
         .integer_bit_not, .integer_convert, .enum_tag, .boolean_not => .unary,
         .move => .move,
         .constant => .constant,
@@ -607,6 +608,31 @@ const EvaluationBuilder = struct {
         );
     }
 
+    fn arrayEqual(self: *EvaluationBuilder) Error!Id {
+        const b = self.b;
+        const e = self.e;
+        const bytes = try b.schema(.bytes);
+        const left = try b.variable(bytes);
+        const right = try b.variable(bytes);
+        const order = try b.primitive(try b.scalar(i8), .blob_compare, &.{
+            try b.reference(left), try b.reference(right),
+        }, 0);
+        const same = try e.binary(.equal, order, try b.constant(i8, 0));
+        const yes = try e.literal([8]u8, .{ 1, 0, 0, 0, 0, 0, 0, 0 });
+        const no = try e.literal([8]u8, @splat(0));
+        const scalar_bytes = try projection.schema([8]u8, b);
+        const bits = try b.primitive(scalar_bytes, .select, &.{ same, yes, no }, 0);
+        const finish = try b.bind(self.scalar_result, try b.pure(try e.variant(
+            self.scalars.result,
+            0,
+            bits,
+        )), self.finish_scalar);
+        const lhs = try e.call(self.ordinary.bytes, &.{ self.input, self.l });
+        const rhs = try e.call(self.ordinary.bytes, &.{ self.input, self.r });
+        const compare = try b.bind(left, lhs, try b.bind(right, rhs, finish));
+        return b.bind(self.left, self.read_left, try b.bind(self.right, self.read_right, compare));
+    }
+
     fn emitScalarDispatch(self: *EvaluationBuilder) Error!void {
         const b = self.b;
         const e = self.e;
@@ -614,6 +640,13 @@ const EvaluationBuilder = struct {
             self.virtualize,
             self.raw_binary,
             self.binary,
+        );
+        const tag = try b.primitive(e.integer, .variant_tag, &.{self.left_schema}, 0);
+        const array = try b.constant(u64, @backingInt(data.program.SchemaTag.array));
+        self.routes[@backingInt(Slot.equal)] = try e.when(
+            try e.binary(.equal, tag, array),
+            try self.arrayEqual(),
+            self.routes[@backingInt(Slot.binary)],
         );
         self.routes[@backingInt(Slot.unary)] = try e.when(
             self.virtualize,
