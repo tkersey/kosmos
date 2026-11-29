@@ -1042,6 +1042,7 @@ fn retainedPreparation(subject: *Session) !kosmos.Prepared {
     const borrowed: kosmos.Prepared = .{
         .guest = subject.driver.guest,
         .runtime = subject.driver.selected,
+        .root = subject.driver.root,
     };
     return borrowed.clone();
 }

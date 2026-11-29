@@ -195,7 +195,7 @@ test "carried recovery binds admitted image and helpers to reconstructed source"
 test "source instrumentation preserves cuts and blocks publication without guest failure" {
     const compiler = @import("semantic/runtime_compiler.zig");
     const bytes = try compiler.compile(a, .{
-        .horos_package = "test-exact-horos",
+        .horos_package = packaged.ordinary_package,
         .hooks = .{ .control = true, .storage = true },
     });
     defer a.free(bytes);
@@ -230,7 +230,7 @@ test "packaged specialized realization carries independently checked recovery an
     const guest = try prepared.admitted();
     const compiler = @import("semantic/runtime_compiler.zig");
     const bytes = try compiler.compile(a, .{
-        .horos_package = "test-exact-horos",
+        .horos_package = packaged.ordinary_package,
         .guest = guest,
     });
     defer a.free(bytes);
