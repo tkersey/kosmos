@@ -290,7 +290,7 @@ test "W6 cuts reject another guest and reject a changed parked program field" {
     const schema = entry.layout.slots[@intCast(entry.inputs[0])];
     var decoder: codec.Codec = .{ .catalog = session.catalog(), .heap = &session.executor.?.heap };
     defer decoder.deinit();
-    const replacement = try decoder.decode(schema, changed);
+    const replacement = try decoder.decode(schema, bytes);
     defer session.executor.?.heap.drop(session.catalog(), schema, replacement);
     const original = field.*;
     field.* = replacement;
