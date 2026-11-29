@@ -2600,12 +2600,10 @@ fn rejectDisposalParent(
     state.nodes = nodes;
     const encoded = try data.state_image.emit(testing.allocator, state);
     defer testing.allocator.free(encoded);
-    const expected = switch (kind) {
-        .normal_exit => error.CapturedExitOnLiveChain,
-        else => error.InvalidState,
-    };
-    errdefer std.debug.print("disposal parent on {t}\n", .{kind});
-    try testing.expectError(expected, Session.restoreImage(testing.allocator, image, encoded));
+    try testing.expectError(
+        if (kind == .normal_exit) error.CapturedExitOnLiveChain else error.InvalidState,
+        Session.restoreImage(testing.allocator, image, encoded),
+    );
 }
 
 fn checkReturnPaths(
