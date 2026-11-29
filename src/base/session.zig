@@ -12,6 +12,7 @@ const read = @import("../interpreter_v2/operands.zig").read;
 const profile = @import("profile.zig");
 const ops = @import("ops.zig");
 const Values = @import("../interpreter_v2/values.zig").Values;
+const LiteralLease = @import("../interpreter_v2/literal.zig").Lease;
 const projection = @import("../interpreter_v2/value_projection.zig");
 const protocol = data.invocation;
 pub const Prepared = @import("../interpreter_v2/prepared.zig").Prepared;
@@ -61,6 +62,8 @@ pub const Session = struct {
     allocator: std.mem.Allocator,
     program: ir.Program,
     program_identity: [32]u8,
+    literals: ?LiteralLease = null,
+    literal_role: usize = 0,
     prepared: Prepared,
     flow: data.program_image.Analysis,
     uses: data.traits.Facts,
@@ -256,6 +259,10 @@ pub const Session = struct {
             .allocator = allocator,
             .schemas = self.program.schemas,
             .constants = self.program.constants,
+            .prepared_literals = if (self.literals) |cache|
+                cache.roles[self.literal_role]
+            else
+                null,
             .store = &self.store,
             .facts = self.value_facts,
             .traits = self.uses,
@@ -531,7 +538,15 @@ pub const Session = struct {
         return result;
     }
 
+    pub fn bindLiterals(self: *Session, owner: ?LiteralLease, role: usize) void {
+        const next = if (owner) |cache| cache.retain() else null;
+        if (self.literals) |old| old.release();
+        self.literals = next;
+        self.literal_role = role;
+    }
+
     pub fn deinit(self: *Session) void {
+        if (self.literals) |owner| owner.release();
         var temporary = self.step_scratch.promote(self.allocator);
         temporary.deinit();
         self.edge_values.deinit(self.allocator);

@@ -5,6 +5,7 @@ const data = @import("horos_data");
 const base = @import("../base/session.zig");
 const compiled_code = @import("../compiled/code.zig");
 const compiled = @import("../compiled/session.zig");
+pub const Binding = @import("../compiled/guest.zig").Binding;
 const preparation = @import("../interpreter_v2/prepared.zig");
 const artifact = @import("artifact.zig");
 const trusted = @import("trusted.zig");
@@ -33,6 +34,12 @@ pub const Pump = union(enum) {
 pub const ExpectedReply = @import("../interpreter_v2/runtime_types.zig").ExpectedReply;
 
 pub const CompiledCode = compiled_code.Shared;
+const LiteralLease = @import("../interpreter_v2/literal.zig").Lease;
+pub const Preparation = struct {
+    code: ?*CompiledCode = null,
+    binding: ?*Binding = null,
+    literals: ?LiteralLease = null,
+};
 const Compiled = if (compiled_code.supported) compiled.Session else noreturn;
 const CompiledTransaction = if (compiled_code.supported) compiled.Session.Transaction else noreturn;
 const StorageStatistics = @FieldType(@FieldType(base.Session, "store"), "statistics");
@@ -167,6 +174,7 @@ pub const Driver = struct {
     selected: trusted.Artifact,
     outer: Outer,
     root: lineage_root.Root,
+    binding: ?*Binding = null,
     operation: ?Operation = .initialize,
     /// Retained until the next command, so an outer publication can name the
     /// exact operation whose control has already been consumed once.
@@ -264,6 +272,19 @@ pub const Driver = struct {
         origin: ?lineage_root.Root,
         code: ?*CompiledCode,
     ) !Driver {
+        return startBound(a, guest, selected, initial, origin, .{
+            .code = code,
+            .literals = if (code) |owner| owner.literalLease() else null,
+        });
+    }
+    pub fn startBound(
+        a: std.mem.Allocator,
+        guest: *const preparation.Prepared,
+        selected: *const trusted.Artifact,
+        initial: service.Initial,
+        origin: ?lineage_root.Root,
+        plan: Preparation,
+    ) !Driver {
         var lease = try guest.clone();
         errdefer lease.deinit();
         const admitted = try lease.admitted();
@@ -279,53 +300,95 @@ pub const Driver = struct {
         if (initial == .state and !lineage_root.same(origin orelse return error.RootMismatch, root))
             return error.RootMismatch;
         try admitInitial(a, admitted, initial);
-        const code_program = executed.program().program();
-        const entry = code_program.functions[@intCast(code_program.roots.entry)];
-        const program = if (artifact.hasProgramArgument(executed.bundle()))
-            try projection.bytesForSchema(a, admitted, code_program.schemas, entry.layout.slots[
-                @intCast(entry.inputs[0])
-            ])
-        else
-            null;
-        defer if (program) |bytes| a.free(bytes);
         const input = try projection.encode(service.Initial, a, initial);
         errdefer a.free(input);
-        const arguments = if (program) |bytes| try std.mem.concat(a, u8, &.{
-            bytes,
-            input,
-        }) else try a.dupe(u8, input);
-        defer a.free(arguments);
+        const program = try bind(a, &lease, executed, plan.binding);
+        errdefer if (program) |owned| owned.release();
+        var outer = try startExecutor(a, executed, input, plan.code, program);
+        attachBaseLiterals(&outer, executed, plan.literals);
         return .{
             .allocator = a,
             .guest = lease,
             .selected = retained,
             .initial = input,
             .root = root,
-            .outer = try startExecutor(a, executed, arguments, code),
+            .binding = program,
+            .outer = outer,
         };
     }
+
+    pub fn bind(
+        a: std.mem.Allocator,
+        guest: *const preparation.Prepared,
+        runtime_: trusted.View,
+        binding: ?*Binding,
+    ) !?*Binding {
+        if (binding) |owned| {
+            const guest_id = (try guest.admitted()).identity();
+            if (owned.matches(guest_id, runtime_.identity())) return owned.retain();
+        }
+        return Binding.create(a, guest, runtime_);
+    }
+
     fn qualified(selected: trusted.View, code: ?*CompiledCode) ?*CompiledCode {
         const candidate = code orelse return null;
         return if (candidate.qualifies(selected.identity())) candidate else null;
     }
 
+    pub fn attachBaseLiterals(
+        outer: *Outer,
+        selected: trusted.View,
+        literals: ?LiteralLease,
+    ) void {
+        if (outer.* != .base) return;
+        const source = literals orelse return;
+        if (source.matches(selected.identity())) outer.base.bindLiterals(source, 0);
+    }
+
+    pub fn literalLease(self: *const Driver) ?LiteralLease {
+        return switch (self.outer) {
+            .base => |*active| active.literals,
+            .compiled => |*active| if (compiled_code.supported)
+                active.code.literalLease()
+            else
+                null,
+        };
+    }
+
     fn startExecutor(
         a: std.mem.Allocator,
         selected: trusted.View,
-        arguments: []const u8,
+        input: []const u8,
         code: ?*CompiledCode,
+        program: ?*Binding,
     ) !Outer {
-        if (compiled_code.supported) if (qualified(selected, code)) |candidate| return .{
-            .compiled = try compiled.Session.start(
+        if (compiled_code.supported) if (qualified(selected, code)) |candidate| {
+            if (program) |owned| {
+                if (try owned.prepare(candidate)) return .{
+                    .compiled = try compiled.Session.startBound(
+                        a,
+                        candidate,
+                        selected.executable(),
+                        input,
+                        selected.bridge(),
+                        owned,
+                    ),
+                };
+            } else return .{ .compiled = try compiled.Session.start(
                 a,
                 candidate,
                 selected.executable(),
-                arguments,
+                input,
                 selected.bridge(),
-                artifact.hasProgramArgument(selected.bundle()),
+                false,
                 .{},
-            ),
+            ) };
         };
+        const arguments = if (program) |owned|
+            try std.mem.concat(a, u8, &.{ (try owned.literal()).bytes, input })
+        else
+            input;
+        defer if (program != null) a.free(arguments);
         return .{ .base = try base.Session.start(
             a,
             selected.executable(),
@@ -339,21 +402,28 @@ pub const Driver = struct {
         selected: trusted.View,
         checkpoint_bytes: []const u8,
         code: ?*CompiledCode,
+        binding: ?*Binding,
     ) !Outer {
-        const restored = try base.Session.restore(
+        var restored = try base.Session.restore(
             a,
             selected.executable(),
             checkpoint_bytes,
             selected.bridge(),
         );
-        if (compiled_code.supported) if (qualified(selected, code)) |candidate| return .{
-            .compiled = compiled.Session.fromBase(
+        errdefer restored.deinit();
+        if (compiled_code.supported) if (qualified(selected, code)) |candidate| {
+            if (binding) |owned| {
+                if (!try owned.prepare(candidate)) return .{ .base = restored };
+            }
+            var active = compiled.Session.fromBase(
                 candidate,
                 selected.executable(),
                 restored,
                 selected.bridge(),
                 artifact.hasProgramArgument(selected.bundle()),
-            ),
+            );
+            if (binding) |owned| active.useBinding(owned);
+            return .{ .compiled = active };
         };
         return .{ .base = restored };
     }
@@ -362,6 +432,7 @@ pub const Driver = struct {
         self.allocator.free(self.command);
         self.allocator.free(self.initial);
         self.outer.deinit();
+        if (self.binding) |owned| owned.release();
         self.guest.deinit();
         self.selected.deinit();
         self.* = undefined;

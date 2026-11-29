@@ -219,7 +219,9 @@ fn referenceCounts(session: *@import("session.zig").Session, out: []u32) ![]u32 
     const parked = session.service() orelse return error.NotParked;
     const layout = session.program.functions[parked.function].layout.slots;
     var count: usize = 0;
-    for (parked.spills) |slot| {
+    var spills = parked.spills.iterator();
+    while (spills.next()) |member| {
+        const slot: usize = @intCast(member);
         if (!session.catalog().counted(layout[slot])) continue;
         const word = parked.registers[slot];
         if (word == 0 or repr.header(word).rc == repr.immortal) continue;
@@ -540,7 +542,7 @@ fn wideHelper() ![]u8 {
     return lowered.encode(a);
 }
 
-test "a 65-operand projector product selects base and reports its block" {
+test "a projector with a wide product still needs the admitted projector signature" {
     var shared = try core.Prepared.initRealization(a, w6.image, .core);
     defer shared.deinit();
     const helper = try wideHelper();
@@ -554,11 +556,10 @@ test "a 65-operand projector product selects base and reports its block" {
     try std.testing.expectEqual(.base, try outerOf(&selected, &wide, selected.plan.?.code));
     const rejected = selected.plan.?.refusal.?.lowering;
     try std.testing.expectEqual(.projector, rejected.image);
-    try std.testing.expectEqual(error.LimitExceeded, rejected.reason);
-    const block = (try wide.helpers())[0].program().blocks[@intCast(rejected.block.?)];
-    for (block.instructions) |op| {
-        if (op.opcode == .product and op.operands.len == kci.operands_max + 1) break;
-    } else return error.WrongBlock;
+    try std.testing.expectEqual(error.InvalidCallingConvention, rejected.reason);
+    const projector = (try wide.helpers())[0].program();
+    const entry = projector.functions[@intCast(projector.roots.entry)];
+    try std.testing.expectEqual(entry.entry, rejected.block.?);
 }
 
 fn clearEntryGuard(compiled: *@import("lower.zig").Compiled) void {
@@ -617,7 +618,7 @@ fn wideMain(runtime: *const trusted.Artifact) !trusted.Artifact {
     return trusted.Artifact.init(a, encoded, artifact.digest(encoded));
 }
 
-test "a 65-input main selects base and reports the entry block" {
+test "a 65-input main still needs the admitted main signature" {
     var shared = try core.Prepared.initRealization(a, w6.image, .core);
     defer shared.deinit();
     var wide = try wideMain(&shared.runtime);
@@ -629,7 +630,7 @@ test "a 65-input main selects base and reports the entry block" {
     try std.testing.expectEqual(.base, try outerOf(&selected, &wide, selected.plan.?.code));
     const rejected = selected.plan.?.refusal.?.lowering;
     try std.testing.expectEqual(.main, rejected.image);
-    try std.testing.expectEqual(error.LimitExceeded, rejected.reason);
+    try std.testing.expectEqual(error.InvalidCallingConvention, rejected.reason);
     const program = (try wide.program()).program();
     const entry = program.functions[@intCast(program.roots.entry)];
     try std.testing.expectEqual(entry.entry, rejected.block.?);

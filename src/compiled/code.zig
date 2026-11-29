@@ -1,5 +1,6 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
+const LiteralLease = @import("../interpreter_v2/literal.zig").Lease;
 const builtin = @import("builtin");
 const data = @import("horos_data");
 const artifact = @import("../semantic/artifact.zig");
@@ -8,27 +9,40 @@ const verify = @import("verify.zig");
 const compiler = @import("identity.zig");
 const repr = @import("repr.zig");
 
-pub const Error = lower.Error || verify.Error;
+const contracts = @import("role_contracts.zig");
+const checked_image = @import("checked_image.zig");
+const seal = @import("seal.zig");
+const literals = @import("literals.zig");
+const Budget = @import("../interpreter_v2/allocation_budget.zig").Budget;
+pub const Role = contracts.Role;
+pub const Error = lower.Error || verify.Error ||
+    error{ InvalidCallingConvention, PreparationCapacity };
 
 pub const supported = !builtin.cpu.arch.isWasm();
 
 pub const Shared = if (supported) Code else Absent;
 
-const Image = enum { main, projector };
 pub const Refusal = union(enum) {
     unsupported_target,
     allocation,
     reference_limit,
-    lowering: struct { image: Image, reason: lower.Error, block: ?data.program.Id },
-    validation: struct { image: Image, at: verify.Diagnostic },
+    literal_extent: struct { image: Role, index: data.program.Id, extent: literals.Extent },
+    capacity: struct { image: Role, required_bytes: u64 },
+    guest_extent: struct { guest: [32]u8, extent: literals.Extent },
+    lowering: struct { image: Role, reason: Error, block: ?data.program.Id },
+    validation: struct { image: Role, at: verify.Diagnostic },
 };
 
 const Attempt = struct {
-    image: Image = .main,
+    image: Role = .main,
     block: ?data.program.Id = null,
     at: verify.Diagnostic = .{},
+    required_bytes: u64 = 0,
+    index: ?data.program.Id = null,
+    extent: literals.Extent = .{},
 };
 pub const Test = if (builtin.is_test) struct {
+    pub threadlocal var alter: ?*const fn (Role, *lower.Compiled) void = null;
     pub threadlocal var alter_projector: ?*const fn (*lower.Compiled) void = null;
 } else void;
 
@@ -45,6 +59,10 @@ pub const Absent = struct {
         return false;
     }
 
+    pub fn literalLease(_: *Absent) ?LiteralLease {
+        return null;
+    }
+
     pub fn retain(_: *Absent) void {}
 
     pub fn release(_: *Absent) void {}
@@ -52,7 +70,12 @@ pub const Absent = struct {
 
 pub const Code = struct {
     main: *lower.Compiled,
-    projector: ?*lower.Compiled,
+    helpers: ?[4]*lower.Compiled = null,
+    reports: [5]verify.Report = @splat(.{ .functions = 0, .blocks = 0, .ops = 0 }),
+    code_digest: [32]u8 = @splat(0),
+    literal_bytes: usize = 0,
+    retained_bytes: usize = 0,
+    peak_bytes: usize = 0,
     image: [32]u8,
     artifact: ?artifact.Digest,
     admission: ?*artifact.Core = null,
@@ -67,12 +90,21 @@ pub const Code = struct {
     ) error{OutOfMemory}!?*Shared {
         var attempt: Attempt = .{};
         const built: (Error || error{UnsupportedTarget})!*Shared = if (supported)
-            build(allocator, core.program, core.helpers[0], core.identity, &attempt)
+            build(allocator, core, &attempt)
         else
             error.UnsupportedTarget;
         const code = built catch |err| {
             refusal.* = switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.LiteralExtent => .{ .literal_extent = .{
+                    .image = attempt.image,
+                    .index = attempt.index.?,
+                    .extent = attempt.extent,
+                } },
+                error.PreparationCapacity => .{ .capacity = .{
+                    .image = attempt.image,
+                    .required_bytes = attempt.required_bytes,
+                } },
                 error.UnsupportedTarget => .unsupported_target,
                 error.InvalidTranslation => .{ .validation = .{
                     .image = attempt.image,
@@ -103,34 +135,65 @@ pub const Code = struct {
         main: *const data.program_image.Admitted,
     ) Error!*Code {
         var attempt: Attempt = .{};
-        return build(allocator, main, null, null, &attempt);
+        const owned = try Owned.create(allocator);
+        errdefer allocator.destroy(owned);
+        const a = owned.budget.allocator();
+        try literals.preflightImage(a, main, &attempt.extent, &attempt.index);
+        return owned.start(main, &attempt);
     }
 
     fn build(
         allocator: std.mem.Allocator,
-        main: *const data.program_image.Admitted,
-        projector: ?*const data.program_image.Admitted,
-        bound: ?artifact.Digest,
+        core: *const artifact.Core,
         attempt: *Attempt,
     ) Error!*Code {
-        var first: repr.Metered = .{ .parent = allocator };
-        const owned = try first.allocator().create(Owned);
+        const owned = try Owned.create(allocator);
         errdefer allocator.destroy(owned);
-        owned.metered = .{ .parent = allocator };
-        const metered = owned.metered.allocator();
-        owned.code = .{
-            .main = try checked(metered, main, attempt),
-            .projector = null,
-            .image = main.identity(),
-            .artifact = bound,
-            .compiler = compiler.digest(),
+        return assemble(owned, core, attempt) catch |err| {
+            if (owned.budget.failed and err == error.OutOfMemory) {
+                attempt.required_bytes = owned.budget.required;
+                return error.PreparationCapacity;
+            }
+            return err;
         };
-        const self = &owned.code;
-        errdefer self.main.deinit();
-        if (projector) |helper| {
-            attempt.image = .projector;
-            self.projector = try checked(metered, helper, attempt);
+    }
+
+    fn assemble(owned: *Owned, core: *const artifact.Core, attempt: *Attempt) Error!*Code {
+        const temporary = owned.budget.allocator();
+        for (std.enums.values(Role)) |role| {
+            attempt.image = role;
+            const admitted = contracts.image(core, role);
+            const program = admitted.program();
+            attempt.block = program.functions[@intCast(program.roots.entry)].entry;
+            try contracts.check(temporary, core, role);
+            try literals.preflightImage(temporary, admitted, &attempt.extent, &attempt.index);
         }
+        attempt.image = .main;
+        const self = try owned.start(core.program, attempt);
+        errdefer self.main.deinit();
+        var helpers: [4]*lower.Compiled = undefined;
+        var count: usize = 0;
+        errdefer for (helpers[0..count]) |helper| helper.deinit();
+        var digests: [5][32]u8 = undefined;
+        for (std.enums.values(Role), 0..) |role, i| {
+            const admitted = contracts.image(core, role);
+            attempt.image = role;
+            const compiled = if (i == 0) self.main else helper: {
+                const next = try checked(temporary, admitted, attempt, &self.reports[i]);
+                helpers[count] = next;
+                count += 1;
+                break :helper next;
+            };
+            const encoded = contracts.encoded(core.content.value, role);
+            digests[i] = seal.image(role, admitted.identity(), encoded, compiled);
+        }
+        self.projected.store(try contracts.machineSchema(core), .monotonic);
+        self.helpers = helpers;
+        self.artifact = core.identity;
+        self.code_digest = seal.artifact(core.identity, digests);
+        self.literal_bytes = @intCast(attempt.extent.bytes);
+        self.retained_bytes = owned.budget.live;
+        self.peak_bytes = owned.budget.peak;
         return self;
     }
 
@@ -138,13 +201,28 @@ pub const Code = struct {
         allocator: std.mem.Allocator,
         admitted: *const data.program_image.Admitted,
         attempt: *Attempt,
+        report: *verify.Report,
     ) Error!*lower.Compiled {
-        const compiled = try lower.compileAt(allocator, admitted, .{}, &attempt.block);
+        const source = try literals.Prepared.create(allocator, admitted);
+        const compiled = try lower.compileAt(allocator, admitted, .{}, &attempt.block, source);
         errdefer compiled.deinit();
-        if (builtin.is_test and attempt.image == .projector)
-            if (Test.alter_projector) |alter| alter(compiled);
-        _ = try verify.validate(allocator, .of(compiled), &attempt.at);
+        if (builtin.is_test) {
+            if (attempt.image == .projector) if (Test.alter_projector) |alter| alter(compiled);
+            if (Test.alter) |alter| alter(attempt.image, compiled);
+        }
+        if (compiled.prepared_literals != source) {
+            compiled.prepared_literals = source;
+            attempt.at = .{ .reason = .source };
+            return error.InvalidTranslation;
+        }
+        report.* = try checked_image.validate(allocator, admitted, compiled, &attempt.at);
         return compiled;
+    }
+
+    pub fn roleImage(self: *const Code, role: Role) ?*lower.Compiled {
+        if (role == .main) return self.main;
+        const helpers = self.helpers orelse return null;
+        return helpers[@backingInt(role) - 1];
     }
 
     pub fn qualifies(self: *const Code, digest: artifact.Digest) bool {
@@ -159,12 +237,13 @@ pub const Code = struct {
 
     pub fn projects(self: *Code, a: std.mem.Allocator, schema: u64) !bool {
         if (self.projected.load(.monotonic) == schema) return true;
-        const helper = self.projector orelse return false;
+        const helper = self.roleImage(.projector) orelse return false;
         const program = helper.program;
         const entry = program.functions[@intCast(program.roots.entry)];
         if (entry.inputs.len != 1) return false;
         const input = entry.layout.slots[@intCast(entry.inputs[0])];
-        if (!try sameSchema(a, self.main.program.schemas, schema, program.schemas, input))
+        _ = try data.admission.schemaAt(self.main.program.schemas, schema);
+        if (!try contracts.sameSchema(a, self.main.program.schemas, schema, program.schemas, input))
             return false;
         self.projected.store(schema, .monotonic);
         return true;
@@ -184,6 +263,32 @@ pub const Code = struct {
         return std.mem.eql(u8, actual, expected);
     }
 
+    pub fn literalLease(self: *Code) ?LiteralLease {
+        return .{
+            .context = self,
+            .artifact_id = self.artifact orelse return null,
+            .roles = .{
+                self.main.prepared_literals.entries,
+                self.helpers.?[0].prepared_literals.entries,
+                self.helpers.?[1].prepared_literals.entries,
+                self.helpers.?[2].prepared_literals.entries,
+                self.helpers.?[3].prepared_literals.entries,
+            },
+            .retain_fn = retainLiterals,
+            .release_fn = releaseLiterals,
+        };
+    }
+
+    fn retainLiterals(context: *anyopaque) void {
+        const self: *Code = @ptrCast(@alignCast(context));
+        self.retain();
+    }
+
+    fn releaseLiterals(context: *anyopaque) void {
+        const self: *Code = @ptrCast(@alignCast(context));
+        self.release();
+    }
+
     pub fn retain(self: *Code) void {
         const prior = self.references.fetchAdd(1, .monotonic);
         std.debug.assert(prior != 0 and prior != std.math.maxInt(usize));
@@ -194,11 +299,43 @@ pub const Code = struct {
         std.debug.assert(prior != 0);
         if (prior != 1) return;
         const owned: *Owned = @fieldParentPtr("code", self);
-        if (self.projector) |helper| helper.deinit();
+        if (self.helpers) |helpers| for (helpers) |helper| helper.deinit();
         self.main.deinit();
         if (self.admission) |core| core.release();
         owned.metered.parent.destroy(owned);
     }
 };
 
-const Owned = struct { metered: repr.Metered, code: Code };
+const Owned = struct {
+    metered: repr.Metered,
+    budget: Budget,
+    code: Code,
+
+    fn create(allocator: std.mem.Allocator) Error!*Owned {
+        var first: repr.Metered = .{ .parent = allocator };
+        const owned = try first.allocator().create(Owned);
+        owned.metered = .{ .parent = allocator };
+        owned.budget = .{
+            .parent = owned.metered.allocator(),
+            .limit = (literals.Extent{}).limit,
+            .live = @sizeOf(Owned),
+        };
+        return owned;
+    }
+
+    fn start(
+        self: *Owned,
+        main: *const data.program_image.Admitted,
+        attempt: *Attempt,
+    ) Error!*Code {
+        var report: verify.Report = undefined;
+        self.code = .{
+            .main = try Code.checked(self.budget.allocator(), main, attempt, &report),
+            .image = main.identity(),
+            .artifact = null,
+            .compiler = compiler.digest(),
+        };
+        self.code.reports[0] = report;
+        return &self.code;
+    }
+};

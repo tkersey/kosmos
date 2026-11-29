@@ -243,3 +243,91 @@ test "overflowing the sum of two blob lengths propagates OutOfMemory through dec
     const decided = repr.decide(.segment, Meters.blobOf, .{ &pair.native, &parts });
     try std.testing.expectError(error.OutOfMemory, decided);
 }
+
+const literal_source = @import("literals.zig");
+const repeated_shapes = [_]p.Schema{
+    .unit,
+    .u8,
+    .{ .array = .{ .element = 0, .length = 2 } },
+    .{ .seq = 0 },
+    .{ .seq = 2 },
+};
+
+test "compact literal extents include headers, logical repetitions and nested referents" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const facts = try data.admission.schemas(arena.allocator(), &repeated_shapes);
+    var catalog = try repr.Catalog.init(a, &repeated_shapes, facts.minimum);
+    defer catalog.deinit(a);
+    const huge = [_]u8{ 0x80, 0x80, 0x80, 1 };
+    const largest = @as([9]u8, @splat(0xff)) ++ [_]u8{1};
+    var extent: literal_source.Extent = .{};
+    const large: p.Literal = .{ .schema = 3, .bytes = &huge };
+    const maximum: p.Literal = .{ .schema = 3, .bytes = &largest };
+    try std.testing.expectError(
+        error.LiteralExtent,
+        literal_source.preflight(a, &catalog, large, &extent),
+    );
+    try std.testing.expectEqual(.bytes, extent.kind);
+    try std.testing.expectEqual((1 << 24) + 16, extent.requested);
+    try std.testing.expectError(
+        error.LiteralExtent,
+        literal_source.preflight(a, &catalog, maximum, &extent),
+    );
+    try std.testing.expectEqual(.length, extent.kind);
+    try std.testing.expectEqual(std.math.maxInt(u64), extent.requested);
+    const nested: p.Literal = .{ .schema = 4, .bytes = &.{100} };
+    extent = .{ .limit = 4016 };
+    try literal_source.preflight(a, &catalog, nested, &extent);
+    try std.testing.expectEqual(extent.limit, extent.bytes);
+    extent = .{ .limit = 4016, .bytes = 1 };
+    try std.testing.expectError(
+        error.LiteralExtent,
+        literal_source.preflight(a, &catalog, nested, &extent),
+    );
+    try std.testing.expectEqual(4017, extent.requested);
+}
+
+test "base and both compiled literal accessors read the prepared typed scalar and array" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const facts = try data.admission.schemas(arena.allocator(), &repeated_shapes);
+    var catalog = try repr.Catalog.init(a, &repeated_shapes, facts.minimum);
+    defer catalog.deinit(a);
+    const originals = [_]p.Literal{
+        .{ .schema = 1, .bytes = &.{1} },
+        .{ .schema = 2, .bytes = &.{} },
+    };
+    const literals = try literal_source.prepare(arena.allocator(), &catalog, &originals);
+    var heap: repr.Heap = .{ .backing = a };
+    defer heap.deinit();
+    var store: Store = .{ .allocator = a };
+    defer store.deinit();
+    var native: repr.Repr = .{
+        .schemas = &repeated_shapes,
+        .catalog = &catalog,
+        .heap = &heap,
+        .literals = literals,
+    };
+    var values: Values = .{
+        .allocator = arena.allocator(),
+        .schemas = &repeated_shapes,
+        .store = &store,
+        .facts = facts,
+        .prepared_literals = literals,
+    };
+    try std.testing.expectEqual(1, native.literal(0));
+    try std.testing.expectEqual(ops.bitsOf(1), values.bits(try values.constant(0)));
+    try std.testing.expectEqual(native.literal(0), (try native.constant(0)).word);
+    const array = try native.constant(1);
+    try std.testing.expect(repr.repeated(array.word));
+    const items = try native.collection(array);
+    try std.testing.expectEqual(2, items.count);
+    try std.testing.expectEqual(items.count, (try values.collection(try values.constant(1))).count);
+    const item = try native.get(items, 1);
+    const copy = try native.replaced(2, items, 1, item);
+    defer native.release(copy);
+    try std.testing.expect(repr.unique(copy.word));
+    try std.testing.expect(array.word != copy.word);
+    try std.testing.expectEqual(2, repr.length(native.literal(1)));
+}

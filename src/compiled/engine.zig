@@ -43,6 +43,25 @@ const Counter = struct {
     }
 };
 
+fn Scratch(comptime T: type, comptime capacity: usize) type {
+    return struct {
+        common: [capacity]T = undefined,
+        overflow: []T = &.{},
+
+        fn init(allocator: std.mem.Allocator, width: u32) !@This() {
+            return .{ .overflow = if (width > capacity) try allocator.alloc(T, width) else &.{} };
+        }
+
+        fn get(self: *@This()) []T {
+            return if (self.overflow.len == 0) &self.common else self.overflow;
+        }
+
+        fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            allocator.free(self.overflow);
+        }
+    };
+}
+
 pub const Engine = struct {
     allocator: std.mem.Allocator,
     compiled: *const lower.Compiled,
@@ -65,9 +84,11 @@ pub const Engine = struct {
     returns: Counter = .{},
     limit: u64 = 0,
     state: State = .idle,
-    operand_scratch: [kci.operands_max]Native = undefined,
-    word_scratch: [kci.operands_max]Word = undefined,
-    move_scratch: [lower.moves_max]Word = undefined,
+    edge_marks: Scratch(u8, kci.inline_slots),
+    wide_positions: []p.Id,
+    operand_scratch: Scratch(Native, kci.operands_max),
+    word_scratch: Scratch(Word, kci.operands_max),
+    move_scratch: Scratch(Word, lower.moves_max),
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -78,7 +99,28 @@ pub const Engine = struct {
         const registers = try allocator.alloc(Word, limits.registers);
         errdefer allocator.free(registers);
         const frames = try allocator.alloc(Frame, limits.frames);
+        errdefer allocator.free(frames);
+        const width = compiled.image.operands_max;
+        const positions: []p.Id = if (width > kci.operands_max)
+            try allocator.alloc(p.Id, width)
+        else
+            &.{};
+        errdefer allocator.free(positions);
+        for (positions, 0..) |*position, index| position.* = index;
+        const slots = compiled.image.slots_max;
+        var marks = try Scratch(u8, kci.inline_slots).init(allocator, slots);
+        errdefer marks.deinit(allocator);
+        @memset(marks.get(), 0);
+        var operands = try Scratch(Native, kci.operands_max).init(allocator, width);
+        errdefer operands.deinit(allocator);
+        var words = try Scratch(Word, kci.operands_max).init(allocator, width);
+        errdefer words.deinit(allocator);
         return .{
+            .edge_marks = marks,
+            .wide_positions = positions,
+            .operand_scratch = operands,
+            .word_scratch = words,
+            .move_scratch = try .init(allocator, compiled.image.moves_max),
             .allocator = allocator,
             .compiled = compiled,
             .image = &compiled.image,
@@ -91,6 +133,11 @@ pub const Engine = struct {
     }
 
     pub fn deinit(self: *Engine) void {
+        self.operand_scratch.deinit(self.allocator);
+        self.word_scratch.deinit(self.allocator);
+        self.move_scratch.deinit(self.allocator);
+        self.edge_marks.deinit(self.allocator);
+        self.allocator.free(self.wide_positions);
         self.allocator.free(self.registers);
         self.allocator.free(self.frames);
         self.* = undefined;
@@ -123,8 +170,8 @@ pub const Engine = struct {
         return self.registers.ptr + self.frames[index].base;
     }
 
-    pub fn spillsAt(self: *const Engine, index: usize) []const u32 {
-        return self.image.spills(self.suspension().siteAt(index));
+    pub fn spillsAt(self: *const Engine, index: usize) lower.SpillRow {
+        return self.compiled.spills(self.suspension().siteAt(index));
     }
 
     pub fn discard(self: *Engine) void {
@@ -133,8 +180,11 @@ pub const Engine = struct {
             const function = self.frames[index].function;
             const layout = self.compiled.program.functions[function].layout.slots;
             const registers = self.registersOf(index);
-            for (self.spillsAt(index)) |slot|
-                self.heap.drop(self.catalog, @intCast(layout[slot]), registers[slot]);
+            var spills = self.spillsAt(index).iterator();
+            while (spills.next()) |slot| {
+                const at: usize = @intCast(slot);
+                self.heap.drop(self.catalog, @intCast(layout[at]), registers[at]);
+            }
         }
         self.values.release(self.payload);
         self.payload = .{ .word = 0, .schema = 0 };
@@ -237,7 +287,7 @@ pub const Engine = struct {
         const callee = self.image.functions[function];
         try self.reach(1, callee.slots);
         if (arguments.len != callee.inputs.len) return error.InvalidState;
-        const words = &self.word_scratch;
+        const words = self.word_scratch.get();
         if (arguments.len > words.len) return error.InvalidState;
         for (arguments, 0..) |argument, k| words[k] = self.values.adopt(argument);
         self.frames[0] = .{ .function = function, .base = 0, .continuation = 0, .site = 0 };
@@ -295,14 +345,14 @@ pub const Engine = struct {
         return repr.exhaust(.fuel);
     }
 
-    inline fn reach(self: *const Engine, frames: usize, words: usize) Error!void {
+    inline fn reach(self: *const Engine, frames: u64, words: u64) Error!void {
         return within(frames, self.frames.len, words, self.registers.len);
     }
 
     pub inline fn within(
-        frames: usize,
+        frames: u64,
         frames_max: usize,
-        words: usize,
+        words: u64,
         words_max: usize,
     ) error{DepthExhausted}!void {
         if (frames > frames_max or words > words_max) return outOfDepth();
@@ -361,7 +411,7 @@ pub const Engine = struct {
                 if (move.dup) repr.dup(word);
                 if (straight) {
                     self.registers[move.destination] = word;
-                } else self.engine.move_scratch[k] = word;
+                } else self.engine.move_scratch.get()[k] = word;
             }
 
             pub inline fn release(self: *Self, schema: u32) Failure!void {
@@ -373,13 +423,56 @@ pub const Engine = struct {
             }
 
             pub inline fn write(self: *Self, k: usize, move: kci.Move) Failure!void {
-                if (!straight) self.registers[move.destination] = self.engine.move_scratch[k];
+                if (!straight) self.registers[move.destination] = self.engine.move_scratch.get()[k];
             }
         };
     }
 
     fn applyEdge(self: *Engine, registers: [*]Word, index: u32, returned: Word) u32 {
         return self.transferEdge(registers, index, returned, null);
+    }
+
+    fn dropRow(self: *Engine, registers: [*]Word, edge: kci.Edge, moves: []const kci.Move) void {
+        const source = edge.drop_block - 1;
+        const block = self.compiled.program.blocks[source];
+        const layout = self.compiled.program.functions[@intCast(block.function)].layout.slots;
+        const facts = self.compiled.facts;
+        const target = facts.live[edge.block][0];
+        const op = self.image.terminator(source);
+        const row = facts.live[source][block.instructions.len];
+        if (moves.len == 0 and row == target and op.code != .unpack_product) return;
+        const marks = self.edge_marks.get();
+        for (moves) |move| {
+            if (move.source != kci.returned) marks[move.source] |= 1;
+            marks[move.destination] |= 2;
+        }
+        const scrutinee: ?u32 = if (edge.consume) op.slot else null;
+        var members = facts.pool.iterator(row);
+        while (members.next()) |member|
+            self.dropUnused(registers, layout, target, @intCast(member), scrutinee);
+        if (op.code == .unpack_product) {
+            for (op.list.of(u32, self.image.indices)) |slot|
+                self.dropUnused(registers, layout, target, slot, scrutinee);
+        }
+        for (moves) |move| {
+            if (move.source != kci.returned) marks[move.source] = 0;
+            marks[move.destination] = 0;
+        }
+    }
+
+    fn dropUnused(
+        self: *Engine,
+        registers: [*]Word,
+        layout: []const p.Id,
+        target: data.analysis_sets.Root,
+        slot: u32,
+        scrutinee: ?u32,
+    ) void {
+        const marks = self.edge_marks.get();
+        if (slot == scrutinee or marks[slot] & 1 != 0) return;
+        if (marks[slot] & 2 == 0 and self.compiled.facts.pool.contains(target, slot))
+            return;
+        self.heap.drop(self.catalog, @intCast(layout[slot]), registers[slot]);
     }
 
     fn transferEdge(
@@ -391,7 +484,8 @@ pub const Engine = struct {
     ) u32 {
         const edge = self.image.edges[index];
         const moves = edge.moves.of(kci.Move, self.image.moves);
-        std.debug.assert(moves.len <= self.move_scratch.len);
+        std.debug.assert(moves.len <= self.move_scratch.get().len);
+        if (edge.drop_block != 0) self.dropRow(registers, edge, moves);
         const drops = edge.drops.of(kci.Drop, self.image.drops);
         switch (edge.straight) {
             inline else => |straight| {
@@ -545,8 +639,12 @@ pub const Engine = struct {
         return if (class == .tag) .tag else .sum;
     }
 
+    pub fn inputScratch(self: *Engine) []Native {
+        return self.operand_scratch.get();
+    }
+
     fn marshal(self: *Engine, registers: [*]Word, operands: []const kci.Operand) []const Native {
-        const values = &self.operand_scratch;
+        const values = self.inputScratch();
         for (operands, 0..) |operand, k| values[k] = .{
             .word = registers[operand.slot],
             .schema = operand.schema,
@@ -565,10 +663,14 @@ pub const Engine = struct {
     fn generic(self: *Engine, comptime opcode: p.Opcode, op: *const kci.Op) Error!?Native {
         const registers = self.window();
         const operands = op.operands.of(kci.Operand, self.image.operands);
+        const positions: []const p.Id = if (operands.len > kci.operands_max)
+            self.wide_positions
+        else
+            &lower.positions;
         const instruction: ir.Instruction = .{
             .destination = 0,
             .opcode = opcode,
-            .operands = lower.positions[0..operands.len],
+            .operands = positions[0..operands.len],
             .immediate = op.immediate,
         };
         const outcome = try ops.operate(
@@ -665,7 +767,7 @@ pub const Engine = struct {
         const frame = &self.frames[self.depth];
         const callee = self.image.functions[op.target];
         if (op.guard) try self.reach(self.depth + 1, frame.base + callee.slots);
-        const arguments = self.word_scratch[0..op.operands.len];
+        const arguments = self.word_scratch.get()[0..op.operands.len];
         @call(.always_inline, gather, .{ self, op, arguments.ptr, null });
         self.dropList(self.window(), op.drops);
         frame.function = op.target;

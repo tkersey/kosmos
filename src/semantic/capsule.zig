@@ -132,7 +132,7 @@ pub fn publishWithFuel(
                 .checkpoint = checkpoint,
                 .last_cut = pump.last_cut,
                 .root = pump.root,
-            }, null, fuel);
+            }, .{ .binding = pump.binding, .literals = pump.literalLease() }, fuel);
             candidate.deinit();
         } else if (pump.operation == null) try sameStatus(a, pump, pump.last_cut, fuel);
     }
@@ -259,7 +259,11 @@ pub fn rehydrateWithCodeAndFuel(
         .checkpoint = before,
         .last_cut = original.last_cut,
         .root = original.root,
-    }, code, fuel);
+    }, .{
+        .code = code,
+        .binding = original.binding,
+        .literals = if (code) |owner| owner.literalLease() else original.literalLease(),
+    }, fuel);
     candidate.guest_revision = original.guest_revision;
     candidate.revision = revision;
     return candidate;
@@ -289,20 +293,20 @@ pub fn restoreSelected(
     bytes: []const u8,
     verifier: Verifier,
 ) !driver.Driver {
-    return restoreWithCode(a, guest, origin, target, bytes, verifier, null);
+    return restoreWithPreparation(a, guest, origin, target, bytes, verifier, .{});
 }
 
-pub fn restoreWithCode(
+pub fn restoreWithPreparation(
     a: std.mem.Allocator,
     guest: *const preparation.Prepared,
     origin: *const trusted.Artifact,
     target: *const trusted.Artifact,
     bytes: []const u8,
     verifier: Verifier,
-    code: ?*driver.CompiledCode,
+    selected_plan: driver.Preparation,
 ) !driver.Driver {
     var fuel: Fuel = .unbounded;
-    return restoreWithCodeAndFuel(a, guest, origin, target, bytes, verifier, code, &fuel);
+    return restoreWithPreparationAndFuel(a, guest, origin, target, bytes, verifier, selected_plan, &fuel);
 }
 
 pub fn restoreWithCodeAndFuel(
@@ -313,6 +317,22 @@ pub fn restoreWithCodeAndFuel(
     bytes: []const u8,
     verifier: Verifier,
     code: ?*driver.CompiledCode,
+    fuel: *Fuel,
+) !driver.Driver {
+    return restoreWithPreparationAndFuel(a, guest, origin, target, bytes, verifier, .{
+        .code = code,
+        .literals = if (code) |owner| owner.literalLease() else null,
+    }, fuel);
+}
+
+pub fn restoreWithPreparationAndFuel(
+    a: std.mem.Allocator,
+    guest: *const preparation.Prepared,
+    origin: *const trusted.Artifact,
+    target: *const trusted.Artifact,
+    bytes: []const u8,
+    verifier: Verifier,
+    selected_plan: driver.Preparation,
     fuel: *Fuel,
 ) !driver.Driver {
     const selected = try trusted.view(origin);
@@ -350,12 +370,14 @@ pub fn restoreWithCodeAndFuel(
         defer initial.deinit();
         try driver.admitInitial(a, admitted, initial.value);
     }
+    var plan = selected_plan;
+    if (fuel.bounded()) plan.code = null;
     var result = if (record.kind == .guest_cut)
         try reconstruct(a, guest, target, .{
             .checkpoint = value.checkpoint,
             .last_cut = record.last_cut,
             .root = root,
-        }, code, fuel)
+        }, plan, fuel)
     else
         try restoreOuterExecution(
             a,
@@ -363,7 +385,7 @@ pub fn restoreWithCodeAndFuel(
             destination,
             value,
             root,
-            if (fuel.bounded()) null else code,
+            plan,
         );
     errdefer result.deinit();
     try validateRestored(a, &result, record, fuel);
@@ -450,15 +472,16 @@ fn reconstruct(
     guest: *const preparation.Prepared,
     destination: *const trusted.Artifact,
     cut: Cut,
-    code: ?*driver.CompiledCode,
+    plan: driver.Preparation,
     fuel: *Fuel,
 ) !driver.Driver {
     var state = try data.state_image.decodeGraph(a, cut.checkpoint);
     defer state.deinit();
     if (cut.last_cut == null or
         state.state.status != cut.last_cut.?.status) return error.InvalidCapsule;
-    const selected = if (fuel.bounded()) null else code;
-    var restored = try driver.Driver.startOuterRooted(
+    var selected = plan;
+    if (fuel.bounded()) selected.code = null;
+    var restored = try driver.Driver.startBound(
         a,
         guest,
         destination,
@@ -482,7 +505,7 @@ fn restoreOuterExecution(
     selected: trusted.View,
     value: Envelope,
     root: lineage_root.Root,
-    code: ?*driver.CompiledCode,
+    plan: driver.Preparation,
 ) !driver.Driver {
     const record = value.record;
     var retained = try selected.retain();
@@ -496,12 +519,17 @@ fn restoreOuterExecution(
     errdefer a.free(initial_copy);
     const command_copy = try a.dupe(u8, value.command);
     errdefer a.free(command_copy);
+    const binding = try driver.Driver.bind(a, guest, selected, plan.binding);
+    errdefer if (binding) |owned| owned.release();
+    var outer = try driver.Driver.restoreOuter(a, selected, value.checkpoint, plan.code, binding);
+    driver.Driver.attachBaseLiterals(&outer, selected, plan.literals);
     return driver.Driver{
         .allocator = a,
         .guest = guest_lease,
         .selected = retained,
         .root = root,
-        .outer = try driver.Driver.restoreOuter(a, selected, value.checkpoint, code),
+        .outer = outer,
+        .binding = binding,
         .initial = initial_copy,
         .command = command_copy,
         .operation = record.operation,

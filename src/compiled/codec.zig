@@ -102,10 +102,14 @@ pub const Codec = struct {
                 if (least != 0 and count > (reader.input.len -| reader.position) / least)
                     return error.Truncated;
                 const size: usize = try self.heap.extent(count);
-                const cell = try self.heap.sequence(size, size);
+                const repeat = !self.heap.mortal and least == 0;
+                const cell = if (repeat)
+                    try self.heap.repeatedSequence(@intCast(size))
+                else
+                    try self.heap.sequence(size, size);
                 destination.* = cell;
                 const element = (&self.catalog.layouts[@intCast(schema)].element)[0..1];
-                try self.push(element, true, repr.elements(cell), size);
+                try self.push(element, true, repr.elements(cell), if (repeat) 1 else size);
             },
         }
     }
@@ -181,7 +185,7 @@ pub const Encoder = struct {
         switch (layout.kind) {
             .product => try self.push(layout.children, false, repr.fields(word), count),
             .sum => try self.push(layout.children[tag..][0..1], true, repr.fields(word), 1),
-            .sequence => if (count != 0) try self.push(
+            .sequence => if (count != 0 and !repr.repeated(word)) try self.push(
                 (&self.catalog.layouts[@intCast(schema)].element)[0..1],
                 true,
                 repr.elements(word),

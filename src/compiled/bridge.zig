@@ -166,12 +166,16 @@ const Encoding = struct {
         const compiled = self.exact.compiled;
         const code = compiled.program.blocks[block];
         const layout = compiled.program.functions[function].layout.slots;
-        const spills = compiled.image.spills(block);
-        const bindings = try self.arena.alloc(ps.Binding, spills.len);
-        for (spills, bindings) |slot, *binding| binding.* = .{
-            .slot = slot,
-            .value = try self.value(registers[slot], @intCast(layout[slot])),
-        };
+        const spills = compiled.spills(block);
+        const bindings = try self.arena.alloc(ps.Binding, spills.count());
+        var members = spills.iterator();
+        for (bindings) |*binding| {
+            const slot: usize = @intCast(members.next().?);
+            binding.* = .{
+                .slot = slot,
+                .value = try self.value(registers[slot], @intCast(layout[slot])),
+            };
+        }
         return .{
             .position = code.instructions.len,
             .scope = code.custody,
@@ -240,13 +244,15 @@ const Decoding = struct {
         registers: [*]repr.Word,
     ) Error!void {
         const compiled = self.exact.compiled;
-        const spills = compiled.image.spills(site.block);
+        const spills = compiled.spills(site.block);
         const code = compiled.program.blocks[site.block];
-        if (activation_value.bindings.len != spills.len or activation_value.owners.len != 0 or
+        if (activation_value.bindings.len != spills.count() or activation_value.owners.len != 0 or
             activation_value.position != code.instructions.len or
             activation_value.scope != code.custody) return error.InvalidBridge;
         const layout = compiled.program.functions[site.function].layout.slots;
-        for (activation_value.bindings, spills) |binding, slot| {
+        var members = spills.iterator();
+        for (activation_value.bindings) |binding| {
+            const slot: usize = @intCast(members.next().?);
             if (binding.slot != slot or binding.value.schema != layout[slot])
                 return error.InvalidBridge;
             registers[slot] = (try self.value(binding.value)).word;

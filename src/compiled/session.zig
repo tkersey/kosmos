@@ -12,8 +12,8 @@ const repr = @import("repr.zig");
 const engine = @import("engine.zig");
 const codec = @import("codec.zig");
 const bridge = @import("bridge.zig");
-const kci = @import("kci.zig");
 const Code = @import("code.zig").Code;
+const Binding = @import("guest.zig").Binding;
 const Word = repr.Word;
 const Native = repr.Native;
 
@@ -71,7 +71,11 @@ const Executor = struct {
     projector: ?engine.Engine,
 };
 
-pub const Service = struct { function: u32, registers: [*]const Word, spills: []const u32 };
+pub const Service = struct {
+    function: u32,
+    registers: [*]const Word,
+    spills: @import("lower.zig").SpillRow,
+};
 
 pub const Session = struct {
     pub const ExecutionError = Error;
@@ -86,7 +90,8 @@ pub const Session = struct {
     executor: ?*Executor = null,
     program_argument: bool,
     program_word: ?Word = null,
-    program_bytes: []u8 = &.{},
+    program_bytes: []const u8 = &.{},
+    binding: ?*Binding = null,
     verified_guest: ?[32]u8 = null,
     phase: Phase = .initial,
     arguments: []u8 = &.{},
@@ -164,6 +169,67 @@ pub const Session = struct {
         return result;
     }
 
+    pub fn startBound(
+        resident: std.mem.Allocator,
+        code: *Code,
+        executable: *const Prepared,
+        initial: []const u8,
+        effects: profile.Bridge,
+        binding: *Binding,
+    ) Error!Session {
+        const admitted = try executable.admitted();
+        if (!code.boundTo(binding.artifact_id) or
+            binding.state.load(.acquire) != .ready or
+            !std.mem.eql(u8, &code.image, &admitted.identity())) return error.InvalidState;
+        code.retain();
+        var self: Session = .{
+            .allocator = resident,
+            .code = code,
+            .program = admitted.program(),
+            .program_identity = code.image,
+            .executable = executable,
+            .facts = admitted.schemaFacts(),
+            .effects = effects,
+            .limits = .{},
+            .program_argument = true,
+        };
+        errdefer self.deinit();
+        self.useBinding(binding);
+        const admission = try repr.decide(.admission, admitInitial, .{ &self, initial });
+        if (admission == .refused) {
+            const fallback = try self.startBase(initial);
+            self.phase = .{ .fallback = fallback };
+        }
+        return self;
+    }
+
+    pub fn useBinding(self: *Session, binding: *Binding) void {
+        std.debug.assert(self.binding == null and self.program_word == null);
+        std.debug.assert(binding.state.load(.acquire) == .ready);
+        self.binding = binding.retain();
+        self.program_word = binding.word;
+        self.program_bytes = binding.admittedLiteral().bytes;
+        self.verified_guest = binding.guest_id;
+    }
+
+    fn admitInitial(self: *Session, input: []const u8) Error!void {
+        var metered: repr.Metered = .{ .parent = self.allocator };
+        const a = metered.allocator();
+        const owned = try a.dupe(u8, input);
+        errdefer a.free(owned);
+        const entry = self.program.functions[@intCast(self.program.roots.entry)];
+        if (entry.inputs.len != 2) return error.InvalidState;
+        const literals = try a.alloc(p.Literal, 2);
+        errdefer a.free(literals);
+        literals[0] = self.binding.?.admittedLiteral();
+        if (literals[0].schema != entry.layout.slots[@intCast(entry.inputs[0])])
+            return error.InvalidState;
+        literals[1] = .{ .schema = entry.layout.slots[@intCast(entry.inputs[1])], .bytes = owned };
+        try data.admission.value(a, self.program.schemas, self.facts, literals[1]);
+        self.arguments = owned;
+        self.literals = literals;
+    }
+
     pub fn fromBase(
         code: *Code,
         executable: *const Prepared,
@@ -172,6 +238,8 @@ pub const Session = struct {
         program_argument: bool,
     ) Session {
         code.retain();
+        var bound = fallback;
+        bound.bindLiterals(code.literalLease(), 0);
         return .{
             .allocator = fallback.allocator,
             .code = code,
@@ -183,7 +251,7 @@ pub const Session = struct {
             .limits = .{},
             .program_argument = program_argument,
             .transitions = fallback.transitions,
-            .phase = .{ .fallback = fallback },
+            .phase = .{ .fallback = bound },
         };
     }
 
@@ -222,6 +290,7 @@ pub const Session = struct {
         }
         if (self.pinned) |*pinned| self.forget(pinned);
         self.dropExecutor();
+        if (self.binding) |binding| binding.release();
         self.code.release();
         self.event.deinit(self.allocator);
         self.allocator.free(self.arguments);
@@ -264,7 +333,7 @@ pub const Session = struct {
         if (executor.projector) |*existing| return existing;
         executor.projector = try engine.Engine.init(
             executor.metered.allocator(),
-            self.code.projector.?,
+            self.code.roleImage(.projector).?,
             &executor.heap,
             self.limits.projector,
         );
@@ -279,10 +348,12 @@ pub const Session = struct {
         executor.guest.deinit();
         self.allocator.destroy(executor);
         self.executor = null;
-        self.program_word = null;
-        self.allocator.free(self.program_bytes);
-        self.program_bytes = &.{};
-        self.verified_guest = null;
+        if (self.binding == null) {
+            self.program_word = null;
+            self.allocator.free(self.program_bytes);
+            self.program_bytes = &.{};
+            self.verified_guest = null;
+        }
         self.tainted = false;
     }
 
@@ -512,8 +583,8 @@ pub const Session = struct {
         machine_.returns = .{ .functions = if (self.return_counter) |c| c.functions else &.{} };
         machine_.transitions = self.transitions;
         if (self.phase == .initial) {
-            var inputs: [kci.operands_max]Native = undefined;
-            try machine_.start(self.code.main.image.entry, try self.decodeArguments(&inputs));
+            const inputs = try self.decodeArguments(machine_.inputScratch());
+            try machine_.start(self.code.main.image.entry, inputs);
         } else {
             const schema = self.program.effects[@intCast(machine_.suspension().effect)].result;
             var decoder: codec.Codec = .{ .catalog = self.catalog(), .heap = &executor.heap };
@@ -612,7 +683,7 @@ pub const Session = struct {
         result.suspension.frames = try allocator.dupe(engine.Frame, suspended.frames);
         errdefer self.allocator.free(result.suspension.frames);
         var count: usize = 0;
-        for (0..suspended.frames.len) |index| count += self.machine().spillsAt(index).len;
+        for (0..suspended.frames.len) |index| count += self.machine().spillsAt(index).count();
         result.words = try allocator.alloc(Word, count);
         errdefer self.allocator.free(result.words);
         const command = if (self.phase == .replied) self.command else &.{};
@@ -622,7 +693,9 @@ pub const Session = struct {
         var at: usize = 0;
         for (suspended.frames, 0..) |frame, index| {
             const registers = self.machine().registersOf(index);
-            for (self.machine().spillsAt(index)) |slot| {
+            var spills = self.machine().spillsAt(index).iterator();
+            while (spills.next()) |member| {
+                const slot: u32 = @intCast(member);
                 result.words[at] = registers[slot];
                 self.dupCounted(self.slotSchema(frame.function, slot), registers[slot]);
                 at += 1;
@@ -646,7 +719,9 @@ pub const Session = struct {
             const suspended = pinned.suspension;
             var at: usize = 0;
             for (suspended.frames, 0..) |frame, index| {
-                for (self.code.main.image.spills(suspended.siteAt(index))) |slot| {
+                var spills = self.code.main.spills(suspended.siteAt(index)).iterator();
+                while (spills.next()) |member| {
+                    const slot: u32 = @intCast(member);
                     heap.drop(
                         self.catalog(),
                         self.slotSchema(frame.function, slot),
@@ -674,7 +749,9 @@ pub const Session = struct {
         var at: usize = 0;
         for (0..pinned.suspension.frames.len) |index| {
             const registers = self.machine().registersOf(index);
-            for (self.machine().spillsAt(index)) |slot| {
+            var spills = self.machine().spillsAt(index).iterator();
+            while (spills.next()) |member| {
+                const slot: u32 = @intCast(member);
                 registers[slot] = pinned.words[at];
                 at += 1;
             }
@@ -825,7 +902,14 @@ pub const Session = struct {
     }
 
     fn startBase(self: *Session, arguments: []const u8) Error!base.Session {
-        return base.Session.start(self.allocator, self.executable, arguments, self.effects);
+        const joined = if (self.binding) |binding|
+            try std.mem.concat(self.allocator, u8, &.{ binding.admittedLiteral().bytes, arguments })
+        else
+            arguments;
+        defer if (self.binding != null) self.allocator.free(joined);
+        var result = try base.Session.start(self.allocator, self.executable, joined, self.effects);
+        result.bindLiterals(self.code.literalLease(), 0);
+        return result;
     }
 
     fn restored(self: *Session, state: []const u8, replied: bool, effect: u32) Error!base.Session {
@@ -837,6 +921,7 @@ pub const Session = struct {
         ) catch |err| return internalBridge(err);
         errdefer result.deinit();
         result.transitions = self.transitions;
+        result.bindLiterals(self.code.literalLease(), 0);
         if (replied) result.replyBridge(self.program_identity, effect, self.command) catch |err|
             return internalBridge(err);
         return result;
@@ -1018,7 +1103,7 @@ pub const Session = struct {
         machine_value: Native,
         out: *std.ArrayList(u8),
     ) Error!Projection {
-        const helper = self.code.projector orelse return .rejected;
+        const helper = self.code.roleImage(.projector) orelse return .rejected;
         const entry = helper.program.functions[@intCast(helper.program.roots.entry)];
         if (entry.inputs.len != 1) return error.InvalidState;
         const input = entry.layout.slots[@intCast(entry.inputs[0])];

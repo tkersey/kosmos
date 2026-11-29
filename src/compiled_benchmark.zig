@@ -173,6 +173,7 @@ fn outcomeHead(encoded: []const u8) !OutcomeHead {
 }
 
 pub const ResidentRun = struct {
+    first_drive_ns: u64 = 0,
     restore_ns: u64,
     drive_ns: u64,
     cpu_ns: u64,
@@ -274,7 +275,9 @@ fn publishAll(
             control,
             .{ .quantum = quantum, .checkpoint = .receipt },
         ).result;
-        result.drive_ns += since(io, started);
+        const drive_ns = since(io, started);
+        if (result.publications == 0) result.first_drive_ns = drive_ns;
+        result.drive_ns += drive_ns;
         result.cpu_ns += cpuSince(io, cpu_started);
         defer a.free(publication.outcome.encoded);
         defer if (publication.checkpoint) |receipt| storage.free(receipt.state);

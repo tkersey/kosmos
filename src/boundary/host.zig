@@ -235,6 +235,35 @@ const State = struct {
     builtin_allocator: std.mem.Allocator,
     objects: Objects,
     builtin: ?trusted.Artifact = null,
+    plans: std.ArrayList(Entry) = .empty,
+    plans_max: usize,
+    next_plan: usize = 0,
+
+    const Entry = struct { identity: Digest, plan: *session.Plan };
+
+    fn sharePlan(self: *State, prepared: *session.Prepared) !void {
+        assert(self.objects.busy and self.plans_max != 0);
+        const identity = try prepared.runtime.identity();
+        for (self.plans.items) |entry| {
+            if (!std.mem.eql(u8, &entry.identity, &identity)) continue;
+            prepared.plan.?.release();
+            prepared.plan = entry.plan.retain();
+            return;
+        }
+        const plan = try session.Plan.create(self.registry_allocator);
+        errdefer plan.release();
+        const entry: Entry = .{ .identity = identity, .plan = plan };
+        if (self.plans.items.len < self.plans_max) {
+            try self.plans.append(self.registry_allocator, entry);
+        } else {
+            const evicted = &self.plans.items[self.next_plan];
+            evicted.plan.release();
+            evicted.* = entry;
+            self.next_plan = (self.next_plan + 1) % self.plans_max;
+        }
+        prepared.plan.?.release();
+        prepared.plan = plan.retain();
+    }
 
     fn prepare(
         self: *State,
@@ -245,13 +274,14 @@ const State = struct {
         assert(self.objects.busy);
         var runtime = self.builtin orelse try session.builtin(self.builtin_allocator);
         errdefer if (self.builtin == null) runtime.deinit();
-        const prepared = try prepareRuntime(allocator, image, &runtime, selected);
+        const prepared = try prepareRuntime(self, allocator, image, &runtime, selected);
         self.builtin = runtime;
         return prepared;
     }
 };
 
 fn prepareRuntime(
+    owner: *State,
     a: std.mem.Allocator,
     image: []const u8,
     runtime: *const trusted.Artifact,
@@ -259,6 +289,9 @@ fn prepareRuntime(
 ) (session.Error || @import("../direct/qualification.zig").Error)!session.Prepared {
     if (selected != .core) try @import("../direct/qualification.zig").checkRuntime(runtime);
     var prepared = try session.Prepared.initWithRuntime(a, image, runtime);
+    errdefer prepared.deinit();
+    try owner.sharePlan(&prepared);
+    if (selected == .core) try prepared.selectCompiled(owner.registry_allocator);
     prepared.realization = selected;
     prepared.force_base = prepared.root == .authored;
     return prepared;
@@ -273,6 +306,7 @@ pub fn createHost(
     const owner = try registry_allocator.create(State);
     errdefer registry_allocator.destroy(owner);
     owner.* = .{
+        .plans_max = capacities.prepared,
         .registry_allocator = registry_allocator,
         .builtin_allocator = builtin_allocator,
         .objects = try .init(registry_allocator, .{
@@ -310,6 +344,8 @@ pub fn HostOf(comptime compiler: type) type {
             const owner = self.ownerState();
             const allocator = owner.registry_allocator;
             try owner.objects.deinit(allocator);
+            for (owner.plans.items) |entry| entry.plan.release();
+            owner.plans.deinit(allocator);
             if (owner.builtin) |*runtime| runtime.deinit();
             allocator.destroy(owner);
         }
@@ -432,7 +468,7 @@ pub fn HostOf(comptime compiler: type) type {
             return held.create(
                 session.Prepared,
                 prepareRuntime,
-                .{ allocator, image, held.object, .core },
+                .{ self.ownerState(), allocator, image, held.object, .core },
             );
         }
         pub fn derive(
@@ -1099,7 +1135,11 @@ fn deriveFrom(
 ) (session.Error || @import("../direct/qualification.zig").Error)!session.Prepared {
     if (selected != .core) try @import("../direct/qualification.zig").check(source);
     var copy = try source.clone();
-    copy.force_base = force_base orelse (source.root == .authored);
+    errdefer copy.deinit();
+    const use_base = force_base orelse (source.root == .authored);
+    if (selected == .core and !use_base)
+        try copy.selectCompiled(copy.plan.?.allocator);
+    copy.force_base = use_base;
     copy.realization = selected;
     return copy;
 }

@@ -9,6 +9,18 @@ const repr = @import("repr.zig");
 
 pub const returned: u32 = std.math.maxInt(u32);
 pub const operands_max = 64;
+pub const inline_slots = 256;
+
+pub const Work = struct {
+    operand_visits: u64 = 0,
+    live_members: u64 = 0,
+};
+
+pub fn extent(count: usize, extra: usize) error{LimitExceeded}!u32 {
+    const limit = std.math.maxInt(u32);
+    if (count > limit or extra > limit - count) return error.LimitExceeded;
+    return @intCast(count + extra);
+}
 
 pub const Range = struct {
     start: u32 = 0,
@@ -118,6 +130,7 @@ pub const Move = struct { destination: u32, source: u32, dup: bool };
 
 pub const Edge = struct {
     block: u32,
+    drop_block: u32 = 0,
     moves: Range = .{},
     drops: Range = .{},
     returned_schema: u32 = 0,
@@ -280,6 +293,7 @@ pub const Op = struct {
     target: u32 = 0,
     alternate: u32 = 0,
     list: Range = .{},
+    spill: u32 = 0,
     block: u32 = 0,
 };
 
@@ -313,12 +327,9 @@ pub const Image = struct {
     entry: u32,
     slots_max: u32,
     moves_max: u32,
+    operands_max: u32,
 
     pub fn terminator(self: *const Image, block: u32) Op {
         return self.ops[self.blocks[block].terminator()];
-    }
-
-    pub fn spills(self: *const Image, block: u32) []const u32 {
-        return self.terminator(block).list.of(u32, self.indices);
     }
 };

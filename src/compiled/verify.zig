@@ -49,6 +49,7 @@ pub const Subject = struct {
     facts: data.activation_flow.View,
     catalog: *const repr.Catalog,
     image: *const kci.Image,
+    anchored: []const sets.Root,
 
     pub fn of(compiled: *const lower.Compiled) Subject {
         return .{
@@ -56,11 +57,12 @@ pub const Subject = struct {
             .facts = compiled.facts,
             .catalog = &compiled.catalog,
             .image = &compiled.image,
+            .anchored = compiled.anchored,
         };
     }
 };
 
-pub const Report = struct { functions: u32, blocks: u32, ops: u32 };
+pub const Report = struct { functions: u32, blocks: u32, ops: u32, work: kci.Work = .{} };
 
 pub fn validate(
     allocator: std.mem.Allocator,
@@ -84,6 +86,7 @@ pub fn validate(
     return .{
         .functions = @intCast(subject.program.functions.len),
         .blocks = blocks,
+        .work = validator.work,
         .ops = @intCast(subject.image.ops.len),
     };
 }
@@ -100,7 +103,6 @@ pub fn straight(moves: []const kci.Move, drops: []const kci.Drop, reads: *Bits) 
 }
 
 const Symbol = u64;
-const none: Symbol = std.math.maxInt(Symbol);
 
 const Counts = struct {
     ops: usize = 0,
@@ -121,23 +123,29 @@ fn usesFields(op: kci.Op, comptime fields: anytype) bool {
 const Validator = struct {
     program: ir.Program,
     pool: *const sets.Pool,
+    anchored: []const sets.Root,
+    overlay: sets.Pool,
+    resume_assigned: Bits,
+    resume_read: Bits,
     live: []const []const sets.Root,
     catalog: *const repr.Catalog,
     kci: *const kci.Image,
     diagnostic: *Diagnostic,
     cursor: Counts = .{},
     moves_max: u32 = 0,
+    operands_max: u32 = 0,
+    multiplicity: []u8,
     guards: Bits,
     layout: []const p.Id = &.{},
     function: u32 = 0,
     current: u32 = 0,
     position: u32 = 0,
+    expanded: bool = false,
     before: Bits,
-    after: Bits,
+    work: kci.Work = .{},
     owned: Bits,
     target: Bits,
     assigned: Bits,
-    keep: Bits,
     seen: Bits,
     available: Bits,
     marks: Bits,
@@ -151,21 +159,25 @@ const Validator = struct {
         var slots: usize = 0;
         for (subject.program.functions) |function|
             slots = @max(slots, function.layout.slots.len);
+        const base = subject.facts.pool.base orelse return error.InvalidTranslation;
         var result: Validator = undefined;
         result = .{
             .program = subject.program,
             .pool = subject.facts.pool,
+            .anchored = subject.anchored,
+            .overlay = .overlay(arena, base),
+            .resume_assigned = try .initEmpty(arena, slots),
+            .resume_read = try .initEmpty(arena, slots),
             .live = subject.facts.live,
             .catalog = subject.catalog,
             .kci = subject.image,
             .diagnostic = diagnostic,
+            .multiplicity = try arena.alloc(u8, slots),
             .guards = try .initEmpty(arena, subject.program.blocks.len),
             .before = undefined,
-            .after = undefined,
             .owned = undefined,
             .target = undefined,
             .assigned = undefined,
-            .keep = undefined,
             .seen = undefined,
             .available = undefined,
             .marks = undefined,
@@ -175,9 +187,11 @@ const Validator = struct {
             .alive = try arena.alloc(u32, slots),
             .sources = try arena.alloc(u32, slots),
         };
-        const bitsets = .{ "before", "after", "owned", "target", "assigned", "keep", "seen" };
-        inline for (bitsets ++ .{ "available", "marks" }) |name|
-            @field(result, name) = try .initEmpty(arena, slots);
+        const bitsets = .{ "before", "owned", "target", "assigned", "seen", "available" };
+        inline for (bitsets) |name|
+            @field(result, name) = try .initEmpty(arena, @min(slots, kci.inline_slots));
+        result.marks = try .initEmpty(arena, slots);
+        @memset(result.multiplicity, 0);
         return result;
     }
 
@@ -191,7 +205,7 @@ const Validator = struct {
         return error.InvalidTranslation;
     }
 
-    fn items(
+    fn rangeItems(
         self: *Validator,
         comptime name: []const u8,
         range: kci.Range,
@@ -201,7 +215,15 @@ const Validator = struct {
         if (range.start != cursor.* or range.start > all.len or range.len > all.len - range.start)
             return self.fail(.bounds);
         cursor.* += range.len;
-        const section = all[range.start..][0..range.len];
+        return all[range.start..][0..range.len];
+    }
+
+    fn items(
+        self: *Validator,
+        comptime name: []const u8,
+        range: kci.Range,
+    ) Error!@FieldType(kci.Image, name) {
+        const section = try self.rangeItems(name, range);
         if (comptime std.mem.eql(u8, name, "drops")) {
             for (section, 0..) |item, i| {
                 if (i > 0 and section[i - 1].slot >= item.slot) return self.fail(.drop);
@@ -234,7 +256,8 @@ const Validator = struct {
             if (@field(self.cursor, name) != @field(self.kci, name).len)
                 return self.fail(.bounds);
         }
-        if (self.kci.moves_max != self.moves_max) return self.fail(.summary);
+        if (self.kci.moves_max != self.moves_max or self.kci.operands_max != self.operands_max)
+            return self.fail(.summary);
         for (self.kci.blocks, 0..) |item, id| {
             if (item.guard == self.guards.isSet(id)) continue;
             self.function = @intCast(self.program.blocks[id].function);
@@ -248,7 +271,8 @@ const Validator = struct {
         const program = self.program;
         if (self.kci.blocks.len != program.blocks.len or
             self.kci.functions.len != program.functions.len or
-            self.live.len != program.blocks.len) return self.fail(.image);
+            self.anchored.len != program.blocks.len or self.live.len != program.blocks.len)
+            return self.fail(.image);
         if (self.kci.slots_max != self.version.len) return self.fail(.summary);
         if (self.kci.entry != program.roots.entry or
             program.roots.entry >= program.functions.len) return self.fail(.image);
@@ -267,29 +291,28 @@ const Validator = struct {
             return self.fail(.summary);
         const inputs = try self.items("indices", lowered.inputs);
         if (inputs.len != function.inputs.len) return self.fail(.summary);
+        self.operands_max = @max(self.operands_max, lowered.inputs.len);
         for (inputs, function.inputs) |actual, expected| {
             if (actual != expected or actual >= self.layout.len) return self.fail(.summary);
         }
         const rows = self.live[@intCast(function.entry)];
-        if (rows.len == 0) self.target.unsetAll() else try self.load(&self.target, rows[0]);
-        self.seen.unsetAll();
-        for (try self.items("drops", lowered.input_drops)) |item| {
-            if (item.slot >= inputs.len or self.seen.isSet(item.slot)) return self.fail(.summary);
-            const slot = inputs[item.slot];
-            if (item.schema != self.layout[slot] or !self.counted(slot) or self.target.isSet(slot))
-                return self.fail(.summary);
-            self.seen.set(item.slot);
-        }
+        const row = if (rows.len == 0) sets.empty else rows[0];
+        const drops = try self.items("drops", lowered.input_drops);
+        var dropped: usize = 0;
         for (inputs, 0..) |slot, ordinal| {
-            if (self.counted(slot) and !self.target.isSet(slot) and !self.seen.isSet(ordinal))
-                return self.fail(.summary);
+            if (!self.counted(slot) or self.pool.contains(row, slot)) continue;
+            if (dropped >= drops.len or drops[dropped].slot != ordinal or
+                drops[dropped].schema != self.layout[slot]) return self.fail(.summary);
+            dropped += 1;
         }
+        if (dropped != drops.len) return self.fail(.summary);
     }
 
     fn load(self: *Validator, bits: *Bits, root: sets.Root) Error!void {
         bits.unsetAll();
         var members = self.pool.iterator(root);
         while (members.next()) |member| {
+            self.work.live_members += 1;
             if (member >= self.layout.len) return self.fail(.image);
             bits.set(@intCast(member));
         }
@@ -310,8 +333,8 @@ const Validator = struct {
 
     fn reads(self: *Validator, raw: u32, slot: p.Id, schema: u32, reason: Reason) Error!void {
         const r = try self.register(raw);
-        if (slot >= self.layout.len or !self.before.isSet(@intCast(slot)) or
-            self.holds[r] != self.symbol(slot) or schema != self.layout[@intCast(slot)])
+        const row = self.live[self.current][self.position];
+        if (r != slot or !self.pool.contains(row, slot) or schema != self.layout[r])
             return self.fail(reason);
     }
 
@@ -332,24 +355,24 @@ const Validator = struct {
         const lowered = self.kci.blocks[id];
         if (lowered.ip > self.kci.ops.len or length >= self.kci.ops.len - lowered.ip)
             return self.fail(.bounds);
-        try self.load(&self.before, rows[0]);
-        self.owned.unsetAll();
-        @memset(self.holds[0..self.layout.len], none);
-        var members = self.before.iterator(.{});
-        while (members.next()) |slot| {
-            self.version[slot] = 0;
-            self.holds[slot] = self.symbol(slot);
-            if (self.counted(slot)) self.owned.set(slot);
-        }
         for (code.instructions, 0..) |*source, position| {
             self.position = @intCast(position);
-            try self.load(&self.before, rows[position]);
-            try self.load(&self.after, rows[position + 1]);
             const op = self.kci.ops[lowered.ip + position];
             try self.instruction(op, source, length - position);
         }
         self.position = @intCast(length);
-        try self.load(&self.before, rows[length]);
+        const count = self.pool.count(rows[length]);
+        self.expanded = lower.expandEdges(code.terminator, self.layout.len, count);
+        if (self.expanded) {
+            try self.load(&self.before, rows[length]);
+            self.owned.unsetAll();
+            var members = self.before.iterator(.{});
+            while (members.next()) |slot| {
+                self.version[slot] = 0;
+                self.holds[slot] = self.symbol(slot);
+                if (self.counted(slot)) self.owned.set(slot);
+            }
+        }
         try self.terminator(self.kci.terminator(id), code.terminator, id);
     }
 
@@ -372,34 +395,51 @@ const Validator = struct {
         const destination = source.destination;
         if (destination >= self.layout.len) return self.fail(.image);
         const operands = try self.items("operands", op.operands);
-        if (operands.len != source.operands.len or operands.len > kci.operands_max)
-            return self.fail(.operand);
-        for (operands, source.operands) |operand, slot|
-            try self.reads(operand.slot, slot, operand.schema, .operand);
-        for (operands, source.operands, 0..) |operand, slot, position| {
-            const dies = !self.after.isSet(@intCast(slot)) or slot == destination;
-            const take = dies and kci.consumes(code, position) and
-                std.mem.count(p.Id, source.operands, &.{slot}) == 1;
-            if (operand.owned != take) return self.fail(.owned);
-            if (!operand.owned or !self.counted(slot)) continue;
-            if (!self.owned.isSet(operand.slot)) return self.fail(.owned);
-            self.owned.unset(operand.slot);
-        }
-        try self.release(op.drops);
+        if (operands.len != source.operands.len) return self.fail(.operand);
+        self.operands_max = @max(self.operands_max, op.operands.len);
+        const after = self.live[self.current][self.position + 1];
+        try self.instructionOwnership(code, operands, source.*, after, op.drops);
         if (op.slot != destination or op.schema != self.layout[@intCast(destination)])
             return self.fail(.destination);
-        if (op.dead == self.after.isSet(@intCast(destination))) return self.fail(.dead);
+        if (op.dead == self.pool.contains(after, destination)) return self.fail(.dead);
         const literals = self.program.constants.len;
         const class = kci.classify(self.catalog, literals, code, operands, op.schema, op.immediate);
         if (op.class != class) return self.fail(.class);
-        if (self.counted(destination) and !op.dead) {
-            if (self.owned.isSet(op.slot)) return self.fail(.ownership);
-            self.owned.set(op.slot);
+    }
+
+    fn instructionOwnership(
+        self: *Validator,
+        code: kci.Code,
+        operands: []const kci.Operand,
+        source: ir.Instruction,
+        after: sets.Root,
+        range: kci.Range,
+    ) Error!void {
+        for (operands, source.operands) |operand, slot| {
+            self.work.operand_visits += 1;
+            try self.reads(operand.slot, slot, operand.schema, .operand);
+            self.multiplicity[operand.slot] +|= 1;
         }
-        self.define(op.slot);
-        var members = self.before.iterator(.{});
-        while (members.next()) |slot| try self.settled(slot, self.after.isSet(slot));
-        try self.settled(op.slot, self.after.isSet(op.slot));
+        const drops = try self.rangeItems("drops", range);
+        var dropped: usize = 0;
+        for (operands, 0..) |operand, position| {
+            self.work.operand_visits += 1;
+            const slot = operand.slot;
+            const dies = slot == source.destination or !self.pool.contains(after, slot);
+            const take = dies and self.multiplicity[slot] == 1 and kci.consumes(code, position);
+            if (operand.owned != take) return self.fail(.owned);
+            if (!dies or take or !self.counted(slot) or self.resume_read.isSet(slot)) continue;
+            if (dropped >= drops.len or drops[dropped].slot != slot or
+                drops[dropped].schema != self.layout[slot]) return self.fail(.drop);
+            dropped += 1;
+            self.resume_read.set(slot);
+        }
+        if (dropped != drops.len) return self.fail(.drop);
+        for (operands) |operand| {
+            self.work.operand_visits += 1;
+            self.multiplicity[operand.slot] = 0;
+            self.resume_read.unset(operand.slot);
+        }
     }
 
     fn settled(self: *Validator, slot: usize, expected: bool) Error!void {
@@ -429,9 +469,9 @@ const Validator = struct {
             .branch => usesFields(op, value ++ .{ "target", "alternate" }),
             .switch_variant => usesFields(op, value ++ .{"list"}),
             .unpack_product => usesFields(op, value ++ .{ "list", "target" }),
-            .call => usesFields(op, call_fields ++ .{ "alternate", "list" }),
+            .call => usesFields(op, call_fields ++ .{ "alternate", "spill" }),
             .tail_call => usesFields(op, call_fields),
-            .perform => usesFields(op, value ++ .{ "drops", "target", "alternate", "list" }),
+            .perform => usesFields(op, value ++ .{ "drops", "target", "alternate", "spill" }),
             else => false,
         };
         if (!used) return self.fail(.terminator);
@@ -452,6 +492,10 @@ const Validator = struct {
     fn returning(self: *Validator, op: kci.Op, code: kci.Code, slot: p.Id) Error!void {
         if (op.code != code) return self.fail(.terminator);
         try self.reads(op.slot, slot, op.schema, .terminator);
+        if (!self.expanded) {
+            if ((try self.items("drops", op.drops)).len != 0) return self.fail(.drop);
+            return;
+        }
         try self.release(op.drops);
         var members = self.before.iterator(.{});
         while (members.next()) |member| try self.settled(member, member == slot);
@@ -502,13 +546,18 @@ const Validator = struct {
         const destinations = try self.items("indices", op.list);
         if (destinations.len != unpack.destinations.len or
             destinations.len != layout.children.len) return self.fail(.destination);
-        self.available.unsetAll();
-        self.available.setUnion(self.before);
+        if (self.expanded) {
+            self.available.unsetAll();
+            self.available.setUnion(self.before);
+        }
         for (destinations, unpack.destinations, layout.children) |actual, expected, child| {
             const slot = try self.register(actual);
-            if (slot != expected or self.available.isSet(slot) or self.layout[slot] != child)
+            if (slot != expected or self.layout[slot] != child)
                 return self.fail(.destination);
+            if (!self.expanded) continue;
+            if (self.available.isSet(slot)) return self.fail(.destination);
             self.available.set(slot);
+            self.version[slot] = 0;
             self.define(slot);
             if (self.counted(slot)) self.owned.set(slot);
         }
@@ -524,82 +573,122 @@ const Validator = struct {
         if (op.code != expected or op.target != call.function or op.slot != 0 or
             call.arguments.len != callee.inputs.len) return self.fail(.terminator);
         if (!op.guard) return self.fail(.guard);
-        try self.retained(call.next);
+        const anchor = try self.anchorRow(call.next);
         const operands = try self.items("operands", op.operands);
-        if (operands.len != call.arguments.len or operands.len > kci.operands_max)
-            return self.fail(.operand);
+        if (operands.len != call.arguments.len) return self.fail(.operand);
+        self.operands_max = @max(self.operands_max, op.operands.len);
         for (operands, call.arguments) |operand, slot| {
-            try self.reads(operand.slot, slot, operand.schema, .operand);
-            if (self.counted(slot) and !self.owned.isSet(operand.slot)) return self.fail(.owned);
+            self.work.operand_visits += 1;
+            if (slot >= self.layout.len or operand.slot != slot or
+                operand.schema != self.layout[@intCast(slot)]) return self.fail(.operand);
+            const take = !self.overlay.contains(anchor, slot) and
+                !self.resume_read.isSet(operand.slot);
+            if (take != operand.owned) return self.fail(.owned);
+            self.resume_read.set(operand.slot);
         }
-        self.seen.unsetAll();
         for (operands) |operand| {
-            const slot = operand.slot;
-            const take = !self.keep.isSet(slot) and !self.seen.isSet(slot);
-            if (operand.owned != take) return self.fail(.owned);
-            self.seen.set(slot);
-            if (operand.owned and self.counted(slot)) self.owned.unset(slot);
+            self.work.operand_visits += 1;
+            self.resume_read.unset(operand.slot);
         }
-        try self.release(op.drops);
-        if (tail) {
-            if (op.list.len != 0) return self.fail(.spill);
-            self.keep.unsetAll();
-        }
-        try self.spilled(op);
-        if (!tail) try self.edge(op.alternate, call.next, &self.keep, callee.result, null);
+        if ((try self.items("drops", op.drops)).len != 0) return self.fail(.drop);
+        if (op.spill != (if (tail) @as(u32, 0) else self.current + 1))
+            return self.fail(.spill);
+        if (!tail) try self.mappedEdge(op.alternate, call.next, callee.result, null, 0);
     }
 
     fn performing(self: *Validator, op: kci.Op, perform: ir.Perform) Error!void {
         if (op.code != .perform) return self.fail(.terminator);
         if (perform.capability != null or perform.bodies.len != 0 or
-            perform.use_site_capabilities.len != 0 or
-            perform.effect >= self.program.effects.len or op.target != perform.effect)
-            return self.fail(.effect);
-        try self.reads(op.slot, perform.payload, op.schema, .effect);
-        try self.retained(perform.next);
-        try self.release(op.drops);
-        try self.spilled(op);
+            perform.use_site_capabilities.len != 0 or perform.effect >= self.program.effects.len or
+            op.target != perform.effect or op.slot != perform.payload or
+            op.schema != self.layout[op.slot]) return self.fail(.effect);
+        const anchor = try self.anchorRow(perform.next);
+        const drops = try self.items("drops", op.drops);
+        const release_payload = self.counted(op.slot) and !self.overlay.contains(anchor, op.slot);
+        if (drops.len != @intFromBool(release_payload)) return self.fail(.drop);
+        if (release_payload and (drops[0].slot != op.slot or drops[0].schema != op.schema))
+            return self.fail(.drop);
+        if (op.spill != self.current + 1) return self.fail(.spill);
         const effect = self.program.effects[@intCast(perform.effect)];
-        try self.edge(op.alternate, perform.next, &self.keep, effect.result, null);
+        try self.mappedEdge(op.alternate, perform.next, effect.result, null, 0);
     }
 
-    fn spilled(self: *Validator, op: kci.Op) Error!void {
-        const spills: []const u32 = switch (op.code) {
-            .tail_call => &.{},
-            else => try self.items("indices", op.list),
-        };
-        var members = self.keep.iterator(.{});
-        for (spills) |slot| {
-            if (members.next() != slot) return self.fail(.spill);
-        }
-        if (members.next() != null) return self.fail(.spill);
-        var live = self.before.iterator(.{});
-        while (live.next()) |slot| {
-            if (self.owned.isSet(slot) != (self.keep.isSet(slot) and self.counted(slot)))
-                return self.fail(.spill);
-        }
-    }
-
-    fn retained(self: *Validator, next: ir.Edge) Error!void {
+    fn anchorRow(self: *Validator, next: ir.Edge) Error!sets.Root {
         try self.successor(next);
-        try self.load(&self.target, self.live[@intCast(next.block)][0]);
-        self.keep.unsetAll();
-        self.keep.setUnion(self.target);
+        const live = self.live[@intCast(next.block)][0];
+        var row = live;
         for (next.assignments) |assignment| {
-            if (assignment.destination >= self.layout.len) return self.fail(.edge);
-            self.keep.unset(@intCast(assignment.destination));
+            row = self.overlay.remove(row, assignment.destination) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else self.fail(.spill);
         }
-        for (next.assignments) |assignment| switch (assignment.source) {
-            .slot => |slot| if (self.target.isSet(@intCast(assignment.destination))) {
-                if (slot >= self.layout.len) return self.fail(.edge);
-                self.keep.set(@intCast(slot));
-            },
-            .returned => {},
-        };
-        var members = self.keep.iterator(.{});
-        while (members.next()) |slot| {
-            if (!self.before.isSet(slot)) return self.fail(.edge);
+        for (next.assignments) |assignment| {
+            if (assignment.source != .slot or !self.pool.contains(live, assignment.destination))
+                continue;
+            row = self.overlay.insert(row, assignment.source.slot) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else self.fail(.spill);
         }
+        if (self.anchored[self.current] != row) return self.fail(.spill);
+        return row;
+    }
+
+    fn mappedEdge(
+        self: *Validator,
+        index: u32,
+        next: ir.Edge,
+        result: ?p.Id,
+        scrutinee: ?u32,
+        drop_block: u32,
+    ) Error!void {
+        try self.successor(next);
+        if (index != self.cursor.edges or index >= self.kci.edges.len) return self.fail(.bounds);
+        self.cursor.edges += 1;
+        const actual = self.kci.edges[index];
+        if (actual.block != next.block or actual.drop_block != drop_block) return self.fail(.edge);
+        const moves = try self.items("moves", actual.moves);
+        if ((try self.items("drops", actual.drops)).len != 0)
+            return self.fail(.ownership);
+        const live = self.live[@intCast(next.block)][0];
+        for (next.assignments) |arg| self.resume_assigned.set(@intCast(arg.destination));
+        defer for (next.assignments) |arg| self.resume_assigned.unset(@intCast(arg.destination));
+        var used: usize = 0;
+        var returned = false;
+        for (next.assignments) |arg| {
+            if (!self.pool.contains(live, arg.destination)) continue;
+            if (used >= moves.len) return self.fail(.move);
+            const move = moves[used];
+            used += 1;
+            if (move.destination != arg.destination) return self.fail(.move);
+            switch (arg.source) {
+                .slot => |slot| {
+                    if (move.source != slot) return self.fail(.move);
+                    const kept = self.pool.contains(live, slot) and
+                        !self.resume_assigned.isSet(move.source);
+                    const dup = self.counted(slot) and (kept or
+                        self.resume_read.isSet(move.source));
+                    if (move.dup != dup) return self.fail(.dup);
+                    self.resume_read.set(move.source);
+                },
+                .returned => {
+                    if (move.source != kci.returned) return self.fail(.move);
+                    const schema = result orelse return self.fail(.move);
+                    if (move.dup != (returned and self.catalog.counted(schema)))
+                        return self.fail(.dup);
+                    returned = true;
+                },
+            }
+        }
+        if (used != moves.len) return self.fail(.move);
+        const consume = if (scrutinee) |s| self.counted(s) and !self.resume_read.isSet(s) and
+            (!self.pool.contains(live, s) or self.resume_assigned.isSet(s)) else false;
+        if (actual.consume != consume) return self.fail(.ownership);
+        for (moves) |move| if (move.source != kci.returned) self.resume_read.unset(move.source);
+        self.moves_max = @max(self.moves_max, actual.moves.len);
+        const counted_result = if (result) |schema| self.catalog.counted(schema) else false;
+        if (actual.returned_schema != (result orelse 0) or
+            actual.returned_drop != (!returned and counted_result))
+            return self.fail(.ownership);
+        const direct = drop_block == 0 and straight(moves, &.{}, &self.marks);
+        if (actual.straight != direct) return self.fail(.class);
     }
 
     fn successor(self: *Validator, next: ir.Edge) Error!void {
@@ -621,11 +710,13 @@ const Validator = struct {
         result: ?p.Id,
         scrutinee: ?u32,
     ) Error!void {
+        if (!self.expanded)
+            return self.mappedEdge(index, next, result, scrutinee, self.current + 1);
         if (index != self.cursor.edges or index >= self.kci.edges.len) return self.fail(.bounds);
         self.cursor.edges += 1;
         const lowered = self.kci.edges[index];
         try self.successor(next);
-        if (lowered.block != next.block) return self.fail(.edge);
+        if (lowered.block != next.block or lowered.drop_block != 0) return self.fail(.edge);
         const moves = try self.items("moves", lowered.moves);
         const drops = try self.items("drops", lowered.drops);
         try self.load(&self.target, self.live[@intCast(next.block)][0]);
@@ -674,7 +765,6 @@ const Validator = struct {
         next: ir.Edge,
         available: *const Bits,
     ) Error!void {
-        if (moves.len > lower.moves_max) return self.fail(.move);
         self.seen.unsetAll();
         var ordinal_min: usize = 0;
         for (moves) |item| {

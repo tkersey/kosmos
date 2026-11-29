@@ -179,6 +179,7 @@ pub const Values = struct {
     schemas: []const p.Schema,
     store: *Store,
     constants: []const p.Literal = &.{},
+    prepared_literals: ?[]const @import("literal.zig").Literal = null,
     facts: ?data.admission.SchemaFacts = null,
     traits: ?data.traits.Facts = null,
     /// The restricted base retains ordinary recursive data as shared records.
@@ -187,6 +188,8 @@ pub const Values = struct {
     offsets: ?*ElementOffsets = null,
 
     pub fn constant(self: *Values, id: p.Id) Error!g.Value {
+        if (self.prepared_literals) |entries|
+            return entries[@intCast(id)].base(self.store, self.schemas);
         return self.store.literal(self.schemas, self.constants[@intCast(id)]);
     }
 

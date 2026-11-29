@@ -38,7 +38,10 @@ pub const Error = Errors(driver.Driver.start) || Errors(driver.Driver.pump) ||
     BaseAllowanceExhausted,
 };
 
+const Binding = @import("../compiled/guest.zig").Binding;
 const code_types = @import("../compiled/code.zig");
+const literal_source = @import("../compiled/literals.zig");
+const base_literal = @import("../interpreter_v2/literal.zig");
 
 pub const Selection = union(enum) {
     base,
@@ -47,28 +50,32 @@ pub const Selection = union(enum) {
     refused: code_types.Refusal,
 };
 
-const Plan = struct {
+pub const Plan = struct {
     allocator: std.mem.Allocator,
     references: std.atomic.Value(usize) = .init(1),
     busy: std.atomic.Value(bool) = .init(false),
     code: ?*driver.CompiledCode = null,
     refusal: ?code_types.Refusal = null,
+    base_core: ?*artifact.Core = null,
+    base_entries: [5][]const base_literal.Literal = @splat(&.{}),
 
-    fn create(a: std.mem.Allocator) !*Plan {
+    pub fn create(a: std.mem.Allocator) !*Plan {
         const plan = try a.create(Plan);
         plan.* = .{ .allocator = a };
         return plan;
     }
 
-    fn retain(self: *Plan) *Plan {
+    pub fn retain(self: *Plan) *Plan {
         const prior = self.references.fetchAdd(1, .monotonic);
         std.debug.assert(prior > 0 and prior < std.math.maxInt(usize));
         return self;
     }
 
-    fn release(self: *Plan) void {
+    pub fn release(self: *Plan) void {
         if (self.references.fetchSub(1, .acq_rel) != 1) return;
         if (self.code) |code| code.release();
+        if (self.base_core) |core| core.release();
+        for (self.base_entries) |entries| self.allocator.free(entries);
         self.allocator.destroy(self);
     }
 
@@ -76,13 +83,60 @@ const Plan = struct {
         if (self.busy.swap(true, .acquire)) return null;
         defer self.busy.store(false, .release);
         if (self.code) |code| return code;
-        if (self.refusal) |refusal| if (refusal != .allocation) return null;
+        if (self.refusal) |refusal| if (refusal != .allocation) {
+            try self.prepareBase(selected);
+            return null;
+        };
         const args = .{ a, selected.core, &self.refusal };
         switch (try repr.decide(.selection, driver.CompiledCode.create, args)) {
             .done => |code| self.code = code,
             .refused => self.refusal = .allocation,
         }
+        if (self.refusal) |reason| if (reason != .allocation) {
+            try self.prepareBase(selected);
+        };
         return self.code;
+    }
+
+    fn prepareBase(self: *Plan, selected: trusted.View) !void {
+        if (self.base_core != null) return;
+        selected.core.retain() catch return;
+        errdefer selected.core.release();
+        var count: usize = 0;
+        errdefer for (self.base_entries[0..count]) |*entries| {
+            self.allocator.free(entries.*);
+            entries.* = &.{};
+        };
+        for (&self.base_entries, 0..) |*entries, i| {
+            const admitted = if (i == 0) selected.program() else selected.helpers()[i - 1];
+            entries.* = try literal_source.prepareBase(self.allocator, admitted);
+            count += 1;
+        }
+        self.base_core = selected.core;
+    }
+
+    fn keepBase(context: *anyopaque) void {
+        const self: *Plan = @ptrCast(@alignCast(context));
+        _ = self.retain();
+    }
+
+    fn releaseBase(context: *anyopaque) void {
+        const self: *Plan = @ptrCast(@alignCast(context));
+        self.release();
+    }
+
+    pub fn baseLiterals(self: *Plan) ?base_literal.Lease {
+        if (self.busy.swap(true, .acquire)) return null;
+        defer self.busy.store(false, .release);
+        if (self.code) |code| return code.literalLease();
+        const core = self.base_core orelse return null;
+        return .{
+            .artifact_id = core.identity,
+            .roles = self.base_entries,
+            .context = self,
+            .retain_fn = keepBase,
+            .release_fn = releaseBase,
+        };
     }
 
     fn selection(self: *Plan) Selection {
@@ -102,6 +156,7 @@ pub const Prepared = struct {
     root: Root,
     realization: Realization = runtime_types.default_realization,
     plan: ?*Plan = null,
+    binding: ?*Binding = null,
     force_base: bool = true,
     pub fn init(a: std.mem.Allocator, image: []const u8) Error!Prepared {
         return initRealization(a, image, runtime_types.default_realization);
@@ -157,12 +212,15 @@ pub const Prepared = struct {
             &identity,
             &(try guest.admitted()).identity(),
         )) return error.GuestIdentityMismatch;
+        const binding = try Binding.create(a, &guest, try trusted.view(&runtime));
+        errdefer if (binding) |owned| owned.release();
         return .{
             .guest = guest,
             .runtime = runtime,
             .realization = selected,
             .root = try lineage_root.ofAdmitted(a, &runtime),
             .plan = try Plan.create(a),
+            .binding = binding,
         };
     }
     pub fn clone(self: *const Prepared) Error!Prepared {
@@ -177,27 +235,57 @@ pub const Prepared = struct {
             .realization = self.realization,
             .plan = if (self.plan) |plan| plan.retain() else null,
             .force_base = self.force_base,
+            .binding = if (self.binding) |owned| owned.retain() else null,
         };
     }
     pub fn deinit(self: *Prepared) void {
         if (self.plan) |plan| plan.release();
         self.plan = null;
+        if (self.binding) |owned| owned.release();
+        self.binding = null;
         self.guest.deinit();
         self.runtime.deinit();
     }
     pub fn selectCompiled(self: *Prepared, a: std.mem.Allocator) !void {
         const plan = self.plan orelse return error.InvalidState;
-        _ = try plan.select(a, try trusted.view(&self.runtime));
+        _ = try self.selectGuest(try plan.select(a, try trusted.view(&self.runtime)));
         self.force_base = false;
     }
     pub fn selection(self: *const Prepared) Selection {
         if (self.force_base) return .base;
-        return if (self.plan) |plan| plan.selection() else .base;
+        const selected = if (self.plan) |plan| plan.selection() else return .base;
+        if (selected != .compiled) return selected;
+        const binding = self.binding orelse return selected;
+        return switch (binding.state.load(.acquire)) {
+            .ready => selected,
+            .cold, .preparing => .pending,
+            .allocation => .{ .refused = .allocation },
+            .excess => .{ .refused = .{ .guest_extent = .{
+                .guest = binding.guest_id,
+                .extent = binding.extent,
+            } } },
+        };
     }
     pub fn code(self: *const Prepared) Error!?*driver.CompiledCode {
         if (self.force_base) return null;
         const plan = self.plan orelse return null;
-        return plan.select(plan.allocator, try trusted.view(&self.runtime));
+        return self.selectGuest(try plan.select(plan.allocator, try trusted.view(&self.runtime)));
+    }
+    fn selectGuest(
+        self: *const Prepared,
+        candidate: ?*driver.CompiledCode,
+    ) Error!?*driver.CompiledCode {
+        const selected = candidate orelse return null;
+        if (comptime !code_types.supported) return null;
+        const binding = self.binding orelse return selected;
+        return if (try binding.prepare(selected)) selected else null;
+    }
+    pub fn executor(self: *const Prepared) Error!driver.Preparation {
+        return .{
+            .code = try self.code(),
+            .binding = self.binding,
+            .literals = if (self.plan) |plan| plan.baseLiterals() else null,
+        };
     }
     pub fn baseReference(self: *const Prepared) Prepared {
         var borrowed = self.*;
@@ -402,13 +490,13 @@ pub const Session = struct {
         origin: ?Root,
         fuel: *Fuel,
     ) Error!Session {
-        var execution = try driver.Driver.startOuterRooted(
+        var execution = try driver.Driver.startBound(
             a,
             &prepared.guest,
             selected,
             initial,
             origin,
-            try prepared.code(),
+            try prepared.executor(),
         );
         {
             errdefer execution.deinit();

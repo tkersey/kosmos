@@ -266,9 +266,13 @@ fn droppedSpill(m: *Mutable, random: std.Random, undo: *Undo) !bool {
     const block = m.suspensions[random.uintLessThan(usize, m.suspensions.len)];
     const index = m.blocks[block].terminator();
     const op = m.ops[index];
-    if (op.list.len == 0) return false;
-    const spill = op.list.start + random.uintLessThan(u32, op.list.len);
-    const slot = m.indices.items[spill];
+    const row = m.compiled.spills(block);
+    const count = row.count();
+    if (count == 0) return false;
+    var members = row.iterator();
+    const skip = random.uintLessThan(usize, count);
+    for (0..skip) |_| _ = members.next();
+    const slot: u32 = @intCast(members.next().?);
     const schema = m.layoutOf(block)[slot];
     undo.op = .{ .index = index, .value = op };
     if (random.boolean()) {
@@ -278,11 +282,7 @@ fn droppedSpill(m: *Mutable, random: std.Random, undo: *Undo) !bool {
         m.ops[index].drops = .{ .start = start, .len = op.drops.len + 1 };
         return true;
     }
-    const start: u32 = @intCast(m.indices.items.len);
-    for (op.list.of(u32, m.compiled.image.indices), op.list.start..) |member, at| {
-        if (at != spill) try m.indices.append(m.allocator, member);
-    }
-    m.ops[index].list = .{ .start = start, .len = op.list.len - 1 };
+    m.ops[index].spill = 0;
     return true;
 }
 

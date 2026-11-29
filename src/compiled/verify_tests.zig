@@ -342,7 +342,7 @@ const Probes = struct {
             switch (op.code) {
                 .switch_variant => try self.index(.case_index, op.list, m.indices.items),
                 .unpack_product => try self.index(.unpack_destination, op.list, m.indices.items),
-                .perform, .call => try self.index(.spill, op.list, m.indices.items),
+                .perform, .call => if (self.first(.spill)) try self.leaf("spill.value", &op.spill),
                 else => {},
             }
             if (op.code == .call or op.code == .tail_call) {

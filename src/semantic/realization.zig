@@ -156,7 +156,7 @@ fn compiledCut(
     } else return null;
     if (anchor.parameters.len != 1) return null;
     const parameter = anchor.parameters[0];
-    if (std.mem.indexOfScalar(u32, parked.spills, @intCast(parameter.slot)) == null) return null;
+    if (!parked.spills.contains(parameter.slot)) return null;
     const catalog = session.catalog();
     const service_layout = catalog.layouts[@intCast(parameter.schema)];
     if (service_layout.kind != .product or
@@ -273,6 +273,9 @@ fn reify(
     defer a.free(input);
     var helper = try base.Session.start(a, selected.helperExecutable(0), input, .{});
     defer helper.deinit();
+    if (session.literals) |cache| {
+        if (cache.matches(selected.identity())) helper.bindLiterals(cache, 1);
+    }
     const outcome = try lineage_root.run(&helper, fuel);
     if (outcome != .completed) return error.InvalidRecovery;
     return admitProjection(a, guest, try helper.bytes(&outcome.completed));
@@ -393,6 +396,10 @@ fn inspectAnchor(
                 .{},
             );
             defer validator.deinit();
+            if (session.literals) |cache| {
+                if (cache.matches(selected.identity()))
+                    validator.bindLiterals(cache, helper_index + 1);
+            }
             const outcome = try lineage_root.run(&validator, fuel);
             if (outcome != .completed) return error.InvalidRecovery;
             var valid = try projection.decode(

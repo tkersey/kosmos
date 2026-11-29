@@ -7,6 +7,7 @@ const ops = @import("../base/ops.zig");
 const p = data.program;
 
 pub const Word = u64;
+pub const Literal = @import("../interpreter_v2/literal.zig").Literal;
 pub const immortal: u32 = std.math.maxInt(u32);
 pub const Error = error{ OutOfMemory, InvalidState, InvalidValue, InvalidScalar, NotInteger };
 
@@ -289,6 +290,10 @@ pub fn elements(word: Word) [*]Word {
     return base + sequenceHeader(word).offset;
 }
 
+pub fn repeated(word: Word) bool {
+    return word != 0 and sequenceHeader(word).capacity == 0;
+}
+
 pub fn storage(word: Word) [*]Word {
     return @ptrFromInt(@as(usize, @intCast(word)) + @sizeOf(SequenceHeader));
 }
@@ -488,6 +493,14 @@ pub const Heap = struct {
         return word;
     }
 
+    pub fn repeatedSequence(self: *Heap, count: u32) Error!Word {
+        std.debug.assert(!self.mortal and count != 0);
+        const word = try self.allocate(3);
+        sequenceHeader(word).* = .{ .rc = immortal, .len = count, .capacity = 0, .offset = 0 };
+        storage(word)[0] = 0;
+        return word;
+    }
+
     pub fn blob(self: *Heap, count: usize) Error!Word {
         std.debug.assert(count != 0);
         const counted = try self.extent(count);
@@ -599,8 +612,7 @@ pub const Repr = struct {
     schemas: []const p.Schema,
     catalog: *const Catalog,
     heap: *Heap,
-    constants: []const Word = &.{},
-    literals: []const p.Literal = &.{},
+    literals: []const Literal = &.{},
 
     pub fn adopt(self: *const Repr, value: Native) Word {
         if (!value.owned and self.catalog.counted(value.schema)) dup(value.word);
@@ -613,12 +625,12 @@ pub const Repr = struct {
 
     pub fn constant(self: *Repr, id: p.Id) Error!Native {
         const index = std.math.cast(usize, id) orelse return error.InvalidState;
-        if (index >= self.constants.len) return error.InvalidState;
-        return .{ .word = self.literal(index), .schema = self.literals[index].schema };
+        if (index >= self.literals.len) return error.InvalidState;
+        return .{ .word = self.literal(index), .schema = self.literals[index].source.schema };
     }
 
     pub fn literal(self: *const Repr, index: usize) Word {
-        return self.constants[index];
+        return self.literals[index].word;
     }
 
     pub fn checkedBits(_: *Repr, _: p.Schema, value: Native) Error![8]u8 {
@@ -721,7 +733,7 @@ pub const Repr = struct {
 
     pub fn get(self: *Repr, items: Items, at: u64) Error!Native {
         if (at >= items.count) return error.InvalidState;
-        const result = elements(items.word)[@intCast(at)];
+        const result = elements(items.word)[if (repeated(items.word)) 0 else @intCast(at)];
         if (self.catalog.counted(items.element)) dup(result);
         return .{ .word = result, .schema = items.element };
     }
@@ -732,9 +744,13 @@ pub const Repr = struct {
     }
 
     fn duplicate(self: *Repr, items: Items, to: [*]Word, from: usize, count: usize) void {
-        const source = elements(items.word)[from..][0..count];
-        @memcpy(to[0..count], source);
-        if (self.catalog.counted(items.element)) for (source) |element| dup(element);
+        if (repeated(items.word)) {
+            @memset(to[0..count], storage(items.word)[0]);
+        } else {
+            const source = elements(items.word)[from..][0..count];
+            @memcpy(to[0..count], source);
+            if (self.catalog.counted(items.element)) for (source) |element| dup(element);
+        }
         self.heap.statistics.copied += 1;
         self.heap.statistics.copied_words += count;
     }

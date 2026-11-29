@@ -2,6 +2,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("src/semantic/session.zig");
+const setup = @import("src/compiled/w6_setup.zig");
+const restore_benchmark = @import("src/compiled/restore_benchmark.zig");
+const checked = @import("src/compiled/checked_image.zig");
 const benchmark = @import("src/compiled_benchmark.zig");
 const lower = @import("src/compiled/lower.zig");
 const verify = @import("src/compiled/verify.zig");
@@ -11,8 +14,6 @@ const engine = @import("src/compiled/engine.zig");
 const w6 = @import("src/compiled/w6.zig");
 const data = @import("horos_data");
 const repr = @import("src/compiled/repr.zig");
-const codec = @import("src/compiled/codec.zig");
-const projection = @import("src/semantic/projection.zig");
 const fuzz = @import("src/compiled/fuzz.zig");
 
 const Output = struct {
@@ -43,6 +44,7 @@ const Sample = struct {
     drive_ns: u64,
     cpu_ns: u64,
     restore_ns: u64,
+    first_drive_ns: ?u64 = null,
     identical: bool,
     segments: ?u64 = null,
     detail: ?benchmark.Result = null,
@@ -82,6 +84,7 @@ fn residentSample(context: *const Context, form: Form, round: usize) !Sample {
         .drive_ns = run.drive_ns,
         .cpu_ns = run.cpu_ns,
         .restore_ns = run.restore_ns,
+        .first_drive_ns = run.first_drive_ns,
         .segments = run.segments,
         .identical = identical,
     };
@@ -194,6 +197,7 @@ const Counting = struct {
     backing: std.mem.Allocator,
     live: usize = 0,
     peak: usize = 0,
+    allocations: usize = 0,
 
     fn allocator(self: *Counting) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{
@@ -212,6 +216,7 @@ const Counting = struct {
     fn alloc(context: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
         const self: *Counting = @ptrCast(@alignCast(context));
         const result = self.backing.rawAlloc(n, alignment, ra) orelse return null;
+        self.allocations += 1;
         self.grow(n);
         return result;
     }
@@ -277,74 +282,217 @@ fn requirementCommand(context: *Context, out: Output) !void {
     });
 }
 
-fn compilePair(context: *Context, out: Output, selected: trusted.View, round: usize) !void {
+fn compilePlan(context: *Context, out: Output, selected: trusted.View, round: usize) !void {
     var meter: Counting = .{ .backing = context.a };
     var refusal: ?code_types.Refusal = null;
-    const started = std.Io.Clock.awake.now(context.io);
-    const pair = try code_types.Shared.create(meter.allocator(), selected.core, &refusal) orelse
+    const clock = std.Io.Clock.awake;
+    const start = clock.now(context.io);
+    const plan = try code_types.Shared.create(meter.allocator(), selected.core, &refusal) orelse
         return error.CompilationRefused;
-    const total_ns = benchmark.since(context.io, started);
-    defer pair.release();
-    if (!pair.qualifies(selected.identity())) return error.CompilationRefused;
-    try out.emit(.{
-        .kind = "compile_pair",
-        .round = round,
-        .total_ns = total_ns,
-        .peak_bytes = meter.peak,
-    });
+    const total_ns = benchmark.since(context.io, start);
+    defer plan.release();
+    if (!plan.qualifies(selected.identity())) return error.CompilationRefused;
+    if (comptime code_types.supported) {
+        for (std.enums.values(code_types.Role), plan.reports) |role, report| {
+            _ = plan.roleImage(role) orelse return error.MissingRole;
+            if (report.ops == 0) return error.UncheckedRole;
+        }
+        try out.emit(.{
+            .kind = "compile_plan",
+            .round = round,
+            .artifact = &std.fmt.bytesToHex(selected.identity(), .lower),
+            .code_digest = &std.fmt.bytesToHex(plan.code_digest, .lower),
+            .total_ns = total_ns,
+            .peak_bytes = meter.peak,
+            .retained_bytes = meter.live,
+            .reports = plan.reports,
+        });
+    }
 }
 
 fn compileCommand(context: *Context, out: Output, runs: usize) !void {
     const selected = try trusted.view(&context.compiled.selected);
-    const program = context.compiled.main.program;
-    const entry = program.functions[@intCast(program.roots.entry)];
-    const schema = entry.layout.slots[@intCast(entry.inputs[0])];
-    const bytes = try projection.plannedBytes(context.a, try context.compiled.guest.admitted());
-    defer context.a.free(bytes);
+    const inputs = [1]*const data.program_image.Admitted{selected.program()} ++ selected.helpers();
     for (0..runs) |round| {
-        try compilePair(context, out, selected, round);
-        var counting: Counting = .{ .backing = context.a };
-        const allocator = counting.allocator();
-        const started = std.Io.Clock.awake.now(context.io);
-        var images: [5]*lower.Compiled = undefined;
-        images[0] = try lower.compile(allocator, selected.program(), .{});
-        defer images[0].deinit();
-        var built: usize = 1;
-        defer for (images[1..built]) |compiled| compiled.deinit();
-        for (selected.helpers(), images[1..]) |helper, *compiled| {
-            compiled.* = try lower.compile(allocator, helper, .{});
-            built += 1;
-        }
-        const lowered_ns = benchmark.since(context.io, started);
-        const lowered_peak = counting.peak;
-        const validating = std.Io.Clock.awake.now(context.io);
-        for (images) |compiled| {
+        try compilePlan(context, out, selected, round);
+        for (std.enums.values(code_types.Role), inputs) |role, admitted| {
+            var counting: Counting = .{ .backing = context.a };
+            const a = counting.allocator();
+            const start = std.Io.Clock.awake.now(context.io);
+            const image = try lower.compile(a, admitted, .{});
+            const lower_ns = benchmark.since(context.io, start);
+            defer image.deinit();
+            const validating = std.Io.Clock.awake.now(context.io);
             var diagnostic: verify.Diagnostic = .{};
-            _ = try verify.validate(allocator, .of(compiled), &diagnostic);
+            const report = try checked.validate(a, admitted, image, &diagnostic);
+            const validate_ns = benchmark.since(context.io, validating);
+            try out.emit(.{
+                .kind = "compile_role",
+                .round = round,
+                .role = role,
+                .image = &std.fmt.bytesToHex(admitted.identity(), .lower),
+                .lower_ns = lower_ns,
+                .validate_ns = validate_ns,
+                .peak_bytes = counting.peak,
+                .report = report,
+            });
         }
-        const validate_ns = benchmark.since(context.io, validating);
-        const decoding = std.Io.Clock.awake.now(context.io);
-        var immortal: repr.Heap = .{ .backing = allocator, .mortal = false };
-        defer immortal.deinit();
-        var decoder: codec.Codec = .{ .catalog = &images[0].catalog, .heap = &immortal };
-        defer decoder.deinit();
-        _ = try decoder.decode(schema, bytes);
-        const decode_ns = benchmark.since(context.io, decoding);
+    }
+}
+
+const Fixture = struct {
+    pub const State = [2][]const u8;
+    states: State,
+    root: [32]u8,
+    stream: benchmark.Stream,
+
+    fn create(context: *Context, host: *w6.Public.Host, root: [32]u8) !Fixture {
+        const capture = context.capture;
+        if (!std.mem.eql(u8, capture.image, w6.image) or
+            !std.mem.eql(u8, capture.initial, w6.state) or
+            capture.replies.len != w6.replies.len) return error.WrongCapture;
+        for (capture.replies, w6.replies) |actual, expected|
+            if (!std.mem.eql(u8, actual, expected)) return error.WrongCapture;
+        const result = try setup.start(context.a, host, root, w6.state);
+        errdefer for (result.states) |state| context.a.free(state);
+        const stream = context.stream;
+        var cuts: std.ArrayList(benchmark.Published) = .empty;
+        defer cuts.deinit(context.a);
+        const run = try benchmark.residentRun(context.io, context.a, .{
+            .image = w6.image,
+            .initial = result.states[0],
+            .replies = &w6.replies,
+        }, .base, &cuts);
+        if (run.guest_work != 2320 or cuts.items.len != 11 or cuts.items.len !=
+            stream.publications.len) return error.WrongTranscript;
+        for (cuts.items, stream.publications) |output, known| {
+            if (!std.mem.eql(u8, &output.outcome, &w6.sha256(known.outcome)) or
+                !std.mem.eql(u8, &output.checkpoint, &w6.sha256(known.checkpoint)) or
+                output.guest_work != known.guest_work or output.kind != known.kind)
+                return error.WrongTranscript;
+        }
+        if (!std.mem.eql(u8, result.states[1], stream.publications[0].checkpoint))
+            return error.WrongStartingCut;
+        return .{ .states = result.states, .root = result.root, .stream = stream };
+    }
+
+    fn sample(
+        self: Fixture,
+        context: *Context,
+        out: Output,
+        host: *w6.Public.Host,
+        prepared: @import("src/boundary/host.zig").Prepared,
+        artifact_id: [32]u8,
+        round: usize,
+        i: usize,
+    ) !void {
+        const clock = std.Io.Clock.awake;
+        var meter: Counting = .{ .backing = context.a };
+        const storage = if (round == 0) meter.allocator() else context.a;
+        const start = clock.now(context.io);
+        const resident = try host.restore(prepared, storage, self.states[i]);
+        const restore_ns = benchmark.since(context.io, start);
+        const allocations: ?usize = if (round == 0) meter.allocations else null;
+        defer host.discardResident(resident) catch @panic("W6 restore resident");
+        const binding = try host.runtimeBinding(resident);
+        if (!std.mem.eql(u8, &binding.artifact.digest, &artifact_id)) return error.WrongOrigin;
+        const drive_ns = try setup.advance(context.a, context.io, host, resident, self.stream
+            .publications[i].checkpoint);
+        const physical = try w6.Public.Diagnostics.physical(host, resident);
+        if (physical.executor != .compiled or physical.segments == 0) return error.WrongExecutor;
         try out.emit(.{
-            .kind = "compile",
+            .kind = "host_restore",
             .round = round,
-            .lower_ns = lowered_ns,
-            .validate_ns = validate_ns,
-            .decode_ns = decode_ns,
-            .total_ns = lowered_ns + validate_ns + decode_ns,
-            .peak_bytes = counting.peak,
-            .lowered_peak_bytes = lowered_peak,
-            .program_bytes = bytes.len,
-            .program_words = immortal.live_words,
-            .ops = images[0].image.ops.len,
-            .blocks = images[0].image.blocks.len,
+            .cut = i,
+            .producer = &std.fmt.bytesToHex(self.root, .lower),
+            .artifact = &std.fmt.bytesToHex(artifact_id, .lower),
+            .restore_ns = restore_ns,
+            .restore_allocations = allocations,
+            .first_drive_ns = drive_ns,
+            .segments = physical.segments,
         });
     }
+};
+
+fn phaseSamples(
+    context: *Context,
+    out: Output,
+    fixture: Fixture,
+    selected: *const trusted.Artifact,
+) !void {
+    const a = context.a;
+    const id = try selected.identity();
+    var prepared = try core.Prepared.initWithRuntime(a, w6.image, selected);
+    defer prepared.deinit();
+    try prepared.selectCompiled(a);
+    for (fixture.states, 0..) |state, cut| {
+        const phases = try restore_benchmark.phases(context.io, a, &prepared, state);
+        try out.emit(.{
+            .kind = "restore_phases",
+            .artifact = &std.fmt.bytesToHex(id, .lower),
+            .cut = cut,
+            .phases = phases,
+        });
+    }
+}
+
+fn prepareCommand(context: *Context, out: Output, rounds: usize) !void {
+    const a = context.a;
+    const host = try w6.Public.Host.create(a, .{ .prepared = 2, .resident = 1, .runtime = 2 });
+    defer host.destroy() catch @panic("W6 preparation host");
+    const parent = &context.compiled.selected;
+    const root = try parent.identity();
+    const fixture = try Fixture.create(context, host, root);
+    defer for (fixture.states) |state| a.free(state);
+    const guest = try context.compiled.guest.admitted();
+    var derived = try setup.derived(a, parent, guest);
+    defer derived.deinit();
+    const parent_bytes = try (try trusted.view(parent)).encode(a);
+    defer a.free(parent_bytes);
+    const derived_bytes = try (try trusted.view(&derived)).encode(a);
+    defer a.free(derived_bytes);
+    const ids = [_][32]u8{ root, try derived.identity() };
+    const bytes = [_][]const u8{ parent_bytes, derived_bytes };
+    const boundary = @import("src/boundary/host.zig");
+    var runtimes: [2]boundary.RuntimeArtifact = undefined;
+    var admitted: usize = 0;
+    defer for (runtimes[0..admitted]) |runtime|
+        host.releaseRuntime(runtime) catch @panic("W6 runtime");
+    var preparations: [2]boundary.Prepared = undefined;
+    var bound: usize = 0;
+    defer for (preparations[0..bound]) |prepared|
+        host.releasePrepared(prepared) catch @panic("W6 preparation");
+    for (ids, bytes, 0..) |id, encoded, i| {
+        var start = std.Io.Clock.awake.now(context.io);
+        runtimes[i] = try host.admitRuntime(a, encoded, id);
+        admitted += 1;
+        const admission_ns = benchmark.since(context.io, start);
+        start = std.Io.Clock.awake.now(context.io);
+        try host.validateRuntimeAgainst(runtimes[i], runtimes[0], a);
+        const policy_ns = benchmark.since(context.io, start);
+        start = std.Io.Clock.awake.now(context.io);
+        preparations[i] = try host.prepareWithRuntime(a, w6.image, runtimes[i]);
+        bound += 1;
+        const preparation_ns = benchmark.since(context.io, start);
+        try out.emit(.{
+            .kind = "host_preparation",
+            .artifact = &std.fmt.bytesToHex(id, .lower),
+            .root = &std.fmt.bytesToHex(root, .lower),
+            .guest = &std.fmt.bytesToHex(guest.identity(), .lower),
+            .admission_ns = admission_ns,
+            .policy_ns = policy_ns,
+            .preparation_ns = preparation_ns,
+        });
+    }
+    for (0..rounds + 1) |round| {
+        for (0..2) |k| {
+            const i = (round + k) % 2;
+            for (0..2) |cut|
+                try fixture.sample(context, out, host, preparations[i], ids[i], round, cut);
+        }
+    }
+    try phaseSamples(context, out, fixture, parent);
+    try phaseSamples(context, out, fixture, &derived);
 }
 
 const Conversion = struct { bytes: usize, base_ns: u64, to_base_ns: u64, from_base_ns: u64 };
@@ -407,7 +555,13 @@ pub fn main(init: std.process.Init) !void {
     var safe: std.heap.SafeAllocator = .init(pages, .{});
     const a = safe.allocator();
     const capture = try benchmark.loadCapture(io, arena, args[2]);
-    const stream = try benchmark.Stream.decode(arena, try benchmark.loadFile(io, arena, args[3]));
+    const raw = try benchmark.loadFile(io, arena, args[3]);
+    if (std.mem.eql(u8, args[1], "prepare-w6") and !std.mem.eql(
+        u8,
+        &std.fmt.bytesToHex(w6.sha256(raw), .lower),
+        "3a09fe67d0006326ca0efecce3b0c486dc914ed2a8d71be9857eba8c6caa80ca",
+    )) return error.WrongTranscript;
+    const stream = try benchmark.Stream.decode(arena, raw);
     var reference: std.ArrayList(benchmark.Published) = .empty;
     var prepared = try core.Prepared.initRealization(a, capture.image, .core);
     defer prepared.deinit();
@@ -432,7 +586,9 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, command, "replay")) return replayCommand(&context, out);
     if (std.mem.eql(u8, command, "bridge")) return bridgeCommand(&context, out);
     if (std.mem.eql(u8, command, "requirement")) return requirementCommand(&context, out);
-    if (std.mem.eql(u8, command, "compile"))
+    if (std.mem.eql(u8, command, "prepare-w6") and args.len == 5)
+        return prepareCommand(&context, out, try std.fmt.parseInt(usize, args[4], 10));
+    if (std.mem.eql(u8, command, "compile") and args.len == 5)
         return compileCommand(&context, out, try std.fmt.parseInt(usize, args[4], 10));
     if (!std.mem.eql(u8, command, "bench") or args.len < 6) return error.Usage;
     _ = try benchmark.residentRun(io, a, capture, .base, &reference);

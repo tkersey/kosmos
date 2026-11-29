@@ -211,14 +211,14 @@ pub const Execution = struct {
         fuel: *Fuel,
     ) !Execution {
         _ = try admit(prepared);
-        const restored = try capsules.restoreWithCodeAndFuel(
+        const restored = try capsules.restoreWithPreparationAndFuel(
             allocator,
             &prepared.guest,
             capsule.origin,
             &prepared.runtime,
             capsule.bytes,
             capsule.verifier,
-            if (fuel.bounded()) null else try prepared.code(),
+            try prepared.executor(),
             fuel,
         );
         return .{
