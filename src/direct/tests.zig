@@ -933,11 +933,12 @@ fn requestedCut(prepared: *const core.Prepared, input: []const u8) ![]u8 {
 }
 
 fn allocationsOf(
+    backing: std.mem.Allocator,
     comptime restore: anytype,
     prepared: *const core.Prepared,
     saved: []const u8,
 ) !usize {
-    var counting = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    var counting = std.testing.FailingAllocator.init(backing, .{ .resize_fail_index = 0 });
     var restored = try restore(counting.allocator(), prepared, saved);
     restored.deinit();
     return counting.alloc_index;
@@ -952,12 +953,15 @@ test "a lockstep restore exhausted while comparing its cut releases both session
     defer prepared.deinit();
     const saved = try requestedCut(&prepared, input);
     defer a.free(saved);
-    const sessions = try allocationsOf(core.Session.restore, &prepared.baseReference(), saved) +
-        try allocationsOf(direct.Session.restore, &prepared, saved);
-    const total = try allocationsOf(Lockstep.restore, &prepared, saved);
+    var relocating: Relocating = .{ .backing = a };
+    const backing = relocating.allocator();
+    const reference = prepared.baseReference();
+    const sessions = try allocationsOf(backing, core.Session.restore, &reference, saved) +
+        try allocationsOf(backing, direct.Session.restore, &prepared, saved);
+    const total = try allocationsOf(backing, Lockstep.restore, &prepared, saved);
     try std.testing.expect(sessions < total);
     for (sessions..total) |index| {
-        var failing = std.testing.FailingAllocator.init(a, .{
+        var failing = std.testing.FailingAllocator.init(backing, .{
             .fail_index = index,
             .resize_fail_index = 0,
         });
