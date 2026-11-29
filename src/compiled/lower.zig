@@ -171,7 +171,7 @@ fn build(
         .catalog = &compiled.catalog,
         .anchored = compiled.anchored,
         .limits = limits,
-        .uses = try arena.alloc(u32, slots_max),
+        .uses = try arena.alloc(u32, @min(slots_max, kci.inline_slots)),
         .multiplicity = try arena.alloc(u8, slots_max),
     };
     defer b.deinit();
@@ -233,11 +233,11 @@ pub fn successors(terminator: ir.Terminator, pair: *[2]ir.Edge) []const ir.Edge 
     return pair[0..1];
 }
 
-pub fn expandEdges(terminator: ir.Terminator, slots: usize, live: u64) bool {
+pub fn expandEdges(terminator: ir.Terminator, slots: usize) bool {
     if (slots > kci.inline_slots or ops.continuation(terminator) != null) return false;
     var pair: [2]ir.Edge = undefined;
     for (successors(terminator, &pair)) |next|
-        if (live -| 8 > next.assignments.len) return false;
+        if (slots -| 8 > next.assignments.len) return false;
     return true;
 }
 
@@ -354,8 +354,7 @@ const Builder = struct {
         for (block.instructions, 0..) |*instruction, position|
             try self.lowerInstruction(id, position, instruction, block.instructions.len);
         self.before_row = self.live[id][block.instructions.len];
-        const count = self.pool.count(self.before_row);
-        self.expanded = expandEdges(block.terminator, self.layout.len, count);
+        self.expanded = expandEdges(block.terminator, self.layout.len);
         if (self.expanded) try self.load(&self.before, self.before_row);
         var terminator = try self.lowerTerminator(block.terminator);
         terminator.block = @intCast(id);

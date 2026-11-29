@@ -154,6 +154,10 @@ fn qualify(width: usize, shape: Inputs) !void {
     const bytes = try fixture(arena.allocator(), width, sites, shape);
     const admitted = try data.program_image.Admitted.decode(a, bytes);
     defer admitted.deinit();
+    if (width > 256) try std.testing.expectError(
+        error.LimitExceeded,
+        lower.compile(a, admitted, .{ .moves = 256 }),
+    );
     const compiled = try lower.compile(a, admitted, .{});
     defer compiled.deinit();
     var at: verify.Diagnostic = .{};
@@ -161,6 +165,13 @@ fn qualify(width: usize, shape: Inputs) !void {
     try std.testing.expectEqual(width, compiled.image.operands_max);
     try std.testing.expectEqual(width, compiled.image.moves_max);
     try std.testing.expectEqual(width * 2, compiled.image.indices.len);
+    try std.testing.expectEqual(width * 2, compiled.image.operands.len);
+    const drops: usize = switch (shape) {
+        .distinct => 0,
+        .repeated => width,
+        .mixed => (width - 1) / 3 + 1,
+    };
+    try std.testing.expectEqual(drops, compiled.image.drops.len);
     try std.testing.expectEqual(width * 5, compiled.work.operand_visits);
     try std.testing.expectEqual(width * 5, report.work.operand_visits);
     try std.testing.expect(compiled.work.live_members <= width * 2 + 4);
@@ -188,10 +199,6 @@ fn qualify(width: usize, shape: Inputs) !void {
     try std.testing.expectError(error.InvalidTranslation, verify.validate(a, .of(compiled), &at));
     try std.testing.expectEqual(.spill, at.reason);
     @constCast(compiled.image.ops)[term].spill = 4;
-    if (width > 256) try std.testing.expectError(
-        error.LimitExceeded,
-        lower.compile(a, admitted, .{ .moves = 256 }),
-    );
     try compare(arena.allocator(), compiled, bytes, width);
 }
 

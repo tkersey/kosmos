@@ -140,3 +140,116 @@ test "role schema comparison accepts recursive aliases and distinguishes unequal
     right[1] = .{ .sum = &.{ 0, 2 } };
     try std.testing.expect(!try contracts.sameSchema(a, &left, 1, &right, 0));
 }
+
+const verify = @import("verify.zig");
+const lower = @import("lower.zig");
+const kci = @import("kci.zig");
+
+const Mutation = struct {
+    admitted: *const data.program_image.Admitted,
+    compiled: *lower.Compiled,
+    expected: verify.Diagnostic,
+
+    fn at(self: *Mutation, block: u32, position: u32) void {
+        self.expected = .{
+            .function = @intCast(self.compiled.program.blocks[block].function),
+            .block = block,
+            .position = position,
+        };
+    }
+
+    fn rejects(
+        self: *Mutation,
+        field: anytype,
+        value: @TypeOf(field.*),
+        reason: verify.Reason,
+    ) !void {
+        const saved = field.*;
+        field.* = value;
+        defer field.* = saved;
+        self.expected.reason = reason;
+        var result: verify.Diagnostic = .{};
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const checked = @import("checked_image.zig").validate(
+            arena.allocator(),
+            self.admitted,
+            self.compiled,
+            &result,
+        );
+        try std.testing.expectError(error.InvalidTranslation, checked);
+        try std.testing.expectEqual(self.expected, result);
+    }
+};
+
+fn successorEdges(image: kci.Image, op: kci.Op, pair: *[2]u32) []const u32 {
+    pair.* = .{ op.target, op.alternate };
+    return switch (op.code) {
+        .call, .perform => pair[1..],
+        .branch => pair,
+        .jump, .yield_value, .unpack_product => pair[0..1],
+        .switch_variant => op.list.of(u32, image.indices),
+        else => &.{},
+    };
+}
+
+fn corruptControl(mutation: *Mutation) !void {
+    const compiled = mutation.compiled;
+    const image = compiled.image;
+    const entry = image.functions[image.entry].entry;
+    mutation.at(entry, 0);
+    const header = &@constCast(image.blocks)[entry];
+    try mutation.rejects(&header.guard, false, .guard);
+    try mutation.rejects(&header.charge, header.charge + 1, .charge);
+    var spill: ?u32 = null;
+    var anchor: ?u32 = null;
+    var widest: kci.Range = .{};
+    var wide_block: u32 = 0;
+    for (image.blocks, compiled.facts.live, 0..) |block, live, i| {
+        if (live.len == 0) continue;
+        const op = image.ops[block.terminator()];
+        if (spill == null and (op.code == .call or op.code == .perform)) spill = @intCast(i);
+        if (anchor == null and (op.code == .call or op.code == .tail_call or op.code == .perform))
+            anchor = @intCast(i);
+        var pair: [2]u32 = undefined;
+        for (successorEdges(image, op, &pair)) |edge| {
+            const moves = image.edges[edge].moves;
+            if (moves.len <= widest.len) continue;
+            widest = moves;
+            wide_block = @intCast(i);
+        }
+    }
+    if (anchor) |block| {
+        mutation.at(block, @intCast(compiled.program.blocks[block].instructions.len));
+        const row = &@constCast(compiled.anchored)[block];
+        try mutation.rejects(row, row.* ^ 1, .spill);
+    }
+    if (spill) |block| {
+        mutation.at(block, @intCast(compiled.program.blocks[block].instructions.len));
+        const op = &@constCast(image.ops)[image.blocks[block].terminator()];
+        try mutation.rejects(&op.spill, 0, .spill);
+    }
+    try std.testing.expectEqual(image.moves_max, widest.len);
+    try std.testing.expect(widest.len != 0);
+    mutation.at(wide_block, @intCast(compiled.program.blocks[wide_block].instructions.len));
+    const move = &@constCast(image.moves)[widest.start + widest.len - 1];
+    const source: u32 = if (move.source == kci.returned) 0 else kci.returned;
+    try mutation.rejects(&move.source, source, .move);
+}
+
+test "all role validators locate corrupt guards charges suspension rows spills and moves" {
+    var runtime = try session.builtin(a);
+    defer runtime.deinit();
+    const owner = (try trusted.view(&runtime)).core;
+    var refusal: ?@import("code.zig").Refusal = null;
+    const code = (try Code.create(a, owner, &refusal)) orelse return error.MissingPlan;
+    defer code.release();
+    for (std.enums.values(contracts.Role)) |role| {
+        var mutation: Mutation = .{
+            .admitted = contracts.image(owner, role),
+            .compiled = code.roleImage(role) orelse return error.MissingRole,
+            .expected = .{},
+        };
+        try corruptControl(&mutation);
+    }
+}

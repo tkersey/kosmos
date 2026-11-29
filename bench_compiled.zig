@@ -396,8 +396,15 @@ const Fixture = struct {
         defer host.discardResident(resident) catch @panic("W6 restore resident");
         const binding = try host.runtimeBinding(resident);
         if (!std.mem.eql(u8, &binding.artifact.digest, &artifact_id)) return error.WrongOrigin;
-        const drive_ns = try setup.advance(context.a, context.io, host, resident, self.stream
-            .publications[i].checkpoint);
+        const next = self.stream.publications[i];
+        const drive_ns = try setup.advance(
+            context.a,
+            context.io,
+            host,
+            resident,
+            next.checkpoint,
+            next.outcome,
+        );
         const physical = try w6.Public.Diagnostics.physical(host, resident);
         if (physical.executor != .compiled or physical.segments == 0) return error.WrongExecutor;
         try out.emit(.{

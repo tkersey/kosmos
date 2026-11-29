@@ -245,7 +245,7 @@ pub const Engine = struct {
             if (index + 1 < sites.len and !self.returnsAs(sites[index + 1].function, op.target))
                 return error.InvalidState;
             const slots = self.image.functions[item.function].slots;
-            try self.reach(sites.len, base + slots);
+            try self.reach(sites.len, @as(u64, base) + slots);
             self.frames[index] = .{
                 .function = item.function,
                 .base = base,
@@ -748,7 +748,7 @@ pub const Engine = struct {
         const frame = self.frames[self.depth];
         const base = self.end(frame);
         const callee = self.image.functions[op.target];
-        if (op.guard) try self.reach(self.depth + 2, base + callee.slots);
+        if (op.guard) try self.reach(@as(u64, self.depth) + 2, @as(u64, base) + callee.slots);
         const inputs = callee.inputs.of(u32, self.image.indices);
         @call(.always_inline, gather, .{ self, op, self.registers.ptr + base, inputs });
         self.dropList(self.window(), op.drops);
@@ -766,7 +766,10 @@ pub const Engine = struct {
     fn tailCall(self: *Engine, op: kci.Op) Error!u32 {
         const frame = &self.frames[self.depth];
         const callee = self.image.functions[op.target];
-        if (op.guard) try self.reach(self.depth + 1, frame.base + callee.slots);
+        if (op.guard) try self.reach(
+            @as(u64, self.depth) + 1,
+            @as(u64, frame.base) + callee.slots,
+        );
         const arguments = self.word_scratch.get()[0..op.operands.len];
         @call(.always_inline, gather, .{ self, op, arguments.ptr, null });
         self.dropList(self.window(), op.drops);

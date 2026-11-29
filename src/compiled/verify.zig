@@ -159,6 +159,7 @@ const Validator = struct {
         var slots: usize = 0;
         for (subject.program.functions) |function|
             slots = @max(slots, function.layout.slots.len);
+        const narrow = @min(slots, kci.inline_slots);
         const base = subject.facts.pool.base orelse return error.InvalidTranslation;
         var result: Validator = undefined;
         result = .{
@@ -181,15 +182,15 @@ const Validator = struct {
             .seen = undefined,
             .available = undefined,
             .marks = undefined,
-            .version = try arena.alloc(u32, slots),
-            .holds = try arena.alloc(Symbol, slots),
-            .uses = try arena.alloc(u32, slots),
-            .alive = try arena.alloc(u32, slots),
-            .sources = try arena.alloc(u32, slots),
+            .version = try arena.alloc(u32, narrow),
+            .holds = try arena.alloc(Symbol, narrow),
+            .uses = try arena.alloc(u32, narrow),
+            .alive = try arena.alloc(u32, narrow),
+            .sources = try arena.alloc(u32, narrow),
         };
         const bitsets = .{ "before", "owned", "target", "assigned", "seen", "available" };
         inline for (bitsets) |name|
-            @field(result, name) = try .initEmpty(arena, @min(slots, kci.inline_slots));
+            @field(result, name) = try .initEmpty(arena, narrow);
         result.marks = try .initEmpty(arena, slots);
         @memset(result.multiplicity, 0);
         return result;
@@ -273,7 +274,7 @@ const Validator = struct {
             self.kci.functions.len != program.functions.len or
             self.anchored.len != program.blocks.len or self.live.len != program.blocks.len)
             return self.fail(.image);
-        if (self.kci.slots_max != self.version.len) return self.fail(.summary);
+        if (self.kci.slots_max != self.multiplicity.len) return self.fail(.summary);
         if (self.kci.entry != program.roots.entry or
             program.roots.entry >= program.functions.len) return self.fail(.image);
         const root = program.functions[@intCast(program.roots.entry)];
@@ -361,8 +362,7 @@ const Validator = struct {
             try self.instruction(op, source, length - position);
         }
         self.position = @intCast(length);
-        const count = self.pool.count(rows[length]);
-        self.expanded = lower.expandEdges(code.terminator, self.layout.len, count);
+        self.expanded = lower.expandEdges(code.terminator, self.layout.len);
         if (self.expanded) {
             try self.load(&self.before, rows[length]);
             self.owned.unsetAll();
@@ -680,7 +680,11 @@ const Validator = struct {
         if (used != moves.len) return self.fail(.move);
         const consume = if (scrutinee) |s| self.counted(s) and !self.resume_read.isSet(s) and
             (!self.pool.contains(live, s) or self.resume_assigned.isSet(s)) else false;
-        if (actual.consume != consume) return self.fail(.ownership);
+        if (actual.consume != consume) {
+            if (actual.consume and scrutinee != null and self.resume_read.isSet(scrutinee.?))
+                return self.fail(.released);
+            return self.fail(.ownership);
+        }
         for (moves) |move| if (move.source != kci.returned) self.resume_read.unset(move.source);
         self.moves_max = @max(self.moves_max, actual.moves.len);
         const counted_result = if (result) |schema| self.catalog.counted(schema) else false;

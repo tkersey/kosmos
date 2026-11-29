@@ -93,12 +93,20 @@ test "a failed guest decode releases its partial heap and a clone can retry" {
     defer fits.deinit();
     try fits.selectCompiled(a);
     const code = (try fits.code()).?;
-    var fault: std.testing.FailingAllocator = .init(a, .{});
     const runtime = try @import("../semantic/trusted.zig").view(&fits.runtime);
+    var control: std.testing.FailingAllocator = .init(a, .{});
+    const clean = (try guest.Binding.create(control.allocator(), &fits.guest, runtime)).?;
+    defer clean.release();
+    _ = try clean.literal();
+    const from = control.alloc_index;
+    try std.testing.expect(try clean.prepare(code));
+    const preparation_allocations = control.alloc_index - from;
+    try std.testing.expect(preparation_allocations > 1);
+    var fault: std.testing.FailingAllocator = .init(a, .{});
     const bound = (try guest.Binding.create(fault.allocator(), &fits.guest, runtime)).?;
     defer bound.release();
     _ = try bound.literal();
-    fault.fail_index = fault.alloc_index;
+    fault.fail_index = fault.alloc_index + preparation_allocations - 1;
     try std.testing.expect(!try bound.prepare(code));
     try std.testing.expectEqual(.allocation, bound.state.load(.acquire));
     try std.testing.expectEqual(0, bound.budget.live);
@@ -271,4 +279,42 @@ test "one generic plan executes compact unit sequences at their exact guest leng
         try std.testing.expect(result == .completed);
         try std.testing.expectEqualSlices(u8, length, try current.bytes(&result.completed));
     }
+}
+
+test "a live resident retains its guest and plan after Host cache eviction" {
+    const artifact = @import("../semantic/artifact.zig");
+    var root = try core.builtin(a);
+    defer root.deinit();
+    var distinct = try root.bundle();
+    distinct.evidence = "eviction";
+    const bytes = try artifact.encode(a, distinct);
+    defer a.free(bytes);
+    const host = try w6.Public.Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 1 });
+    defer host.destroy() catch @panic("busy eviction test Host");
+    const resident = acquired: {
+        const first = try host.prepare(a, w6.image, .core);
+        defer host.releasePrepared(first) catch @panic("lost original preparation");
+        break :acquired try host.restore(first, a, w6.state);
+    };
+    defer host.discardResident(resident) catch @panic("lost surviving resident");
+    const alternate = try host.admitRuntime(a, bytes, artifact.digest(bytes));
+    defer host.releaseRuntime(alternate) catch @panic("lost alternate runtime");
+    const second = try host.prepareWithRuntime(a, w6.image, alternate);
+    defer host.releasePrepared(second) catch @panic("lost alternate preparation");
+    try std.testing.expect(try w6.Public.Diagnostics.selection(host, second) == .compiled);
+    const before = try w6.Public.Diagnostics.physical(host, resident);
+    const binding = try host.runtimeBinding(resident);
+    try std.testing.expectEqual(try root.identity(), binding.artifact.digest);
+    const checkpoint = try host.checkpoint(resident, a);
+    defer a.free(checkpoint);
+    try std.testing.expectEqualSlices(u8, w6.state, checkpoint);
+    const decodes = guest.Test.decodes;
+    const encodes = guest.Test.encodes;
+    const published = try host.publish(resident, .{ .encoded = a }, .none, .{ .quantum = 1 });
+    defer a.free(published.outcome.encoded);
+    try std.testing.expectEqual(1, published.guest_work);
+    const after = try w6.Public.Diagnostics.physical(host, resident);
+    try std.testing.expect(after.executor == .compiled and after.segments > before.segments);
+    try std.testing.expectEqual(decodes, guest.Test.decodes);
+    try std.testing.expectEqual(encodes, guest.Test.encodes);
 }

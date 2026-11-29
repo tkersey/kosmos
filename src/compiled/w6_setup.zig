@@ -59,6 +59,7 @@ pub fn advance(
     host: *w6.Public.Host,
     resident: boundary.Resident,
     next: []const u8,
+    outcome: []const u8,
 ) !u64 {
     const start_time = std.Io.Clock.awake.now(io);
     const published = try host.publish(
@@ -71,7 +72,9 @@ pub fn advance(
     defer a.free(published.outcome.encoded);
     const receipt = published.checkpoint orelse return error.MissingCheckpoint;
     defer a.free(receipt.state);
-    if (published.guest_work != w6.quantum or !std.mem.eql(u8, next, receipt.state))
+    if (published.guest_work != w6.quantum or !std.mem.eql(u8, outcome, published.outcome.encoded))
+        return error.WrongOutcome;
+    if (!std.mem.eql(u8, next, receipt.state))
         return error.WrongCheckpoint;
     return @intCast(start_time.durationTo(end_time).nanoseconds);
 }

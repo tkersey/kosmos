@@ -245,6 +245,38 @@ test "overflowing the sum of two blob lengths propagates OutOfMemory through dec
 }
 
 const literal_source = @import("literals.zig");
+
+test "admitted literals share canonical base and compiled views for every schema tag" {
+    var pair: Pair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    const facts = try data.admission.schemas(pair.arena.allocator(), &schemas);
+    var random = std.Random.DefaultPrng.init(0x5eed);
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    for (0..schemas.len) |schema| {
+        bytes.clearRetainingCapacity();
+        try generate.value(a, random.random(), &schemas, schema, &bytes);
+        const source = [_]p.Literal{.{ .schema = schema, .bytes = bytes.items }};
+        try data.admission.value(a, &schemas, facts, source[0]);
+        const entries = try literal_source.prepare(pair.arena.allocator(), &pair.catalog, &source);
+        pair.values.prepared_literals = entries;
+        pair.native.literals = entries;
+        const base = try pair.values.constant(0);
+        const generic = try pair.native.constant(0);
+        try std.testing.expectEqual(pair.native.literal(0), generic.word);
+        try std.testing.expectEqualSlices(u8, bytes.items, try pair.encoded(generic));
+        try pair.agree(base, generic);
+        try pair.accessors(base, generic);
+    }
+    try std.testing.expectError(error.NonCanonical, data.admission.value(
+        a,
+        &schemas,
+        facts,
+        .{ .schema = 6, .bytes = &.{ 1, 1 } },
+    ));
+}
+
 const repeated_shapes = [_]p.Schema{
     .unit,
     .u8,
