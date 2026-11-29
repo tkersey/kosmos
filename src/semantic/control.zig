@@ -357,9 +357,9 @@ fn defineD(
 ) Error!Definition {
     return .{
         .unwind = try @import("unwind.zig").declare(e.b, m),
-        .execute = try e.b.declare(&.{m.schema}, m.schema, &.{}, &.{}),
+        .execute = try e.b.declare(&.{ m.schema, m.nodes.element }, m.schema, &.{}, &.{}),
         .execute_at = try e.b.declare(&.{
-            m.schema, try projection.schema(ir.Terminator, e.b),
+            m.schema, try projection.schema(ir.Terminator, e.b), m.nodes.element,
         }, m.schema, &.{}, &.{}),
         .jump = try e.b.declare(&.{
             m.schema, ref_type, control_type, m.frames.schema, edge_type, maybe_value,
@@ -804,8 +804,7 @@ fn emitExecute(
     const function = if (descriptor) d.execute_at else d.execute;
     const input = try e.param(function, 0);
     const current = try e.payload(try field(e, try roots(e, m, input), g.Roots, "current"), 1);
-    const found = try e.b.variable(m.nodes.optional);
-    const selected = try e.payload(try e.b.reference(found), 1);
+    const selected = try e.param(function, if (descriptor) 2 else 1);
     const control = try e.payload(try e.field(selected, 0), 0);
     const frame = try e.payload(try e.field(selected, 1), 1);
     const program = try m.field(e, input, .program);
@@ -844,11 +843,7 @@ fn emitExecute(
         }, operation, T, tag);
         cases[i] = .{ .variable = variable, .body = body };
     }
-    try e.b.define(function, try e.b.bind(found, try e.call(m.nodes.get, &.{
-        try m.field(e, input, .nodes), try e.field(current, 0),
-    }), try e.b.term(.{
-        .match_sum = .{ .value = term, .cases = &cases },
-    })));
+    try e.b.define(function, try e.b.term(.{ .match_sum = .{ .value = term, .cases = &cases } }));
 }
 
 fn emitExecuteJump(

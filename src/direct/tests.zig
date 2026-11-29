@@ -937,7 +937,7 @@ fn allocationsOf(
     prepared: *const core.Prepared,
     saved: []const u8,
 ) !usize {
-    var counting = std.testing.FailingAllocator.init(a, .{});
+    var counting = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
     var restored = try restore(counting.allocator(), prepared, saved);
     restored.deinit();
     return counting.alloc_index;
@@ -957,7 +957,10 @@ test "a lockstep restore exhausted while comparing its cut releases both session
     const total = try allocationsOf(Lockstep.restore, &prepared, saved);
     try std.testing.expect(sessions < total);
     for (sessions..total) |index| {
-        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
+        var failing = std.testing.FailingAllocator.init(a, .{
+            .fail_index = index,
+            .resize_fail_index = 0,
+        });
         try std.testing.expectError(
             error.OutOfMemory,
             Lockstep.restore(failing.allocator(), &prepared, saved),
@@ -2299,6 +2302,7 @@ const release_9_3_0 = struct {
     const artifact_sha256 = "07f2541d7237f57c684f7654eebba77339831ecc39ba8ae4b3a9142bd4c4e761";
     const runtime = @embedFile("../../test/direct/release-9.3.0/semantic-core.kar");
     const image = @embedFile("../../test/direct/release-9.3.0/loop.bpi3");
+    const bytes = @embedFile("../../test/direct/release-9.3.0/semantic-core.kar");
     const capsule = @embedFile("../../test/direct/release-9.3.0/outer-execution.capsule");
     const outcome = @embedFile("../../test/direct/release-9.3.0/outcome.bin");
     const receipt = @embedFile("../../test/direct/release-9.3.0/receipt.pst3");

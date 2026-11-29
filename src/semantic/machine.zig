@@ -41,7 +41,7 @@ pub fn define(b: *source.Builder) Error!Definition {
     const cache = try b.specialization(Definition, "kosmos.semantic.machine/1", 0);
     if (cache.cached) |saved| return saved;
     const e = try Author.init(b);
-    const program = try projection.schema(projection.Program, b);
+    const program = try projection.schema(projection.PlannedProgram, b);
     const header = try projection.schema(Header, b);
     const state = try projection.schema(projection.State, b);
     const frame = try frames.define(b);

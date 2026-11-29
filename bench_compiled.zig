@@ -299,7 +299,7 @@ fn compileCommand(context: *Context, out: Output, runs: usize) !void {
     const program = context.compiled.main.program;
     const entry = program.functions[@intCast(program.roots.entry)];
     const schema = entry.layout.slots[@intCast(entry.inputs[0])];
-    const bytes = try projection.programBytes(context.a, try context.compiled.guest.admitted());
+    const bytes = try projection.plannedBytes(context.a, try context.compiled.guest.admitted());
     defer context.a.free(bytes);
     for (0..runs) |round| {
         try compilePair(context, out, selected, round);

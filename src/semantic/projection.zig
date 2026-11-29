@@ -17,6 +17,96 @@ pub const Program = struct {
     live: []const []const []const data.program.Id,
     hints: []const data.binding_time.Hint,
 };
+pub const Rows = []const []const []const data.program.Id;
+
+pub const PlannedProgram = struct {
+    identity: [32]u8,
+    code: data.activation.Program,
+    schemas: data.admission.SchemaFacts,
+    uses: data.traits.Facts,
+    live: Rows,
+    hints: []const data.binding_time.Hint,
+    kill: Rows,
+};
+
+pub fn bytesForSchema(
+    a: std.mem.Allocator,
+    guest: *const data.program_image.Admitted,
+    schemas: []const data.program.Schema,
+    input_schema: data.program.Id,
+) ![]u8 {
+    return switch (try format(schemas, input_schema, null)) {
+        .public => programBytes(a, guest),
+        .planned => plannedBytes(a, guest),
+    };
+}
+
+pub const Format = enum { public, planned };
+
+pub fn format(schemas: anytype, root: u64, work: ?*u64) !Format {
+    @setEvalBranchQuota(100_000);
+    if (root >= schemas.len) return error.InvalidValue;
+    const record = schemas[@intCast(root)];
+    if (record != .product) return error.InvalidValue;
+    if (record.product.len == @typeInfo(Program).@"struct".field_names.len and
+        try Shape(native.info(Program)).matches(schemas, root, work)) return .public;
+    if (record.product.len == @typeInfo(PlannedProgram).@"struct".field_names.len and
+        try Shape(native.info(PlannedProgram)).matches(schemas, root, work)) return .planned;
+    return error.InvalidValue;
+}
+
+fn Shape(comptime expected: native.Info) type {
+    return struct {
+        fn matches(schemas: anytype, root: u64, work: ?*u64) error{RelationLimit}!bool {
+            if (root >= schemas.len) return false;
+            try data.admission.spend(work, 1);
+            const value = schemas[@intCast(root)];
+            const Tag = std.meta.Tag(@TypeOf(value));
+            return switch (expected) {
+                .unit => value == .unit,
+                .boolean => value == .boolean,
+                .integer => |T| value == @field(Tag, @typeName(T)),
+                .bytes => |n| if (n) |max|
+                    value == .bounded_bytes and value.bounded_bytes == max
+                else
+                    value == .bytes,
+                .text => |n| if (n) |max|
+                    value == .bounded_text and value.bounded_text == max
+                else
+                    value == .text,
+                .enumeration => |T| eql: {
+                    const tags = comptime native.enumTags(T);
+                    try data.admission.spend(work, tags.len);
+                    break :eql value == .enumeration and std.mem.eql(u32, value.enumeration, &tags);
+                },
+                .array => |array| value == .array and value.array.length == array.length and
+                    try Shape(array.element.contract).matches(schemas, value.array.element, work),
+                .sequence => |seq| eql: {
+                    const child = if (seq.maximum) |max| blk: {
+                        if (value != .vector or value.vector.maximum != max) return false;
+                        break :blk value.vector.element;
+                    } else blk: {
+                        if (value != .seq) return false;
+                        break :blk value.seq;
+                    };
+                    break :eql try Shape(seq.element.contract).matches(schemas, child, work);
+                },
+                .product, .sum => |Children, tag| eql: {
+                    if (value != @field(Tag, @tagName(tag))) return false;
+                    const parts = @field(value, @tagName(tag));
+                    const fields = @typeInfo(Children).@"struct".field_types;
+                    if (parts.len != fields.len) return false;
+                    inline for (fields, 0..) |Child, i| {
+                        if (!try Shape(Child.contract).matches(schemas, parts[i], work))
+                            return false;
+                    }
+                    break :eql true;
+                },
+            };
+        }
+    };
+}
+
 pub const State = data.process_state.State;
 pub const Error = wire.Error || std.mem.Allocator.Error || error{InvalidValue};
 
@@ -26,6 +116,18 @@ pub fn schema(comptime T: type, builder: *source.Builder) source.Error!data.prog
 }
 
 pub fn programBytes(a: std.mem.Allocator, admitted: *const data.program_image.Admitted) ![]u8 {
+    return encodeProgram(a, admitted, false);
+}
+
+pub fn plannedBytes(a: std.mem.Allocator, admitted: *const data.program_image.Admitted) ![]u8 {
+    return encodeProgram(a, admitted, true);
+}
+
+fn encodeProgram(
+    a: std.mem.Allocator,
+    admitted: *const data.program_image.Admitted,
+    comptime planned: bool,
+) ![]u8 {
     var analysis = try admitted.analysis(a);
     defer analysis.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
@@ -42,14 +144,68 @@ pub fn programBytes(a: std.mem.Allocator, admitted: *const data.program_image.Ad
         }
         target.* = entries;
     }
-    return encode(Program, a, .{
+    const program: Program = .{
         .identity = admitted.identity(),
         .code = admitted.program(),
         .schemas = admitted.schemaFacts(),
         .uses = admitted.traits(),
         .live = live,
         .hints = admitted.image().hints,
-    });
+    };
+    if (!planned) return encode(Program, a, program);
+    var work: u64 = std.math.maxInt(u64);
+    return encode(PlannedProgram, a, try plan(scratch, program, &work));
+}
+
+pub fn plan(a: std.mem.Allocator, program: Program, work: *u64) !PlannedProgram {
+    var selected: PlannedProgram = undefined;
+    inline for (comptime std.meta.fieldNames(Program)) |name| {
+        @field(selected, name) = @field(program, name);
+    }
+    selected.kill = try killRows(a, program.code, program.live, work);
+    return selected;
+}
+
+pub fn killRows(a: std.mem.Allocator, code: anytype, live: Rows, work: *u64) !Rows {
+    if (code.blocks.len != live.len) return error.InvalidValue;
+    try data.admission.spend(work, live.len);
+    const result = try a.alloc([]const []const data.program.Id, live.len);
+    for (result, code.blocks, live) |*rows, block, positions| {
+        if (positions.len == 0) {
+            rows.* = &.{};
+            continue;
+        }
+        if (positions.len - 1 != block.instructions.len) return error.InvalidValue;
+        try data.admission.spend(work, block.instructions.len);
+        const entries = try a.alloc([]const data.program.Id, block.instructions.len);
+        for (block.instructions, entries, 0..) |instruction, *entry, at|
+            entry.* = try row(a, positions[at], positions[at + 1], instruction.destination, work);
+        rows.* = entries;
+    }
+    return result;
+}
+
+fn row(
+    a: std.mem.Allocator,
+    before: []const data.program.Id,
+    after: []const data.program.Id,
+    destination: data.program.Id,
+    work: *u64,
+) ![]const data.program.Id {
+    try data.admission.spend(work, before.len);
+    try data.admission.spend(work, after.len);
+    var result: std.ArrayList(data.program.Id) = .empty;
+    var at: usize = 0;
+    var destination_live = false;
+    for (before) |slot| {
+        while (at < after.len and after[at] < slot) : (at += 1)
+            destination_live = destination_live or after[at] == destination;
+        if (slot != destination and (at == after.len or after[at] != slot))
+            try result.append(a, slot);
+    }
+    const tail = std.mem.indexOfScalar(data.program.Id, after[at..], destination);
+    if (!destination_live and tail == null) try result.append(a, destination);
+    return result.items;
 }
 
 pub fn stateBytes(

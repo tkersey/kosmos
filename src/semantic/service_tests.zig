@@ -30,7 +30,7 @@ test "persistent service separates guest slices base pauses projections and term
     defer a.free(guest_image);
     const guest_program = try data.program_image.Admitted.decode(a, guest_image);
     defer guest_program.deinit();
-    const program = try projection.programBytes(a, guest_program);
+    const program = try projection.plannedBytes(a, guest_program);
     defer a.free(program);
     const initial = try projection.encode(service.Initial, a, .{ .arguments = &.{} });
     defer a.free(initial);

@@ -551,7 +551,7 @@ fn emitAccessors(
             value,
             index,
             if (variant) .payload else .field,
-            try encodedRange(e, m, input, value, index, variant),
+            try encodedRange(e, m, input, value, index, variant, .admitted),
         );
         try b.define(entry, try e.when(try e.binary(.equal, try b.primitive(
             e.integer,
@@ -562,6 +562,8 @@ fn emitAccessors(
     }
 }
 
+const Encoding = enum { admitted, unchecked };
+
 pub fn encodedRange(
     e: Author,
     m: machines.Definition,
@@ -569,6 +571,7 @@ pub fn encodedRange(
     value: Id,
     index: Id,
     comptime variant: bool,
+    comptime encoding: Encoding,
 ) Error!Id {
     const b = e.b;
     const v = try values.define(b, m);
@@ -588,6 +591,7 @@ pub fn encodedRange(
         e,
         codec,
         variant,
+        encoding,
         program,
         types,
         index,
@@ -712,6 +716,7 @@ fn readChild(
     e: Author,
     codec: codecs.Definition,
     comptime variant: bool,
+    comptime encoding: Encoding,
     program: Id,
     types: Id,
     index: Id,
@@ -723,10 +728,23 @@ fn readChild(
     next: Id,
 ) Error!Id {
     const b = e.b;
-    var read = next;
-    read = try b.bind(end, try e.call(codec.skip, &.{
+    const scan = try e.call(codec.skip, &.{
         program, try b.reference(child_schema), bytes_value, try b.reference(start),
-    }), read);
+    });
+    const finish = switch (encoding) {
+        .unchecked => scan,
+        .admitted => blk: {
+            const limit = try b.pure(try b.primitive(e.integer, .blob_length, &.{bytes_value}, 0));
+            if (variant) break :blk limit;
+            const count = try b.primitive(e.integer, .sequence_length, &.{types}, 0);
+            break :blk try e.when(try e.binary(
+                .equal,
+                index,
+                try e.binary(.integer_sub, count, e.one),
+            ), limit, scan);
+        },
+    };
+    var read = try b.bind(end, finish, next);
     if (variant) {
         read = try b.bind(start, try b.pure(try e.field(try b.reference(decoded), 1)), read);
         read = try b.bind(child_schema, try b.pure(try e.required(
@@ -741,9 +759,14 @@ fn readChild(
             &.{ types, index },
             0,
         );
-        read = try b.bind(start, try e.call(codec.skip_fields, &.{
+        const scan_prefix = try e.call(codec.skip_fields, &.{
             program, prefix, bytes_value, e.zero,
-        }), read);
+        });
+        read = try b.bind(start, try e.when(
+            try e.binary(.equal, index, e.zero),
+            try b.pure(e.zero),
+            scan_prefix,
+        ), read);
         read = try b.bind(child_schema, try b.pure(try e.required(types, index)), read);
     }
     return read;

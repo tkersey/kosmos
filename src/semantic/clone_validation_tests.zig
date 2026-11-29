@@ -77,7 +77,7 @@ test "clone phase validation checks submitted mapping records cursors and work l
     var core = try prepare(false);
     defer core.deinit();
     const owner = try core.admitted();
-    const program = try projection.programBytes(a, owner);
+    const program = try projection.plannedBytes(a, owner);
     defer a.free(program);
     for (0..11) |case| {
         const cursor: u64 = switch (case) {
@@ -264,7 +264,7 @@ test "clone validation preserves mixed raw frames across the rebase cursor" {
     var core = try prepare(true);
     defer core.deinit();
     const owner = try core.admitted();
-    const program = try projection.programBytes(a, owner);
+    const program = try projection.plannedBytes(a, owner);
     defer a.free(program);
     for (0..3) |cursor| for ([_]bool{ false, true }) |malformed| {
         const arguments = try mixedCloneInput(owner.identity(), cursor, malformed);

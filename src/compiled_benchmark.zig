@@ -334,7 +334,12 @@ pub const Compiled = struct {
         const decoded = std.Io.Clock.awake.now(io);
         self.immortal = .{ .backing = a, .mortal = false };
         errdefer self.immortal.deinit();
-        const bytes = try projection.programBytes(a, try self.guest.admitted());
+        const bytes = try projection.bytesForSchema(
+            a,
+            try self.guest.admitted(),
+            program.schemas,
+            program_schema,
+        );
         defer a.free(bytes);
         var decoder: codec.Codec = .{ .catalog = &self.main.catalog, .heap = &self.immortal };
         defer decoder.deinit();

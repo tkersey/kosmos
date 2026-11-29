@@ -20,13 +20,13 @@ pub fn define(
     // Both searches are balanced. Empty intervals retain the ordinary rule,
     // including its treatment of invalid addresses and terminal instructions.
     const blocks = try b.declare(&.{
-        machine.schema, e.integer, e.integer, e.integer, e.integer,
+        step.activation, e.integer, e.integer, e.integer, e.integer, machine.program,
     }, step.result, &.{}, &.{});
     const positions = try b.declare(&.{
-        machine.schema, e.integer, e.integer, e.integer, e.integer,
+        step.activation, e.integer, e.integer, e.integer, e.integer, machine.program,
     }, step.result, &.{}, &.{});
     inline for (.{ false, true }) |instruction_search|
-        try emitSearch(e, step, machine, blocks, positions, instruction_search);
+        try emitSearch(e, step, blocks, positions, instruction_search);
     const state = try e.param(entry, 0);
     const root = try @import("control.zig").roots(e, machine, state);
     const id = try e.field(try e.payload(try e.field(
@@ -44,10 +44,11 @@ pub fn define(
         code,
         machines.index(data.activation.Program, "blocks"),
     )}, 0);
+    const activation = try e.tuple(step.activation, &.{ state, record });
     const active = try b.bind(selected, try e.call(machine.nodes.get, &.{
         try machine.field(e, state, .nodes), id,
     }), try e.when(try e.binary(.less, address, count), try e.call(blocks, &.{
-        state, address, try e.field(frame, 0), e.zero, count,
+        activation, address, try e.field(frame, 0), e.zero, count, program,
     }), try e.call(step.active, &.{state})));
     const status = try e.field(
         try machine.field(e, state, .header),
@@ -67,18 +68,18 @@ pub fn define(
 fn emitSearch(
     e: Author,
     step: steps.Definition,
-    machine: machines.Definition,
     blocks: Id,
     positions: Id,
     comptime instruction_search: bool,
 ) source.Error!void {
     const function = if (instruction_search) positions else blocks;
-    const state = try e.param(function, 0);
+    const activation = try e.param(function, 0);
+    const state = try e.field(activation, 0);
     const address = try e.param(function, 1);
     const position = try e.param(function, 2);
     const low = try e.param(function, 3);
     const high = try e.param(function, 4);
-    const program = try machine.field(e, state, .program);
+    const program = try e.param(function, 5);
     const code = try e.field(program, machines.index(projection.Program, "code"));
     const code_blocks = try e.field(code, machines.index(data.activation.Program, "blocks"));
     const selected = try e.required(code_blocks, if (instruction_search) address else low);
@@ -95,15 +96,25 @@ fn emitSearch(
     ));
     const target = if (instruction_search) position else address;
     const divide = try e.when(try e.binary(.less, target, middle), try e.call(function, &.{
-        state, address, position, low, middle,
-    }), try e.call(function, &.{ state, address, position, middle, high }));
+        activation, address, position, low, middle, program,
+    }), try e.call(function, &.{ activation, address, position, middle, high, program }));
     const leaf = if (instruction_search)
-        try emitInstructionLeaf(e, step, program, code, selected, state, address, low, instructions)
+        try emitInstructionLeaf(
+            e,
+            step,
+            program,
+            code,
+            selected,
+            activation,
+            address,
+            low,
+            instructions,
+        )
     else
         try e.when(try e.binary(.less, position, count), try e.call(positions, &.{
-            state, low, position, e.zero, count,
+            activation, low, position, e.zero, count, program,
         }), try e.call(step.control_at, &.{
-            state, try e.field(selected, machines.index(data.activation.Block, "terminator")),
+            activation, try e.field(selected, machines.index(data.activation.Block, "terminator")),
         }));
     try e.b.define(
         function,
@@ -123,7 +134,7 @@ fn emitInstructionLeaf(
     program: Id,
     code: Id,
     selected: Id,
-    state: Id,
+    activation: Id,
     address: Id,
     low: Id,
     instructions: Id,
@@ -141,15 +152,11 @@ fn emitInstructionLeaf(
         data.activation.Instruction,
         "destination",
     )));
-    const live = try e.required(try e.required(try e.field(
-        program,
-        machines.index(projection.Program, "live"),
-    ), address), try e.binary(.integer_add, low, e.one));
     const copies = try e.field(try e.field(
         program,
         machines.index(projection.Program, "uses"),
     ), machines.index(data.traits.Facts, "copy"));
     return try e.call(step.instruction_at, &.{
-        state, low, descriptor, layout, result, live, copies, try e.b.constant(bool, true),
+        activation, low, descriptor, layout, result, address, copies, try e.b.constant(bool, true),
     });
 }

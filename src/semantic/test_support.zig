@@ -141,7 +141,7 @@ pub fn expectNativeCutsWithReplies(
 ) !void {
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
-    const program = try projection.programBytes(a, admitted);
+    const program = try projection.plannedBytes(a, admitted);
     defer a.free(program);
     var guest = try native.Session.initImage(a, image, input);
     defer guest.deinit();

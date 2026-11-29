@@ -64,7 +64,7 @@ fn compare(
     admitted: *const data.program_image.Admitted,
     command: Command,
 ) !void {
-    const program = try projection.programBytes(a, admitted);
+    const program = try projection.plannedBytes(a, admitted);
     defer a.free(program);
     const before = try guest.checkpoint(a);
     defer a.free(before);

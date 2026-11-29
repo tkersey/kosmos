@@ -169,7 +169,12 @@ fn compiledCut(
     const machine = repr.fields(saved)[@intCast(recovery.layout.service_machine)];
     const program = repr.fields(machine)[@intCast(recovery.layout.machine_program)];
     if (program != session.guestProgramWord() orelse return null) return null;
-    if (!try sameGuest(a, session, guest)) return null;
+    if (!try sameGuest(
+        a,
+        session,
+        guest,
+        machine_layout.children[@intCast(recovery.layout.machine_program)],
+    )) return null;
     if (!try session.code.projects(a, machine_schema)) return null;
     var projected: std.ArrayList(u8) = .empty;
     defer projected.deinit(a);
@@ -185,10 +190,11 @@ fn sameGuest(
     a: std.mem.Allocator,
     session: *compiled.Session,
     guest: *const data.program_image.Admitted,
+    schema: data.program.Id,
 ) !bool {
     const identity = guest.identity();
     if (session.verified_guest) |verified| if (std.mem.eql(u8, &verified, &identity)) return true;
-    const expected = try projection.programBytes(a, guest);
+    const expected = try projection.bytesForSchema(a, guest, session.program.schemas, schema);
     defer a.free(expected);
     if (!std.mem.eql(u8, expected, session.program_bytes)) return false;
     session.verified_guest = identity;
@@ -293,7 +299,7 @@ fn bindGuest(
     program_field: u64,
 ) !void {
     const program = try privateField(values, machine, program_field);
-    const expected = try projection.programBytes(a, guest);
+    const expected = try projection.bytesForSchema(a, guest, values.schemas, program.schema);
     defer a.free(expected);
     if (!std.mem.eql(
         u8,

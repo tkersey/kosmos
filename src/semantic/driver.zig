@@ -279,11 +279,12 @@ pub const Driver = struct {
         if (initial == .state and !lineage_root.same(origin orelse return error.RootMismatch, root))
             return error.RootMismatch;
         try admitInitial(a, admitted, initial);
+        const code_program = executed.program().program();
+        const entry = code_program.functions[@intCast(code_program.roots.entry)];
         const program = if (artifact.hasProgramArgument(executed.bundle()))
-            try projection.programBytes(
-                a,
-                admitted,
-            )
+            try projection.bytesForSchema(a, admitted, code_program.schemas, entry.layout.slots[
+                @intCast(entry.inputs[0])
+            ])
         else
             null;
         defer if (program) |bytes| a.free(bytes);

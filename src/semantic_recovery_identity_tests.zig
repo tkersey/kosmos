@@ -164,7 +164,7 @@ test "specialized scalar recovery binds the guest compiler package and residual 
     try std.testing.expectError(error.Capacity, spec.projectGuest(a, guest, 1));
     const projected = try spec.projectGuest(a, guest, compiler.recovery_limits.lowering_bytes);
     defer a.free(projected);
-    const expected = try @import("semantic/projection.zig").programBytes(a, guest);
+    const expected = try @import("semantic/projection.zig").plannedBytes(a, guest);
     defer a.free(expected);
     try std.testing.expectEqualSlices(u8, expected, projected);
     const same = try checked.program_image.Admitted.decode(a, image);
@@ -246,4 +246,36 @@ test "the recovery identity binds every source its emitter and validator import"
         try std.testing.expect(!std.mem.eql(u8, &spec.identityOver(core, &inputs), &baseline));
         input.bytes = original.bytes;
     }
+}
+
+test "specialization binds the complete original or planned projection schema" {
+    const projection = @import("semantic/projection.zig");
+    const image = try @import("semantic/test_support.zig").guestImage();
+    defer a.free(image);
+    const guest = try data.program_image.Admitted.decode(a, image);
+    defer guest.deinit();
+    var builder = @import("horos").source.Builder.init(a);
+    defer builder.deinit();
+    const public = try projection.schema(projection.Program, &builder);
+    const planned = try projection.schema(projection.PlannedProgram, &builder);
+    const fields: [5]u64 = @splat(public);
+    const unrelated = try builder.schema(.{ .product = &fields });
+    const schemas = builder.schemas.items;
+    const capture = compiler.recovery_limits.lowering_bytes;
+    var work = compiler.recovery_limits.source_work;
+    const original_format = try projection.format(schemas, public, &work);
+    try std.testing.expectEqual(projection.Format.public, original_format);
+    const planned_format = try projection.format(schemas, planned, &work);
+    try std.testing.expectEqual(projection.Format.planned, planned_format);
+    try std.testing.expectError(error.InvalidValue, projection.format(schemas, unrelated, &work));
+    try std.testing.expectError(error.InvalidValue, projection.format(schemas, schemas.len, &work));
+    const bytes = try spec.projectForFormat(a, guest, capture, .public);
+    defer a.free(bytes);
+    const old = try projection.programBytes(a, guest);
+    defer a.free(old);
+    try std.testing.expectEqualSlices(u8, old, bytes);
+    try spec.validateForFormat(a, guest.identity(), bytes, capture, &work, .public);
+    const selected = try spec.projectForFormat(a, guest, capture, .planned);
+    defer a.free(selected);
+    try spec.validateForFormat(a, guest.identity(), selected, capture, &work, .planned);
 }

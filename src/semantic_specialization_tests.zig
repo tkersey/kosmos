@@ -60,7 +60,7 @@ test "an authored scalar rule change reaches generic and regenerated specialized
     defer a.free(image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
-    const program = try projection.programBytes(a, admitted);
+    const program = try projection.plannedBytes(a, admitted);
     defer a.free(program);
     var keys: [2][32]u8 = undefined;
     inline for (.{ false, true }) |changed| {
@@ -113,7 +113,7 @@ test "specialized scalar sequence retains raw slots without intermediate byte pa
     defer a.free(image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
-    const program = try projection.programBytes(a, admitted);
+    const program = try projection.plannedBytes(a, admitted);
     defer a.free(program);
     var packing: [2]usize = @splat(0);
     var base_steps: [2]usize = @splat(0);
@@ -184,7 +184,7 @@ test "source command predecessor remains available at every base cut through clo
     defer a.free(image);
     const guest = try data.program_image.Admitted.decode(a, image);
     defer guest.deinit();
-    const program = try projection.programBytes(a, guest);
+    const program = try projection.plannedBytes(a, guest);
     defer a.free(program);
     for ([_]bool{ false, true }) |staged| try checkClonePredecessor(guest, program, staged);
 }
@@ -266,7 +266,7 @@ test "specialized portable dispatch persists across dynamic service commands" {
     defer a.free(image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
-    const program = try projection.programBytes(a, admitted);
+    const program = try projection.plannedBytes(a, admitted);
     defer a.free(program);
     var b = source.Builder.init(a);
     defer b.deinit();
@@ -341,7 +341,7 @@ fn recoverAtBridge(
             const machine = fields.fields[0];
             const machine_fields = try values.split(machine);
             const actual_program = try values.bytes(&machine_fields.fields[0]);
-            const expected_program = try projection.programBytes(a, guest);
+            const expected_program = try projection.plannedBytes(a, guest);
             defer a.free(expected_program);
             try std.testing.expectEqualSlices(u8, expected_program, actual_program);
             var reification = try base.Session.start(a, projector, try values.bytes(&machine), .{});
@@ -385,7 +385,7 @@ test "specialized portable dispatch retains useful instructions amid multi-shot 
 fn expectSpecializedCuts(image: []const u8, inputs: []const []const u8, max_cuts: usize) !void {
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
-    const program = try projection.programBytes(a, admitted);
+    const program = try projection.plannedBytes(a, admitted);
     defer a.free(program);
     var b = source.Builder.init(a);
     defer b.deinit();
@@ -598,7 +598,7 @@ fn controlRoute(
         if (binding.source_schema != machine) continue;
         const fields = schemas[@intCast(binding.schema)].product;
         const projected = schemas[@intCast(fields[@backingInt(machines.Field.program)])].product;
-        const code_id = projected[machines.index(projection.Program, "code")];
+        const code_id = projected[machines.index(projection.PlannedProgram, "code")];
         const code = schemas[@intCast(code_id)].product;
         const blocks = code[machines.index(data.activation.Program, "blocks")];
         const block = schemas[@intCast(schemas[@intCast(blocks)].seq)].product;
@@ -616,7 +616,7 @@ test "terminator descriptor work follows the executed specialized control route"
     defer a.free(image);
     const guest = try data.program_image.Admitted.decode(a, image);
     defer guest.deinit();
-    const program = try projection.programBytes(a, guest);
+    const program = try projection.plannedBytes(a, guest);
     defer a.free(program);
     for ([_]bool{ false, true }) |staged| {
         try checkControlWork(image, guest, program, staged, .loop);
@@ -806,7 +806,7 @@ test "nested installations read the retained outer capability after yield and re
     const guest = try data.program_image.Admitted.decode(a, image);
     defer guest.deinit();
     try std.testing.expectEqual(@as(usize, 1), guest.program().handlers.len);
-    const program = try projection.programBytes(a, guest);
+    const program = try projection.plannedBytes(a, guest);
     defer a.free(program);
     for ([_]bool{ false, true }) |staged|
         try checkControlWork(image, guest, program, staged, .reader);

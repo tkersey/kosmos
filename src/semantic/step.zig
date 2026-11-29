@@ -10,6 +10,7 @@ const Id = data.program.Id;
 const Error = source.Error;
 
 pub const Definition = struct {
+    activation: Id,
     instruction: Id,
     instruction_at: Id,
     control: Id,
@@ -29,14 +30,23 @@ pub fn define(b: *source.Builder, machine: machines.Definition) Error!Definition
     const ids = try projection.schema([]const Id, b);
     const flags = try projection.schema([]const bool, b);
     const instruction_schema = try projection.schema(data.activation.Instruction, b);
+    const activation = try b.schema(.{ .product = &.{ machine.schema, machine.nodes.element } });
     const d: Definition = .{
-        .instruction = try b.declare(&.{machine.schema}, result, &.{}, &.{}),
+        .activation = activation,
+        .instruction = try b.declare(&.{activation}, result, &.{}, &.{}),
         .instruction_at = try b.declare(&.{
-            machine.schema, e.integer, instruction_schema, ids, e.integer, ids, flags, e.boolean,
+            activation,
+            e.integer,
+            instruction_schema,
+            ids,
+            e.integer,
+            e.integer,
+            flags,
+            e.boolean,
         }, result, &.{}, &.{}),
-        .control = try b.declare(&.{machine.schema}, result, &.{}, &.{}),
+        .control = try b.declare(&.{activation}, result, &.{}, &.{}),
         .control_at = try b.declare(&.{
-            machine.schema, try projection.schema(data.activation.Terminator, b),
+            activation, try projection.schema(data.activation.Terminator, b),
         }, result, &.{}, &.{}),
         .active = try b.declare(&.{machine.schema}, result, &.{}, &.{}),
         .result = result,
@@ -175,19 +185,14 @@ fn emitFindFailure(e: Author, find_failure: Id) Error!void {
 }
 
 fn emitInstruction(machine: machines.Definition, e: Author, d: Definition) Error!void {
-    const state = try e.param(d.instruction, 0);
+    const activation = try e.param(d.instruction, 0);
+    const state = try e.field(activation, 0);
     const selected_program = try machine.field(e, state, .program);
     const selected_code = try e.field(
         selected_program,
         machines.index(projection.Program, "code"),
     );
-    const root = try @import("control.zig").roots(e, machine, state);
-    const id = try e.field(try e.payload(try e.field(
-        root,
-        machines.index(data.graph.Roots, "current"),
-    ), 1), 0);
-    const selected = try e.b.variable(machine.nodes.optional);
-    const record = try e.payload(try e.b.reference(selected), 1);
+    const record = try e.field(activation, 1);
     const active_control = try e.payload(try e.field(record, 0), 0);
     const active_frame = try e.payload(try e.field(record, 1), 1);
     const address = try e.field(active_control, machines.index(data.graph.Control, "block"));
@@ -212,20 +217,14 @@ fn emitInstruction(machine: machines.Definition, e: Author, d: Definition) Error
         data.activation.Instruction,
         "destination",
     )));
-    const live_row = try e.required(try e.required(try e.field(
-        selected_program,
-        machines.index(projection.Program, "live"),
-    ), address), try e.binary(.integer_add, at, e.one));
     const copies = try e.field(try e.field(
         selected_program,
         machines.index(projection.Program, "uses"),
     ), machines.index(data.traits.Facts, "copy"));
-    try e.b.define(d.instruction, try e.b.bind(selected, try e.call(machine.nodes.get, &.{
-        try machine.field(e, state, .nodes), id,
-    }), try e.call(d.instruction_at, &.{
-        state,                         at, descriptor, slots, destination_type, live_row, copies,
+    try e.b.define(d.instruction, try e.call(d.instruction_at, &.{
+        activation,                    at, descriptor, slots, destination_type, address, copies,
         try e.b.constant(bool, false),
-    })));
+    }));
 }
 
 fn emitControl(
@@ -237,7 +236,9 @@ fn emitControl(
     comptime descriptor: bool,
 ) Error!void {
     const function = if (descriptor) d.control_at else d.control;
-    const state = try e.param(function, 0);
+    const activation = try e.param(function, 0);
+    const state = try e.field(activation, 0);
+    const node = try e.field(activation, 1);
     const changed = try e.b.variable(machine.schema);
     const counted = try e.replace(
         try e.b.reference(changed),
@@ -247,9 +248,9 @@ fn emitControl(
     try e.b.define(function, try e.b.bind(
         changed,
         if (descriptor)
-            try e.call(controls.execute_at, &.{ state, try e.param(function, 1) })
+            try e.call(controls.execute_at, &.{ state, try e.param(function, 1), node })
         else
-            try e.call(controls.execute, &.{state}),
+            try e.call(controls.execute, &.{ state, node }),
         try e.b.pure(try e.variant(result, 0, counted)),
     ));
 }
@@ -285,13 +286,14 @@ fn emitActive(
         ))},
         0,
     );
+    const activation = try e.tuple(d.activation, &.{ state, record });
     const active = try e.b.bind(selected, try e.call(machine.nodes.get, &.{
         try machine.field(e, state, .nodes), id,
     }), try e.when(try e.binary(
         .less,
         try e.field(active_frame, 0),
         count,
-    ), try e.call(d.instruction, &.{state}), try e.call(d.control, &.{state})));
+    ), try e.call(d.instruction, &.{activation}), try e.call(d.control, &.{activation})));
     const unwound = try e.b.variable(machine.schema);
     const counted = try e.replace(
         try e.b.reference(unwound),
@@ -411,7 +413,6 @@ const TransitionBuilder = struct {
     machine: machines.Definition,
     input: Id = undefined,
     current_id: Id = undefined,
-    node_var: Id = undefined,
     node: Id = undefined,
     frame: Id = undefined,
     code: Id = undefined,
@@ -419,7 +420,7 @@ const TransitionBuilder = struct {
     instruction: Id = undefined,
     layout: Id = undefined,
     result_schema: Id = undefined,
-    live: Id = undefined,
+    block: Id = undefined,
     copy_facts: Id = undefined,
     virtualize: Id = undefined,
     opcode: Id = undefined,
@@ -445,9 +446,9 @@ const TransitionBuilder = struct {
     failure_body: Id = undefined,
 
     fn emitInstructionInput(self: *TransitionBuilder) Error!void {
-        const b = self.b;
         const e = self.e;
-        self.input = try e.param(self.d.instruction_at, 0);
+        const activation = try e.param(self.d.instruction_at, 0);
+        self.input = try e.field(activation, 0);
         const header = try self.machine.field(e, self.input, .header);
         const roots = try e.field(header, machines.index(machines.Header, "roots"));
         const current = try e.payload(try e.field(
@@ -455,8 +456,7 @@ const TransitionBuilder = struct {
             machines.index(data.graph.Roots, "current"),
         ), 1);
         self.current_id = try e.field(current, 0);
-        self.node_var = try b.variable(self.machine.nodes.optional);
-        self.node = try e.payload(try b.reference(self.node_var), 1);
+        self.node = try e.field(activation, 1);
         self.frame = try e.payload(try e.field(self.node, 1), 1);
         const program = try self.machine.field(e, self.input, .program);
         self.code = try e.field(program, machines.index(projection.Program, "code"));
@@ -464,7 +464,7 @@ const TransitionBuilder = struct {
         self.instruction = try e.param(self.d.instruction_at, 2);
         self.layout = try e.param(self.d.instruction_at, 3);
         self.result_schema = try e.param(self.d.instruction_at, 4);
-        self.live = try e.param(self.d.instruction_at, 5);
+        self.block = try e.param(self.d.instruction_at, 5);
         self.copy_facts = try e.param(self.d.instruction_at, 6);
         self.virtualize = try e.param(self.d.instruction_at, 7);
         self.opcode = try e.field(self.instruction, machines.index(
@@ -536,9 +536,12 @@ const TransitionBuilder = struct {
             0,
             try b.reference(retained),
         ))));
+        const program = try self.machine.field(e, self.input, .program);
+        const rows = try e.field(program, machines.index(projection.PlannedProgram, "kill"));
+        const kill = try e.required(try e.required(rows, self.block), self.position);
         self.success = try b.bind(self.pruned, try e.call(
-            self.machine.frames.prune,
-            &.{ try b.reference(self.written), self.live },
+            self.machine.frames.drop,
+            &.{ try b.reference(self.written), kill },
         ), self.success);
         self.raw_success = try b.bind(self.written, try e.call(self.machine.frames.write_raw, &.{
             try b.reference(self.cleared), self.destination, try b.reference(self.raw),
@@ -648,16 +651,13 @@ const TransitionBuilder = struct {
                 .{ .variable = self.raw, .body = self.raw_success },
             },
         } });
-        try b.define(self.d.instruction_at, try b.bind(
-            self.node_var,
-            try e.call(self.machine.nodes.get, &.{
-                try self.machine.field(e, self.input, .nodes), self.current_id,
-            }),
-            try b.bind(self.evaluated, try e.call(self.evaluate.evaluate, &.{
+        try b.define(self.d.instruction_at, try b.bind(self.evaluated, try e.call(
+            self.evaluate.evaluate,
+            &.{
                 self.input,         self.frame,  self.instruction,
                 self.result_schema, self.layout, self.virtualize,
-            }), dispatch),
-        ));
+            },
+        ), dispatch));
         try emitInstruction(self.machine, e, self.d);
         inline for (.{ false, true }) |descriptor|
             try emitControl(self.machine, e, self.result, self.d, self.controls, descriptor);

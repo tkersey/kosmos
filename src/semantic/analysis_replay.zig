@@ -106,9 +106,9 @@ pub fn replay(
         },
     };
     const binding: ReplayBinding = .{ .guest = guest.identity(), .origin = origin };
-    const encoded = try projection.programBytes(b.allocator(), guest);
+    const encoded = try projection.plannedBytes(b.allocator(), guest);
     defer b.allocator().free(encoded);
-    var projected = try projection.decode(projection.Program, b.allocator(), encoded);
+    var projected = try projection.decode(projection.PlannedProgram, b.allocator(), encoded);
     defer projected.deinit();
     const e = try Author.init(b);
     const d = try declare(e, binding, capture);
@@ -163,14 +163,14 @@ fn declare(e: Author, binding: ReplayBinding, capture: ReplayCapture) Error!Defi
 fn defineEntry(
     e: Author,
     d: Definition,
-    program: projection.Program,
+    program: projection.PlannedProgram,
     start: ReplayStart,
     checkpoint: ?projection.State,
 ) Error!void {
     const b = e.b;
     const input = try e.param(d.entry, 0);
     const transcript = try e.field(input, 0);
-    const projected = try e.literal(projection.Program, program);
+    const projected = try e.literal(projection.PlannedProgram, program);
     const machine = try b.variable(d.machine.schema);
     const initial = if (checkpoint) |state| try e.call(d.machine.hydrate, &.{
         projected, try e.literal(projection.State, state),

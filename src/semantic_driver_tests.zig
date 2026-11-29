@@ -1138,7 +1138,7 @@ fn expectSpecializedChain(
         .function = exported.value.selected.module.entry,
         .arguments = &.{ .{ .known = .{
             .schema = exported.definition.?.machine.program,
-            .bytes = try projection.programBytes(scratch, guest),
+            .bytes = try projection.plannedBytes(scratch, guest),
         } }, .dynamic },
         .context = compiler.contextWithHooks(guest.identity(), (try parent.bundle()).hooks),
         .policy = .{ .work = 8_000_000, .keys_per_function = 1, .depth = 1024 },

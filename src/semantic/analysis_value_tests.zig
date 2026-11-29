@@ -8,7 +8,7 @@ const Author = @import("author.zig").Author;
 const base = @import("../base/session.zig");
 const support = @import("test_support.zig");
 const a = std.testing.allocator;
-const Input = struct { program: projection.Program, schema: u64, bytes: []const u8 };
+const Input = struct { program: projection.PlannedProgram, schema: u64, bytes: []const u8 };
 
 fn prepare() !base.Prepared {
     var b = source.Builder.init(a);
@@ -33,7 +33,7 @@ fn prepare() !base.Prepared {
 
 fn expectAgreement(
     core: *base.Prepared,
-    program: projection.Program,
+    program: projection.PlannedProgram,
     schema: u64,
     bytes: []const u8,
 ) !void {
@@ -71,9 +71,9 @@ test "pure analysis value admission agrees with Horos across canonical grammar" 
     defer a.free(image);
     const guest = try data.program_image.Admitted.decode(a, image);
     defer guest.deinit();
-    const encoded = try projection.programBytes(a, guest);
+    const encoded = try projection.plannedBytes(a, guest);
     defer a.free(encoded);
-    var projected = try projection.decode(projection.Program, a, encoded);
+    var projected = try projection.decode(projection.PlannedProgram, a, encoded);
     defer projected.deinit();
 
     for (valid_cases) |case| {

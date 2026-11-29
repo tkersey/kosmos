@@ -283,14 +283,8 @@ test "W6 cuts reject another guest and reject a changed parked program field" {
     const saved = parked.registers[@intCast(anchor.parameters[0].slot)];
     const machine = repr.fields(saved)[@intCast(layout.service_machine)];
     const field = &repr.fields(machine)[@intCast(layout.machine_program)];
-    const bytes = try projection.programBytes(a, try pair.candidate.guest.admitted());
+    const bytes = try forgedKillRows(try pair.candidate.guest.admitted());
     defer a.free(bytes);
-    var projected = try projection.decode(projection.Program, a, bytes);
-    defer projected.deinit();
-    try std.testing.expectEqual(0, projected.value.hints.len);
-    projected.value.hints = &.{.{ .function = 0, .slot = 0, .kind = .context }};
-    const changed = try projection.encode(projection.Program, a, projected.value);
-    defer a.free(changed);
     const program = session.program;
     const entry = program.functions[@intCast(program.roots.entry)];
     const schema = entry.layout.slots[@intCast(entry.inputs[0])];
@@ -303,6 +297,19 @@ test "W6 cuts reject another guest and reject a changed parked program field" {
     defer field.* = original;
     const guest = try pair.candidate.guest.admitted();
     try std.testing.expectError(error.GuestIdentityMismatch, cut(&pair.candidate, guest));
+}
+
+fn forgedKillRows(guest: *const data.program_image.Admitted) ![]u8 {
+    const bytes = try projection.plannedBytes(a, guest);
+    defer a.free(bytes);
+    var record = try projection.decode(projection.PlannedProgram, a, bytes);
+    defer record.deinit();
+    for (record.value.kill) |block| for (block) |row| {
+        if (row.len == 0) continue;
+        @constCast(row)[0] ^= 1;
+        return projection.encode(projection.PlannedProgram, a, record.value);
+    };
+    return error.MissingKillRow;
 }
 
 test "a poisoned W6 base checkpoint reports GuestCutUnavailable after a failed submit" {

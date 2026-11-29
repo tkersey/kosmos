@@ -248,7 +248,7 @@ fn staticScopes(
     var before = original;
     var program = initial.fixed_schemas[0];
     var input = initial.interfaces.input;
-    const bytes = try projection.programBytes(a, guest);
+    const bytes = try projection.bytesForSchema(a, guest, original.schemas, program);
     for (steps) |step| {
         if (step.rule == .relocation) program = try mapId(step.rule.relocation.schemas, program);
         if (step.rule == .specialization) {

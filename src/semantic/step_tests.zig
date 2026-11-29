@@ -15,7 +15,7 @@ test "authored guest scalar instruction cuts equal native canonical PST3" {
     defer a.free(image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
-    const program = try projection.programBytes(a, admitted);
+    const program = try projection.plannedBytes(a, admitted);
     defer a.free(program);
     for ([_]u64{ 0, 17, std.math.maxInt(u64) - 7 }) |input| {
         var guest = try native.Session.initImage(a, image, &std.mem.toBytes(input));
@@ -61,7 +61,7 @@ test "authored simultaneous edges branches calls and returns equal every native 
     defer a.free(image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
-    const program = try projection.programBytes(a, admitted);
+    const program = try projection.plannedBytes(a, admitted);
     defer a.free(program);
     for ([_]bool{ false, true }) |condition| {
         const input = try std.mem.concat(a, u8, &.{

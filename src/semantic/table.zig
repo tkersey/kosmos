@@ -1,7 +1,6 @@
 //! Persistent numeric tables, implemented entirely as first-order Horos code.
 //! The forest holds complete binary trees, newest chunk first, in increasing
 //! size order. Carry merges equal chunks with the older tree on the left.
-//! Lookup/update count backward from the newest entry; public IDs stay stable.
 //! Append touches at most one path through the forest; update copies only its
 //! forest prefix and tree path. Retained roots share every unchanged subtree.
 const std = @import("std");
@@ -63,8 +62,8 @@ pub fn define(b: *source.Builder, element: Id) Error!Definition {
         .sequence = sequence,
         .size = try b.declare(&.{tree}, e.integer, &.{}, &.{}),
         .carry = try b.declare(&.{ tree, forest }, forest, &.{}, &.{}),
-        .get_tree = try b.declare(&.{ tree, e.integer }, element, &.{}, &.{}),
-        .get_forest = try b.declare(&.{ forest, e.integer }, element, &.{}, &.{}),
+        .get_tree = try b.declare(&.{ tree, e.integer }, optional, &.{}, &.{}),
+        .get_forest = try b.declare(&.{ forest, e.integer, e.integer }, optional, &.{}, &.{}),
         .set_tree = try b.declare(&.{ tree, e.integer, element }, tree, &.{}, &.{}),
         .set_forest = try b.declare(&.{ forest, e.integer, element }, forest, &.{}, &.{}),
         .append = try b.declare(&.{ table, element }, table, &.{}, &.{}),
@@ -76,10 +75,9 @@ pub fn define(b: *source.Builder, element: Id) Error!Definition {
     };
     try emitSize(e, d);
     try emitCarry(e, d);
-    try emitTreeAccess(e, d, false);
-    try emitTreeAccess(e, d, true);
-    try emitForestAccess(e, d, false);
-    try emitForestAccess(e, d, true);
+    try emitGet(e, d);
+    try emitTreeSet(e, d);
+    try emitForestSet(e, d);
     try emitPublic(e, d);
     try emitProjections(e, d);
     try emitValidation(e, d);
@@ -260,12 +258,67 @@ fn emitCarry(e: Author, d: Definition) Error!void {
     } } }));
 }
 
-fn emitTreeAccess(e: Author, d: Definition, comptime update: bool) Error!void {
+fn emitGet(e: Author, d: Definition) Error!void {
     const b = e.b;
-    const function = if (update) d.set_tree else d.get_tree;
-    const tree = try e.param(function, 0);
-    const offset = try e.param(function, 1);
-    const replacement = if (update) try e.param(function, 2) else undefined;
+    const tree_index = try e.param(d.get_tree, 1);
+    const leaf = try b.variable(d.element);
+    const branch = try b.variable(d.branch);
+    const node = try b.reference(branch);
+    const half = try e.binary(.integer_div, try e.field(node, 2), try b.constant(u64, 2));
+    const bit = try e.binary(.integer_bit_and, tree_index, half);
+    const present = try b.pure(try e.variant(d.optional, 1, try b.reference(leaf)));
+    const descend = try e.when(
+        try e.binary(.equal, bit, e.zero),
+        try e.call(d.get_tree, &.{ try e.field(node, 0), tree_index }),
+        try e.call(d.get_tree, &.{ try e.field(node, 1), tree_index }),
+    );
+    try b.define(d.get_tree, try b.term(.{ .match_sum = .{
+        .value = try e.param(d.get_tree, 0),
+        .cases = &.{
+            .{ .variable = leaf, .body = present },
+            .{ .variable = branch, .body = descend },
+        },
+    } }));
+
+    const nil = try b.variable(e.unit);
+    const cons = try b.variable(d.cons);
+    const pair = try b.reference(cons);
+    const index = try e.param(d.get_forest, 1);
+    const end = try e.param(d.get_forest, 2);
+    const start = try b.variable(e.integer);
+    const start_ref = try b.reference(start);
+    const chunk = try b.bind(start, try b.pure(try e.binary(
+        .integer_bit_and,
+        end,
+        try e.binary(.integer_sub, end, e.one),
+    )), try e.when(
+        try e.binary(.less, index, start_ref),
+        try e.call(d.get_forest, &.{ try e.field(pair, 1), index, start_ref }),
+        try e.call(d.get_tree, &.{ try e.field(pair, 0), index }),
+    ));
+    try b.define(d.get_forest, try b.term(.{ .match_sum = .{
+        .value = try e.param(d.get_forest, 0),
+        .cases = &.{
+            .{ .variable = nil, .body = try e.fail() },
+            .{ .variable = cons, .body = chunk },
+        },
+    } }));
+
+    const table = try e.param(d.get, 0);
+    const requested = try e.param(d.get, 1);
+    const count = try e.field(table, 0);
+    try b.define(d.get, try e.when(
+        try e.binary(.less, requested, count),
+        try e.call(d.get_forest, &.{ try e.field(table, 1), requested, count }),
+        try b.pure(try e.variant(d.optional, 0, e.unit_value)),
+    ));
+}
+
+fn emitTreeSet(e: Author, d: Definition) Error!void {
+    const b = e.b;
+    const tree = try e.param(d.set_tree, 0);
+    const offset = try e.param(d.set_tree, 1);
+    const replacement = try e.param(d.set_tree, 2);
     const leaf = try b.variable(d.element);
     const branch = try b.variable(d.branch);
     const node = try b.reference(branch);
@@ -273,117 +326,70 @@ fn emitTreeAccess(e: Author, d: Definition, comptime update: bool) Error!void {
     const right = try e.field(node, 1);
     const right_size = try b.variable(e.integer);
     const size = try b.reference(right_size);
-    const changed = if (update) try b.variable(d.tree) else undefined;
-    const right_call = try e.call(
-        function,
-        if (update) &.{ right, offset, replacement } else &.{ right, offset },
-    );
+    const changed = try b.variable(d.tree);
+    const in_right = try b.bind(changed, try e.call(
+        d.set_tree,
+        &.{ right, offset, replacement },
+    ), try b.pure(try e.variant(d.tree, 1, try e.replace(node, 1, try b.reference(changed)))));
     const left_offset = try e.binary(.integer_sub, offset, size);
-    const left_call = try e.call(
-        function,
-        if (update) &.{ left, left_offset, replacement } else &.{ left, left_offset },
-    );
-    const in_right = if (update) try b.bind(
-        changed,
-        right_call,
-        try b.pure(
-            try e.variant(
-                d.tree,
-                1,
-                try e.tuple(
-                    d.branch,
-                    &.{ left, try b.reference(changed), try e.field(node, 2) },
-                ),
-            ),
-        ),
-    ) else right_call;
-    const in_left = if (update) try b.bind(
-        changed,
-        left_call,
-        try b.pure(
-            try e.variant(
-                d.tree,
-                1,
-                try e.tuple(
-                    d.branch,
-                    &.{ try b.reference(changed), right, try e.field(node, 2) },
-                ),
-            ),
-        ),
-    ) else left_call;
+    const in_left = try b.bind(changed, try e.call(
+        d.set_tree,
+        &.{ left, left_offset, replacement },
+    ), try b.pure(try e.variant(d.tree, 1, try e.replace(node, 0, try b.reference(changed)))));
     const descend = try b.bind(right_size, try e.call(d.size, &.{right}), try e.when(
         try e.binary(.less, offset, size),
         in_right,
         in_left,
     ));
-    try b.define(function, try b.term(.{ .match_sum = .{ .value = tree, .cases = &.{
+    try b.define(d.set_tree, try b.term(.{ .match_sum = .{ .value = tree, .cases = &.{
         .{ .variable = leaf, .body = try e.when(try e.binary(.equal, offset, e.zero), try b.pure(
-            if (update) try e.variant(d.tree, 0, replacement) else try b.reference(leaf),
+            try e.variant(d.tree, 0, replacement),
         ), try e.fail()) },
         .{ .variable = branch, .body = descend },
     } } }));
 }
 
-fn emitForestAccess(e: Author, d: Definition, comptime update: bool) Error!void {
+fn emitForestSet(e: Author, d: Definition) Error!void {
     const b = e.b;
-    const function = if (update) d.set_forest else d.get_forest;
-    const tree_function = if (update) d.set_tree else d.get_tree;
-    const forest = try e.param(function, 0);
-    const offset = try e.param(function, 1);
-    const replacement = if (update) try e.param(function, 2) else undefined;
+    const forest = try e.param(d.set_forest, 0);
+    const offset = try e.param(d.set_forest, 1);
+    const replacement = try e.param(d.set_forest, 2);
     const nil = try b.variable(e.unit);
-    const pair = try b.variable(d.cons);
-    const head = try e.field(try b.reference(pair), 0);
-    const tail = try e.field(try b.reference(pair), 1);
+    const cons = try b.variable(d.cons);
+    const pair = try b.reference(cons);
+    const head = try e.field(pair, 0);
+    const tail = try e.field(pair, 1);
     const head_size = try b.variable(e.integer);
     const size = try b.reference(head_size);
     const next_offset = try e.binary(.integer_sub, offset, size);
-    const here = try e.call(
-        tree_function,
-        if (update) &.{ head, offset, replacement } else &.{ head, offset },
-    );
-    const rest = try e.call(
-        function,
-        if (update) &.{ tail, next_offset, replacement } else &.{ tail, next_offset },
-    );
-    const changed_tree = if (update) try b.variable(d.tree) else undefined;
-    const changed_tail = if (update) try b.variable(d.forest) else undefined;
-    const here_body = if (update) try b.bind(
+    const changed_tree = try b.variable(d.tree);
+    const changed_tail = try b.variable(d.forest);
+    const here = try b.bind(
         changed_tree,
-        here,
-        try b.pure(
-            try e.variant(
-                d.forest,
-                1,
-                try e.tuple(d.cons, &.{
-                    try b.reference(changed_tree),
-                    tail,
-                }),
-            ),
-        ),
-    ) else here;
-    const rest_body = if (update) try b.bind(
+        try e.call(d.set_tree, &.{ head, offset, replacement }),
+        try b.pure(try e.variant(d.forest, 1, try e.replace(
+            pair,
+            0,
+            try b.reference(changed_tree),
+        ))),
+    );
+    const rest = try b.bind(
         changed_tail,
-        rest,
-        try b.pure(
-            try e.variant(
-                d.forest,
-                1,
-                try e.tuple(d.cons, &.{
-                    head,
-                    try b.reference(changed_tail),
-                }),
-            ),
-        ),
-    ) else rest;
+        try e.call(d.set_forest, &.{ tail, next_offset, replacement }),
+        try b.pure(try e.variant(d.forest, 1, try e.replace(
+            pair,
+            1,
+            try b.reference(changed_tail),
+        ))),
+    );
     const descend = try b.bind(head_size, try e.call(d.size, &.{head}), try e.when(
         try e.binary(.less, offset, size),
-        here_body,
-        rest_body,
+        here,
+        rest,
     ));
-    try b.define(function, try b.term(.{ .match_sum = .{ .value = forest, .cases = &.{
+    try b.define(d.set_forest, try b.term(.{ .match_sum = .{ .value = forest, .cases = &.{
         .{ .variable = nil, .body = try e.fail() },
-        .{ .variable = pair, .body = descend },
+        .{ .variable = cons, .body = descend },
     } } }));
 }
 
@@ -406,30 +412,15 @@ fn emitPublic(e: Author, d: Definition) Error!void {
             try b.constant(u64, std.math.maxInt(u64)),
         ), appended, try e.fail()));
     }
-    inline for (.{ false, true }) |update| {
-        const function = if (update) d.set else d.get;
-        const table = try e.param(function, 0);
-        const index = try e.param(function, 1);
-        const count = try e.field(table, 0);
-        const offset = try e.binary(.integer_sub, try e.binary(.integer_sub, count, e.one), index);
-        const result = try b.variable(if (update) d.forest else d.element);
-        const call = if (update) try e.call(d.set_forest, &.{
-            try e.field(table, 1), offset, try e.param(function, 2),
-        }) else try e.call(d.get_forest, &.{ try e.field(table, 1), offset });
-        const returned = if (update) try e.tuple(
-            d.table,
-            &.{ count, try b.reference(result) },
-        ) else try e.variant(
-            d.optional,
-            1,
-            try b.reference(result),
-        );
-        const body = try b.bind(result, call, try b.pure(returned));
-        const missing = if (update) try e.fail() else try b.pure(
-            try e.variant(d.optional, 0, e.unit_value),
-        );
-        try b.define(function, try e.when(try e.binary(.less, index, count), body, missing));
-    }
+    const table = try e.param(d.set, 0);
+    const index = try e.param(d.set, 1);
+    const count = try e.field(table, 0);
+    const offset = try e.binary(.integer_sub, try e.binary(.integer_sub, count, e.one), index);
+    const result = try b.variable(d.forest);
+    const body = try b.bind(result, try e.call(d.set_forest, &.{
+        try e.field(table, 1), offset, try e.param(d.set, 2),
+    }), try b.pure(try e.tuple(d.table, &.{ count, try b.reference(result) })));
+    try b.define(d.set, try e.when(try e.binary(.less, index, count), body, try e.fail()));
 }
 
 fn emitValidationBranchBody(

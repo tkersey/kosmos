@@ -442,7 +442,7 @@ fn specialize(
             .function = entry,
             .arguments = &.{ .{ .known = .{
                 .schema = program,
-                .bytes = try projection.programBytes(a, guest),
+                .bytes = try projection.bytesForSchema(a, guest, original.schemas, program),
             } }, .dynamic },
             .context = contextWithHooks(guest.identity(), options.hooks),
             .policy = options.policy,
@@ -834,7 +834,7 @@ fn validatedDerivation(
 ) !source.specialize.Output {
     const bundle = admitted.content.value;
     const module = d.residual;
-    try validateGuest(scratch, bundle, entry, program, d);
+    try validateGuest(scratch, bundle, original.schemas, entry, program, d);
     var out: source.specialize.Output = .{
         .builder = source.Builder.init(scratch),
         .original = original,
@@ -874,6 +874,7 @@ fn validatedDerivation(
 fn validateGuest(
     scratch: std.mem.Allocator,
     bundle: artifact.Bundle,
+    schemas: []const data.program.Schema,
     entry: Id,
     program: Id,
     d: Derivation,
@@ -882,11 +883,20 @@ fn validateGuest(
         d.request.arguments[0] != .known or
         d.request.arguments[1] != .dynamic or
         d.request.arguments[0].known.schema != program) return error.InvalidRealization;
-    var known = try projection.decode(
-        projection.Program,
-        scratch,
-        d.request.arguments[0].known.bytes,
-    );
+    const bytes = d.request.arguments[0].known.bytes;
+    switch (try projection.format(schemas, program, null)) {
+        .public => try checkProjection(projection.Program, scratch, bundle, bytes),
+        .planned => try checkProjection(projection.PlannedProgram, scratch, bundle, bytes),
+    }
+}
+
+fn checkProjection(
+    comptime T: type,
+    scratch: std.mem.Allocator,
+    bundle: artifact.Bundle,
+    bytes: []const u8,
+) !void {
+    var known = try projection.decode(T, scratch, bytes);
     defer known.deinit();
     const guest = try data.program_image.Admitted.decode(
         scratch,
@@ -903,8 +913,11 @@ fn validateGuest(
     ) or
         !std.mem.eql(
             u8,
-            try projection.programBytes(scratch, guest),
-            d.request.arguments[0].known.bytes,
+            if (T == projection.Program)
+                try projection.programBytes(scratch, guest)
+            else
+                try projection.plannedBytes(scratch, guest),
+            bytes,
         )) return error.InvalidRealization;
 }
 

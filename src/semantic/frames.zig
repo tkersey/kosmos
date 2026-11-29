@@ -28,6 +28,7 @@ pub const Definition = struct {
     clear: Id,
     scope: Id,
     prune: Id,
+    drop: Id,
     retain: Id,
     discards: Id,
     walk_references: Id,
@@ -383,23 +384,54 @@ fn emitPrune(e: Author, d: Definition, retained_owners: Id) Error!void {
     const sets = try @import("sets.zig").define(b);
     const keys = sets.map;
     const retain = try emitRetain(e, d.slots, keys);
-    const frame = try e.param(d.retain, 0);
+    const remove = try removeSlots(e, d);
     const mask = try b.variable(keys.tree);
-    const changed = try b.variable(d.slots.tree);
-    const owners = try b.variable(try projection.schema([]const data.process_state.Owner, b));
-    try b.define(d.retain, try b.bind(changed, try e.call(retain, &.{
-        try e.field(frame, 2), try e.param(d.retain, 1),
-    }), try b.bind(owners, try e.call(retained_owners, &.{
-        try e.field(frame, 3), try b.reference(changed),
-    }), try b.pure(try e.replace(
-        try e.replace(frame, 2, try b.reference(changed)),
-        3,
-        try b.reference(owners),
-    )))));
+    inline for (.{ d.retain, d.drop }, 0..) |function, which| {
+        const frame = try e.param(function, 0);
+        const changed = try b.variable(d.slots.tree);
+        const owners = try b.variable(try projection.schema([]const data.process_state.Owner, b));
+        const prior = try e.field(frame, 2);
+        const selected = try e.param(function, 1);
+        const slots = if (which == 0)
+            try e.call(retain, &.{ prior, selected })
+        else
+            try e.call(remove, &.{ selected, prior });
+        try b.define(function, try b.bind(changed, slots, try b.bind(owners, try e.call(
+            retained_owners,
+            &.{ try e.field(frame, 3), try b.reference(changed) },
+        ), try b.pure(try e.replace(
+            try e.replace(frame, 2, try b.reference(changed)),
+            3,
+            try b.reference(owners),
+        )))));
+    }
     try b.define(d.prune, try b.bind(mask, try e.call(
         sets.from_sequence,
         &.{try e.param(d.prune, 1)},
     ), try e.call(d.retain, &.{ try e.param(d.prune, 0), try b.reference(mask) })));
+}
+
+fn removeSlots(e: Author, d: Definition) Error!Id {
+    const b = e.b;
+    const ids = try projection.schema([]const Id, b);
+    const remove = try b.declare(&.{ ids, d.slots.tree }, d.slots.tree, &.{}, &.{});
+    const parts = try b.schema(.{ .product = &.{ e.integer, ids } });
+    const popped = try b.schema(.{ .sum = &.{ e.unit, parts } });
+    const nil = try b.variable(e.unit);
+    const pair_var = try b.variable(parts);
+    const pair = try b.reference(pair_var);
+    const prior = try e.param(remove, 1);
+    const next = try b.variable(d.slots.tree);
+    try b.define(remove, try b.term(.{ .match_sum = .{
+        .value = try b.primitive(popped, .sequence_pop, &.{try e.param(remove, 0)}, 0),
+        .cases = &.{
+            .{ .variable = nil, .body = try b.pure(prior) },
+            .{ .variable = pair_var, .body = try b.bind(next, try e.call(d.slots.remove, &.{
+                prior, try e.field(pair, 0),
+            }), try e.call(remove, &.{ try e.field(pair, 1), try b.reference(next) })) },
+        },
+    } }));
+    return remove;
 }
 
 fn isEmpty(e: Author, value: Id) Error!Id {
@@ -425,6 +457,7 @@ fn emitScalars(e: Author, d: Definition, scalar: @import("scalar.zig").Definitio
         try b.reference(bytes),
     ) }))));
     const materialize = try b.declare(&.{d.slot}, value, &.{}, &.{});
+    const required_slot = try maps.requiredGet(e, d.slots);
     inline for (.{ materialize, d.read, d.read_raw }, 0..) |function, kind| {
         const generic = try b.variable(value);
         const retained = try b.variable(raw_type);
@@ -441,15 +474,13 @@ fn emitScalars(e: Author, d: Definition, scalar: @import("scalar.zig").Definitio
             pack,
             &.{try b.reference(retained)},
         );
-        const found = try b.variable(d.slots.optional);
-        const selected = if (kind == 0) try e.param(function, 0) else try e.payload(try b.reference(
-            found,
-        ), 1);
+        const found = try b.variable(d.slot);
+        const selected = if (kind == 0) try e.param(function, 0) else try b.reference(found);
         var body = try b.term(.{ .match_sum = .{ .value = selected, .cases = &.{
             .{ .variable = generic, .body = ordinary },
             .{ .variable = retained, .body = direct },
         } } });
-        if (kind != 0) body = try b.bind(found, try e.call(d.slots.get, &.{
+        if (kind != 0) body = try b.bind(found, try e.call(required_slot, &.{
             try e.field(try e.param(function, 0), 2), try e.param(function, 1),
         }), body);
         try b.define(function, body);
@@ -620,6 +651,7 @@ fn defineD(
         .clear = try e.b.declare(&.{ schema, e.integer }, schema, &.{}, &.{}),
         .scope = try e.b.declare(&.{ schema, scopes, e.integer }, schema, &.{}, &.{}),
         .prune = try e.b.declare(&.{ schema, live }, schema, &.{}, &.{}),
+        .drop = try e.b.declare(&.{ schema, live }, schema, &.{}, &.{}),
         .retain = try e.b.declare(&.{ schema, keys.map.tree }, schema, &.{}, &.{}),
         .discards = try e.b.declare(
             &.{schema},
@@ -873,7 +905,13 @@ fn emitSlotUpdates(
                 tag,
             );
         }
-        finish = try b.bind(changed_owners, try e.call(without, &.{ old_owners, slot }), finish);
+        const owner_count = try b.primitive(e.integer, .sequence_length, &.{old_owners}, 0);
+        const remaining = try e.when(
+            try e.binary(.equal, owner_count, e.zero),
+            try b.pure(old_owners),
+            try e.call(without, &.{ old_owners, slot }),
+        );
+        finish = try b.bind(changed_owners, remaining, finish);
         const updated = if (kind != 2) try e.call(
             slots.set,
             &.{

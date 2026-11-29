@@ -82,7 +82,7 @@ const ProjectionAdmissionFixture = struct {
         defer a.free(image);
         const admitted = try data.program_image.Admitted.decode(a, image);
         defer admitted.deinit();
-        const guest = try projection.programBytes(a, admitted);
+        const guest = try projection.plannedBytes(a, admitted);
         defer a.free(guest);
         const value: data.graph.Value = .{ .schema = schema, .body = .{ .blob = .{ .id = 0 } } };
         const state = try projection.encode(data.process_state.State, a, .{
@@ -167,6 +167,10 @@ test "projection recovery binds every cache range to its source coordinate" {
         wrong_slot.slot ^= 1;
         try F.check(&core, input, wrong_slot, false);
     }
+    const padded = try std.mem.concat(a, u8, &.{ variant, &.{0} });
+    defer a.free(padded);
+    try F.check(&core, padded, F.cacheEntry(4, .payload, 0, 3, 1, padded.len), false);
+    try F.check(&core, padded[1..], F.cacheEntry(3, .field, 2, 2, 16, padded.len - 1), false);
     try F.check(&core, sequence, F.cacheEntry(5, .element, 512, 1, 4098, 4106), false);
     try F.check(&core, variant, F.cacheEntry(4, .payload, 1, 3, 1, variant.len), false);
 }
@@ -397,7 +401,7 @@ test "projection cache preserves collisions allocation collection and restored m
     defer a.free(guest_image);
     const admitted = try data.program_image.Admitted.decode(a, guest_image);
     defer admitted.deinit();
-    const program = try projection.programBytes(a, admitted);
+    const program = try projection.plannedBytes(a, admitted);
     defer a.free(program);
     var storage: [257][16]u8 = undefined;
     var elements: [257][]const u8 = undefined;
@@ -681,7 +685,7 @@ fn sparseProjectionArguments(
     sequence: u64,
     input: []const u8,
 ) ![]u8 {
-    const program = try projection.programBytes(a, admitted);
+    const program = try projection.plannedBytes(a, admitted);
     defer a.free(program);
     const value: data.graph.Value = .{ .schema = sequence, .body = .{ .blob = .{ .id = 1 } } };
     const state = try projection.encode(data.process_state.State, a, .{

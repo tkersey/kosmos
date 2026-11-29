@@ -160,7 +160,7 @@ fn bootstrap(
     trace: []const Step,
 ) !Costs {
     var m = meter(a);
-    const program = try projection.programBytes(a, guest);
+    const program = try projection.plannedBytes(a, guest);
     defer a.free(program);
     const initial = try projection.encode(service.Initial, a, .{ .arguments = input });
     defer a.free(initial);

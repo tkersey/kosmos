@@ -64,9 +64,8 @@ pub fn define(b: *source.Builder, machine: machines.Definition) Error!Definition
     try emission.emitAggregateDispatch();
     try emission.emitVariantDispatch();
     try emission.emitSelectionDispatch();
-    try emission.emitCollectionDispatch();
-    try emission.emitMemoryDispatch();
-    try emission.emitBlobDispatch();
+    try emission.emitFamilyDispatch();
+    try b.define(d.evaluate, try emission.emitIndexedDispatch());
     return cache.finish(b, d);
 }
 
@@ -74,6 +73,88 @@ pub fn is(e: Author, opcode: Id, expected: data.program.Opcode) Error!Id {
     const tag = try e.b.primitive(try e.b.scalar(u32), .enum_tag, &.{opcode}, 0);
     return e.binary(.equal, tag, try e.b.constant(u32, @backingInt(expected)));
 }
+
+const Slot = @typeInfo(Route).@"union".tag_type.?;
+const slot_count = @typeInfo(Slot).@"enum".field_names.len;
+const Route = union(enum) {
+    binary: void,
+    unary: void,
+    move: void,
+    constant: void,
+    construct: void,
+    field: void,
+    variant_tag: void,
+    variant_payload: void,
+    select: void,
+    collection: void,
+    memory: void,
+    blob: void,
+};
+
+fn slotOf(opcode: data.program.Opcode) Slot {
+    return switch (opcode) {
+        .integer_add,
+        .integer_sub,
+        .integer_mul,
+        .integer_div,
+        .integer_rem,
+        .integer_bit_and,
+        .integer_bit_or,
+        .integer_bit_xor,
+        .equal,
+        .less,
+        => .binary,
+        .integer_bit_not, .integer_convert, .enum_tag, .boolean_not => .unary,
+        .move => .move,
+        .constant => .constant,
+        .product, .variant, .sequence => .construct,
+        .field => .field,
+        .variant_tag => .variant_tag,
+        .variant_payload => .variant_payload,
+        .select => .select,
+        .sequence_length,
+        .sequence_get,
+        .sequence_append,
+        .sequence_concat,
+        .sequence_pop,
+        .sequence_set,
+        .sequence_take,
+        .sequence_pop_last,
+        => .collection,
+        .computation,
+        .cell_new,
+        .cell_get,
+        .cell_set,
+        .package,
+        .unpack,
+        .resource_pack,
+        .resource_unpack,
+        .clone_resumption,
+        => .memory,
+        .blob_length,
+        .blob_concat,
+        .blob_slice,
+        .blob_compare,
+        .blob_byte,
+        .text_scalar,
+        .text_integer,
+        .blob_from_byte,
+        => .blob,
+    };
+}
+
+const route_table = table: {
+    const info = @typeInfo(data.program.Opcode).@"enum";
+    var table: [info.field_names.len]Route = undefined;
+    var filled: [info.field_names.len]bool = @splat(false);
+    for (info.field_names, info.field_values) |name, value| {
+        const slot = slotOf(@field(data.program.Opcode, name));
+        table[value] = @unionInit(Route, @tagName(slot), {});
+        filled[value] = true;
+    }
+    for (filled) |present| if (!present) @compileError("opcode tags are not dense");
+    break :table table;
+};
 
 fn defineBinary(
     e: Author,
@@ -374,7 +455,7 @@ const EvaluationBuilder = struct {
     unary: Id = undefined,
     raw_binary: Id = undefined,
     raw_unary: Id = undefined,
-    body: Id = undefined,
+    routes: [slot_count]?Id = @splat(null),
     produced: Id = undefined,
     success: Id = undefined,
     immediate: Id = undefined,
@@ -529,36 +610,20 @@ const EvaluationBuilder = struct {
     fn emitScalarDispatch(self: *EvaluationBuilder) Error!void {
         const b = self.b;
         const e = self.e;
-        self.body = try e.fail();
-        inline for (.{
-            data.program.Opcode.integer_add,
-            .integer_sub,
-            .integer_mul,
-            .integer_div,
-            .integer_rem,
-            .integer_bit_and,
-            .integer_bit_or,
-            .integer_bit_xor,
-            .equal,
-            .less,
-        }) |kind|
-            self.body = try e.when(
-                try is(e, self.opcode, kind),
-                try e.when(self.virtualize, self.raw_binary, self.binary),
-                self.body,
-            );
-        inline for (.{
-            data.program.Opcode.integer_bit_not, .integer_convert, .enum_tag, .boolean_not,
-        }) |kind|
-            self.body = try e.when(
-                try is(e, self.opcode, kind),
-                try e.when(self.virtualize, self.raw_unary, self.unary),
-                self.body,
-            );
+        self.routes[@backingInt(Slot.binary)] = try e.when(
+            self.virtualize,
+            self.raw_binary,
+            self.binary,
+        );
+        self.routes[@backingInt(Slot.unary)] = try e.when(
+            self.virtualize,
+            self.raw_unary,
+            self.unary,
+        );
         const moved = try b.bind(self.left, self.read_left, try b.pure(try e.tuple(self.result, &.{
             self.input, try e.variant(self.outcome, 0, self.l),
         })));
-        self.body = try e.when(try is(e, self.opcode, .move), moved, self.body);
+        self.routes[@backingInt(Slot.move)] = moved;
     }
 
     fn emitLiteralDispatch(self: *EvaluationBuilder) Error!void {
@@ -578,7 +643,7 @@ const EvaluationBuilder = struct {
             literal_result,
             constant,
         );
-        self.body = try e.when(try is(e, self.opcode, .constant), literal, self.body);
+        self.routes[@backingInt(Slot.constant)] = literal;
     }
 
     fn emitAggregateDispatch(self: *EvaluationBuilder) Error!void {
@@ -598,8 +663,7 @@ const EvaluationBuilder = struct {
         ), try b.bind(self.produced, try e.call(self.aggregate.construct, &.{
             self.input, self.result_type, self.immediate, try b.reference(children),
         }), self.success));
-        inline for (.{ data.program.Opcode.product, .variant, .sequence }) |kind|
-            self.body = try e.when(try is(e, self.opcode, kind), construct, self.body);
+        self.routes[@backingInt(Slot.construct)] = construct;
         const project_field = try b.bind(
             self.left,
             self.read_left,
@@ -608,7 +672,7 @@ const EvaluationBuilder = struct {
                 &.{ self.input, self.l, self.immediate },
             ), self.success),
         );
-        self.body = try e.when(try is(e, self.opcode, .field), project_field, self.body);
+        self.routes[@backingInt(Slot.field)] = project_field;
     }
 
     fn emitVariantDispatch(self: *EvaluationBuilder) Error!void {
@@ -630,7 +694,7 @@ const EvaluationBuilder = struct {
             tag_result,
             read_tag,
         );
-        self.body = try e.when(try is(e, self.opcode, .variant_tag), variant_tag, self.body);
+        self.routes[@backingInt(Slot.variant_tag)] = variant_tag;
         const mismatch = try defineMismatch(e, self.outcome, self.result, self.input);
         const payload = try b.bind(
             self.left,
@@ -645,7 +709,7 @@ const EvaluationBuilder = struct {
                 self.success,
             ), mismatch)),
         );
-        self.body = try e.when(try is(e, self.opcode, .variant_payload), payload, self.body);
+        self.routes[@backingInt(Slot.variant_payload)] = payload;
     }
 
     fn emitSelectionDispatch(self: *EvaluationBuilder) Error!void {
@@ -672,63 +736,45 @@ const EvaluationBuilder = struct {
             selected_slot,
             condition,
         );
-        self.body = try e.when(try is(e, self.opcode, .select), selected, self.body);
+        self.routes[@backingInt(Slot.select)] = selected;
     }
 
-    fn emitCollectionDispatch(self: *EvaluationBuilder) Error!void {
-        const e = self.e;
-        inline for (.{
-            data.program.Opcode.sequence_length,
-            .sequence_get,
-            .sequence_append,
-            .sequence_concat,
-            .sequence_pop,
-            .sequence_set,
-            .sequence_take,
-            .sequence_pop_last,
-        }) |kind|
-            self.body = try e.when(try is(e, self.opcode, kind), try e.call(
-                self.collection.evaluate,
-                &.{ self.input, self.frame, self.code, self.result_type },
-            ), self.body);
+    fn emitFamilyDispatch(self: *EvaluationBuilder) Error!void {
+        const arguments = &.{ self.input, self.frame, self.code, self.result_type };
+        self.routes[@backingInt(Slot.collection)] = try self.e.call(
+            self.collection.evaluate,
+            arguments,
+        );
+        self.routes[@backingInt(Slot.memory)] = try self.e.call(self.memory.evaluate, arguments);
+        self.routes[@backingInt(Slot.blob)] = try self.e.call(self.blobs.evaluate, arguments);
     }
 
-    fn emitMemoryDispatch(self: *EvaluationBuilder) Error!void {
-        const e = self.e;
-        inline for (.{
-            data.program.Opcode.computation,
-            .cell_new,
-            .cell_get,
-            .cell_set,
-            .package,
-            .unpack,
-            .resource_pack,
-            .resource_unpack,
-            .clone_resumption,
-        }) |kind|
-            self.body = try e.when(try is(e, self.opcode, kind), try e.call(
-                self.memory.evaluate,
-                &.{ self.input, self.frame, self.code, self.result_type },
-            ), self.body);
-    }
-
-    fn emitBlobDispatch(self: *EvaluationBuilder) Error!void {
+    fn emitIndexedDispatch(self: *EvaluationBuilder) Error!Id {
         const b = self.b;
         const e = self.e;
-        inline for (.{
-            data.program.Opcode.blob_length,
-            .blob_concat,
-            .blob_slice,
-            .blob_compare,
-            .blob_byte,
-            .text_scalar,
-            .text_integer,
-            .blob_from_byte,
-        }) |kind|
-            self.body = try e.when(try is(e, self.opcode, kind), try e.call(
-                self.blobs.evaluate,
-                &.{ self.input, self.frame, self.code, self.result_type },
-            ), self.body);
-        try b.define(self.d.evaluate, self.body);
+        const route = try projection.schema(Route, b);
+        const table = try e.literal([]const Route, &route_table);
+        const tag = try b.primitive(try b.scalar(u32), .enum_tag, &.{self.opcode}, 0);
+        const index = try e.convert(tag, e.integer, false);
+        const optional = try b.schema(.{ .sum = &.{ e.unit, route } });
+        const found = try b.primitive(optional, .sequence_get, &.{ table, index }, 0);
+        const Case = @typeInfo(@FieldType(
+            @FieldType(source.ast.Term, "match_sum"),
+            "cases",
+        )).pointer.child;
+        var cases: [slot_count]Case = undefined;
+        for (&cases, self.routes) |*case, target| case.* = .{
+            .variable = try b.variable(e.unit),
+            .body = target orelse return error.InvalidSource,
+        };
+        const selected = try b.variable(route);
+        const routed = try b.term(.{ .match_sum = .{
+            .value = try b.reference(selected),
+            .cases = &cases,
+        } });
+        return b.term(.{ .match_sum = .{ .value = found, .cases = &.{
+            .{ .variable = try b.variable(e.unit), .body = try e.fail() },
+            .{ .variable = selected, .body = routed },
+        } } });
     }
 };
