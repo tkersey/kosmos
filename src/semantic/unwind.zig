@@ -805,21 +805,7 @@ fn walkUnwindControl(
         walk = try e.when(try is(e, selected_record, @backingInt(kind)), body, walk);
     }
     const protection = try e.payload(selected_record, @backingInt(g.NodeTag.protection));
-    const normal = try e.call(d.cleanup.run, &.{
-        bindings.input, protection, bindings.exit_ref, bindings.exit,
-    });
-    const ambient = try e.call(d.cleanup.run, &.{
-        bindings.input, protection, bindings.exit_ref, bindings.root_exit,
-    });
-    const stop = try e.payload(try field(e, bindings.exit, g.Exit, "stop"), 1);
-    const target = try field(e, protection, @FieldType(g.Node, "protection"), "return_to");
-    const after = try e.payload(target, 1);
-    const returning = try e.binary(.equal, try e.field(stop, 0), try e.field(after, 0));
-    const run = try e.when(try is(e, try e.field(bindings.exit, 0), 0), try e.when(
-        returning,
-        normal,
-        ambient,
-    ), ambient);
+    const run = try runProtection(d, e, bindings, protection);
     walk = try e.when(try is(e, selected_record, @backingInt(g.NodeTag.protection)), run, walk);
     walk = try e.when(try is(
         e,
@@ -834,6 +820,24 @@ fn walkUnwindControl(
         &.{ bindings.input, try e.payload(bindings.cursor, 1) },
     ), walk);
     return walk;
+}
+
+fn runProtection(d: Definition, e: Author, bindings: UnwindBindings, protection: Id) Error!Id {
+    const reason = try e.field(bindings.exit, 0);
+    const stop = try e.payload(try field(e, bindings.exit, g.Exit, "stop"), 1);
+    const target = try field(e, protection, @FieldType(g.Node, "protection"), "return_to");
+    const after = try e.payload(target, 1);
+    const returning = try e.binary(.equal, try e.field(stop, 0), try e.field(after, 0));
+    const local = try e.b.variable(e.boolean);
+    const selection = try e.when(try is(e, reason, 0), try e.b.pure(returning), try e.b.pure(
+        try is(e, reason, 2),
+    ));
+    const exit = try e.b.primitive(try projection.schema(g.Exit, e.b), .select, &.{
+        try e.b.reference(local), bindings.exit, bindings.root_exit,
+    }, 0);
+    return e.b.bind(local, selection, try e.call(d.cleanup.run, &.{
+        bindings.input, protection, bindings.exit_ref, exit,
+    }));
 }
 
 fn finishUnwind(

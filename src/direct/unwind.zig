@@ -258,6 +258,15 @@ fn ownsExit(session: *Session, frame: ?g.NodeRef, wanted: g.NodeRef) Error!bool 
 fn resumeSavedExit(session: *Session, frame: anytype, ambient: g.NodeRef) Error!g.NodeRef {
     if (ambient.id == frame.exit.id) return frame.exit;
     var exit = (try session.store.get(frame.exit)).exit;
+    if (exit.reason == .cancellation and exit.cleanup_failures.len == 0) {
+        const tail = try outermost(session);
+        const absorbed = ambient.id == tail.id and !try ownsExit(session, frame.parent, ambient);
+        if (!absorbed and (try session.store.get(tail)).exit.reason != .failure) {
+            exit.outer = ambient;
+            try session.store.replace(frame.exit, .{ .exit = exit });
+            return frame.exit;
+        }
+    }
     if (exit.cancellation != null or exit.cleanup_failures.len != 0) {
         const tail = try outermost(session);
         var current = (try session.store.get(tail)).exit;
@@ -530,6 +539,8 @@ fn unwindNode(
             protection,
             exit_reference,
             if (exit.reason == .normal and std.meta.eql(exit.stop, protection.return_to))
+                exit
+            else if (exit.reason == .cancellation and exit.outer != null)
                 exit
             else
                 root_exit,

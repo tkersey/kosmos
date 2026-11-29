@@ -262,13 +262,24 @@ fn restored(c: Context, input: Id, ref: Id) Error!Id {
     return unwind.root(c.e, c.m, input, "exit", try unwind.some(c.e, ref));
 }
 
+fn separateDriver(c: Context, input: Id, saved: Id, parent: Id, active: Id, tail: Id) Error!Id {
+    const e = c.e;
+    const yes = try e.b.constant(bool, true);
+    const separate = try e.b.pure(yes);
+    const reason = try e.field(saved, 0);
+    const abrupt = try e.b.primitive(e.boolean, .select, &.{
+        try is(e, reason, 1), yes, try is(e, reason, 2),
+    }, 0);
+    const owned = try e.call(c.owner, &.{ input, parent, active });
+    return e.when(try c.same(active, tail), try e.when(abrupt, owned, separate), separate);
+}
+
 fn resumeTerminal(
     c: Context,
     input: Id,
     saved: Id,
     ref: Id,
-    parent: Id,
-    active: Id,
+    separate: Id,
     tail: Id,
     outcome: Id,
     driver: Id,
@@ -288,29 +299,26 @@ fn resumeTerminal(
     const index = machines.index(g.Exit, "discarded");
     const values = try unwind.concat(e, try e.field(saved, index), try e.field(outcome, index));
     const reuse = try c.write(input, tail, try e.replace(outcome, index, values));
-    const owner = try e.b.variable(e.boolean);
-    const check = try e.b.bind(
-        owner,
-        try e.call(c.owner, &.{ input, parent, active }),
-        try e.when(try e.b.reference(owner), fallback, reuse),
-    );
-    return e.when(try c.same(active, tail), check, fallback);
+    return e.when(separate, fallback, reuse);
 }
 
-fn restoreDeferred(c: Context, input: Id, saved: Id, ref: Id, ambient: Id, parent: Id) Error!Id {
+fn transferDeferred(
+    c: Context,
+    input: Id,
+    saved: Id,
+    ref: Id,
+    ambient: Id,
+    tail: Id,
+    root: Id,
+    separate: Id,
+) Error!Id {
     const e = c.e;
-    const active = try e.payload(ambient, 1);
-    const tail = try e.b.variable(c.ref);
-    const tail_ref = try e.b.reference(tail);
-    const node = try e.b.variable(c.node);
-    const root = try c.payload(node);
     const cancellation = try e.b.variable(c.cancellation);
     const discarded = try e.b.variable(c.values);
     const outcome = try e.b.variable(c.exit);
     const changed = try e.b.variable(c.m.schema);
     const fail_index = machines.index(g.Exit, "cleanup_failures");
     const cancel_index = machines.index(g.Exit, "cancellation");
-    const link = try e.replace(saved, machines.index(g.Exit, "outer"), ambient);
     const transferred = try exitWith(c, saved, .{
         .outer = ambient,
         .cleanup_failures = try unwind.empty(e),
@@ -318,22 +326,18 @@ fn restoreDeferred(c: Context, input: Id, saved: Id, ref: Id, ambient: Id, paren
     });
     const result = try e.b.reference(changed);
     const tail_exit = try e.b.reference(outcome);
-    const store = try c.write(input, tail_ref, tail_exit);
+    const store = try c.write(input, tail, tail_exit);
     const resumed = try resumeTerminal(
         c,
         result,
         saved,
         ref,
-        parent,
-        active,
-        tail_ref,
+        separate,
+        tail,
         tail_exit,
         transferred,
     );
-    const attached = try c.write(try restored(c, result, ref), ref, transferred);
-    const initial = try e.field(saved, 0);
-    const use = try e.when(try is(e, initial, 2), resumed, attached);
-    var body = try e.b.bind(changed, store, try e.when(try is(e, initial, 1), resumed, use));
+    var body = try e.b.bind(changed, store, resumed);
     const merged = try exitWith(c, root, .{
         .cleanup_failures = try unwind.concat(
             e,
@@ -352,16 +356,53 @@ fn restoreDeferred(c: Context, input: Id, saved: Id, ref: Id, ambient: Id, paren
         try e.field(root, cancel_index),
         try e.field(saved, cancel_index),
     );
-    body = try e.b.bind(cancellation, cancel, body);
+    return e.b.bind(cancellation, cancel, body);
+}
+
+fn restoreDeferred(c: Context, input: Id, saved: Id, ref: Id, ambient: Id, parent: Id) Error!Id {
+    const e = c.e;
+    const active = try e.payload(ambient, 1);
+    const tail = try e.b.variable(c.ref);
+    const tail_ref = try e.b.reference(tail);
+    const node = try e.b.variable(c.node);
+    const root = try c.payload(node);
+    const separate = try e.b.variable(e.boolean);
+    const separate_ref = try e.b.reference(separate);
+    const failures = try e.field(saved, machines.index(g.Exit, "cleanup_failures"));
+    const count = try e.b.primitive(e.integer, .sequence_length, &.{failures}, 0);
+    const empty_failures = try e.binary(.equal, count, e.zero);
+    const no = try e.b.constant(bool, false);
+    const link = try c.write(try restored(c, input, ref), ref, try e.replace(
+        saved,
+        machines.index(g.Exit, "outer"),
+        ambient,
+    ));
+    const local = try e.b.primitive(e.boolean, .select, &.{
+        try is(e, try e.field(root, 0), 1), no, separate_ref,
+    }, 0);
+    const clean = try e.b.primitive(e.boolean, .select, &.{ empty_failures, local, no }, 0);
+    const own = try e.b.primitive(e.boolean, .select, &.{
+        try is(e, try e.field(saved, 0), 2), clean, no,
+    }, 0);
+    const transfer = try transferDeferred(
+        c,
+        input,
+        saved,
+        ref,
+        ambient,
+        tail_ref,
+        root,
+        separate_ref,
+    );
+    const driver = try separateDriver(c, input, saved, parent, active, tail_ref);
+    var body = try e.b.bind(separate, driver, try e.when(own, link, transfer));
     body = try e.b.bind(node, try c.read(input, tail_ref), body);
     body = try e.b.bind(tail, try e.call(c.u.outermost, &.{ input, active }), body);
-    const failures = try e.field(saved, fail_index);
-    const count = try e.b.primitive(e.integer, .sequence_length, &.{failures}, 0);
-    return e.when(try is(e, try e.field(saved, cancel_index), 1), body, try e.when(
-        try e.binary(.less, e.zero, count),
-        body,
-        try c.write(try restored(c, input, ref), ref, link),
-    ));
+    const cancellation = try e.field(saved, machines.index(g.Exit, "cancellation"));
+    const unannotated = try e.b.primitive(e.boolean, .select, &.{
+        try is(e, cancellation, 0), empty_failures, no,
+    }, 0);
+    return e.when(unannotated, link, body);
 }
 
 fn emitReturned(c: Context, f: Id) Error!void {
