@@ -952,7 +952,7 @@ test "a lockstep restore exhausted while comparing its cut releases both session
     defer prepared.deinit();
     const saved = try requestedCut(&prepared, input);
     defer a.free(saved);
-    const sessions = try allocationsOf(core.Session.restore, &prepared, saved) +
+    const sessions = try allocationsOf(core.Session.restore, &prepared.baseReference(), saved) +
         try allocationsOf(direct.Session.restore, &prepared, saved);
     const total = try allocationsOf(Lockstep.restore, &prepared, saved);
     try std.testing.expect(sessions < total);
