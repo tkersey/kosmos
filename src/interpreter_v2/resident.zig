@@ -804,7 +804,7 @@ pub const Resident = struct {
         const state = try self.enter();
         defer self.leave();
         const generation = std.math.add(u64, state.generation, 1) catch return error.InvalidState;
-        var access = try state.session.stageCoreWithFuel(fuel);
+        var access = try state.session.stageCoreFor(.pump, fuel);
         errdefer access.cancel();
         const session = access.session();
         var transaction = try session.begin();

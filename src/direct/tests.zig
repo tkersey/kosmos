@@ -447,7 +447,9 @@ test "an interpreter artifact other than the qualified core runs only on the cor
     }
     prepared.realization = .core;
     try expectCertificationRefused(&prepared, input);
-    var resumed = try Resident.restore(a, &prepared, saved);
+    try std.testing.expectError(error.RootMismatch, Resident.restore(a, &prepared, saved));
+    var fuel: core.Fuel = .unbounded;
+    var resumed = try Resident.restoreWithFuel(a, &prepared, saved, prepared.root, &fuel);
     defer if (resumed.live) closeResident(&resumed);
     try std.testing.expectEqual(.core, try resumed.realization());
     const completed = try driveToEnd(&resumed);
@@ -2385,7 +2387,9 @@ test "core-only refusals preserve a terminal resident's realization and checkpoi
         defer a.free(before);
         try std.testing.expectError(error.InvalidState, resident.beginAdvance(.none, 1));
         try std.testing.expectEqual(selected, try resident.realization());
-        try std.testing.expectError(error.NoOperation, resident.pump(1));
+        var fuel = core.Fuel.init(1);
+        try std.testing.expectError(error.NoOperation, resident.pumpWithFuel(&fuel));
+        try std.testing.expectEqual(1, fuel.remaining.?);
         var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
         try std.testing.expectError(error.OutOfMemory, resident.runtimeObservation(
             exhausted.allocator(),

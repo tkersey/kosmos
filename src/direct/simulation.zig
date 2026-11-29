@@ -318,7 +318,20 @@ const Custody = struct {
     }
 };
 
-const Origin = union(enum) { arguments: []const u8, state: []const u8 };
+const State = struct {
+    bytes: []const u8,
+    producer: core.Root,
+
+    fn restore(
+        saved: State,
+        allocator: std.mem.Allocator,
+        prepared: *const core.Prepared,
+    ) !Resident {
+        var fuel: core.Fuel = .unbounded;
+        return Resident.restoreWithFuel(allocator, prepared, saved.bytes, saved.producer, &fuel);
+    }
+};
+const Origin = union(enum) { arguments: []const u8, state: State };
 
 const Attempt = struct {
     result: anyerror!residents.Publication,
@@ -496,7 +509,7 @@ const Simulator = struct {
         const allocator = self.failing.allocator();
         return switch (origin) {
             .arguments => |bytes| Resident.start(allocator, &self.subject_prepared, bytes),
-            .state => |bytes| Resident.restore(allocator, &self.subject_prepared, bytes),
+            .state => |saved| saved.restore(allocator, &self.subject_prepared),
         };
     }
 
@@ -792,15 +805,12 @@ const Simulator = struct {
     fn restore(self: *Simulator, event: Restore) !void {
         const saved = try self.cut() orelse return;
         defer self.allocator.free(saved);
+        const state: State = .{ .bytes = saved, .producer = try self.oracle.?.producingRoot() };
         try self.releaseSubject();
         retire(&self.oracle);
-        self.oracle = try Resident.restore(
-            self.debug.allocator(),
-            &self.oracle_prepared,
-            saved,
-        );
+        self.oracle = try state.restore(self.debug.allocator(), &self.oracle_prepared);
         try self.oracle.?.setStatistics(&self.oracle_statistics);
-        try self.enter(.{ .state = saved }, event.realization, event.fraction);
+        try self.enter(.{ .state = state }, event.realization, event.fraction);
         try self.keepStale(saved);
     }
 

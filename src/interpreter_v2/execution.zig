@@ -324,13 +324,19 @@ pub const Execution = struct {
     }
 
     pub fn stageCoreWithFuel(self: *Execution, fuel: *Fuel) Error!CoreAccess {
+        return self.stageCoreFor(.access, fuel);
+    }
+
+    const CoreOperation = enum { access, pump };
+
+    pub fn stageCoreFor(self: *Execution, operation: CoreOperation, fuel: *Fuel) Error!CoreAccess {
         const selected = self.engine();
         if (selected != .core and transacting(selected)) return error.InvalidState;
         if (selected == .lockstep) try selected.lockstep.usable();
         return .{
             .owner = self,
             .projection = if (selected == .direct)
-                try self.projectCore(selected.direct, fuel)
+                try self.projectCore(selected.direct, operation, fuel)
             else
                 null,
         };
@@ -351,12 +357,18 @@ pub const Execution = struct {
         };
     }
 
-    fn projectCore(self: *Execution, session: *direct.Session, fuel: *Fuel) Error!core.Session {
+    fn projectCore(
+        self: *Execution,
+        session: *direct.Session,
+        operation: CoreOperation,
+        fuel: *Fuel,
+    ) Error!core.Session {
         const prepared = self.fallback orelse return error.RealizationUnsupported;
         try qualification.check(prepared);
         const saved = session.checkpoint(self.allocator) catch |refused|
             return unprojectable(refused);
         defer self.allocator.free(saved);
+        if (operation == .pump) return error.NoOperation;
         var reference = try core.Session.restoreWithFuel(
             self.allocator,
             prepared,
