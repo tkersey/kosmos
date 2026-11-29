@@ -208,7 +208,7 @@ pub fn residentRunOn(
     const resident = try host.restore(prepared, storage, capture.initial);
     const restore_ns = since(io, restore_started);
     try host.releasePrepared(prepared);
-    var result = try publishAll(io, a, capture, host, resident, restore_ns, published);
+    var result = try publishAll(io, a, storage, capture, host, resident, restore_ns, published);
     const physical = try w6.Public.Diagnostics.physical(host, resident);
     result.segments = physical.segments;
     if (!std.mem.eql(u8, @tagName(physical.executor), @tagName(lane))) return error.WrongExecutor;
@@ -221,6 +221,7 @@ pub fn residentRunOn(
 fn publishAll(
     io: std.Io,
     a: std.mem.Allocator,
+    storage: std.mem.Allocator,
     capture: Capture,
     host: *w6.Public.Host,
     resident: boundary.Resident,
@@ -264,7 +265,7 @@ fn publishAll(
         result.drive_ns += since(io, started);
         result.cpu_ns += cpuSince(io, cpu_started);
         defer a.free(publication.outcome.encoded);
-        defer if (publication.checkpoint) |receipt| a.free(receipt.state);
+        defer if (publication.checkpoint) |receipt| storage.free(receipt.state);
         last = try outcomeHead(publication.outcome.encoded);
         result.guest_work += publication.guest_work;
         result.publications += 1;
