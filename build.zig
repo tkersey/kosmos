@@ -51,7 +51,7 @@ pub fn build(b: *std.Build) void {
     const driver = configureDriver(b, host_modules, runtime_modules, baseline);
     configureSemantics(b, storage_checks, host_modules, baseline, sessions, driver);
     const direct_checks = configureDirect(b, options, host_modules, publication);
-    configureCompiled(b, options, dependencies, publication, runtime_modules);
+    const compiled = configureCompiled(b, options, dependencies, publication, runtime_modules);
     configurePublicTests(b, host_modules, publication, driver);
     configureRegistry(b, options.host, dependencies, publication, driver);
     const wasm_modules = configureWasmModules(
@@ -62,6 +62,8 @@ pub fn build(b: *std.Build) void {
         options.kernel_realization,
     );
     const kernel = configureKernel(b, options, wasm_modules);
+    const handoff = meteredPublicationWasm(b, options, dependencies, wasm_modules, publication);
+    compiled.dependOn(handoff);
     const runtime_profile = configureRuntimeProfile(b, options, wasm_modules, kernel);
     const artifact = artifact_images.selected_artifact;
     const packages = configurePackages(b, kernel, runtime_profile, artifact);
@@ -1251,13 +1253,13 @@ fn configureCompiled(
     dependencies: Dependencies,
     publication: Publication,
     runtime_modules: RuntimeModules,
-) void {
+) *std.Build.Step {
     configureCompiledBenchmark(b, options, dependencies, runtime_modules);
     const tests = b.addTest(.{ .root_module = publication.sources(b, "test_compiled.zig") });
     const run = b.addRunArtifact(tests);
     run.has_side_effects = true;
-    b.step("check-compiled", "Check the compiled base executor against the base")
-        .dependOn(&run.step);
+    const check = b.step("check-compiled", "Check the compiled base executor against the base");
+    check.dependOn(&run.step);
     const triple = publication.sources(b, "test_compiled_lockstep.zig");
     const lockstep = b.addTest(.{ .root_module = triple });
     const run_lockstep = b.addRunArtifact(lockstep);
@@ -1266,6 +1268,55 @@ fn configureCompiled(
         "check-compiled-lockstep",
         "Check core, compiled and direct in three-way lockstep on the packaged core",
     ).dependOn(&run_lockstep.step);
+    return check;
+}
+
+fn meteredPublicationWasm(
+    b: *std.Build,
+    options: Options,
+    deps: Dependencies,
+    wasm: WasmModules,
+    native: Publication,
+) *std.Build.Step {
+    const module = b.createModule(.{
+        .root_source_file = b.path("test_compiled.zig"),
+        .target = wasm.wasm_target,
+        .optimize = options.kernel_mode,
+    });
+    module.addImport("horos_data", wasm.wasm_data);
+    module.addImport("horos", horosModule(
+        b,
+        deps.source,
+        wasm.wasm_target,
+        options.kernel_mode,
+        wasm.wasm_data,
+    ));
+    module.addImport("packaged_runtime", wasm.packaged_runtime);
+    module.addOptions("compiler_options", deps.compiler.kernel);
+    module.addOptions("kosmos_selection", deps.selection);
+    module.export_symbol_names = &.{ "metered_publication", "handoff_buffer", "receive_handoff" };
+    const exe = b.addExecutable(.{ .name = "metered-publication", .root_module = module });
+    exe.entry = .disabled;
+    exe.use_llvm = true;
+    exe.use_lld = true;
+    exe.export_memory = true;
+    exe.stack_size = options.profile.stackBytes;
+    exe.max_memory = options.maximum_memory;
+    const producer = b.addRunArtifact(b.addExecutable(.{
+        .name = "metered-outer-producer",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/current/metered_handoff.zig"),
+            .target = options.host,
+            .optimize = native.host_mode,
+            .imports = &.{.{ .name = "probe", .module = native.sources(b, "test_compiled.zig") }},
+        }),
+    }));
+    const run = b.addSystemCommand(&.{"node"});
+    run.addFileArg2(b.path("test/current/metered_publication.mjs"), .{});
+    run.addFileArg2(exe.getEmittedBin(), .{});
+    run.addFileArg2(producer.captureStdOut(.{}), .{});
+    run.has_side_effects = true;
+    return &run.step;
 }
 
 fn configureCompiledBenchmark(
@@ -1457,6 +1508,7 @@ fn configureRegistry(
 const WasmModules = struct {
     wasm_target: std.Build.ResolvedTarget,
     wasm_data: *std.Build.Module,
+    packaged_runtime: *std.Build.Module,
     current_module: *std.Build.Module,
 };
 
@@ -1504,6 +1556,7 @@ fn configureWasmModules(
     return .{
         .wasm_target = wasm_target,
         .wasm_data = wasm_data,
+        .packaged_runtime = wasm_runtime,
         .current_module = current_module,
     };
 }

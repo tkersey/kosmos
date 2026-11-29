@@ -48,6 +48,7 @@ fn DiagnosticsOf(comptime Host: type) type {
             return table.call(session.Prepared, prepared, session.Prepared.selection, .{});
         }
         pub const Physical = session.Resident.Physical;
+        pub const measure = boundary.Access(Host).measure;
         pub fn physical(host: *Host, resident: boundary.Resident) errors.Error!Physical {
             const held = try boundary.Access(Host).objects(host).lease(boundary.Running, resident);
             defer held.leave();

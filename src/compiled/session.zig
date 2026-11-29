@@ -105,6 +105,8 @@ pub const Session = struct {
     deopts: Deopts = .{},
     segments: u64 = 0,
     cuts: u64 = 0,
+    discarded_transitions: u64 = 0,
+    conversion_bytes: u64 = 0,
 
     storage_statistics: @FieldType(@FieldType(base.Session, "store"), "statistics") = null,
     entry_counter: ?base.Counter = null,
@@ -465,74 +467,24 @@ pub const Session = struct {
 
     pub fn run(self: *Session, budget: ?u64) Error!base.Observation {
         if (self.poisoned) return error.InvalidState;
-        try self.advance(budget);
+        const fuel = if (budget) |quantum|
+            quantum *| self.limits.budget_ratio
+        else
+            std.math.maxInt(u64);
+        try self.advance(fuel, false);
         if (self.phase == .fallback) return self.runFallback(budget);
         return self.observe();
-    }
-
-    fn fundedEntry(self: *Session, steps: u64) bool {
-        const image = &self.code.main.image;
-        const entry = image.functions[image.entry];
-        if (self.limits.main.frames == 0 or entry.slots > self.limits.main.registers) return false;
-        const block = image.blocks[entry.entry];
-        if (block.charge > steps) return false;
-        const end = block.terminator();
-        switch (image.ops[end].code) {
-            .perform, .return_value, .fail, .yield_value => {},
-            else => return false,
-        }
-        for (image.ops[block.ip..end]) |op| switch (op.code) {
-            .constant => if (op.class != .plain) return false,
-            .move => {},
-            .field => if (op.class != .counted and op.class != .plain) return false,
-            else => return false,
-        };
-        return true;
-    }
-
-    fn startFundedEntry(self: *Session) Error!void {
-        const executor = try self.executorFor();
-        const machine_ = &executor.main;
-        machine_.entries = .{ .functions = if (self.entry_counter) |c| c.functions else &.{} };
-        machine_.returns = .{ .functions = if (self.return_counter) |c| c.functions else &.{} };
-        const inputs = try self.decodeArguments(machine_.inputScratch());
-        try machine_.start(self.code.main.image.entry, inputs);
-    }
-
-    fn runFundedEntry(self: *Session, steps: u64) Error!?base.Observation {
-        if (!self.fundedEntry(steps)) return null;
-        switch (try repr.decide(.admission, startFundedEntry, .{self})) {
-            .refused => return null,
-            .done => {},
-        }
-        const machine_ = self.machine();
-        defer self.transitions = machine_.transitions;
-        const outcome = try machine_.run(steps);
-        try self.settle(outcome);
-        self.segments += 1;
-        if (self.entry_counter) |counter| counter.count.* +|= machine_.entries.count;
-        if (self.return_counter) |counter| counter.count.* +|= machine_.returns.count;
-        self.releaseArguments();
-        return try self.observe();
     }
 
     pub fn runBounded(self: *Session, steps: u64) Error!base.Observation {
         if (self.poisoned) return error.InvalidState;
         if (steps == 0) return self.observe();
-        switch (self.phase) {
-            .finished, .yielded, .parked => return self.observe(),
-            .stored => |stored| if (!stored.replied) return self.observe(),
-            .fallback => return self.runFallback(steps),
-            .initial, .replied => {},
-        }
-        errdefer self.poisoned = true;
-        if (self.phase == .initial) if (try self.runFundedEntry(steps)) |result| return result;
-        if (self.phase == .replied) try self.store();
-        try self.fallBack();
-        return self.runFallback(steps);
+        try self.advance(steps, true);
+        if (self.phase == .fallback) return self.runFallback(steps);
+        return self.observe();
     }
 
-    fn advance(self: *Session, budget: ?u64) Error!void {
+    fn advance(self: *Session, fuel: u64, hard_limit: bool) Error!void {
         errdefer self.poisoned = true;
         switch (self.phase) {
             .initial, .replied => {},
@@ -543,17 +495,20 @@ pub const Session = struct {
             },
             .parked, .finished, .yielded, .fallback => return,
         }
-        const fuel = if (budget) |quantum|
-            quantum *| self.limits.budget_ratio
-        else
-            std.math.maxInt(u64);
-        var anchor = switch (try repr.decide(.pin, pin, .{self})) {
+        if (hard_limit and self.entryCharge() > fuel) {
+            if (self.phase == .replied) try self.store();
+            return self.fallBack();
+        }
+        var anchor = switch (try repr.decide(.pin, intervalStart, .{ self, hard_limit })) {
             .done => |snapshot| snapshot,
             .refused => |cause| return self.deopt(null, cause),
         };
+        var work: u64 = 0;
         const refused: ?engine.Cause = refused: {
+            errdefer self.transitions +%= work;
             errdefer self.release(&anchor);
-            const outcome = switch (try repr.decide(.segment, segment, .{ self, fuel })) {
+            const attempt = try repr.decide(.segment, segment, .{ self, fuel, hard_limit, &work });
+            const outcome = switch (attempt) {
                 .done => |value| value,
                 .refused => |cause| break :refused cause,
             };
@@ -562,7 +517,10 @@ pub const Session = struct {
                 .refused => |cause| cause,
             };
         };
-        if (refused) |cause| return self.deopt(&anchor, cause);
+        if (refused) |cause| {
+            self.discarded_transitions +|= work;
+            return self.deopt(&anchor, cause);
+        }
         self.segments += 1;
         if (self.entry_counter) |counter| counter.count.* +|= self.machine().entries.count;
         if (self.return_counter) |counter| counter.count.* +|= self.machine().returns.count;
@@ -576,7 +534,16 @@ pub const Session = struct {
         return fallback.run(budget);
     }
 
-    fn segment(self: *Session, fuel: u64) Error!engine.Outcome {
+    fn entryCharge(self: *Session) u64 {
+        const image = &self.code.main.image;
+        const block = if (self.phase == .initial)
+            image.functions[image.entry].entry
+        else
+            image.edges[self.machine().suspension().pending].block;
+        return image.blocks[block].charge;
+    }
+
+    fn segment(self: *Session, fuel: u64, hard_limit: bool, work: *u64) Error!engine.Outcome {
         const executor = try self.executorFor();
         const machine_ = &executor.main;
         machine_.entries = .{ .functions = if (self.entry_counter) |c| c.functions else &.{} };
@@ -592,7 +559,8 @@ pub const Session = struct {
             const word = try decoder.decode(schema, self.command);
             try machine_.reply(.{ .word = word, .schema = schema });
         }
-        return machine_.run(fuel);
+        defer work.* = machine_.transitions -% self.transitions;
+        return if (hard_limit) machine_.runHard(fuel) else machine_.run(fuel);
     }
 
     fn decodeArguments(self: *Session, out: []Native) Error![]Native {
@@ -651,6 +619,36 @@ pub const Session = struct {
             .stored => |stored| self.copyStored(stored),
             .yielded, .fallback => error.InvalidState,
         };
+    }
+
+    fn intervalStart(self: *Session, hard_limit: bool) Error!Snapshot {
+        if (!hard_limit or self.phase != .replied) return self.pin();
+        const suspended = self.machine().suspension();
+        const state = try self.bridgeBytes(self.charged());
+        errdefer self.allocator.free(state);
+        if (self.pinned) |*rollback| if (rollback.native()) {
+            const rollback_state = try self.rollbackBytes(rollback);
+            self.dropSnapshotWords(rollback);
+            rollback.stored = rollback_state;
+        };
+        return .{
+            .phase = .replied,
+            .transitions = self.transitions,
+            .stored = state,
+            .suspension = .{ .effect = suspended.effect, .payload = suspended.payload },
+        };
+    }
+
+    fn rollbackBytes(self: *Session, rollback: *const Snapshot) Error![]u8 {
+        var current = try self.capture();
+        defer self.release(&current);
+        self.machine().abandon();
+        self.install(rollback);
+        defer {
+            self.machine().abandon();
+            self.install(&current);
+        }
+        return self.bridgeBytes(self.charged());
     }
 
     fn copyStored(self: *Session, stored: Stored) Error!Snapshot {
@@ -714,25 +712,28 @@ pub const Session = struct {
     }
 
     fn release(self: *Session, pinned: *Snapshot) void {
-        if (pinned.native()) {
-            const heap = &self.executor.?.heap;
-            const suspended = pinned.suspension;
-            var at: usize = 0;
-            for (suspended.frames, 0..) |frame, index| {
-                var spills = self.code.main.spills(suspended.siteAt(index)).iterator();
-                while (spills.next()) |member| {
-                    const slot: u32 = @intCast(member);
-                    heap.drop(
-                        self.catalog(),
-                        self.slotSchema(frame.function, slot),
-                        pinned.words[at],
-                    );
-                    at += 1;
-                }
-            }
-            heap.drop(self.catalog(), suspended.payload.schema, suspended.payload.word);
-        }
+        if (pinned.native()) self.dropSnapshotWords(pinned);
         self.forget(pinned);
+    }
+
+    fn dropSnapshotWords(self: *Session, pinned: *Snapshot) void {
+        const heap = &self.executor.?.heap;
+        const suspended = pinned.suspension;
+        var at: usize = 0;
+        for (suspended.frames, 0..) |frame, index| {
+            var spills = self.code.main.spills(suspended.siteAt(index)).iterator();
+            while (spills.next()) |member| {
+                const schema = self.slotSchema(frame.function, @intCast(member));
+                heap.drop(self.catalog(), schema, pinned.words[at]);
+                at += 1;
+            }
+        }
+        heap.drop(self.catalog(), suspended.payload.schema, suspended.payload.word);
+        self.allocator.free(suspended.frames);
+        self.allocator.free(pinned.words);
+        pinned.suspension.frames = &.{};
+        pinned.suspension.payload.word = 0;
+        pinned.words = &.{};
     }
 
     fn forget(self: *Session, pinned: *Snapshot) void {
@@ -821,6 +822,17 @@ pub const Session = struct {
 
     fn deopt(self: *Session, anchor: ?*Snapshot, cause: engine.Cause) Error!void {
         self.tally(cause);
+        if (anchor) |pinned| if (pinned.stored) |state| {
+            self.phase = .{ .stored = .{
+                .state = state,
+                .replied = true,
+                .effect = pinned.suspension.effect,
+                .schema = pinned.suspension.payload.schema,
+            } };
+            pinned.stored = null;
+            self.forget(pinned);
+            return self.fallBack();
+        };
         if (self.phase == .replied) {
             if (anchor) |pinned| {
                 self.machine().abandon();
@@ -894,7 +906,9 @@ pub const Session = struct {
             self.machine(),
             .{ .allocate = allocator },
         ) catch |err| return internalBridge(err);
-        return serialized.bytes.?;
+        const encoded_state = serialized.bytes.?;
+        self.conversion_bytes +|= encoded_state.len;
+        return encoded_state;
     }
 
     fn internalBridge(err: Error) Error {
@@ -1098,11 +1112,23 @@ pub const Session = struct {
 
     pub const Projection = enum { projected, rejected };
 
+    pub const ProjectionWork = struct {
+        grant: ?u64,
+        transitions: u64 = 0,
+    };
+
+    pub fn releaseProjection(self: *Session) Error!void {
+        if (!self.tainted or self.phase != .parked) return;
+        try self.store();
+        try self.fallBack();
+    }
+
     pub fn project(
         self: *Session,
         allocator: std.mem.Allocator,
         machine_value: Native,
         out: *std.ArrayList(u8),
+        work: *ProjectionWork,
     ) Error!Projection {
         const helper = self.code.roleImage(.projector) orelse return .rejected;
         const entry = helper.program.functions[@intCast(helper.program.roots.entry)];
@@ -1121,7 +1147,11 @@ pub const Session = struct {
                 .schema = input,
                 .owned = false,
             }});
-            break :outcome try projector.run(std.math.maxInt(u64));
+            defer work.transitions = projector.transitions;
+            break :outcome if (work.grant) |grant|
+                try projector.runHard(grant)
+            else
+                try projector.run(std.math.maxInt(u64));
         };
         switch (outcome) {
             .completed => |result| {

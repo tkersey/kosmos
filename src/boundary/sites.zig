@@ -49,7 +49,7 @@ pub fn sites(comptime Root: type) []const Site {
                 if (@typeInfo(Value) != .@"fn") continue;
                 for (@typeInfo(Value).@"fn".param_types, 0..) |Parameter, position| {
                     for (known) |Handle| {
-                        if (Parameter.? != Handle and Parameter.? != ?Handle) continue;
+                        if (Parameter != Handle and Parameter != ?Handle) continue;
                         found = found ++ &[_]Site{.{
                             .container = Container,
                             .operation = name,

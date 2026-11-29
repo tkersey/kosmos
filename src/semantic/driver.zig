@@ -112,6 +112,36 @@ pub const Outer = union(enum) {
             .compiled => |*session| session.transitions,
         };
     }
+
+    pub fn physicalWork(self: *const Outer) lineage_root.PhysicalWork {
+        if (compiled_code.supported and self.* == .compiled) return .{
+            .discarded_transitions = self.compiled.discarded_transitions,
+            .conversion_bytes = self.compiled.conversion_bytes,
+        };
+        return .{};
+    }
+
+    pub fn accountPhysical(
+        self: *const Outer,
+        start: lineage_root.PhysicalWork,
+        fuel: *Fuel,
+    ) void {
+        const end = self.physicalWork();
+        fuel.physical.discarded_transitions +|= end.discarded_transitions -
+            start.discarded_transitions;
+        fuel.physical.conversion_bytes +|= end.conversion_bytes - start.conversion_bytes;
+    }
+
+    pub fn measured(
+        self: *const Outer,
+        fuel: *Fuel,
+        comptime operation: anytype,
+        arguments: anytype,
+    ) @typeInfo(@TypeOf(operation)).@"fn".return_type.? {
+        const before = self.physicalWork();
+        defer self.accountPhysical(before, fuel);
+        return @call(.auto, operation, arguments);
+    }
     pub fn deinit(self: *Outer) void {
         switch (self.*) {
             inline else => |*session| session.deinit(),
@@ -397,35 +427,24 @@ pub const Driver = struct {
         ) };
     }
 
-    pub fn restoreOuter(
-        a: std.mem.Allocator,
+    pub fn prepareContinuation(
+        self: *Driver,
         selected: trusted.View,
-        checkpoint_bytes: []const u8,
         code: ?*CompiledCode,
-        binding: ?*Binding,
-    ) !Outer {
-        var restored = try base.Session.restore(
-            a,
-            selected.executable(),
-            checkpoint_bytes,
-            selected.bridge(),
-        );
-        errdefer restored.deinit();
+    ) !void {
+        std.debug.assert(self.outer == .base);
         if (compiled_code.supported) if (qualified(selected, code)) |candidate| {
-            if (binding) |owned| {
-                if (!try owned.prepare(candidate)) return .{ .base = restored };
-            }
+            if (self.binding) |owned| if (!try owned.prepare(candidate)) return;
             var active = compiled.Session.fromBase(
                 candidate,
                 selected.executable(),
-                restored,
+                self.outer.base,
                 selected.bridge(),
                 artifact.hasProgramArgument(selected.bundle()),
             );
-            if (binding) |owned| active.useBinding(owned);
-            return .{ .compiled = active };
+            if (self.binding) |owned| active.useBinding(owned);
+            self.outer = .{ .compiled = active };
         };
-        return .{ .base = restored };
     }
 
     pub fn deinit(self: *Driver) void {
@@ -462,7 +481,7 @@ pub const Driver = struct {
         var transaction: ?Outer.Transaction = if (self.transaction_active)
             null
         else
-            try self.outer.begin();
+            try self.outer.measured(fuel, Outer.begin, .{&self.outer});
         errdefer if (transaction) |*active| active.rollback();
         try self.outer.replyBridge((try runtime(self)).program().identity(), 0, bytes);
         if (transaction) |*active| active.commit();
@@ -498,7 +517,7 @@ pub const Driver = struct {
         }
         const before = self.outer.transitions();
         defer fuel.burn(self.outer.transitions() -% before);
-        const result = try self.outer.run(fuel.remaining);
+        const result = try self.outer.measured(fuel, Outer.run, .{ &self.outer, fuel.remaining });
         self.revision = revision;
         switch (result) {
             .progressed => return .suspended,
@@ -582,7 +601,7 @@ pub const Driver = struct {
     ) !Event {
         try fuel.admit(self.root);
         var transaction: ?Transaction = if (fuel.bounded() and !self.transaction_active)
-            try self.begin()
+            try self.outer.measured(fuel, Driver.begin, .{self})
         else
             null;
         errdefer if (transaction) |*active| active.rollback();

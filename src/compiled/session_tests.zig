@@ -967,3 +967,179 @@ test "finite outer pumps match base transitions and checkpoints through reply an
     }
     return error.UnexpectedEnd;
 }
+
+fn shortBlockImage(bridge: bool) ![]u8 {
+    const successor: data.activation.Edge = .{ .block = 1 };
+    const first: data.activation.Terminator = if (bridge)
+        .{ .perform = .{ .effect = 0, .payload = 2, .next = successor } }
+    else
+        .{ .jump = successor };
+    const program: data.activation.Program = .{
+        .roots = .{ .entry = 0, .result = 1, .failure = 0 },
+        .schemas = &.{ .unit, .u64, .{ .product = &.{ 1, 1 } } },
+        .constants = &.{},
+        .effects = &.{.{ .identity = "test/short-block", .payload = 1, .result = 1 }},
+        .functions = &.{.{
+            .entry = 0,
+            .inputs = &.{0},
+            .layout = .{ .slots = &.{ 1, 1, 1, 2, 1, 1, 1, 1 } },
+            .result = 1,
+            .effects = &.{0},
+        }},
+        .blocks = &.{
+            .{ .function = 0, .instructions = &.{
+                .{ .opcode = .move, .operands = &.{0}, .destination = 1 },
+                .{ .opcode = .move, .operands = &.{1}, .destination = 2 },
+            }, .terminator = first },
+            .{ .function = 0, .instructions = &.{
+                .{ .opcode = .product, .operands = &.{ 2, 2 }, .destination = 3 },
+                .{ .opcode = .field, .operands = &.{3}, .destination = 4 },
+                .{ .opcode = .move, .operands = &.{4}, .destination = 5 },
+            }, .terminator = .{ .perform = .{
+                .effect = 0,
+                .payload = 5,
+                .next = .{ .block = 2, .assignments = &.{
+                    .{ .source = .returned, .destination = 6 },
+                } },
+            } } },
+            .{ .function = 0, .instructions = &.{
+                .{ .opcode = .move, .operands = &.{6}, .destination = 7 },
+            }, .terminator = .{ .return_value = 7 } },
+        },
+    };
+    return data.program_image.encodeAlloc(a, .unhinted(program));
+}
+
+fn comparePrefix(pair: *Pair, limit: u64) !void {
+    const expected = try pair.reference.run(limit);
+    const actual = try pair.candidate.runBounded(limit);
+    try pair.same(expected, actual);
+    if (actual == .progressed) {
+        try std.testing.expect(pair.candidate.fallbackSession() != null);
+        const left = try pair.reference.checkpoint(a);
+        defer a.free(left);
+        const right = try pair.candidate.checkpoint(a);
+        defer a.free(right);
+        try std.testing.expectEqualSlices(u8, left, right);
+    }
+}
+
+fn replyPair(pair: *Pair, argument: []const u8) !void {
+    try pair.reference.replyBridge(pair.reference.program_identity, 0, argument);
+    try pair.candidate.replyBridge(pair.candidate.program_identity, 0, argument);
+}
+
+test "a five-transition grant over blocks of three and four preserves the exact base frontier" {
+    var argument = std.mem.toBytes(@as(u64, 37));
+    for ([_]bool{ false, true }) |bridge| {
+        const image = try shortBlockImage(bridge);
+        defer a.free(image);
+        var pair: Pair = undefined;
+        try pair.init(a, .{ .image = image, .arguments = &argument }, 0);
+        defer pair.deinit();
+        try comparePrefix(&pair, 5);
+        if (bridge) {
+            try std.testing.expectEqual(1, pair.candidate.segments);
+            try std.testing.expectEqual(3, pair.candidate.transitions);
+            try replyPair(&pair, &argument);
+            try comparePrefix(&pair, 2);
+            try std.testing.expect(pair.candidate.conversion_bytes > 0);
+        }
+        try std.testing.expectEqual(5, pair.candidate.transitions);
+        const discarded: u64 = if (bridge) 0 else 3;
+        try std.testing.expectEqual(discarded, pair.candidate.discarded_transitions);
+        try comparePrefix(&pair, 2);
+        try std.testing.expectEqual(7, pair.candidate.transitions);
+    }
+}
+
+test "discarding three compiled transitions preserves the two units left after a seven-unit event" {
+    const image = try shortBlockImage(false);
+    defer a.free(image);
+    var argument = std.mem.toBytes(@as(u64, 19));
+    var pair: Pair = undefined;
+    try pair.init(a, .{ .image = image, .arguments = &argument }, 0);
+    defer pair.deinit();
+    pair.candidate.limits.heap_words = 0;
+    try comparePrefix(&pair, 9);
+    try std.testing.expectEqual(3, pair.candidate.discarded_transitions);
+    try std.testing.expectEqual(1, pair.candidate.deopts.allocation);
+    const left = 9 - pair.candidate.transitions;
+    try std.testing.expectEqual(2, left);
+    try replyPair(&pair, &argument);
+    try comparePrefix(&pair, left);
+    try std.testing.expectEqual(9, pair.candidate.transitions);
+}
+
+test "a funded dynamic recursive branch reaches the service and returns entirely on T" {
+    const image = try parkImage(.deep, .scalar);
+    defer a.free(image);
+    var argument = std.mem.toBytes(@as(u64, 13));
+    var pair: Pair = undefined;
+    try pair.init(a, .{ .image = image, .arguments = &argument }, 0);
+    defer pair.deinit();
+    try comparePrefix(&pair, 4096);
+    try std.testing.expectEqual(1, pair.candidate.segments);
+    try replyPair(&pair, &argument);
+    try comparePrefix(&pair, 4096);
+    try std.testing.expectEqual(2, pair.candidate.segments);
+    try std.testing.expectEqual(0, pair.candidate.discarded_transitions);
+}
+
+test "a fault in a funded block refunds each unexecuted source transition" {
+    const program: data.activation.Program = .{
+        .roots = .{ .entry = 0, .result = 1, .failure = 0 },
+        .schemas = &.{ .unit, .u64 },
+        .effects = &.{},
+        .constants = &.{.{ .schema = 0, .bytes = &.{} }},
+        .functions = &.{.{
+            .entry = 0,
+            .inputs = &.{0},
+            .layout = .{ .slots = &.{ 1, 1, 1, 1 } },
+            .result = 1,
+        }},
+        .blocks = &.{.{ .function = 0, .instructions = &.{
+            .{ .opcode = .move, .operands = &.{0}, .destination = 1 },
+            .{ .opcode = .integer_div, .operands = &.{ 1, 1 }, .destination = 2, .failures = &.{
+                .{ .kind = .arithmetic_overflow, .value = 0 },
+                .{ .kind = .division_by_zero, .value = 0 },
+            } },
+            .{ .opcode = .move, .operands = &.{2}, .destination = 3 },
+        }, .terminator = .{ .return_value = 3 } }},
+    };
+    const image = try data.program_image.encodeAlloc(a, .unhinted(program));
+    defer a.free(image);
+    var argument = std.mem.toBytes(@as(u64, 0));
+    for ([_]u64{ 1, 2, 3, 4 }) |grant| {
+        var pair: Pair = undefined;
+        try pair.init(a, .{ .image = image, .arguments = &argument }, 0);
+        defer pair.deinit();
+        try comparePrefix(&pair, grant);
+        try std.testing.expectEqual(@min(grant, 2), pair.candidate.transitions);
+        try std.testing.expectEqual(@intFromBool(grant == 4), pair.candidate.segments);
+    }
+}
+
+test "a funded reply keeps its transaction's bridge through a compiled commit or a capacity trip" {
+    const image = try shortBlockImage(true);
+    defer a.free(image);
+    var argument = std.mem.toBytes(@as(u64, 29));
+    for ([_]bool{ false, true }) |trip| {
+        var pair: Pair = undefined;
+        try pair.init(a, .{ .image = image, .arguments = &argument }, 0);
+        defer pair.deinit();
+        if (trip) pair.candidate.limits.heap_words = 0;
+        try comparePrefix(&pair, 3);
+        try pair.begin();
+        try replyPair(&pair, &argument);
+        try comparePrefix(&pair, 4);
+        try std.testing.expectEqual(trip, pair.candidate.fallbackSession() != null);
+        try std.testing.expect(pair.candidate.conversion_bytes > 0);
+        pair.end(false);
+        try pair.same(try pair.reference.observe(), try pair.candidate.observe());
+        try std.testing.expectEqual(3, pair.candidate.transitions);
+        try replyPair(&pair, &argument);
+        try comparePrefix(&pair, 4);
+        try std.testing.expectEqual(7, pair.candidate.transitions);
+    }
+}

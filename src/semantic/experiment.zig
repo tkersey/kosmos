@@ -125,7 +125,9 @@ pub const Experiment = struct {
         try fuel.admit(self.execution.root);
         if (self.phase == .ready) return error.NoOperation;
         if (fuel.remaining == 0) return .suspended;
-        var transaction = try self.execution.begin();
+        var transaction = try self.execution.outer.measured(fuel, driver.Driver.begin, .{
+            &self.execution,
+        });
         errdefer transaction.rollback();
         var outcome = try self.execution.pumpWithFuel(fuel);
         defer outcome.deinit();

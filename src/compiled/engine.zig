@@ -84,6 +84,7 @@ pub const Engine = struct {
     entries: Counter = .{},
     returns: Counter = .{},
     fuel: u64 = 0,
+    hard_limit: bool = false,
     state: State = .idle,
     operand_scratch: Scratch(Native, kci.operands_max),
     word_scratch: Scratch(Word, kci.operands_max),
@@ -298,7 +299,16 @@ pub const Engine = struct {
     }
 
     pub fn run(self: *Engine, fuel: u64) Error!Outcome {
+        return self.runWithLimit(fuel, false);
+    }
+
+    pub fn runHard(self: *Engine, fuel: u64) Error!Outcome {
+        return self.runWithLimit(fuel, true);
+    }
+
+    fn runWithLimit(self: *Engine, fuel: u64, hard_limit: bool) Error!Outcome {
         if (self.state != .ready) return error.InvalidState;
+        self.hard_limit = hard_limit;
         self.fuel = fuel;
         errdefer self.state = .poisoned;
         const outcome = try self.dispatch();
@@ -335,7 +345,7 @@ pub const Engine = struct {
 
     fn enter(self: *Engine, block: u32) Error!u32 {
         const lowered = self.image.blocks[block];
-        if (lowered.guard and lowered.charge > self.fuel) return outOfFuel();
+        if ((lowered.guard or self.hard_limit) and lowered.charge > self.fuel) return outOfFuel();
         self.fuel -|= lowered.charge;
         self.transitions +%= lowered.charge;
         return lowered.ip;
@@ -561,6 +571,7 @@ pub const Engine = struct {
     }
 
     fn execute(self: *Engine, comptime code: kci.Code, op: *const kci.Op) Error!?Native {
+        errdefer self.transitions -%= @as(u64, op.refund) + 1;
         switch (op.class) {
             inline else => |class| if (try self.special(code, class, op)) return null,
         }
@@ -688,10 +699,11 @@ pub const Engine = struct {
         );
         switch (outcome) {
             .fault => |fault| {
-                self.transitions -%= op.refund;
                 const source = self.image.sources[op.instruction].*;
                 const id = ops.failure(source, fault) orelse return error.InvalidProgram;
-                return try self.values.constant(id);
+                const failure = try self.values.constant(id);
+                self.transitions -%= op.refund;
+                return failure;
             },
             .value => |value| {
                 self.settle(registers, op, self.values.adopt(value));
@@ -754,7 +766,10 @@ pub const Engine = struct {
         const frame = self.frames[self.depth];
         const base = self.end(frame);
         const callee = self.image.functions[op.target];
-        if (op.guard) try self.reach(@as(u64, self.depth) + 2, @as(u64, base) + callee.slots);
+        if (op.guard) {
+            errdefer self.transitions -%= 1;
+            try self.reach(@as(u64, self.depth) + 2, @as(u64, base) + callee.slots);
+        }
         const inputs = callee.inputs.of(u32, self.image.indices);
         @call(.always_inline, gather, .{ self, op, self.registers.ptr + base, inputs });
         self.dropList(self.window(), op.drops);
@@ -772,10 +787,10 @@ pub const Engine = struct {
     fn tailCall(self: *Engine, op: kci.Op) Error!u32 {
         const frame = &self.frames[self.depth];
         const callee = self.image.functions[op.target];
-        if (op.guard) try self.reach(
-            @as(u64, self.depth) + 1,
-            @as(u64, frame.base) + callee.slots,
-        );
+        if (op.guard) {
+            errdefer self.transitions -%= 1;
+            try self.reach(@as(u64, self.depth) + 1, @as(u64, frame.base) + callee.slots);
+        }
         const arguments = self.wordScratch()[0..op.operands.len];
         @call(.always_inline, gather, .{ self, op, arguments.ptr, null });
         self.dropList(self.window(), op.drops);

@@ -582,6 +582,98 @@ const Custody = struct {
     }
 };
 
+fn invalidCloneCursor(owner: *driver.Driver, receipt: []const u8, anchor: artifact.Anchor) ![]u8 {
+    var transaction = try owner.begin();
+    defer transaction.rollback();
+    const session = &owner.outer.base;
+    const frame = try session.frames.getMutable(session.roots.current.?.id);
+    const cursor = anchor.parameters[anchor.parameters.len - 1];
+    const beyond = OuterValues.natural(cursor.schema, std.math.maxInt(u64));
+    try session.frames.write(frame, cursor.slot, beyond);
+    session.frames.endMutableBorrows();
+    const state = try session.checkpoint(a);
+    defer a.free(state);
+    var envelope = try capsule.read(a, receipt);
+    defer envelope.deinit();
+    envelope.value.checkpoint = state;
+    envelope.value.record.checkpoint = capsule.reference(state);
+    return projection.encode(capsule.Envelope, a, envelope.value);
+}
+
+fn oppositeCloneClaim(
+    owner: *driver.Driver,
+    code: *driver.CompiledCode,
+    anchor: artifact.Anchor,
+    provenance: capsule.Provenance,
+    bytes: []const u8,
+    valid: bool,
+) !void {
+    const kci = @import("../compiled/kci.zig");
+    const role: @import("../compiled/code.zig").Role =
+        if (anchor.role == .clone_context) .clone_context else .clone_rebase;
+    const helper = code.roleImage(role).?;
+    const entry = helper.program.functions[helper.image.entry];
+    const cursor: u32 = @intCast(entry.inputs[entry.inputs.len - 1]);
+    const operands: [2]kci.Operand = @splat(.{
+        .slot = cursor,
+        .schema = @intCast(entry.layout.slots[cursor]),
+        .owned = false,
+    });
+    const ops = [_]kci.Op{ .{
+        .code = if (valid) .less else .equal,
+        .class = .u64,
+        .slot = cursor,
+        .schema = @intCast(entry.result),
+        .operands = .{ .len = 2 },
+    }, .{ .code = .return_value, .slot = cursor, .schema = @intCast(entry.result) } };
+    const saved = helper.image;
+    defer helper.image = saved;
+    const block = &@constCast(saved.blocks)[saved.functions[saved.entry].entry];
+    const original = block.*;
+    defer block.* = original;
+    block.* = .{ .ip = 0, .charge = 2 };
+    helper.image.ops = &ops;
+    helper.image.operands = &operands;
+    var custody: Custody = .{
+        .expected = capsule.reference(bytes),
+        .execution = provenance.execution,
+    };
+    const candidate = capsule.restoreWithPreparation(
+        a,
+        &owner.guest,
+        &owner.selected,
+        &owner.selected,
+        bytes,
+        custody.verifier(),
+        .{ .code = code, .binding = owner.binding, .literals = code.literalLease() },
+    );
+    if (valid) {
+        var restored = try candidate;
+        defer restored.deinit();
+        try std.testing.expect(restored.outer.compiled.fallbackSession() != null);
+    } else try std.testing.expectError(error.InvalidRecovery, candidate);
+    try std.testing.expectEqual(valid, custody.consumed);
+}
+
+pub fn checkCloneClaim(owner: *driver.Driver, anchor: artifact.Anchor) !void {
+    const code_type = @import("../compiled/code.zig");
+    var refusal: ?code_type.Refusal = null;
+    const code = try code_type.Code.create(a, (try driver.runtime(owner)).core, &refusal) orelse
+        return error.MissingPlan;
+    defer code.release();
+    const provenance: capsule.Provenance = .{
+        .execution = @splat(33),
+        .custody = @splat(44),
+        .publication = null,
+    };
+    const valid = try capsule.publish(a, owner, .outer_execution, provenance);
+    defer a.free(valid);
+    const invalid = try invalidCloneCursor(owner, valid, anchor);
+    defer a.free(invalid);
+    try oppositeCloneClaim(owner, code, anchor, provenance, valid, true);
+    try oppositeCloneClaim(owner, code, anchor, provenance, invalid, false);
+}
+
 fn finishCapsules(
     selected: *trusted.Artifact,
     prepared: *base.Prepared,

@@ -2,6 +2,7 @@
 //! from the enclosing host's authenticated publication and custody decision.
 const std = @import("std");
 const data = @import("horos_data");
+const base = @import("../base/session.zig");
 const artifact = @import("artifact.zig");
 const trusted = @import("trusted.zig");
 const service = @import("service.zig");
@@ -122,9 +123,9 @@ pub fn publishWithFuel(
     if (pump.operation != .initialize and
         checked.committed == 0) return error.MissingRecoveryAnchor;
     const checkpoint = if (kind == .guest_cut)
-        try pump.checkpointWithFuel(a, fuel)
+        try custodyCheckpoint(a, pump, fuel)
     else
-        try pump.outer.checkpoint(a);
+        try pump.outer.measured(fuel, driver.Outer.checkpoint, .{ &pump.outer, a });
     defer a.free(checkpoint);
     if (pump.root == .authored) {
         if (kind == .guest_cut) {
@@ -253,17 +254,18 @@ pub fn rehydrateWithCodeAndFuel(
         destination.bundle().manifest.requirements,
     )) return error.IncompatibleRuntime;
     const revision = try std.math.add(u64, original.revision, 1);
-    const before = try original.checkpointWithFuel(a, fuel);
+    const before = try custodyCheckpoint(a, original, fuel);
     defer a.free(before);
     var candidate = try reconstruct(a, &original.guest, target, .{
         .checkpoint = before,
         .last_cut = original.last_cut,
         .root = original.root,
     }, .{
-        .code = code,
         .binding = original.binding,
         .literals = if (code) |owner| owner.literalLease() else original.literalLease(),
     }, fuel);
+    errdefer candidate.deinit();
+    try candidate.prepareContinuation(destination, code);
     candidate.guest_revision = original.guest_revision;
     candidate.revision = revision;
     return candidate;
@@ -379,14 +381,12 @@ pub fn restoreWithPreparationAndFuel(
         defer initial.deinit();
         try driver.admitInitial(a, admitted, initial.value);
     }
-    var plan = selected_plan;
-    if (fuel.bounded()) plan.code = null;
     var result = if (record.kind == .guest_cut)
         try reconstruct(a, guest, target, .{
             .checkpoint = value.checkpoint,
             .last_cut = record.last_cut,
             .root = root,
-        }, plan, fuel)
+        }, selected_plan, fuel)
     else
         try restoreOuterExecution(
             a,
@@ -394,10 +394,11 @@ pub fn restoreWithPreparationAndFuel(
             destination,
             value,
             root,
-            plan,
+            selected_plan,
         );
     errdefer result.deinit();
     try validateRestored(a, &result, record, fuel);
+    try result.prepareContinuation(destination, selected_plan.code);
     try verifier.claim(verifier.context, reference(bytes), record, target_ref);
     return result;
 }
@@ -488,21 +489,19 @@ fn reconstruct(
     defer state.deinit();
     if (cut.last_cut == null or
         state.state.status != cut.last_cut.?.status) return error.InvalidCapsule;
-    var selected = plan;
-    if (fuel.bounded()) selected.code = null;
     var restored = try driver.Driver.startBound(
         a,
         guest,
         destination,
         .{ .state = state.state },
         cut.root,
-        selected,
+        .{ .binding = plan.binding, .literals = plan.literals },
     );
     errdefer restored.deinit();
     var first = try restored.runOperation(fuel);
     if (first != .event) return error.InvalidCapsule;
     first.event.deinit();
-    const reconstructed = try restored.checkpointWithFuel(a, fuel);
+    const reconstructed = try custodyCheckpoint(a, &restored, fuel);
     defer a.free(reconstructed);
     if (!std.mem.eql(u8, cut.checkpoint, reconstructed)) return error.ReconstructionMismatch;
     return restored;
@@ -530,7 +529,12 @@ fn restoreOuterExecution(
     errdefer a.free(command_copy);
     const binding = try driver.Driver.bind(a, guest, selected, plan.binding);
     errdefer if (binding) |owned| owned.release();
-    var outer = try driver.Driver.restoreOuter(a, selected, value.checkpoint, plan.code, binding);
+    var outer: driver.Outer = .{ .base = try base.Session.restore(
+        a,
+        selected.executable(),
+        value.checkpoint,
+        selected.bridge(),
+    ) };
     driver.Driver.attachBaseLiterals(&outer, selected, plan.literals);
     return driver.Driver{
         .allocator = a,
@@ -548,19 +552,34 @@ fn restoreOuterExecution(
     };
 }
 
-fn sameStatus(
+fn custodyCut(
     a: std.mem.Allocator,
     owner: *driver.Driver,
-    expected: ?service.Cut,
     fuel: *Fuel,
-) !void {
-    var cut = try realization.guestCutWithFuel(
+) !data.state_image.Owned {
+    if (owner.operation != null) return error.GuestCutUnavailable;
+    return realization.custodyCutWithFuel(
         a,
         &owner.outer,
         try driver.runtime(owner),
         try owner.guest.admitted(),
         fuel,
     );
+}
+
+fn custodyCheckpoint(a: std.mem.Allocator, owner: *driver.Driver, fuel: *Fuel) ![]u8 {
+    var cut = try custodyCut(owner.allocator, owner, fuel);
+    defer cut.deinit();
+    return data.state_image.emitWith(owner.allocator, cut.state, a);
+}
+
+fn sameStatus(
+    a: std.mem.Allocator,
+    owner: *driver.Driver,
+    expected: ?service.Cut,
+    fuel: *Fuel,
+) !void {
+    var cut = try custodyCut(a, owner, fuel);
     defer cut.deinit();
     if (expected == null or cut.state.status != expected.?.status) return error.InvalidCapsule;
 }

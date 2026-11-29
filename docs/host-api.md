@@ -37,21 +37,21 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Host.inspect` | fn | `fn (*Host, Prepared, Allocator, []const u8, Views.Scope, ?[]const bool) Error![]u8` |
 | `kosmos.Host.inspectDetailed` | fn | `fn (*Host, Prepared, Allocator, []const u8, Views.Scope, Views.Disclosure) Error![]u8` |
 | `kosmos.Host.inspectOuter` | fn | `fn (*Host, Prepared, Allocator, []const u8, Views.Disclosure, Digest) Error![]u8` |
-| `kosmos.Host.start` | fn | `fn (*Host, Prepared, Allocator, []const u8, ?u64) struct { result: Error!Resident, remaining: ?u64 }` |
-| `kosmos.Host.restore` | fn | `fn (*Host, Prepared, Allocator, []const u8, ProducingRoot, ?u64) struct { result: Error!Resident, remaining: ?u64 }` |
-| `kosmos.Host.restoreCapsule` | fn | `fn (*Host, Prepared, Allocator, []const u8, Capsule.Verifier, ?RuntimeArtifact, Compiler.ValidationPolicy, ?u64) struct { result: Error!Resident, remaining: ?u64 }` |
-| `kosmos.Host.publish` | fn | `fn (*Host, Resident, Destination, Control, Publish) struct { result: Error!Publication, remaining: ?u64 }` |
-| `kosmos.Host.beginAdvance` | fn | `fn (*Host, Resident, Control, u64, ?u64) struct { result: Error!void, remaining: ?u64 }` |
-| `kosmos.Host.pump` | fn | `fn (*Host, Resident, u64) struct { result: Error!Pump, remaining: ?u64 }` |
-| `kosmos.Host.checkpoint` | fn | `fn (*Host, Resident, Allocator, ?u64) struct { result: Error!RootedCheckpoint, remaining: ?u64 }` |
+| `kosmos.Host.start` | fn | `fn (*Host, Prepared, Allocator, []const u8, ?u64) struct { result: Error!Resident, remaining: ?u64, work: u64 }` |
+| `kosmos.Host.restore` | fn | `fn (*Host, Prepared, Allocator, []const u8, ProducingRoot, ?u64) struct { result: Error!Resident, remaining: ?u64, work: u64 }` |
+| `kosmos.Host.restoreCapsule` | fn | `fn (*Host, Prepared, Allocator, []const u8, Capsule.Verifier, ?RuntimeArtifact, Compiler.ValidationPolicy, ?u64) struct { result: Error!Resident, remaining: ?u64, work: u64 }` |
+| `kosmos.Host.publish` | fn | `fn (*Host, Resident, Destination, Control, Publish) struct { result: Error!Publication, remaining: ?u64, work: u64 }` |
+| `kosmos.Host.beginAdvance` | fn | `fn (*Host, Resident, Control, u64, ?u64) struct { result: Error!void, remaining: ?u64, work: u64 }` |
+| `kosmos.Host.pump` | fn | `fn (*Host, Resident, u64) struct { result: Error!Pump, remaining: ?u64, work: u64 }` |
+| `kosmos.Host.checkpoint` | fn | `fn (*Host, Resident, Allocator, ?u64) struct { result: Error!RootedCheckpoint, remaining: ?u64, work: u64 }` |
 | `kosmos.Host.residentRealization` | fn | `fn (*Host, Resident) Error!Realization` |
 | `kosmos.Host.residentRuntime` | fn | `fn (*Host, Resident) Error!RuntimeArtifact` |
-| `kosmos.Host.runtimeBinding` | fn | `fn (*Host, Resident, ?u64) struct { result: Error!Capsule.Binding, remaining: ?u64 }` |
-| `kosmos.Host.runtimeObservation` | fn | `fn (*Host, Resident, Allocator, ?u64) struct { result: Error!RuntimeObservation, remaining: ?u64 }` |
-| `kosmos.Host.publishCapsule` | fn | `fn (*Host, Resident, Allocator, Capsule.Kind, Capsule.Provenance, ?u64) struct { result: Error!CapsuleReceipt, remaining: ?u64 }` |
-| `kosmos.Host.realize` | fn | `fn (*Host, Resident, Capsule.Binding, RuntimeArtifact, Capsule.Provenance, Capsule.SwitchOwner, Compiler.ValidationPolicy, ?u64) struct { result: Error!Capsule.SwitchDecision, remaining: ?u64 }` |
+| `kosmos.Host.runtimeBinding` | fn | `fn (*Host, Resident, ?u64) struct { result: Error!Capsule.Binding, remaining: ?u64, work: u64 }` |
+| `kosmos.Host.runtimeObservation` | fn | `fn (*Host, Resident, Allocator, ?u64) struct { result: Error!RuntimeObservation, remaining: ?u64, work: u64 }` |
+| `kosmos.Host.publishCapsule` | fn | `fn (*Host, Resident, Allocator, Capsule.Kind, Capsule.Provenance, ?u64) struct { result: Error!CapsuleReceipt, remaining: ?u64, work: u64 }` |
+| `kosmos.Host.realize` | fn | `fn (*Host, Resident, Capsule.Binding, RuntimeArtifact, Capsule.Provenance, Capsule.SwitchOwner, Compiler.ValidationPolicy, ?u64) struct { result: Error!Capsule.SwitchDecision, remaining: ?u64, work: u64 }` |
 | `kosmos.Host.resolveRealization` | fn | `fn (*Host, Resident, Capsule.SwitchOwner) Error!Capsule.SwitchDecision` |
-| `kosmos.Host.takeCheckpoint` | fn | `fn (*Host, Resident, Allocator, ?u64) struct { result: Error!RootedCheckpoint, remaining: ?u64 }` |
+| `kosmos.Host.takeCheckpoint` | fn | `fn (*Host, Resident, Allocator, ?u64) struct { result: Error!RootedCheckpoint, remaining: ?u64, work: u64 }` |
 | `kosmos.Host.transferCheckpoint` | fn | `fn (*Host, Resident, Checkpoint) Error!void` |
 | `kosmos.Host.transferCapsule` | fn | `fn (*Host, Resident, CapsuleReceipt, Capsule.Kind) Error!void` |
 | `kosmos.Host.close` | fn | `fn (*Host, Resident) Error!void` |
@@ -59,8 +59,8 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Host.discardResident` | fn | `fn (*Host, Resident) error{Busy, InvalidHandle}!void` |
 | `kosmos.Host.startExperiment` | fn | `fn (*Host, RuntimeArtifact, Allocator, []const u8, []const u8, ProducingRoot) Error!Experiment` |
 | `kosmos.Host.restoreExperiment` | fn | `fn (*Host, RuntimeArtifact, Allocator, []const u8, []const u8) Error!Experiment` |
-| `kosmos.Host.beginExperiment` | fn | `fn (*Host, Experiment, ExperimentControl, u64, ?u64) struct { result: Error!void, remaining: ?u64 }` |
-| `kosmos.Host.pumpExperiment` | fn | `fn (*Host, Experiment, u64) struct { result: Error!ExperimentPump, remaining: ?u64 }` |
+| `kosmos.Host.beginExperiment` | fn | `fn (*Host, Experiment, ExperimentControl, u64, ?u64) struct { result: Error!void, remaining: ?u64, work: u64 }` |
+| `kosmos.Host.pumpExperiment` | fn | `fn (*Host, Experiment, u64) struct { result: Error!ExperimentPump, remaining: ?u64, work: u64 }` |
 | `kosmos.Host.experimentSegment` | fn | `fn (*Host, Experiment, Allocator) Error!ExperimentSegment` |
 | `kosmos.Host.checkpointExperiment` | fn | `fn (*Host, Experiment, Allocator) Error![]u8` |
 | `kosmos.Host.experimentStatus` | fn | `fn (*Host, Experiment) error{Busy, InvalidHandle}!ExperimentStatus` |
@@ -205,7 +205,8 @@ the last refusal reason, and the lockstep realization.
 | `kosmos.Diagnostics.realization` | fn | `fn (*Host, Resident) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!Diagnostics.Realization` |
 | `kosmos.Diagnostics.deriveBase` | fn | `fn (*Host, Prepared) Error!Prepared` |
 | `kosmos.Diagnostics.selection` | fn | `fn (*Host, Prepared) error{Busy, InvalidHandle}!semantic.session.Selection` |
-| `kosmos.Diagnostics.Physical` | struct | `{ executor: enum (u2) { base = 0, compiled = 1, direct = 2 }, segments: u64 = 0, deopts: compiled.session.Deopts = .{ .fuel = 0, .depth = 0, .allocation = 0, .reopts = 0, .blocked = 0 } }` |
+| `kosmos.Diagnostics.Physical` | struct | `{ executor: enum (u2) { base = 0, compiled = 1, direct = 2 }, segments: u64 = 0, projections: u64 = 0, deopts: compiled.session.Deopts = .{ .fuel = 0, .depth = 0, .allocation = 0, .reopts = 0, .blocked = 0 } }` |
+| `kosmos.Diagnostics.measure` | fn | `fn (comptime boundary.host.Access(boundary.host.HostOf(semantic.runtime_compiler)).Operation, anytype) anytype` |
 | `kosmos.Diagnostics.physical` | fn | `fn (*Host, Resident) Error!Diagnostics.Physical` |
 | `kosmos.Diagnostics.observeStatistics` | fn | `fn (*Host, Resident) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!void` |
 | `kosmos.Diagnostics.statistics` | fn | `fn (*Host, Resident) error{Busy, InvalidHandle}!Diagnostics.Statistics` |
@@ -331,16 +332,16 @@ public name. A host names them through the declaration that reaches them.
 
 | Type | Kind | Fields |
 |---|---|---|
-| `boundary.host.Metered(boundary.registry.Handle(boundary.host.Running))` | struct | `{ result: Error!Resident, remaining: ?u64 }` |
-| `boundary.host.Metered(boundary.host.Publication)` | struct | `{ result: Error!Publication, remaining: ?u64 }` |
-| `boundary.host.Metered(void)` | struct | `{ result: Error!void, remaining: ?u64 }` |
-| `boundary.host.Metered(boundary.host.Pump)` | struct | `{ result: Error!Pump, remaining: ?u64 }` |
-| `boundary.host.Metered(boundary.host.RootedCheckpoint)` | struct | `{ result: Error!RootedCheckpoint, remaining: ?u64 }` |
-| `boundary.host.Metered(semantic.capsule.Binding)` | struct | `{ result: Error!Capsule.Binding, remaining: ?u64 }` |
-| `boundary.host.Metered(boundary.host.RuntimeObservation)` | struct | `{ result: Error!RuntimeObservation, remaining: ?u64 }` |
-| `boundary.host.Metered(boundary.host.CapsuleReceipt)` | struct | `{ result: Error!CapsuleReceipt, remaining: ?u64 }` |
-| `boundary.host.Metered(semantic.capsule.SwitchDecision)` | struct | `{ result: Error!Capsule.SwitchDecision, remaining: ?u64 }` |
-| `boundary.host.Metered(boundary.host.ExperimentPump)` | struct | `{ result: Error!ExperimentPump, remaining: ?u64 }` |
+| `boundary.host.Metered(boundary.registry.Handle(boundary.host.Running))` | struct | `{ result: Error!Resident, remaining: ?u64, work: u64 }` |
+| `boundary.host.Metered(boundary.host.Publication)` | struct | `{ result: Error!Publication, remaining: ?u64, work: u64 }` |
+| `boundary.host.Metered(void)` | struct | `{ result: Error!void, remaining: ?u64, work: u64 }` |
+| `boundary.host.Metered(boundary.host.Pump)` | struct | `{ result: Error!Pump, remaining: ?u64, work: u64 }` |
+| `boundary.host.Metered(boundary.host.RootedCheckpoint)` | struct | `{ result: Error!RootedCheckpoint, remaining: ?u64, work: u64 }` |
+| `boundary.host.Metered(semantic.capsule.Binding)` | struct | `{ result: Error!Capsule.Binding, remaining: ?u64, work: u64 }` |
+| `boundary.host.Metered(boundary.host.RuntimeObservation)` | struct | `{ result: Error!RuntimeObservation, remaining: ?u64, work: u64 }` |
+| `boundary.host.Metered(boundary.host.CapsuleReceipt)` | struct | `{ result: Error!CapsuleReceipt, remaining: ?u64, work: u64 }` |
+| `boundary.host.Metered(semantic.capsule.SwitchDecision)` | struct | `{ result: Error!Capsule.SwitchDecision, remaining: ?u64, work: u64 }` |
+| `boundary.host.Metered(boundary.host.ExperimentPump)` | struct | `{ result: Error!ExperimentPump, remaining: ?u64, work: u64 }` |
 | `semantic.lineage_root.Approved` | struct | `{ identity: Digest, bytes: u64, source: Digest }` |
 | `semantic.authored_root.Hooks` | struct | `{ control: ?u64 = null, storage: ?u64 = null }` |
 | `interpreter_v2.store.Statistics` | struct | `{ added_nodes: u64 = 0, copied_blob_bytes: u64 = 0, traced_nodes: u64 = 0, traced_edges: u64 = 0, swept_slots: u64 = 0, journal_nodes: u64 = 0, journal_blobs: u64 = 0, aggregate_field_copies: u64 = 0, owned_blob_bytes: u64 = 0, collection_index_checks: u64 = 0, collection_range_checks: u64 = 0, retirement_table_entries: u64 = 0, blob_retirements: u64 = 0, base_field_evaluations: u64 = 0, base_move_slot_reads: u64 = 0, field_projection_hits: u64 = 0, field_projection_scans: u64 = 0, element_projection_hits: u64 = 0 }` |

@@ -285,6 +285,10 @@ pub const Resident = struct {
         const state: *State = @ptrCast(&self.storage);
         return state;
     }
+    pub fn measureAllocations(self: *Resident) runtime.AllocationBudget.Scope {
+        if (!self.live) return .{};
+        return runtime.AllocationBudget.measure(self.owner().session.allocator);
+    }
     fn enter(self: *Resident) Refusal!*State {
         if (!self.live) return error.InvalidState;
         const state = self.owner();
@@ -334,7 +338,7 @@ pub const Resident = struct {
         if (owned == .reply) try establishExpected(state, fuel);
         const expected = state.expected;
         errdefer state.expected = expected;
-        var transaction = try session.begin();
+        var transaction = try session.beginWithFuel(fuel);
         errdefer transaction.rollback();
         const transitions_before = session.transitions();
         if (owned == .reply) {
@@ -571,6 +575,7 @@ pub const Resident = struct {
     pub const Physical = struct {
         executor: enum { base, compiled, direct },
         segments: u64 = 0,
+        projections: u64 = 0,
         deopts: @import("../compiled/session.zig").Deopts = .{},
     };
 
@@ -587,6 +592,7 @@ pub const Resident = struct {
             .compiled => |*compiled| if (@TypeOf(compiled.*) != noreturn) .{
                 .executor = if (compiled.fallbackSession() == null) .compiled else .base,
                 .segments = compiled.segments,
+                .projections = compiled.cuts,
                 .deopts = compiled.deopts,
             } else unreachable,
         };
@@ -642,7 +648,7 @@ pub const Resident = struct {
             else
                 false;
         var transaction: ?runtime.Session.Transaction = if (uncached)
-            try session.begin()
+            try session.beginWithFuel(fuel)
         else
             null;
         errdefer if (transaction) |*active| active.rollback();
@@ -785,7 +791,7 @@ pub const Resident = struct {
         errdefer access.cancel();
         const session = access.session();
         if (control == .reply) try establishExpected(state, fuel);
-        var transaction = try session.begin();
+        var transaction = try session.beginWithFuel(fuel);
         errdefer transaction.rollback();
         if (control == .reply) if (session.statistics) |statistics| {
             statistics.reused_expected_bindings +|= 1;
@@ -807,7 +813,7 @@ pub const Resident = struct {
         var access = try state.session.stageCoreFor(.pump, fuel);
         errdefer access.cancel();
         const session = access.session();
-        var transaction = try session.begin();
+        var transaction = try session.beginWithFuel(fuel);
         errdefer transaction.rollback();
         const result = try session.pumpWithFuel(fuel);
         transaction.commit();

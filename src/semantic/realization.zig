@@ -40,7 +40,7 @@ pub fn inspectWithFuel(
 ) !Inspection {
     try fuel.admit(try lineage_root.of(a, selected));
     if (outer.baseSession()) |session| return inspectBase(a, session, selected, guest, fuel);
-    var view = try outer.baseView();
+    var view = try outer.measured(fuel, driver.Outer.baseView, .{outer});
     defer view.deinit();
     return inspectBase(a, &view, selected, guest, fuel);
 }
@@ -116,9 +116,21 @@ pub fn guestCutWithFuel(
 ) !data.state_image.Owned {
     try fuel.admit(try lineage_root.of(a, selected));
     if (outer.baseSession()) |session| return baseCutWithFuel(a, session, selected, guest, fuel);
-    if (!fuel.bounded()) if (try served(a, outer, selected, guest)) |cut| return cut;
+    if (try served(a, outer, selected, guest, fuel)) |cut| return cut;
+    return custodyCutWithFuel(a, outer, selected, guest, fuel);
+}
+
+pub fn custodyCutWithFuel(
+    a: std.mem.Allocator,
+    outer: *driver.Outer,
+    selected: trusted.View,
+    guest: *const data.program_image.Admitted,
+    fuel: *Fuel,
+) !data.state_image.Owned {
+    if (outer.baseSession()) |session| return baseCutWithFuel(a, session, selected, guest, fuel);
+    try fuel.admit(try lineage_root.of(a, selected));
     if (!outer.viewable()) return error.GuestCutUnavailable;
-    var view = try outer.baseView();
+    var view = try outer.measured(fuel, driver.Outer.baseView, .{outer});
     defer view.deinit();
     return baseCutWithFuel(a, &view, selected, guest, fuel);
 }
@@ -128,16 +140,28 @@ fn served(
     outer: *driver.Outer,
     selected: trusted.View,
     guest: *const data.program_image.Admitted,
+    fuel: *Fuel,
 ) !?data.state_image.Owned {
     if (comptime !@import("../compiled/code.zig").supported) return null;
     const session = switch (outer.*) {
         .base => return null,
         .compiled => |*session| session,
     };
-    return switch (try repr.decide(.cut, compiledCut, .{ a, session, selected, guest })) {
-        .done => |cut| cut,
-        .refused => null,
+    var work: compiled.Session.ProjectionWork = .{ .grant = fuel.remaining };
+    const args = .{ a, session, selected, guest, &work };
+    const physical = outer.physicalWork();
+    defer outer.accountPhysical(physical, fuel);
+    const attempt = repr.decide(.cut, compiledCut, args) catch |err| {
+        fuel.burn(work.transitions);
+        return err;
     };
+    if (attempt == .done) if (attempt.done) |cut| {
+        fuel.burn(work.transitions);
+        return cut;
+    };
+    session.discarded_transitions +|= work.transitions;
+    if (attempt == .refused and fuel.bounded()) try session.releaseProjection();
+    return null;
 }
 
 fn compiledCut(
@@ -145,6 +169,7 @@ fn compiledCut(
     session: *compiled.Session,
     selected: trusted.View,
     guest: *const data.program_image.Admitted,
+    work: *compiled.Session.ProjectionWork,
 ) !?data.state_image.Owned {
     var metered: repr.Metered = .{ .parent = owner };
     const a = metered.allocator();
@@ -179,7 +204,7 @@ fn compiledCut(
     var projected: std.ArrayList(u8) = .empty;
     defer projected.deinit(a);
     const native: repr.Native = .{ .word = machine, .schema = machine_schema, .owned = false };
-    if (try session.project(a, native, &projected) != .projected) return null;
+    if (try session.project(a, native, &projected, work) != .projected) return null;
     var canonical = try admitProjection(a, guest, projected.items);
     session.cuts += 1;
     canonical.arena.child_allocator = owner;

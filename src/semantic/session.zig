@@ -453,10 +453,14 @@ pub const Session = struct {
         };
     }
 
-    pub fn beginFueled(self: *Session, fuel: *const Fuel) Error!?Transaction {
+    pub fn beginWithFuel(self: *Session, fuel: *Fuel) Error!Transaction {
+        return self.driver.outer.measured(fuel, begin, .{self});
+    }
+
+    pub fn beginFueled(self: *Session, fuel: *Fuel) Error!?Transaction {
         try fuel.admit(self.driver.root);
         if (!fuel.bounded() or self.driver.transaction_active) return null;
-        return try self.begin();
+        return try self.beginWithFuel(fuel);
     }
 
     pub fn initImage(a: std.mem.Allocator, image: []const u8, arguments: []const u8) Error!Session {
@@ -547,7 +551,7 @@ pub const Session = struct {
         else
             try Plan.create(source_plan.allocator);
         errdefer plan.release();
-        const compiled = if (fuel.bounded()) null else try plan.select(plan.allocator, selected);
+        const compiled = try plan.select(plan.allocator, selected);
         const execution = try capsule.rehydrateWithCodeAndFuel(
             self.allocator,
             &self.driver,

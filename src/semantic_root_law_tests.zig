@@ -8,6 +8,10 @@ const edges = @import("semantic/edges.zig");
 const steps = @import("semantic/step.zig");
 const support = @import("semantic/test_support.zig");
 const roots = @import("semantic_root_tests.zig");
+const driver = @import("semantic/driver.zig");
+const capsule = @import("semantic/capsule.zig");
+const projection = @import("semantic/projection.zig");
+const repr = @import("compiled/repr.zig");
 const Author = @import("semantic/author.zig").Author;
 const GuestPrepared = @import("base/session.zig").Prepared;
 const Id = data.program.Id;
@@ -73,6 +77,59 @@ fn advanceOnHydration(definition: *compiler.SourceDefinition) !void {
     }), try e.when(active, advance, try b.pure(try b.reference(machine)))));
 }
 
+fn selectAtBridge(owner: *driver.Driver, root: *const artifact.Admitted, image: []const u8) !void {
+    var prepared = try roots.prepare(image, root);
+    defer prepared.deinit();
+    try prepared.selectCompiled(a);
+    try owner.prepareContinuation(try driver.runtime(owner), try prepared.code());
+    var bridge = try owner.begin();
+    bridge.commit();
+    try std.testing.expect(owner.outer.compiled.fallbackSession() == null);
+}
+
+fn rejectRestore(
+    owner: *driver.Driver,
+    record: capsule.Envelope,
+    refusal: anyerror,
+    decision: repr.Decision,
+) !void {
+    const bytes = try projection.encode(capsule.Envelope, a, record);
+    defer a.free(bytes);
+    var custody: roots.Custody = .{
+        .capsule = capsule.reference(bytes),
+        .target = record.record.artifact,
+    };
+    var tank = roots.fuel();
+    repr.decision_hook = .{ .fault = decision };
+    defer repr.decision_hook = .{};
+    try std.testing.expectError(refusal, capsule.restoreWithCodeAndFuel(
+        a,
+        &owner.guest,
+        &owner.selected,
+        &owner.selected,
+        bytes,
+        custody.verifier(),
+        owner.outer.compiled.code,
+        &tank,
+    ));
+    try std.testing.expect(!custody.consumed);
+    try std.testing.expectEqual(decision, repr.decision_hook.fault.?);
+}
+
+fn disagreeOnReconstruction(owner: *driver.Driver, outer: []const u8) !void {
+    var envelope = try capsule.read(a, outer);
+    defer envelope.deinit();
+    var candidate = envelope.value;
+    candidate.record.last_cut.?.status = .completed;
+    try rejectRestore(owner, candidate, error.InvalidCapsule, .cut);
+    candidate = envelope.value;
+    candidate.checkpoint = try roots.driverCheckpoint(owner);
+    defer a.free(candidate.checkpoint);
+    candidate.record.kind = .guest_cut;
+    candidate.record.checkpoint = capsule.reference(candidate.checkpoint);
+    try rejectRestore(owner, candidate, error.ReconstructionMismatch, .segment);
+}
+
 test "publication refuses guest cuts that restoration would refuse" {
     const image = try support.guestImage();
     defer a.free(image);
@@ -82,6 +139,7 @@ test "publication refuses guest cuts that restoration would refuse" {
     defer misreported.deinit();
     var status = try roots.advancedDriver(&guest, &misreported, 1);
     defer status.deinit();
+    try selectAtBridge(&status, &misreported, image);
     try std.testing.expectEqual(.yielded, status.last_cut.?.status);
     try std.testing.expectError(error.InvalidCapsule, roots.publish(&status, .guest_cut));
     try std.testing.expectError(error.InvalidCapsule, roots.publish(&status, .outer_execution));
@@ -89,12 +147,14 @@ test "publication refuses guest cuts that restoration would refuse" {
     defer advancing.deinit();
     var hydrated = try roots.advancedDriver(&guest, &advancing, 1);
     defer hydrated.deinit();
+    try selectAtBridge(&hydrated, &advancing, image);
     try std.testing.expectError(
         error.ReconstructionMismatch,
         roots.publish(&hydrated, .guest_cut),
     );
     const outer = try roots.publish(&hydrated, .outer_execution);
-    a.free(outer);
+    defer a.free(outer);
+    try disagreeOnReconstruction(&hydrated, outer);
 }
 
 const Contract = struct {

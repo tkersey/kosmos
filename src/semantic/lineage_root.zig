@@ -9,8 +9,16 @@ const policy = artifact.authored_policy;
 pub const Approved = struct { identity: artifact.Digest, bytes: u64, source: artifact.Digest };
 pub const Root = union(enum) { build: artifact.Digest, authored: Approved };
 
+pub const PhysicalWork = struct {
+    discarded_transitions: u64 = 0,
+    conversion_bytes: u64 = 0,
+    allocation_peak_bytes: ?u64 = null,
+};
+
 pub const Fuel = struct {
     remaining: ?u64,
+    work: u64 = 0,
+    physical: PhysicalWork = .{},
 
     pub const unbounded: Fuel = .{ .remaining = null };
 
@@ -25,6 +33,7 @@ pub const Fuel = struct {
     }
     pub fn burn(self: *Fuel, transitions: u64) void {
         if (self.remaining) |*remaining| remaining.* -= transitions;
+        self.work +|= transitions;
     }
 };
 

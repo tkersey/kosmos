@@ -256,10 +256,14 @@ const Run = struct {
                 try owner.guest.admitted(),
             );
             if (anchor.role == .clone_context and inspected.clone_contexts != 0) {
+                if (self.sites.len == 0)
+                    try @import("semantic/capsule_tests.zig").checkCloneClaim(owner, anchor);
                 coverage.walk = true;
                 return true;
             }
             if (anchor.role == .clone_rebase and inspected.clone_rebases != 0) {
+                if (self.sites.len == 0)
+                    try @import("semantic/capsule_tests.zig").checkCloneClaim(owner, anchor);
                 coverage.rebase = true;
                 return true;
             }

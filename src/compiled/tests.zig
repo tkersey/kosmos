@@ -9,6 +9,7 @@ test {
     _ = @import("bridge_tests.zig");
     _ = @import("session_tests.zig");
     _ = @import("w6_tests.zig");
+    _ = @import("capacity_tests.zig");
     _ = @import("w6_setup.zig");
     _ = @import("identity_tests.zig");
     _ = @import("plan_tests.zig");

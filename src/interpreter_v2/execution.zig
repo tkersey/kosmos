@@ -386,10 +386,19 @@ pub const Execution = struct {
         self.* = undefined;
     }
 
-    pub fn beginFueled(self: *Execution, fuel: *const Fuel) Error!?Transaction {
+    pub fn beginWithFuel(self: *Execution, fuel: *Fuel) Error!Transaction {
+        const owner = switch (self.engine()) {
+            .core => |session| session,
+            .lockstep => |pair| &pair.reference,
+            .direct => return self.begin(),
+        };
+        return owner.driver.outer.measured(fuel, begin, .{self});
+    }
+
+    pub fn beginFueled(self: *Execution, fuel: *Fuel) Error!?Transaction {
         try fuel.admit(try self.producingRoot());
         if (!fuel.bounded() or transacting(self.engine())) return null;
-        return try self.begin();
+        return try self.beginWithFuel(fuel);
     }
 
     pub fn begin(self: *Execution) Error!Transaction {
