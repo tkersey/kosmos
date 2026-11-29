@@ -306,7 +306,16 @@ pub fn restoreWithPreparation(
     selected_plan: driver.Preparation,
 ) !driver.Driver {
     var fuel: Fuel = .unbounded;
-    return restoreWithPreparationAndFuel(a, guest, origin, target, bytes, verifier, selected_plan, &fuel);
+    return restoreWithPreparationAndFuel(
+        a,
+        guest,
+        origin,
+        target,
+        bytes,
+        verifier,
+        selected_plan,
+        &fuel,
+    );
 }
 
 pub fn restoreWithCodeAndFuel(

@@ -2411,7 +2411,8 @@ fn compilerOptions(b: *std.Build, options: Options) CompilerOptions {
         item.addOption([]const []const u8, "compiled_path", closure.compiled_path.items);
         item.addOption([]const u8, "horos_package", horos);
         item.addOption(bool, "strict_decisions", selected[2]);
-        const compare = selected[0] == &result.comparison or selected[0] == &result.kernel_comparison;
+        const compare = selected[0] == &result.comparison or
+            selected[0] == &result.kernel_comparison;
         item.addOption(bool, "compare_candidate", compare);
         selected[0].* = item;
     }

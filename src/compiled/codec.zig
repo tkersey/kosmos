@@ -186,7 +186,10 @@ pub const Encoder = struct {
         try encoding.prefix(&writer, shape, tag, count);
         switch (layout.kind) {
             .product => try self.push(layout.children, false, repr.fields(word), count),
-            .sum => try self.push(layout.children[@intCast(tag)..][0..1], true, repr.fields(word), 1),
+            .sum => {
+                const child = layout.children[@intCast(tag)..][0..1];
+                try self.push(child, true, repr.fields(word), 1);
+            },
             .sequence => if (count != 0 and !repr.repeated(word)) try self.push(
                 (&self.catalog.layouts[@intCast(schema)].element)[0..1],
                 true,

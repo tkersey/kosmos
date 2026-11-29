@@ -102,7 +102,8 @@ pub const Lockstep = struct {
     ) Error!void {
         try qualification.check(prepared);
         self.* = .{ .allocator = allocator, .reference = undefined, .candidate = undefined };
-        const reference = self.initReference(allocator, &prepared.baseReference(), input, root, fuel);
+        const base = prepared.baseReference();
+        const reference = self.initReference(allocator, &base, input, root, fuel);
         errdefer if (reference) |_| self.reference.deinit() else |_| {};
         const candidate = self.initCandidate(allocator, prepared, input, root);
         errdefer if (candidate) |_| self.candidate.deinit() else |_| {};
