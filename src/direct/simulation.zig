@@ -1400,7 +1400,7 @@ const CostRun = struct {
         for (store.nodes.items, store.alive.items, nodes, 0..) |node, alive, *out, id| {
             out.* = if (alive) .{
                 .record = node,
-                .activation = try session.frames.project(id, arena),
+                .activation = try session.frames.project(id, arena, null),
             } else .{ .record = .{ .control = .{ .block = std.math.maxInt(u64) } } };
         }
         var relocating: Relocating = .{ .backing = arena };
