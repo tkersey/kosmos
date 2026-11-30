@@ -108,7 +108,7 @@ test "an authored scalar rule change reaches generic and regenerated specialized
     try std.testing.expect(!std.mem.eql(u8, &keys[0], &keys[1]));
 }
 
-test "specialized scalar sequence retains raw slots without intermediate byte packing" {
+test "general and specialized scalar sequences retain raw slots without byte packing" {
     const image = try @import("semantic/test_support.zig").guestImage();
     defer a.free(image);
     const admitted = try data.program_image.Admitted.decode(a, image);
@@ -167,7 +167,7 @@ test "specialized scalar sequence retains raw slots without intermediate byte pa
             &base_steps[index],
         );
     }
-    try std.testing.expectEqual(@as(usize, 6), packing[0]);
+    try std.testing.expectEqual(@as(usize, 0), packing[0]);
     try std.testing.expectEqual(@as(usize, 0), packing[1]);
     std.debug.print(
         "scalar sequence: generic/specialized encode calls={d}/{d}, base transitions={d}/{d}\n",

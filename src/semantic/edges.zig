@@ -88,7 +88,7 @@ pub fn define(b: *source.Builder, m: machines.Definition) Error!Definition {
     const ids = try projection.schema([]const Id, b);
     const values = try projection.schema([]const g.Value, b);
     const assignments = try projection.schema([]const ir.Assignment, b);
-    const binding = try projection.schema(data.process_state.Binding, b);
+    const binding = try b.schema(.{ .product = &.{ e.integer, m.frames.slot } });
     const bindings = try tables.define(b, binding);
     const d: Definition = .{
         .assign = try b.declare(&.{
@@ -100,7 +100,7 @@ pub fn define(b: *source.Builder, m: machines.Definition) Error!Definition {
     const gather = try b.declare(&.{
         m.frames.schema, assignments, maybe_value, bindings.table,
     }, bindings.table, &.{}, &.{});
-    try emitGather(m, e, value, binding, bindings, gather);
+    try emitGather(m, e, binding, bindings, gather);
     const clear = try b.declare(&.{ m.frames.schema, ids }, m.frames.schema, &.{}, &.{});
     try emitClear(m, e, clear);
     const write_bindings = try b.declare(&.{
@@ -116,7 +116,6 @@ pub fn define(b: *source.Builder, m: machines.Definition) Error!Definition {
 fn emitGather(
     m: machines.Definition,
     e: Author,
-    value: Id,
     binding: Id,
     bindings: tables.Definition,
     gather: Id,
@@ -127,16 +126,18 @@ fn emitGather(
     const prior = try e.param(gather, 3);
     const destination = try e.field(cursor.head, 0);
     const source_value = try e.field(cursor.head, 1);
-    const selected = try e.b.variable(value);
+    const selected = try e.b.variable(m.frames.slot);
     const next = try e.b.variable(bindings.table);
     const slot = try e.b.variable(e.integer);
     const unit = try e.b.variable(e.unit);
     const select = try e.b.term(.{ .match_sum = .{ .value = source_value, .cases = &.{
         .{ .variable = slot, .body = try e.call(
-            m.frames.read,
+            m.frames.take,
             &.{ frame, try e.b.reference(slot) },
         ) },
-        .{ .variable = unit, .body = try e.b.pure(try e.payload(returned, 1)) },
+        .{ .variable = unit, .body = try e.b.pure(
+            try e.variant(m.frames.slot, 1, try e.payload(returned, 1)),
+        ) },
     } } });
     const append = try e.b.bind(
         selected,
@@ -179,7 +180,7 @@ fn emitWriteBindings(m: machines.Definition, e: Author, write_bindings: Id) Erro
             try e.b.bind(
                 changed,
                 try e.call(
-                    m.frames.write,
+                    m.frames.put,
                     &.{ frame, try e.field(cursor.head, 0), try e.field(cursor.head, 1) },
                 ),
                 try e.call(write_bindings, &.{

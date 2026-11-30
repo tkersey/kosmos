@@ -239,17 +239,14 @@ const Local = struct {
 
     fn branch(l: Local, operation: Id, comptime T: type) Error!Id {
         const e = l.e;
-        const condition = try e.b.variable(try projection.schema(g.Value, e.b));
         const ordinal = try e.b.variable(e.integer);
-        const bytes = try e.payload(try e.field(try e.b.reference(condition), 1), 0);
-        const chosen = try e.when(
-            try e.binary(.equal, try e.required(bytes, e.zero), try e.b.constant(u8, 1)),
-            try e.b.pure(e.zero),
-            try e.b.pure(e.one),
-        );
-        return e.b.bind(condition, try e.call(l.m.frames.read, &.{
+        const condition = try e.b.variable(e.integer);
+        const chosen = try e.b.primitive(e.integer, .select, &.{
+            try e.binary(.equal, try e.b.reference(condition), e.one), e.zero, e.one,
+        }, 0);
+        return e.b.bind(condition, try e.call(l.m.frames.read_raw, &.{
             l.frame, try field(e, operation, T, "condition"),
-        }), try e.b.bind(ordinal, chosen, try l.moved(
+        }), try e.b.bind(ordinal, try e.b.pure(chosen), try l.moved(
             l.machine,
             l.frame,
             try e.b.reference(ordinal),

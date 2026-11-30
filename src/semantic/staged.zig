@@ -175,6 +175,6 @@ fn emitInstructionLeaf(
         machines.index(projection.Program, "uses"),
     ), machines.index(data.traits.Facts, "copy"));
     return try e.call(step.instruction_at, &.{
-        activation, low, descriptor, layout, result, address, copies, try e.b.constant(bool, true),
+        activation, low, descriptor, layout, result, address, copies,
     });
 }

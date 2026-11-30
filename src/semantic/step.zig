@@ -43,7 +43,6 @@ pub fn define(b: *source.Builder, machine: machines.Definition) Error!Definition
             e.integer,
             e.integer,
             flags,
-            e.boolean,
         }, result, &.{}, &.{}),
         .control = try b.declare(&.{activation}, result, &.{}, &.{}),
         .control_at = try b.declare(&.{
@@ -220,8 +219,7 @@ fn emitInstruction(machine: machines.Definition, e: Author, d: Definition) Error
         machines.index(projection.Program, "uses"),
     ), machines.index(data.traits.Facts, "copy"));
     try e.b.define(d.instruction, try e.call(d.instruction_at, &.{
-        activation,                    at, descriptor, slots, destination_type, address, copies,
-        try e.b.constant(bool, false),
+        activation, at, descriptor, slots, destination_type, address, copies,
     }));
 }
 
@@ -383,7 +381,6 @@ const TransitionBuilder = struct {
     result_schema: Id = undefined,
     block: Id = undefined,
     copy_facts: Id = undefined,
-    virtualize: Id = undefined,
     opcode: Id = undefined,
     destination: Id = undefined,
     evaluated: Id = undefined,
@@ -427,7 +424,6 @@ const TransitionBuilder = struct {
         self.result_schema = try e.param(self.d.instruction_at, 4);
         self.block = try e.param(self.d.instruction_at, 5);
         self.copy_facts = try e.param(self.d.instruction_at, 6);
-        self.virtualize = try e.param(self.d.instruction_at, 7);
         self.opcode = try e.field(self.instruction, machines.index(
             data.activation.Instruction,
             "opcode",
@@ -616,7 +612,7 @@ const TransitionBuilder = struct {
             self.evaluate.evaluate,
             &.{
                 self.input,         self.frame,  self.instruction,
-                self.result_schema, self.layout, self.virtualize,
+                self.result_schema, self.layout,
             },
         ), dispatch));
         try emitInstruction(self.machine, e, self.d);
@@ -881,7 +877,6 @@ fn emitLoop(e: Author, machine: machines.Definition, d: RunParts) Error!void {
         try b.reference(v.descriptor),
         try e.field(record, machines.index(projection.Step, "result")),
         p.layout,
-        try b.constant(bool, false),
     }), dispatch);
     const instruction = try e.required(p.descriptors, p.position);
     const step = try e.required(p.steps, p.position);

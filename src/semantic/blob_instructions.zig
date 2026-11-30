@@ -391,13 +391,12 @@ fn emitBlobByte(o: Operands, blob_body_initial: Id) Error!Id {
         );
         cases[i] = .{ .variable = if (i == 0) absent else present, .body = finish };
     }
-    const body = try e.b.bind(o.right_var, o.read_right, try e.b.bind(index, try e.call(
-        c.codec.fixed,
-        &.{try e.payload(try e.field(o.right, 1), 0)},
-    ), try e.b.term(.{ .match_sum = .{
+    const body = try e.b.bind(index, try e.call(c.m.frames.read_raw, &.{
+        o.frame, try e.required(o.operands, e.one),
+    }), try e.b.term(.{ .match_sum = .{
         .value = selected,
         .cases = &cases,
-    } })));
+    } }));
     blob_body = try e.when(try c.is(o.opcode, .blob_byte), body, blob_body);
 
     return blob_body;
@@ -458,7 +457,6 @@ fn emitBlobSlice(o: Operands, blob_body_initial: Id) Error!Id {
     const e = c.e;
     var blob_body = blob_body_initial;
 
-    const third = try e.b.variable(c.v.value);
     const start = try e.b.variable(e.integer);
     const end = try e.b.variable(e.integer);
     const maximum = try e.b.variable(e.integer);
@@ -498,23 +496,11 @@ fn emitBlobSlice(o: Operands, blob_body_initial: Id) Error!Id {
         capacity,
         checked,
     ));
-    const body = try e.b.bind(
-        o.right_var,
-        o.read_right,
-        try e.b.bind(
-            third,
-            try e.call(
-                c.m.frames.read,
-                &.{ o.frame, try e.required(o.operands, try e.b.constant(u64, 2)) },
-            ),
-            try e.b.bind(start, try e.call(c.codec.fixed, &.{
-                try e.payload(try e.field(o.right, 1), 0),
-            }), try e.b.bind(end, try e.call(c.codec.fixed, &.{try e.payload(
-                try e.field(try e.b.reference(third), 1),
-                0,
-            )}), checked)),
-        ),
-    );
+    const body = try e.b.bind(start, try e.call(c.m.frames.read_raw, &.{
+        o.frame, try e.required(o.operands, e.one),
+    }), try e.b.bind(end, try e.call(c.m.frames.read_raw, &.{
+        o.frame, try e.required(o.operands, try e.b.constant(u64, 2)),
+    }), checked));
     blob_body = try e.when(try c.is(o.opcode, .blob_slice), body, blob_body);
 
     return blob_body;

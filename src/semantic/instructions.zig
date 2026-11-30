@@ -34,7 +34,7 @@ pub fn define(b: *source.Builder, machine: machines.Definition) Error!Definition
     const d: Definition = .{
         .evaluate = try b.declare(&.{
             machine.schema,                       machine.frames.schema, instruction, e.integer,
-            try projection.schema([]const Id, b), e.boolean,
+            try projection.schema([]const Id, b),
         }, result, &.{}, &.{}),
         .result = result,
         .outcome = outcome,
@@ -57,7 +57,6 @@ pub fn define(b: *source.Builder, machine: machines.Definition) Error!Definition
     };
     try emission.emitOperands();
     try emission.emitScalarResult();
-    try emission.emitScalarOperations();
     try emission.emitRawOperations();
     try emission.emitScalarDispatch();
     try emission.emitLiteralDispatch();
@@ -157,40 +156,6 @@ const route_table = table: {
     for (filled) |present| if (!present) @compileError("opcode tags are not dense");
     break :table table;
 };
-
-fn defineBinary(
-    e: Author,
-    scalars: anytype,
-    opcode: Id,
-    left: Id,
-    right: Id,
-    scalar_result: Id,
-    finish_scalar: Id,
-    left_schema: Id,
-    left_bytes: Id,
-    right_bytes: Id,
-    read_left: Id,
-    read_right: Id,
-) Error!Id {
-    return try e.b.bind(
-        left,
-        read_left,
-        try e.b.bind(
-            right,
-            read_right,
-            try e.b.bind(
-                scalar_result,
-                try e.call(scalars.binary, &.{
-                    opcode,
-                    left_schema,
-                    left_bytes,
-                    right_bytes,
-                }),
-                finish_scalar,
-            ),
-        ),
-    );
-}
 
 fn defineRawFinish(
     e: Author,
@@ -379,44 +344,6 @@ fn defineMismatch(e: Author, outcome: Id, result: Id, input: Id) Error!Id {
     );
 }
 
-fn defineSelected(
-    machine: machines.Definition,
-    e: Author,
-    outcome: Id,
-    result: Id,
-    input: Id,
-    frame: Id,
-    operands: Id,
-    left: Id,
-    right: Id,
-    r: Id,
-    read_left: Id,
-    selected_slot: Id,
-    condition: Id,
-) Error!Id {
-    return try e.b.bind(
-        left,
-        read_left,
-        try e.b.bind(
-            selected_slot,
-            try e.when(
-                condition,
-                try e.b.pure(try e.required(
-                    operands,
-                    e.one,
-                )),
-                try e.b.pure(try e.required(operands, try e.b.constant(u64, 2))),
-            ),
-            try e.b.bind(right, try e.call(machine.frames.read, &.{
-                frame, try e.b.reference(selected_slot),
-            }), try e.b.pure(try e.tuple(result, &.{
-                input,
-                try e.variant(outcome, 0, r),
-            }))),
-        ),
-    );
-}
-
 const EvaluationBuilder = struct {
     e: Author,
     ordinary: values.Definition,
@@ -436,7 +363,6 @@ const EvaluationBuilder = struct {
     code: Id = undefined,
     result_type: Id = undefined,
     layout: Id = undefined,
-    virtualize: Id = undefined,
     opcode: Id = undefined,
     operands: Id = undefined,
     schemas: Id = undefined,
@@ -445,16 +371,10 @@ const EvaluationBuilder = struct {
     right: Id = undefined,
     l: Id = undefined,
     r: Id = undefined,
-    scalar_result: Id = undefined,
     fault: Id = undefined,
-    finish_scalar: Id = undefined,
     left_schema: Id = undefined,
-    left_bytes: Id = undefined,
-    right_bytes: Id = undefined,
     read_left: Id = undefined,
     read_right: Id = undefined,
-    binary: Id = undefined,
-    unary: Id = undefined,
     raw_binary: Id = undefined,
     raw_unary: Id = undefined,
     routes: [slot_count]?Id = @splat(null),
@@ -470,7 +390,6 @@ const EvaluationBuilder = struct {
         self.code = try e.param(self.d.evaluate, 2);
         self.result_type = try e.param(self.d.evaluate, 3);
         self.layout = try e.param(self.d.evaluate, 4);
-        self.virtualize = try e.param(self.d.evaluate, 5);
         self.opcode = try e.field(self.code, machines.index(data.activation.Instruction, "opcode"));
         self.operands = try e.field(self.code, machines.index(
             data.activation.Instruction,
@@ -491,32 +410,11 @@ const EvaluationBuilder = struct {
     fn emitScalarResult(self: *EvaluationBuilder) Error!void {
         const b = self.b;
         const e = self.e;
-        self.scalar_result = try b.variable(self.scalars.result);
-        const scalar_bytes = try b.variable(try projection.schema([8]u8, b));
         self.fault = try b.variable(try projection.schema(data.program.Fault, b));
-        const body_type = b.schemas.items[@intCast(self.ordinary.value)].product[1];
-        const wrapped_scalar = try e.tuple(self.ordinary.value, &.{ self.result_type, try e.variant(
-            body_type,
-            0,
-            try b.reference(scalar_bytes),
-        ) });
-        self.finish_scalar = try b.term(.{ .match_sum = .{
-            .value = try b.reference(self.scalar_result),
-            .cases = &.{
-                .{ .variable = scalar_bytes, .body = try b.pure(try e.tuple(self.result, &.{
-                    self.input, try e.variant(self.outcome, 0, wrapped_scalar),
-                })) },
-                .{ .variable = self.fault, .body = try b.pure(try e.tuple(self.result, &.{
-                    self.input, try e.variant(self.outcome, 1, try b.reference(self.fault)),
-                })) },
-            },
-        } });
         self.left_schema = try e.required(self.schemas, try e.required(
             self.layout,
             try e.required(self.operands, e.zero),
         ));
-        self.left_bytes = try e.payload(try e.field(self.l, 1), 0);
-        self.right_bytes = try e.payload(try e.field(self.r, 1), 0);
         self.read_left = try e.call(self.machine.frames.read, &.{
             self.frame, try e.required(self.operands, e.zero),
         });
@@ -525,38 +423,28 @@ const EvaluationBuilder = struct {
         });
     }
 
-    fn emitScalarOperations(self: *EvaluationBuilder) Error!void {
+    fn slotOutcome(self: *EvaluationBuilder, taken: Id) Error!Id {
         const b = self.b;
         const e = self.e;
-        self.binary = try defineBinary(
-            e,
-            self.scalars,
-            self.opcode,
-            self.left,
-            self.right,
-            self.scalar_result,
-            self.finish_scalar,
-            self.left_schema,
-            self.left_bytes,
-            self.right_bytes,
-            self.read_left,
-            self.read_right,
-        );
-        self.unary = try b.bind(
-            self.left,
-            self.read_left,
-            try b.bind(
-                self.scalar_result,
-                try e.call(
-                    self.scalars.unary,
-                    &.{
-                        self.opcode,                                    self.left_schema,
-                        try e.required(self.schemas, self.result_type), self.left_bytes,
-                    },
-                ),
-                self.finish_scalar,
-            ),
-        );
+        const found = try b.variable(try projection.schema(@import("frames.zig").Slot, b));
+        const absent = try b.variable(e.unit);
+        const held = try b.variable(self.ordinary.value);
+        const raw = try b.variable(try projection.schema(@import("frames.zig").Scalar, b));
+        const finish = struct {
+            fn outcome(s: *EvaluationBuilder, tag: u64, payload: Id) Error!Id {
+                return s.b.pure(try s.e.tuple(s.result, &.{
+                    s.input, try s.e.variant(s.outcome, tag, payload),
+                }));
+            }
+        };
+        return b.bind(found, taken, try b.term(.{ .match_sum = .{
+            .value = try b.reference(found),
+            .cases = &.{
+                .{ .variable = absent, .body = try e.fail() },
+                .{ .variable = held, .body = try finish.outcome(self, 0, try b.reference(held)) },
+                .{ .variable = raw, .body = try finish.outcome(self, 2, try b.reference(raw)) },
+            },
+        } }));
     }
 
     fn emitRawOperations(self: *EvaluationBuilder) Error!void {
@@ -619,15 +507,12 @@ const EvaluationBuilder = struct {
             try b.reference(left), try b.reference(right),
         }, 0);
         const same = try e.binary(.equal, order, try b.constant(i8, 0));
-        const yes = try e.literal([8]u8, .{ 1, 0, 0, 0, 0, 0, 0, 0 });
-        const no = try e.literal([8]u8, @splat(0));
-        const scalar_bytes = try projection.schema([8]u8, b);
-        const bits = try b.primitive(scalar_bytes, .select, &.{ same, yes, no }, 0);
-        const finish = try b.bind(self.scalar_result, try b.pure(try e.variant(
-            self.scalars.result,
-            0,
-            bits,
-        )), self.finish_scalar);
+        const bits = try b.primitive(e.integer, .select, &.{ same, e.one, e.zero }, 0);
+        const raw_scalar = try projection.schema(@import("frames.zig").Scalar, b);
+        const finish = try b.pure(try e.tuple(self.result, &.{
+            self.input,
+            try e.variant(self.outcome, 2, try e.tuple(raw_scalar, &.{ self.result_type, bits })),
+        }));
         const lhs = try e.call(self.ordinary.bytes, &.{ self.input, self.l });
         const rhs = try e.call(self.ordinary.bytes, &.{ self.input, self.r });
         const compare = try b.bind(left, lhs, try b.bind(right, rhs, finish));
@@ -637,28 +522,19 @@ const EvaluationBuilder = struct {
     fn emitScalarDispatch(self: *EvaluationBuilder) Error!void {
         const b = self.b;
         const e = self.e;
-        const binary = try e.when(
-            self.virtualize,
-            self.raw_binary,
-            self.binary,
-        );
-        self.routes[@backingInt(Slot.binary)] = binary;
+        self.routes[@backingInt(Slot.binary)] = self.raw_binary;
         const tag = try b.primitive(e.integer, .variant_tag, &.{self.left_schema}, 0);
         const array = try b.constant(u64, @backingInt(data.program.SchemaTag.array));
         self.routes[@backingInt(Slot.equal)] = try e.when(
             try e.binary(.equal, tag, array),
             try self.arrayEqual(),
-            binary,
+            self.raw_binary,
         );
-        self.routes[@backingInt(Slot.unary)] = try e.when(
-            self.virtualize,
-            self.raw_unary,
-            self.unary,
-        );
-        const moved = try b.bind(self.left, self.read_left, try b.pure(try e.tuple(self.result, &.{
-            self.input, try e.variant(self.outcome, 0, self.l),
-        })));
-        self.routes[@backingInt(Slot.move)] = moved;
+        self.routes[@backingInt(Slot.unary)] = self.raw_unary;
+        self.routes[@backingInt(Slot.move)] = try self.slotOutcome(try e.call(
+            self.machine.frames.take,
+            &.{ self.frame, try e.required(self.operands, e.zero) },
+        ));
     }
 
     fn emitLiteralDispatch(self: *EvaluationBuilder) Error!void {
@@ -750,28 +626,16 @@ const EvaluationBuilder = struct {
     fn emitSelectionDispatch(self: *EvaluationBuilder) Error!void {
         const b = self.b;
         const e = self.e;
-        const selected_slot = try b.variable(e.integer);
-        const condition = try e.binary(
-            .equal,
-            try e.required(self.left_bytes, e.zero),
-            try b.constant(u8, 1),
-        );
-        const selected = try defineSelected(
-            self.machine,
-            e,
-            self.outcome,
-            self.result,
-            self.input,
-            self.frame,
-            self.operands,
-            self.left,
-            self.right,
-            self.r,
-            self.read_left,
-            selected_slot,
-            condition,
-        );
-        self.routes[@backingInt(Slot.select)] = selected;
+        const condition = try b.variable(e.integer);
+        const selected = try b.primitive(e.integer, .select, &.{
+            try e.binary(.equal, try b.reference(condition), e.one),
+            try e.required(self.operands, e.one),
+            try e.required(self.operands, try b.constant(u64, 2)),
+        }, 0);
+        self.routes[@backingInt(Slot.select)] = try b.bind(condition, try e.call(
+            self.machine.frames.read_raw,
+            &.{ self.frame, try e.required(self.operands, e.zero) },
+        ), try self.slotOutcome(try e.call(self.machine.frames.take, &.{ self.frame, selected })));
     }
 
     fn emitFamilyDispatch(self: *EvaluationBuilder) Error!void {

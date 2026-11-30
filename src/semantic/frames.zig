@@ -21,6 +21,8 @@ pub const Definition = struct {
     blocks: Id,
     read_raw: Id,
     write_raw: Id,
+    take: Id,
+    put: Id,
     valid: Id,
     from_public: Id,
     to_public: Id,
@@ -129,6 +131,7 @@ pub fn define(b: *source.Builder) Error!Definition {
     try emitErase(c);
     const pack = try emitScalars(c, try @import("scalar.zig").define(b));
     try emitProjection(c, pack);
+    try emitSlotAccess(c);
     const without = try ownerWalk(c, .remove);
     const rescope = try ownerWalk(c, .scope);
     try emitHeld(c);
@@ -149,11 +152,12 @@ fn defineD(e: Author, schema: Id, keys: @import("sets.zig").Definition) Error!De
     const scopes = try projection.schema([]const data.activation.CustodyScope, b);
     const live = try projection.schema([]const Id, b);
     const scalar = try projection.schema(Scalar, b);
+    const slot = try projection.schema(Slot, b);
     const refs = try references.define(data.graph.Value, b);
     return .{
         .schema = schema,
         .public = public,
-        .slot = try projection.schema(Slot, b),
+        .slot = slot,
         .block = try projection.schema([]const Slot, b),
         .blocks = try projection.schema([]const []const Slot, b),
         .walk_references = try b.declare(
@@ -165,6 +169,8 @@ fn defineD(e: Author, schema: Id, keys: @import("sets.zig").Definition) Error!De
         .rebase_references = try b.declare(&.{ schema, refs.map.tree }, schema, &.{}, &.{}),
         .read_raw = try b.declare(&.{ schema, e.integer }, e.integer, &.{}, &.{}),
         .write_raw = try b.declare(&.{ schema, e.integer, scalar }, schema, &.{}, &.{}),
+        .take = try b.declare(&.{ schema, e.integer }, slot, &.{}, &.{}),
+        .put = try b.declare(&.{ schema, e.integer, slot }, schema, &.{}, &.{}),
         .valid = try b.declare(&.{ schema, e.integer }, e.boolean, &.{}, &.{}),
         .from_public = try b.declare(&.{public}, schema, &.{}, &.{}),
         .to_public = try b.declare(&.{schema}, public, &.{}, &.{}),
@@ -784,6 +790,32 @@ fn emitScalars(c: Context, scalar: @import("scalar.zig").Definition) Error!Id {
         try b.define(function, try cases.match(c, slot, try e.fail(), ordinary, direct));
     }
     return pack;
+}
+
+fn emitSlotAccess(c: Context) Error!void {
+    const e = c.e;
+    const b = e.b;
+    const at = try e.param(c.d.take, 1);
+    const found = try b.variable(c.d.slot);
+    const slot = try b.reference(found);
+    try b.define(c.d.take, try b.bind(found, try b.pure(try e.required(try e.required(
+        try e.field(try e.param(c.d.take, 0), @backingInt(Field.bindings)),
+        try c.index(at),
+    ), try c.offset(at))), try e.when(
+        try e.binary(.equal, try c.tag(slot), e.zero),
+        try e.fail(),
+        try b.pure(slot),
+    )));
+    const cases = try SlotCases.init(c);
+    const frame = try e.param(c.d.put, 0);
+    const target = try e.param(c.d.put, 1);
+    try b.define(c.d.put, try cases.match(
+        c,
+        try e.param(c.d.put, 2),
+        try e.fail(),
+        try e.call(c.d.write, &.{ frame, target, try b.reference(cases.value) }),
+        try e.call(c.d.write_raw, &.{ frame, target, try b.reference(cases.scalar) }),
+    ));
 }
 
 fn emitProjection(c: Context, pack: Id) Error!void {
