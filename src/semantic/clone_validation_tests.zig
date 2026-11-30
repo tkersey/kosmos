@@ -178,8 +178,7 @@ fn rawFrameNode(
     const optional = b.schemas.items[@intCast(m.nodes.element)].product[1];
     const frames = @import("frames.zig");
     const raw = try e.literal(frames.Scalar, .{ .schema = 0, .bits = mixed_bits });
-    const oversized: [frames.block_slots + 1]frames.Slot = @splat(.absent);
-    const malformed_blocks = try e.literal([]const []const frames.Slot, &.{&oversized});
+    const vacant = try e.literal([]const u64, &.{0});
     const edited = try e.replace(node, 1, try e.variant(optional, 1, try b.reference(changed)));
     const install = try b.bind(nodes, try e.call(m.nodes.set, &.{
         try m.field(e, machine, .nodes), try b.constant(u64, index), edited,
@@ -189,9 +188,9 @@ fn rawFrameNode(
         try b.reference(nodes),
     )));
     const choose = try b.bind(changed, try e.when(malformed, try b.pure(try e.replace(
-        try b.reference(written),
-        @backingInt(frames.Field.bindings),
-        malformed_blocks,
+        try e.replace(try b.reference(written), @backingInt(frames.Field.masks), vacant),
+        @backingInt(frames.Field.summary),
+        vacant,
     )), try b.pure(try b.reference(written))), install);
     const stored = try e.required(try e.required(try e.field(
         try b.reference(written),
@@ -208,7 +207,15 @@ fn rawFrameNode(
     }), try b.bind(written, try e.call(m.frames.write_raw, &.{ frame, e.one, raw }), checked));
 }
 
-fn mixedCloneInput(identity: [32]u8, cursor: u64, malformed: bool) ![]u8 {
+fn wideBlock(program: data.activation.Program, width: usize) u64 {
+    for (program.blocks, 0..) |block, id| {
+        const function = program.functions[@intCast(block.function)];
+        if (function.layout.slots.len >= width) return id;
+    }
+    unreachable;
+}
+
+fn mixedCloneInput(identity: [32]u8, cursor: u64, malformed: bool, block: u64) ![]u8 {
     const scalar: data.process_state.Binding = .{
         .slot = 1,
         .value = .{ .schema = 0, .body = .{ .scalar = std.mem.toBytes(mixed_bits) } },
@@ -220,14 +227,14 @@ fn mixedCloneInput(identity: [32]u8, cursor: u64, malformed: bool) ![]u8 {
     var next = old;
     if (cursor > 0) next[1].value.body.reference.id = 3;
     const nodes = [_]data.process_state.Node{
-        .{ .record = .{ .control = .{ .block = 0 } }, .activation = .{
+        .{ .record = .{ .control = .{ .block = block } }, .activation = .{
             .position = 0,
             .scope = 0,
             .bindings = &old,
             .owners = &.{},
         } },
         .{ .record = .{ .environment = .{ .values = &.{}, .tail = .{ .id = 0 } } } },
-        .{ .record = .{ .control = .{ .block = 0 } }, .activation = .{
+        .{ .record = .{ .control = .{ .block = block } }, .activation = .{
             .position = 0,
             .scope = 0,
             .bindings = &next,
@@ -264,7 +271,8 @@ test "clone validation preserves mixed raw frames across the rebase cursor" {
     const program = try projection.plannedBytes(a, owner);
     defer a.free(program);
     for (0..3) |cursor| for ([_]bool{ false, true }) |malformed| {
-        const arguments = try mixedCloneInput(owner.identity(), cursor, malformed);
+        const block = wideBlock(owner.program(), 10);
+        const arguments = try mixedCloneInput(owner.identity(), cursor, malformed, block);
         defer a.free(arguments);
         const input = try std.mem.concat(a, u8, &.{ program, arguments });
         defer a.free(input);

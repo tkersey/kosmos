@@ -1,5 +1,6 @@
-//! Guest activation operations over a sequence of blocks of sixteen slots. Wire
-//! slot order and lexical owner order are recovered only when projecting the frame.
+//! Guest activation operations over full blocks of sixteen slots, one occupancy
+//! mask per block and one summary bit per occupied block. Wire slot order and
+//! lexical owner order are recovered only when projecting the frame.
 const data = @import("horos_data");
 const source = @import("horos").source;
 const projection = @import("projection.zig");
@@ -8,10 +9,33 @@ const references = @import("references.zig");
 const Author = @import("author.zig").Author;
 const Id = data.program.Id;
 const Error = source.Error;
-pub const Field = enum(usize) { position, scope, bindings, owners };
+pub const Field = enum(usize) { position, scope, bindings, owners, masks, summary };
 pub const Scalar = struct { schema: Id, bits: u64 };
 pub const Slot = union(enum) { absent, value: data.graph.Value, scalar: Scalar };
 pub const block_slots = 16;
+pub const summary_blocks = 64;
+pub const empty_block: [block_slots]Slot = @splat(.absent);
+const empty_run: [summary_blocks][]const Slot = @splat(&empty_block);
+const zero_run: [summary_blocks]u64 = @splat(0);
+const bit_table: [summary_blocks]u64 = blk: {
+    var bits: [summary_blocks]u64 = undefined;
+    for (&bits, 0..) |*item, at| item.* = @as(u64, 1) << at;
+    break :blk bits;
+};
+const hole_table: [block_slots]u64 = blk: {
+    var holes: [block_slots]u64 = undefined;
+    for (&holes, 0..) |*item, at| item.* = ~(@as(u64, 1) << at);
+    break :blk holes;
+};
+const ordinal_modulus = 67;
+const ordinal_table: [ordinal_modulus]u64 = blk: {
+    var ordinals: [ordinal_modulus]u64 = @splat(0);
+    for (0..summary_blocks) |at| {
+        const below: u128 = (@as(u128, 1) << (at + 1)) - 1;
+        ordinals[@intCast(below % ordinal_modulus)] = at;
+    }
+    break :blk ordinals;
+};
 
 pub const Definition = struct {
     schema: Id,
@@ -19,6 +43,8 @@ pub const Definition = struct {
     slot: Id,
     block: Id,
     blocks: Id,
+    words: Id,
+    store: Id,
     read_raw: Id,
     write_raw: Id,
     take: Id,
@@ -30,9 +56,7 @@ pub const Definition = struct {
     write: Id,
     clear: Id,
     scope: Id,
-    prune: Id,
     drop: Id,
-    retain: Id,
     discards: Id,
     aliases: Id,
     walk_references: Id,
@@ -44,6 +68,8 @@ pub const Definition = struct {
             e.zero,
             try e.literal([]const []const Slot, &.{}),
             try e.literal([]const data.process_state.Owner, &.{}),
+            try e.literal([]const u64, &.{}),
+            try e.literal([]const u64, &.{0}),
         });
     }
 };
@@ -54,14 +80,26 @@ const Context = struct {
     owners: Id,
     width: Id,
     mask: Id,
+    summary_width: Id,
+    summary_mask: Id,
+    run: Id,
+    modulus: Id,
     absent: Id,
     hollow: Id,
-    lookup: Id,
+    full: Id,
+    full_run: Id,
+    zero_run: Id,
+    bits: Id,
+    holes: Id,
+    ordinals: Id,
     put: Id,
     erase: Id,
+    remove: Id,
     held: Id,
-    place: Id,
-    grow: Id,
+    mark: Id,
+    unmark: Id,
+    grow_blocks: Id,
+    grow_words: Id,
 
     fn index(c: Context, slot: Id) Error!Id {
         return c.e.binary(.integer_div, slot, c.width);
@@ -83,6 +121,10 @@ const Context = struct {
         const schema = c.e.b.values.items[@intCast(sequence)].schema;
         return c.e.b.primitive(schema, .sequence_append, &.{ sequence, item }, 0);
     }
+    fn concat(c: Context, sequence: Id, items: Id) Error!Id {
+        const schema = c.e.b.values.items[@intCast(sequence)].schema;
+        return c.e.b.primitive(schema, .sequence_concat, &.{ sequence, items }, 0);
+    }
     fn tag(c: Context, value: Id) Error!Id {
         return c.e.b.primitive(c.e.integer, .variant_tag, &.{value}, 0);
     }
@@ -98,6 +140,18 @@ const Context = struct {
     fn done(c: Context, remaining: Id) Error!Id {
         return c.e.binary(.equal, remaining, c.e.zero);
     }
+    fn bit(c: Context, at: Id) Error!Id {
+        return c.e.required(c.bits, at);
+    }
+    fn ordinal(c: Context, low: Id) Error!Id {
+        return c.e.required(c.ordinals, try c.e.binary(.integer_rem, low, c.modulus));
+    }
+    fn clear(c: Context, word: Id, low: Id) Error!Id {
+        return c.e.binary(.integer_bit_xor, word, low);
+    }
+    fn store(c: Context, blocks: Id, masks: Id, summary: Id) Error!Id {
+        return c.e.tuple(c.d.store, &.{ blocks, masks, summary });
+    }
 };
 
 pub fn define(b: *source.Builder) Error!Definition {
@@ -106,29 +160,18 @@ pub fn define(b: *source.Builder) Error!Definition {
     const e = try Author.init(b);
     const owners = try projection.schema([]const data.process_state.Owner, b);
     const blocks = try projection.schema([]const []const Slot, b);
-    const schema = try b.schema(.{ .product = &.{ e.integer, e.integer, blocks, owners } });
-    const keys = try @import("sets.zig").define(b);
-    const d = try defineD(e, schema, keys);
-    const c: Context = .{
-        .e = e,
-        .d = d,
-        .owners = owners,
-        .width = try b.constant(u64, block_slots),
-        .mask = try b.constant(u64, block_slots - 1),
-        .absent = try e.literal(Slot, .absent),
-        .hollow = try e.literal([]const Slot, &.{}),
-        .lookup = try b.declare(&.{ blocks, e.integer }, d.slot, &.{}, &.{}),
-        .put = try b.declare(&.{ blocks, e.integer, d.slot }, blocks, &.{}, &.{}),
-        .erase = try b.declare(&.{ blocks, e.integer }, blocks, &.{}, &.{}),
-        .held = try b.declare(&.{ owners, blocks }, owners, &.{}, &.{}),
-        .place = try b.declare(&.{ d.block, e.integer, d.slot }, d.block, &.{}, &.{}),
-        .grow = try b.declare(&.{ blocks, e.integer }, blocks, &.{}, &.{}),
-    };
-    try emitPlace(c);
-    try emitPad(c, c.grow, c.hollow);
-    try emitLookup(c);
+    const words = try projection.schema([]const u64, b);
+    const schema = try b.schema(.{ .product = &.{
+        e.integer, e.integer, blocks, owners, words, words,
+    } });
+    const d = try defineD(e, schema);
+    const c = try defineContext(e, d, owners);
+    try emitGrow(c, c.grow_blocks, c.full_run);
+    try emitGrow(c, c.grow_words, c.zero_run);
+    try emitMarks(c);
     try emitPut(c);
     try emitErase(c);
+    try emitRemove(c);
     const pack = try emitScalars(c, try @import("scalar.zig").define(b));
     try emitProjection(c, pack);
     try emitSlotAccess(c);
@@ -136,8 +179,8 @@ pub fn define(b: *source.Builder) Error!Definition {
     const rescope = try ownerWalk(c, .scope);
     try emitHeld(c);
     try emitSlotUpdates(c, without, try emitEstablish(e));
-    try emitCommon(e, owners, d, rescope);
-    try emitPrune(c, keys);
+    try emitCommon(c, rescope);
+    try emitDrop(c);
     try emitLoop(e, owners, d);
     try emitAliases(c);
     try emitReferences(c);
@@ -145,21 +188,60 @@ pub fn define(b: *source.Builder) Error!Definition {
     return cache.finish(b, d);
 }
 
-fn defineD(e: Author, schema: Id, keys: @import("sets.zig").Definition) Error!Definition {
+fn defineContext(e: Author, d: Definition, owners: Id) Error!Context {
+    const b = e.b;
+    return .{
+        .e = e,
+        .d = d,
+        .owners = owners,
+        .width = try b.constant(u64, block_slots),
+        .mask = try b.constant(u64, block_slots - 1),
+        .summary_width = try b.constant(u64, summary_blocks),
+        .summary_mask = try b.constant(u64, summary_blocks - 1),
+        .run = try b.constant(u64, summary_blocks + 1),
+        .modulus = try b.constant(u64, ordinal_modulus),
+        .absent = try e.literal(Slot, .absent),
+        .hollow = try e.literal([]const Slot, &.{}),
+        .full = try e.literal([]const Slot, &empty_block),
+        .full_run = try e.literal([]const []const Slot, &empty_run),
+        .zero_run = try e.literal([]const u64, &zero_run),
+        .bits = try e.literal([]const u64, &bit_table),
+        .holes = try e.literal([]const u64, &hole_table),
+        .ordinals = try e.literal([]const u64, &ordinal_table),
+        .put = try b.declare(&.{
+            d.blocks, d.words, d.words, e.integer, d.slot,
+        }, d.store, &.{}, &.{}),
+        .erase = try b.declare(&.{ d.blocks, d.words, d.words, e.integer }, d.store, &.{}, &.{}),
+        .remove = try b.declare(&.{
+            try projection.schema([]const Id, b), d.blocks, d.words, d.words,
+        }, d.store, &.{}, &.{}),
+        .held = try b.declare(&.{ owners, d.words }, owners, &.{}, &.{}),
+        .mark = try b.declare(&.{ d.words, e.integer }, d.words, &.{}, &.{}),
+        .unmark = try b.declare(&.{ d.words, e.integer }, d.words, &.{}, &.{}),
+        .grow_blocks = try b.declare(&.{ d.blocks, e.integer }, d.blocks, &.{}, &.{}),
+        .grow_words = try b.declare(&.{ d.words, e.integer }, d.words, &.{}, &.{}),
+    };
+}
+
+fn defineD(e: Author, schema: Id) Error!Definition {
     const b = e.b;
     const value = try projection.schema(data.graph.Value, b);
     const public = try projection.schema(data.process_state.Activation, b);
     const scopes = try projection.schema([]const data.activation.CustodyScope, b);
-    const live = try projection.schema([]const Id, b);
+    const slots = try projection.schema([]const Id, b);
     const scalar = try projection.schema(Scalar, b);
     const slot = try projection.schema(Slot, b);
     const refs = try references.define(data.graph.Value, b);
+    const blocks = try projection.schema([]const []const Slot, b);
+    const words = try projection.schema([]const u64, b);
     return .{
         .schema = schema,
         .public = public,
         .slot = slot,
         .block = try projection.schema([]const Slot, b),
-        .blocks = try projection.schema([]const []const Slot, b),
+        .blocks = blocks,
+        .words = words,
+        .store = try b.schema(.{ .product = &.{ blocks, words, words } }),
         .walk_references = try b.declare(
             &.{ schema, refs.refs.table },
             refs.refs.table,
@@ -178,9 +260,7 @@ fn defineD(e: Author, schema: Id, keys: @import("sets.zig").Definition) Error!De
         .write = try b.declare(&.{ schema, e.integer, value }, schema, &.{}, &.{}),
         .clear = try b.declare(&.{ schema, e.integer }, schema, &.{}, &.{}),
         .scope = try b.declare(&.{ schema, scopes, e.integer }, schema, &.{}, &.{}),
-        .prune = try b.declare(&.{ schema, live }, schema, &.{}, &.{}),
-        .drop = try b.declare(&.{ schema, live }, schema, &.{}, &.{}),
-        .retain = try b.declare(&.{ schema, keys.map.tree }, schema, &.{}, &.{}),
+        .drop = try b.declare(&.{ schema, slots }, schema, &.{}, &.{}),
         .discards = try b.declare(
             &.{schema},
             try projection.schema([]const data.graph.Value, b),
@@ -191,125 +271,223 @@ fn defineD(e: Author, schema: Id, keys: @import("sets.zig").Definition) Error!De
     };
 }
 
-fn emitLookup(c: Context) Error!void {
+fn emitGrow(c: Context, grow: Id, run: Id) Error!void {
     const e = c.e;
     const b = e.b;
-    const blocks = try e.param(c.lookup, 0);
-    const slot = try e.param(c.lookup, 1);
-    const at = try b.variable(e.integer);
-    const selected = try b.variable(c.d.block);
-    const offset = try c.offset(slot);
-    const block = try b.reference(selected);
-    const found = try e.when(
-        try e.binary(.less, offset, try c.length(block)),
-        try b.pure(try e.required(block, offset)),
-        try b.pure(c.absent),
-    );
-    const index = try b.reference(at);
-    try b.define(c.lookup, try b.bind(at, try b.pure(try c.index(slot)), try e.when(
-        try e.binary(.less, index, try c.length(blocks)),
-        try b.bind(selected, try b.pure(try e.required(blocks, index)), found),
-        try b.pure(c.absent),
+    const sequence = try e.param(grow, 0);
+    const count = try e.param(grow, 1);
+    const missing = try b.variable(e.integer);
+    const short = try b.reference(missing);
+    const schema = b.values.items[@intCast(run)].schema;
+    try b.define(grow, try b.bind(missing, try b.pure(try e.binary(
+        .integer_sub,
+        count,
+        try c.length(sequence),
+    )), try e.when(
+        try e.binary(.less, short, c.run),
+        try b.pure(try c.concat(sequence, try b.primitive(schema, .sequence_take, &.{
+            run, short,
+        }, 0))),
+        try e.call(grow, &.{ try c.concat(sequence, run), count }),
     )));
 }
 
-fn emitPad(c: Context, pad: Id, element: Id) Error!void {
-    const e = c.e;
-    const sequence = try e.param(pad, 0);
-    const count = try e.param(pad, 1);
-    try e.b.define(pad, try e.when(
-        try e.binary(.less, try c.length(sequence), count),
-        try e.call(pad, &.{ try c.append(sequence, element), count }),
-        try e.b.pure(sequence),
-    ));
-}
-
-fn emitPlace(c: Context) Error!void {
+fn emitMarks(c: Context) Error!void {
     const e = c.e;
     const b = e.b;
-    const place = c.place;
-    const pad = try b.declare(&.{ c.d.block, e.integer }, c.d.block, &.{}, &.{});
-    try emitPad(c, pad, c.absent);
-    const block = try e.param(place, 0);
-    const offset = try e.param(place, 1);
-    const item = try e.param(place, 2);
-    const padded = try b.variable(c.d.block);
-    try b.define(place, try e.when(
-        try e.binary(.less, offset, try c.length(block)),
-        try b.pure(try c.set(block, offset, item)),
-        try b.bind(padded, try e.call(pad, &.{ block, offset }), try b.pure(
-            try c.append(try b.reference(padded), item),
-        )),
-    ));
+    inline for (.{ c.mark, c.unmark }, 0..) |function, kind| {
+        const summary = try e.param(function, 0);
+        const block = try e.param(function, 1);
+        const at = try b.variable(e.integer);
+        const word = try e.required(summary, try b.reference(at));
+        const bit = try c.bit(try e.binary(.integer_bit_and, block, c.summary_mask));
+        const changed = if (kind == 0) try e.binary(.integer_bit_or, word, bit) else try e.binary(
+            .integer_bit_and,
+            word,
+            try b.primitive(e.integer, .integer_bit_not, &.{bit}, 0),
+        );
+        try b.define(function, try b.bind(
+            at,
+            try b.pure(try e.binary(.integer_div, block, c.summary_width)),
+            try b.pure(try c.set(summary, try b.reference(at), changed)),
+        ));
+    }
 }
 
 fn emitPut(c: Context) Error!void {
     const e = c.e;
     const b = e.b;
-    const place = c.place;
-    const grow = c.grow;
     const blocks = try e.param(c.put, 0);
-    const slot = try e.param(c.put, 1);
-    const item = try e.param(c.put, 2);
+    const masks = try e.param(c.put, 1);
+    const summary = try e.param(c.put, 2);
+    const slot = try e.param(c.put, 3);
+    const item = try e.param(c.put, 4);
     const at = try b.variable(e.integer);
+    const off = try b.variable(e.integer);
     const selected = try b.variable(c.d.block);
-    const hollow = try b.variable(c.d.blocks);
-    const placed = try b.variable(c.d.block);
+    const hollowed = try b.variable(c.d.blocks);
+    const old = try b.variable(e.integer);
+    const marked = try b.variable(c.d.words);
     const grown = try b.variable(c.d.blocks);
-    const started = try b.variable(c.d.block);
+    const widened = try b.variable(c.d.words);
     const index = try b.reference(at);
-    const offset = try c.offset(slot);
-    const replace = try b.bind(selected, try b.pure(try e.required(blocks, index)), try b.bind(
-        hollow,
-        try b.pure(try c.set(blocks, index, c.hollow)),
-        try b.bind(placed, try e.call(place, &.{
-            try b.reference(selected), offset, item,
-        }), try b.pure(
-            try c.set(try b.reference(hollow), index, try b.reference(placed)),
+    const offset = try b.reference(off);
+    const bit = try c.bit(offset);
+    const replaced = try c.store(
+        try c.set(try b.reference(hollowed), index, try c.set(
+            try b.reference(selected),
+            offset,
+            item,
         )),
+        try c.set(masks, index, try e.binary(.integer_bit_or, try b.reference(old), bit)),
+        try b.reference(marked),
+    );
+    const replace = try b.bind(selected, try b.pure(try e.required(blocks, index)), try b.bind(
+        hollowed,
+        try b.pure(try c.set(blocks, index, c.hollow)),
+        try b.bind(old, try b.pure(try e.required(masks, index)), try b.bind(marked, try e.when(
+            try e.binary(.equal, try b.reference(old), e.zero),
+            try e.call(c.mark, &.{ summary, index }),
+            try b.pure(summary),
+        ), try b.pure(replaced))),
     ));
-    const extend = try b.bind(grown, try e.call(grow, &.{ blocks, index }), try b.bind(
-        started,
-        try e.call(place, &.{ c.hollow, offset, item }),
-        try b.pure(try c.append(try b.reference(grown), try b.reference(started))),
-    ));
-    try b.define(c.put, try b.bind(at, try b.pure(try c.index(slot)), try e.when(
-        try e.binary(.less, index, try c.length(blocks)),
-        replace,
-        extend,
+    const placed: Placed = .{ .summary = summary, .index = index, .offset = offset, .item = item };
+    const extend = try e.when(
+        try e.binary(.equal, index, try c.length(blocks)),
+        try placed.append(c, blocks, masks),
+        try b.bind(grown, try e.call(c.grow_blocks, &.{ blocks, index }), try b.bind(
+            widened,
+            try e.call(c.grow_words, &.{ masks, index }),
+            try placed.append(c, try b.reference(grown), try b.reference(widened)),
+        )),
+    );
+    try b.define(c.put, try b.bind(at, try b.pure(try c.index(slot)), try b.bind(
+        off,
+        try b.pure(try c.offset(slot)),
+        try e.when(try e.binary(.less, index, try c.length(blocks)), replace, extend),
     )));
 }
 
-fn emitErase(c: Context) Error!void {
+const Placed = struct {
+    summary: Id,
+    index: Id,
+    offset: Id,
+    item: Id,
+
+    fn append(self: Placed, c: Context, blocks: Id, masks: Id) Error!Id {
+        const e = c.e;
+        const b = e.b;
+        const covered = try b.variable(c.d.words);
+        const marked = try b.variable(c.d.words);
+        const words = try e.binary(
+            .integer_div,
+            try e.binary(.integer_add, self.index, c.summary_width),
+            c.summary_width,
+        );
+        return b.bind(covered, try e.when(
+            try e.binary(.less, try c.length(self.summary), words),
+            try e.call(c.grow_words, &.{ self.summary, words }),
+            try b.pure(self.summary),
+        ), try b.bind(marked, try e.call(c.mark, &.{
+            try b.reference(covered), self.index,
+        }), try b.pure(try c.store(
+            try c.append(blocks, try c.set(c.full, self.offset, self.item)),
+            try c.append(masks, try c.bit(self.offset)),
+            try b.reference(marked),
+        ))));
+    }
+};
+
+const Change = struct { blocks: Id, masks: Id, summary: Id };
+
+fn erasing(c: Context, held: [3]Id, slot: Id, next: anytype) Error!Id {
     const e = c.e;
     const b = e.b;
-    const blocks = try e.param(c.erase, 0);
-    const slot = try e.param(c.erase, 1);
     const at = try b.variable(e.integer);
+    const off = try b.variable(e.integer);
+    const rest = try b.variable(e.integer);
     const selected = try b.variable(c.d.block);
-    const hollow = try b.variable(c.d.blocks);
+    const hollowed = try b.variable(c.d.blocks);
+    const marked = try b.variable(c.d.words);
     const index = try b.reference(at);
-    const offset = try c.offset(slot);
-    const block = try b.reference(selected);
-    const cleared = try b.bind(hollow, try b.pure(try c.set(blocks, index, c.hollow)), try b.pure(
-        try c.set(try b.reference(hollow), index, try c.set(block, offset, c.absent)),
+    const offset = try b.reference(off);
+    const unchanged = try next.build(c, .{
+        .blocks = held[0],
+        .masks = held[1],
+        .summary = held[2],
+    });
+    const cleared = try next.build(c, .{
+        .blocks = try c.set(try b.reference(hollowed), index, try c.set(
+            try b.reference(selected),
+            offset,
+            c.absent,
+        )),
+        .masks = try c.set(held[1], index, try b.reference(rest)),
+        .summary = try b.reference(marked),
+    });
+    const remove = try b.bind(selected, try b.pure(try e.required(held[0], index)), try b.bind(
+        hollowed,
+        try b.pure(try c.set(held[0], index, c.hollow)),
+        try b.bind(rest, try b.pure(try e.binary(
+            .integer_bit_and,
+            try e.required(held[1], index),
+            try e.required(c.holes, offset),
+        )), try b.bind(
+            marked,
+            try e.when(
+                try e.binary(.equal, try b.reference(rest), e.zero),
+                try e.call(c.unmark, &.{ held[2], index }),
+                try b.pure(held[2]),
+            ),
+            cleared,
+        )),
     ));
-    const unchanged = try b.pure(blocks);
-    const present = try e.when(
-        try e.binary(.equal, try c.tag(try e.required(block, offset)), e.zero),
-        unchanged,
-        cleared,
-    );
-    const within = try e.when(
-        try e.binary(.less, offset, try c.length(block)),
-        present,
-        unchanged,
-    );
-    try b.define(c.erase, try b.bind(at, try b.pure(try c.index(slot)), try e.when(
-        try e.binary(.less, index, try c.length(blocks)),
-        try b.bind(selected, try b.pure(try e.required(blocks, index)), within),
-        try b.pure(blocks),
-    )));
+    return b.bind(at, try b.pure(try c.index(slot)), try b.bind(
+        off,
+        try b.pure(try c.offset(slot)),
+        try e.when(try e.binary(.less, index, try c.length(held[1])), remove, unchanged),
+    ));
+}
+
+const Returned = struct {
+    fn build(_: Returned, c: Context, change: Change) Error!Id {
+        return c.e.b.pure(try c.store(change.blocks, change.masks, change.summary));
+    }
+};
+
+fn emitErase(c: Context) Error!void {
+    const e = c.e;
+    const held = [_]Id{ try e.param(c.erase, 0), try e.param(c.erase, 1), try e.param(c.erase, 2) };
+    try e.b.define(c.erase, try erasing(c, held, try e.param(c.erase, 3), Returned{}));
+}
+
+fn emitRemove(c: Context) Error!void {
+    const e = c.e;
+    const b = e.b;
+    const ids = try projection.schema([]const Id, b);
+    const parts = try b.schema(.{ .product = &.{ e.integer, ids } });
+    const popped = try b.schema(.{ .sum = &.{ e.unit, parts } });
+    const nil = try b.variable(e.unit);
+    const pair_var = try b.variable(parts);
+    const pair = try b.reference(pair_var);
+    const erased = try b.variable(c.d.store);
+    const stored = try Stored.init(c);
+    const later = try stored.arguments(c);
+    const held = [_]Id{
+        try e.param(c.remove, 1), try e.param(c.remove, 2), try e.param(c.remove, 3),
+    };
+    const next = try stored.unpack(c, try b.reference(erased), try e.call(c.remove, &.{
+        try e.field(pair, 1), later[0], later[1], later[2],
+    }));
+    try b.define(c.remove, try b.term(.{ .match_sum = .{
+        .value = try b.primitive(popped, .sequence_pop, &.{try e.param(c.remove, 0)}, 0),
+        .cases = &.{
+            .{ .variable = nil, .body = try b.pure(try c.store(held[0], held[1], held[2])) },
+            .{ .variable = pair_var, .body = try b.bind(erased, try e.call(c.erase, &.{
+                held[0], held[1], held[2], try e.field(pair, 0),
+            }), next) },
+        },
+    } }));
 }
 
 const Walk = enum { remove, scope };
@@ -364,7 +542,7 @@ fn emitHeld(c: Context) Error!void {
     const b = e.b;
     const owner = try projection.schema(data.process_state.Owner, b);
     const output = try table.define(b, owner);
-    const loop = try b.declare(&.{ c.owners, c.d.blocks, output.table }, output.table, &.{}, &.{});
+    const loop = try b.declare(&.{ c.owners, c.d.words, output.table }, output.table, &.{}, &.{});
     const parts = try b.schema(.{ .product = &.{ owner, c.owners } });
     const popped = try b.schema(.{ .sum = &.{ e.unit, parts } });
     const nil = try b.variable(e.unit);
@@ -372,19 +550,25 @@ fn emitHeld(c: Context) Error!void {
     const pair = try b.reference(pair_var);
     const head = try e.field(pair, 0);
     const tail = try e.field(pair, 1);
-    const blocks = try e.param(loop, 1);
+    const masks = try e.param(loop, 1);
     const prior = try e.param(loop, 2);
     const next = try b.variable(output.table);
-    const found = try b.variable(c.d.slot);
+    const at = try b.variable(e.integer);
+    const slot = try e.field(head, 1);
+    const skip = try e.call(loop, &.{ tail, masks, prior });
     const kept = try b.bind(next, try e.call(output.append, &.{ prior, head }), try e.call(
         loop,
-        &.{ tail, blocks, try b.reference(next) },
+        &.{ tail, masks, try b.reference(next) },
     ));
-    const lookup = try e.call(c.lookup, &.{ blocks, try e.field(head, 1) });
-    const visit = try b.bind(found, lookup, try e.when(
-        try e.binary(.equal, try c.tag(try b.reference(found)), e.zero),
-        try e.call(loop, &.{ tail, blocks, prior }),
-        kept,
+    const bound = try e.when(try e.binary(.equal, try e.binary(
+        .integer_bit_and,
+        try e.required(masks, try b.reference(at)),
+        try c.bit(try c.offset(slot)),
+    ), e.zero), skip, kept);
+    const visit = try b.bind(at, try b.pure(try c.index(slot)), try e.when(
+        try e.binary(.less, try b.reference(at), try c.length(masks)),
+        bound,
+        skip,
     ));
     try b.define(loop, try b.term(.{ .match_sum = .{
         .value = try b.primitive(popped, .sequence_pop, &.{try e.param(loop, 0)}, 0),
@@ -400,6 +584,409 @@ fn emitHeld(c: Context) Error!void {
         try e.call(loop, &.{ owners, try e.param(c.held, 1), try output.empty(b) }),
         try e.call(output.to_sequence, &.{try b.reference(collected)}),
     )));
+}
+
+const Unpacked = struct {
+    position: Id,
+    scope: Id,
+    blocks: Id,
+    owners: Id,
+    masks: Id,
+    summary: Id,
+
+    fn init(c: Context) Error!Unpacked {
+        const b = c.e.b;
+        return .{
+            .position = try b.variable(c.e.integer),
+            .scope = try b.variable(c.e.integer),
+            .blocks = try b.variable(c.d.blocks),
+            .owners = try b.variable(c.owners),
+            .masks = try b.variable(c.d.words),
+            .summary = try b.variable(c.d.words),
+        };
+    }
+    fn unpack(self: Unpacked, c: Context, frame: Id, body: Id) Error!Id {
+        return c.e.b.term(.{ .unpack_product = .{
+            .value = frame,
+            .variables = &.{
+                self.position, self.scope, self.blocks, self.owners, self.masks, self.summary,
+            },
+            .body = body,
+        } });
+    }
+    fn rebuild(self: Unpacked, c: Context, change: Change, owners: Id) Error!Id {
+        const b = c.e.b;
+        return c.e.tuple(c.d.schema, &.{
+            try b.reference(self.position),
+            try b.reference(self.scope),
+            change.blocks,
+            owners,
+            change.masks,
+            change.summary,
+        });
+    }
+    fn held(self: Unpacked) Stored {
+        return .{ .blocks = self.blocks, .masks = self.masks, .summary = self.summary };
+    }
+};
+
+const Stored = struct {
+    blocks: Id,
+    masks: Id,
+    summary: Id,
+
+    fn init(c: Context) Error!Stored {
+        const b = c.e.b;
+        return .{
+            .blocks = try b.variable(c.d.blocks),
+            .masks = try b.variable(c.d.words),
+            .summary = try b.variable(c.d.words),
+        };
+    }
+    fn unpack(self: Stored, c: Context, store: Id, body: Id) Error!Id {
+        return c.e.b.term(.{ .unpack_product = .{
+            .value = store,
+            .variables = &.{ self.blocks, self.masks, self.summary },
+            .body = body,
+        } });
+    }
+    fn change(self: Stored, c: Context) Error!Change {
+        const held = try self.arguments(c);
+        return .{ .blocks = held[0], .masks = held[1], .summary = held[2] };
+    }
+    fn arguments(self: Stored, c: Context) Error![3]Id {
+        const b = c.e.b;
+        return .{
+            try b.reference(self.blocks),
+            try b.reference(self.masks),
+            try b.reference(self.summary),
+        };
+    }
+};
+
+const Finished = struct {
+    parts: Unpacked,
+    slot: Id,
+    written: ?Id,
+    without: Id,
+    establish: Id,
+
+    fn build(self: Finished, c: Context, change: Change) Error!Id {
+        const e = c.e;
+        const b = e.b;
+        const changed_owners = try b.variable(c.owners);
+        const established = try b.variable(c.owners);
+        var finish = try b.pure(try self.parts.rebuild(c, change, try b.reference(changed_owners)));
+        if (self.written) |written| {
+            finish = try e.when(try e.binary(
+                .equal,
+                try c.tag(try e.field(written, 1)),
+                try b.constant(u64, @backingInt(data.graph.ValueTag.owned)),
+            ), try b.bind(established, try e.call(self.establish, &.{
+                try b.reference(changed_owners), try b.reference(self.parts.scope), self.slot,
+            }), try b.pure(try self.parts.rebuild(
+                c,
+                change,
+                try b.reference(established),
+            ))), finish);
+        }
+        const prior = try b.reference(self.parts.owners);
+        return b.bind(changed_owners, try e.when(
+            try c.none(prior),
+            try b.pure(prior),
+            try e.call(self.without, &.{ prior, self.slot }),
+        ), finish);
+    }
+};
+
+fn emitSlotUpdates(c: Context, without: Id, establish: Id) Error!void {
+    const e = c.e;
+    const b = e.b;
+    inline for (.{ c.d.write, c.d.write_raw, c.d.clear }, 0..) |function, kind| {
+        const slot = try e.param(function, 1);
+        const parts = try Unpacked.init(c);
+        const changed = try b.variable(c.d.store);
+        const stored = try Stored.init(c);
+        const next: Finished = .{
+            .parts = parts,
+            .slot = slot,
+            .written = if (kind == 0) try e.param(function, 2) else null,
+            .without = without,
+            .establish = establish,
+        };
+        const held = try parts.held().arguments(c);
+        const updated = if (kind == 2) try e.call(c.erase, &.{
+            held[0], held[1], held[2], slot,
+        }) else try e.call(c.put, &.{
+            held[0],
+            held[1],
+            held[2],
+            slot,
+            try e.variant(c.d.slot, kind + 1, try e.param(function, 2)),
+        });
+        try b.define(function, try parts.unpack(c, try e.param(function, 0), try b.bind(
+            changed,
+            updated,
+            try stored.unpack(c, try b.reference(changed), try next.build(c, try stored.change(c))),
+        )));
+    }
+}
+
+fn emitCommon(c: Context, rescope: Id) Error!void {
+    const e = c.e;
+    const d = c.d;
+    const scopes = try projection.schema([]const data.activation.CustodyScope, e.b);
+    const common = try e.b.declare(&.{ scopes, e.integer, e.integer }, e.integer, &.{}, &.{});
+    const definitions = try e.param(common, 0);
+    const old = try e.param(common, 1);
+    const target = try e.param(common, 2);
+    const old_parent = try e.payload(try e.field(try e.required(definitions, old), 0), 1);
+    const new_parent = try e.payload(try e.field(try e.required(definitions, target), 0), 1);
+    try e.b.define(common, try e.when(
+        try e.binary(.equal, old, target),
+        try e.b.pure(old),
+        try e.when(
+            try e.binary(.less, old, target),
+            try e.call(common, &.{ definitions, old, new_parent }),
+            try e.call(common, &.{ definitions, old_parent, target }),
+        ),
+    ));
+    const destination = try e.param(d.scope, 2);
+    const parts = try Unpacked.init(c);
+    const ancestor = try e.b.variable(e.integer);
+    const changed = try e.b.variable(c.owners);
+    const rescoped = try e.tuple(d.schema, &.{
+        try e.b.reference(parts.position),
+        destination,
+        try e.b.reference(parts.blocks),
+        try e.b.reference(changed),
+        try e.b.reference(parts.masks),
+        try e.b.reference(parts.summary),
+    });
+    try e.b.define(d.scope, try parts.unpack(c, try e.param(d.scope, 0), try e.b.bind(
+        ancestor,
+        try e.call(common, &.{
+            try e.param(d.scope, 1), try e.b.reference(parts.scope), destination,
+        }),
+        try e.b.bind(changed, try e.call(rescope, &.{
+            try e.b.reference(parts.owners), try e.b.reference(ancestor),
+        }), try e.b.pure(rescoped)),
+    )));
+}
+
+fn emitDrop(c: Context) Error!void {
+    const e = c.e;
+    const b = e.b;
+    const parts = try Unpacked.init(c);
+    const changed = try b.variable(c.d.store);
+    const stored = try Stored.init(c);
+    const owners = try b.variable(c.owners);
+    const held = try parts.held().arguments(c);
+    const selected = try e.param(c.d.drop, 1);
+    const removal = try e.call(c.remove, &.{ selected, held[0], held[1], held[2] });
+    const body = try b.bind(changed, removal, try stored.unpack(
+        c,
+        try b.reference(changed),
+        try b.bind(owners, try e.call(c.held, &.{
+            try b.reference(parts.owners), try b.reference(stored.masks),
+        }), try b.pure(try parts.rebuild(c, try stored.change(c), try b.reference(owners)))),
+    ));
+    try b.define(c.d.drop, try e.when(
+        try c.none(selected),
+        try b.pure(try e.param(c.d.drop, 0)),
+        try parts.unpack(c, try e.param(c.d.drop, 0), body),
+    ));
+}
+
+const Scan = struct {
+    words: Id,
+    taken: Id,
+    masks: Id,
+
+    fn init(c: Context, acc: Id, result: Id) Error!Scan {
+        const e = c.e;
+        const b = e.b;
+        const shared = [_]Id{ c.d.blocks, c.d.words, c.d.words, e.integer, e.integer, e.integer };
+        return .{
+            .words = try b.declare(&(shared ++ [_]Id{acc}), result, &.{}, &.{}),
+            .taken = try b.declare(&(shared ++ [_]Id{acc}), result, &.{}, &.{}),
+            .masks = try b.declare(
+                &(shared ++ [_]Id{ e.integer, e.integer, acc }),
+                result,
+                &.{},
+                &.{},
+            ),
+        };
+    }
+    fn start(self: Scan, c: Context, held: [3]Id, acc: Id) Error!Id {
+        const e = c.e;
+        return e.call(self.words, &.{
+            held[0],
+            held[1],
+            held[2],
+            try c.fewer(try c.length(held[2])),
+            e.zero,
+            try e.required(held[2], e.zero),
+            acc,
+        });
+    }
+};
+
+const Cursor = struct {
+    scan: Scan,
+    blocks: Id,
+    masks: Id,
+    summary: Id,
+    remaining: Id,
+    base: Id,
+    word: Id,
+    acc: Id,
+
+    fn of(c: Context, scan: Scan, function: Id, extra: usize) Error!Cursor {
+        const e = c.e;
+        return .{
+            .scan = scan,
+            .blocks = try e.param(function, 0),
+            .masks = try e.param(function, 1),
+            .summary = try e.param(function, 2),
+            .remaining = try e.param(function, 3),
+            .base = try e.param(function, 4),
+            .word = try e.param(function, 5),
+            .acc = try e.param(function, 6 + extra),
+        };
+    }
+};
+
+fn Visit(comptime Visitor: type) type {
+    return struct {
+        cursor: Cursor,
+        visitor: Visitor,
+        slot: Id,
+        number: Id,
+        block: Id,
+        offset: Id,
+        word: Id,
+        mask: Id,
+
+        const Self = @This();
+
+        fn accumulator(self: Self) Id {
+            return self.cursor.acc;
+        }
+        fn next(self: Self, c: Context, acc: Id) Error!Id {
+            const e = c.e;
+            const s = self.cursor;
+            const words = try e.call(s.scan.taken, &.{
+                s.blocks, s.masks, s.summary, s.remaining, s.base, self.word, acc,
+            });
+            const masks = try e.call(s.scan.masks, &.{
+                s.blocks,  s.masks,    s.summary, s.remaining, s.base,
+                self.word, self.block, self.mask, acc,
+            });
+            const exhausted = try e.when(
+                try e.binary(.equal, self.word, e.zero),
+                try advance(c, s, self.visitor, acc),
+                words,
+            );
+            return e.when(try e.binary(.equal, self.mask, e.zero), exhausted, masks);
+        }
+    };
+}
+
+fn advance(c: Context, cursor: Cursor, visitor: anytype, acc: Id) Error!Id {
+    const e = c.e;
+    const next = try c.position(cursor.summary, cursor.remaining);
+    return e.when(try c.done(cursor.remaining), try visitor.finish(c, acc), try e.call(
+        cursor.scan.words,
+        &.{
+            cursor.blocks,
+            cursor.masks,
+            cursor.summary,
+            try c.fewer(cursor.remaining),
+            try e.binary(.integer_mul, next, c.summary_width),
+            try e.required(cursor.summary, next),
+            acc,
+        },
+    ));
+}
+
+fn visitLowest(
+    c: Context,
+    cursor: Cursor,
+    visitor: anytype,
+    block: Id,
+    mask: Id,
+    word: Id,
+) Error!Id {
+    const e = c.e;
+    const b = e.b;
+    const below = try b.variable(e.integer);
+    const at = try b.variable(e.integer);
+    const offset = try b.reference(at);
+    const visited = try visitor.visit(c, Visit(@TypeOf(visitor)){
+        .cursor = cursor,
+        .visitor = visitor,
+        .slot = try e.required(try e.required(cursor.blocks, block), offset),
+        .number = try e.binary(.integer_add, try c.first(block), offset),
+        .block = block,
+        .offset = offset,
+        .word = word,
+        .mask = try e.binary(.integer_bit_and, mask, try b.reference(below)),
+    });
+    return b.bind(below, try b.pure(try e.binary(.integer_sub, mask, e.one)), try b.bind(
+        at,
+        try b.pure(try c.ordinal(try e.binary(.integer_bit_xor, mask, try b.reference(below)))),
+        visited,
+    ));
+}
+
+fn emitTake(c: Context, words: Cursor, visitor: anytype) Error!Id {
+    const e = c.e;
+    const b = e.b;
+    const below = try b.variable(e.integer);
+    const block = try b.variable(e.integer);
+    const mask = try b.variable(e.integer);
+    const index = try e.binary(.integer_add, words.base, try c.ordinal(try e.binary(
+        .integer_bit_xor,
+        words.word,
+        try b.reference(below),
+    )));
+    return b.bind(below, try b.pure(try e.binary(.integer_sub, words.word, e.one)), try b.bind(
+        block,
+        try b.pure(index),
+        try b.bind(mask, try b.pure(try e.required(
+            words.masks,
+            try b.reference(block),
+        )), try visitLowest(
+            c,
+            words,
+            visitor,
+            try b.reference(block),
+            try b.reference(mask),
+            try e.binary(.integer_bit_and, words.word, try b.reference(below)),
+        )),
+    ));
+}
+
+fn emitScan(c: Context, scan: Scan, visitor: anytype) Error!void {
+    const e = c.e;
+    const b = e.b;
+    const words = try Cursor.of(c, scan, scan.words, 0);
+    try b.define(scan.words, try e.when(
+        try e.binary(.equal, words.word, e.zero),
+        try advance(c, words, visitor, words.acc),
+        try emitTake(c, words, visitor),
+    ));
+    try b.define(scan.taken, try emitTake(c, try Cursor.of(c, scan, scan.taken, 0), visitor));
+    const masks = try Cursor.of(c, scan, scan.masks, 2);
+    try b.define(scan.masks, try visitLowest(
+        c,
+        masks,
+        visitor,
+        try e.param(scan.masks, 6),
+        try e.param(scan.masks, 7),
+        masks.word,
+    ));
 }
 
 fn emitEstablish(e: Author) Error!Id {
@@ -456,244 +1043,6 @@ fn emitEstablish(e: Author) Error!Id {
         try output.empty(b),
     }), try e.call(output.to_sequence, &.{try b.reference(collected)})));
     return entry;
-}
-
-const Unpacked = struct {
-    position: Id,
-    scope: Id,
-    blocks: Id,
-    owners: Id,
-
-    fn init(c: Context) Error!Unpacked {
-        const b = c.e.b;
-        return .{
-            .position = try b.variable(c.e.integer),
-            .scope = try b.variable(c.e.integer),
-            .blocks = try b.variable(c.d.blocks),
-            .owners = try b.variable(c.owners),
-        };
-    }
-    fn unpack(self: Unpacked, c: Context, frame: Id, body: Id) Error!Id {
-        return c.e.b.term(.{ .unpack_product = .{
-            .value = frame,
-            .variables = &.{ self.position, self.scope, self.blocks, self.owners },
-            .body = body,
-        } });
-    }
-    fn rebuild(self: Unpacked, c: Context, blocks: Id, owners: Id) Error!Id {
-        const b = c.e.b;
-        return c.e.tuple(c.d.schema, &.{
-            try b.reference(self.position), try b.reference(self.scope), blocks, owners,
-        });
-    }
-};
-
-fn emitSlotUpdates(c: Context, without: Id, establish: Id) Error!void {
-    const e = c.e;
-    const b = e.b;
-    inline for (.{ c.d.write, c.d.write_raw, c.d.clear }, 0..) |function, kind| {
-        const slot = try e.param(function, 1);
-        const parts = try Unpacked.init(c);
-        const changed_blocks = try b.variable(c.d.blocks);
-        const changed_owners = try b.variable(c.owners);
-        const established = try b.variable(c.owners);
-        const blocks = try b.reference(changed_blocks);
-        var finish = try b.pure(try parts.rebuild(c, blocks, try b.reference(changed_owners)));
-        if (kind == 0) {
-            const written = try e.param(function, 2);
-            finish = try e.when(try e.binary(
-                .equal,
-                try c.tag(try e.field(written, 1)),
-                try b.constant(u64, @backingInt(data.graph.ValueTag.owned)),
-            ), try b.bind(established, try e.call(establish, &.{
-                try b.reference(changed_owners), try b.reference(parts.scope), slot,
-            }), try b.pure(try parts.rebuild(c, blocks, try b.reference(established)))), finish);
-        }
-        const prior = try b.reference(parts.owners);
-        finish = try b.bind(changed_owners, try e.when(
-            try c.none(prior),
-            try b.pure(prior),
-            try e.call(without, &.{ prior, slot }),
-        ), finish);
-        const held = try b.reference(parts.blocks);
-        const updated = if (kind == 2) try e.call(c.erase, &.{ held, slot }) else try e.call(
-            c.put,
-            &.{ held, slot, try e.variant(c.d.slot, kind + 1, try e.param(function, 2)) },
-        );
-        try b.define(function, try parts.unpack(
-            c,
-            try e.param(function, 0),
-            try b.bind(changed_blocks, updated, finish),
-        ));
-    }
-}
-
-fn emitCommon(e: Author, owners: Id, d: Definition, rescope: Id) Error!void {
-    const scopes = try projection.schema([]const data.activation.CustodyScope, e.b);
-    const common = try e.b.declare(&.{ scopes, e.integer, e.integer }, e.integer, &.{}, &.{});
-    const definitions = try e.param(common, 0);
-    const old = try e.param(common, 1);
-    const target = try e.param(common, 2);
-    const old_parent = try e.payload(try e.field(try e.required(definitions, old), 0), 1);
-    const new_parent = try e.payload(try e.field(try e.required(definitions, target), 0), 1);
-    try e.b.define(common, try e.when(
-        try e.binary(.equal, old, target),
-        try e.b.pure(old),
-        try e.when(
-            try e.binary(.less, old, target),
-            try e.call(common, &.{ definitions, old, new_parent }),
-            try e.call(common, &.{ definitions, old_parent, target }),
-        ),
-    ));
-    const input = try e.param(d.scope, 0);
-    const destination = try e.param(d.scope, 2);
-    const ancestor = try e.b.variable(e.integer);
-    const changed = try e.b.variable(owners);
-    try e.b.define(d.scope, try e.b.bind(ancestor, try e.call(common, &.{
-        try e.param(d.scope, 1), try e.field(input, 1), destination,
-    }), try e.b.bind(changed, try e.call(rescope, &.{
-        try e.field(input, 3), try e.b.reference(ancestor),
-    }), try e.b.pure(try e.replace(
-        try e.replace(input, 1, destination),
-        3,
-        try e.b.reference(changed),
-    )))));
-}
-
-fn emitPrune(c: Context, sets: @import("sets.zig").Definition) Error!void {
-    const e = c.e;
-    const b = e.b;
-    const remove = try emitRemoveAll(c);
-    const keep = try emitKeepBlocks(c, sets);
-    inline for (.{ c.d.retain, c.d.drop }, 0..) |function, which| {
-        const parts = try Unpacked.init(c);
-        const changed = try b.variable(c.d.blocks);
-        const owners = try b.variable(c.owners);
-        const held = try b.reference(parts.blocks);
-        const selected = try e.param(function, 1);
-        const blocks = if (which == 0)
-            try e.call(keep, &.{ held, selected, try c.length(held) })
-        else
-            try e.call(remove, &.{ selected, held });
-        const body = try parts.unpack(c, try e.param(function, 0), try b.bind(
-            changed,
-            blocks,
-            try b.bind(owners, try e.call(c.held, &.{
-                try b.reference(parts.owners), try b.reference(changed),
-            }), try b.pure(try parts.rebuild(
-                c,
-                try b.reference(changed),
-                try b.reference(owners),
-            ))),
-        ));
-        try b.define(function, if (which == 0) body else try e.when(
-            try c.none(selected),
-            try b.pure(try e.param(function, 0)),
-            body,
-        ));
-    }
-    const mask = try b.variable(sets.map.tree);
-    try b.define(c.d.prune, try b.bind(mask, try e.call(
-        sets.from_sequence,
-        &.{try e.param(c.d.prune, 1)},
-    ), try e.call(c.d.retain, &.{ try e.param(c.d.prune, 0), try b.reference(mask) })));
-}
-
-fn emitRemoveAll(c: Context) Error!Id {
-    const e = c.e;
-    const b = e.b;
-    const ids = try projection.schema([]const Id, b);
-    const remove = try b.declare(&.{ ids, c.d.blocks }, c.d.blocks, &.{}, &.{});
-    const parts = try b.schema(.{ .product = &.{ e.integer, ids } });
-    const popped = try b.schema(.{ .sum = &.{ e.unit, parts } });
-    const nil = try b.variable(e.unit);
-    const pair_var = try b.variable(parts);
-    const pair = try b.reference(pair_var);
-    const prior = try e.param(remove, 1);
-    const next = try b.variable(c.d.blocks);
-    try b.define(remove, try b.term(.{ .match_sum = .{
-        .value = try b.primitive(popped, .sequence_pop, &.{try e.param(remove, 0)}, 0),
-        .cases = &.{
-            .{ .variable = nil, .body = try b.pure(prior) },
-            .{ .variable = pair_var, .body = try b.bind(next, try e.call(c.erase, &.{
-                prior, try e.field(pair, 0),
-            }), try e.call(remove, &.{ try e.field(pair, 1), try b.reference(next) })) },
-        },
-    } }));
-    return remove;
-}
-
-fn emitKeepBlocks(c: Context, sets: @import("sets.zig").Definition) Error!Id {
-    const e = c.e;
-    const b = e.b;
-    const keep = try b.declare(&.{ c.d.blocks, sets.map.tree, e.integer }, c.d.blocks, &.{}, &.{});
-    const entries = try emitKeepEntries(c, sets);
-    const blocks = try e.param(keep, 0);
-    const allowed = try e.param(keep, 1);
-    const remaining = try e.param(keep, 2);
-    const at = try b.variable(e.integer);
-    const selected = try b.variable(c.d.block);
-    const kept = try b.variable(c.d.blocks);
-    const index = try b.reference(at);
-    const block = try b.reference(selected);
-    const visit = try b.bind(kept, try e.call(entries, &.{
-        blocks,
-        block,
-        allowed,
-        index,
-        try c.length(block),
-        try b.constant(bool, false),
-    }), try e.call(keep, &.{ try b.reference(kept), allowed, try c.fewer(remaining) }));
-    try b.define(keep, try e.when(try c.done(remaining), try b.pure(blocks), try b.bind(
-        at,
-        try b.pure(try c.position(blocks, remaining)),
-        try b.bind(selected, try b.pure(try e.required(blocks, index)), visit),
-    )));
-    return keep;
-}
-
-fn emitKeepEntries(c: Context, sets: @import("sets.zig").Definition) Error!Id {
-    const e = c.e;
-    const b = e.b;
-    const entries = try b.declare(&.{
-        c.d.blocks, c.d.block, sets.map.tree, e.integer, e.integer, e.boolean,
-    }, c.d.blocks, &.{}, &.{});
-    const blocks = try e.param(entries, 0);
-    const block = try e.param(entries, 1);
-    const allowed = try e.param(entries, 2);
-    const index = try e.param(entries, 3);
-    const remaining = try e.param(entries, 4);
-    const taken = try e.param(entries, 5);
-    const found = try b.variable(e.boolean);
-    const hollow = try b.variable(c.d.blocks);
-    const at = try b.variable(e.integer);
-    const offset = try b.reference(at);
-    const after = try c.fewer(remaining);
-    const keep = try e.call(entries, &.{ blocks, block, allowed, index, after, taken });
-    const cleared = try c.set(block, offset, c.absent);
-    const yes = try b.constant(bool, true);
-    const remove = try e.when(taken, try e.call(entries, &.{
-        blocks, cleared, allowed, index, after, yes,
-    }), try b.bind(hollow, try b.pure(try c.set(blocks, index, c.hollow)), try e.call(entries, &.{
-        try b.reference(hollow), cleared, allowed, index, after, yes,
-    })));
-    const slot = try e.binary(.integer_add, try c.first(index), offset);
-    const present = try b.bind(found, try e.call(sets.contains, &.{ allowed, slot }), try e.when(
-        try b.reference(found),
-        keep,
-        remove,
-    ));
-    const visit = try e.when(try e.binary(
-        .equal,
-        try c.tag(try e.required(block, offset)),
-        e.zero,
-    ), keep, present);
-    try b.define(entries, try e.when(
-        try c.done(remaining),
-        try e.when(taken, try b.pure(try c.set(blocks, index, block)), try b.pure(blocks)),
-        try b.bind(at, try b.pure(try c.position(block, remaining)), visit),
-    ));
-    return entries;
 }
 
 fn emitLoop(e: Author, owners: Id, d: Definition) Error!void {
@@ -818,253 +1167,303 @@ fn emitSlotAccess(c: Context) Error!void {
     ));
 }
 
+const Projected = struct {
+    pack: Id,
+    binding: Id,
+
+    fn visit(self: Projected, c: Context, at: anytype) Error!Id {
+        const e = c.e;
+        const b = e.b;
+        const cases = try SlotCases.init(c);
+        const converted = try b.variable(try projection.schema(data.graph.Value, b));
+        const value = try at.next(c, try c.append(at.accumulator(), try e.tuple(self.binding, &.{
+            at.number, try b.reference(cases.value),
+        })));
+        const scalar = try b.bind(converted, try e.call(self.pack, &.{
+            try b.reference(cases.scalar),
+        }), try at.next(c, try c.append(at.accumulator(), try e.tuple(self.binding, &.{
+            at.number, try b.reference(converted),
+        }))));
+        return cases.match(c, at.slot, try e.fail(), value, scalar);
+    }
+    fn finish(_: Projected, c: Context, acc: Id) Error!Id {
+        return c.e.b.pure(acc);
+    }
+};
+
 fn emitProjection(c: Context, pack: Id) Error!void {
     const e = c.e;
     const b = e.b;
     const binding = try projection.schema(data.process_state.Binding, b);
     const bindings = try projection.schema([]const data.process_state.Binding, b);
-    const output = try table.define(b, binding);
     try emitFill(c, bindings);
-    const entries = try b.declare(&.{
-        c.d.block, e.integer, e.integer, output.table,
-    }, output.table, &.{}, &.{});
-    try emitCollectEntries(c, pack, binding, output, entries);
-    const collect = try b.declare(
-        &.{ c.d.blocks, e.integer, output.table },
-        output.table,
-        &.{},
-        &.{},
-    );
-    const blocks = try e.param(collect, 0);
-    const remaining = try e.param(collect, 1);
-    const gathered = try b.variable(output.table);
-    const at = try b.variable(e.integer);
-    const selected = try b.variable(c.d.block);
-    const index = try b.reference(at);
-    const block = try b.reference(selected);
-    const visit = try b.bind(gathered, try e.call(entries, &.{
-        block, try c.first(index), try c.length(block), try e.param(collect, 2),
-    }), try e.call(collect, &.{
-        blocks, try c.fewer(remaining), try b.reference(gathered),
-    }));
-    try b.define(collect, try e.when(
-        try c.done(remaining),
-        try b.pure(try e.param(collect, 2)),
-        try b.bind(at, try b.pure(try c.position(blocks, remaining)), try b.bind(
-            selected,
-            try b.pure(try e.required(blocks, index)),
-            visit,
-        )),
-    ));
-    const input = try e.param(c.d.to_public, 0);
-    const collected = try b.variable(output.table);
-    const published = try b.variable(bindings);
-    const projected_blocks = try e.field(input, @backingInt(Field.bindings));
-    try b.define(c.d.to_public, try b.bind(collected, try e.call(collect, &.{
-        projected_blocks, try c.length(projected_blocks), try output.empty(b),
-    }), try b.bind(published, try e.call(
-        output.to_sequence,
-        &.{try b.reference(collected)},
-    ), try b.pure(try e.tuple(c.d.public, &.{
-        try e.field(input, 0),
-        try e.field(input, 1),
-        try b.reference(published),
-        try e.field(input, 3),
-    })))));
+    const visitor: Projected = .{ .pack = pack, .binding = binding };
+    const scan = try Scan.init(c, bindings, bindings);
+    try emitScan(c, scan, visitor);
+    const parts = try Unpacked.init(c);
+    const collected = try b.variable(bindings);
+    try b.define(c.d.to_public, try parts.unpack(c, try e.param(c.d.to_public, 0), try b.bind(
+        collected,
+        try scan.start(
+            c,
+            try parts.held().arguments(c),
+            try e.literal([]const data.process_state.Binding, &.{}),
+        ),
+        try b.pure(try e.tuple(c.d.public, &.{
+            try b.reference(parts.position),
+            try b.reference(parts.scope),
+            try b.reference(collected),
+            try b.reference(parts.owners),
+        })),
+    )));
 }
 
-fn emitCollectEntries(
-    c: Context,
-    pack: Id,
-    binding: Id,
-    output: table.Definition,
-    entries: Id,
-) Error!void {
+fn emitFlush(c: Context) Error!Id {
     const e = c.e;
     const b = e.b;
-    const block = try e.param(entries, 0);
-    const base = try e.param(entries, 1);
-    const remaining = try e.param(entries, 2);
-    const prior = try e.param(entries, 3);
-    const cases = try SlotCases.init(c);
-    const converted = try b.variable(try projection.schema(data.graph.Value, b));
-    const appended = try b.variable(output.table);
-    const later = try b.variable(output.table);
-    const at = try b.variable(e.integer);
-    const after = try c.fewer(remaining);
-    const slot = try e.binary(.integer_add, base, try b.reference(at));
-    const skip = try e.call(entries, &.{ block, base, after, prior });
-    const value = try b.bind(appended, try e.call(output.append, &.{
-        prior, try e.tuple(binding, &.{ slot, try b.reference(cases.value) }),
-    }), try e.call(entries, &.{ block, base, after, try b.reference(appended) }));
-    const scalar = try b.bind(converted, try e.call(pack, &.{
-        try b.reference(cases.scalar),
-    }), try b.bind(later, try e.call(output.append, &.{
-        prior, try e.tuple(binding, &.{ slot, try b.reference(converted) }),
-    }), try e.call(entries, &.{ block, base, after, try b.reference(later) })));
-    const selected = try e.required(block, try b.reference(at));
-    try b.define(entries, try e.when(
-        try c.done(remaining),
-        try b.pure(prior),
-        try b.bind(at, try b.pure(try c.position(block, remaining)), try cases.match(
-            c,
-            selected,
-            skip,
-            value,
-            scalar,
+    const flush = try b.declare(&.{
+        c.d.store, e.integer, c.d.block, e.integer,
+    }, c.d.store, &.{}, &.{});
+    const index = try e.param(flush, 1);
+    const mask = try e.param(flush, 3);
+    const stored = try Stored.init(c);
+    const grown = try b.variable(c.d.blocks);
+    const widened = try b.variable(c.d.words);
+    const covered = try b.variable(c.d.words);
+    const marked = try b.variable(c.d.words);
+    const words = try e.binary(
+        .integer_div,
+        try e.binary(.integer_add, index, c.summary_width),
+        c.summary_width,
+    );
+    const placed = try c.store(
+        try c.append(try b.reference(grown), try e.param(flush, 2)),
+        try c.append(try b.reference(widened), mask),
+        try b.reference(marked),
+    );
+    const held = try stored.arguments(c);
+    const grow = try b.bind(grown, try e.call(c.grow_blocks, &.{ held[0], index }), try b.bind(
+        widened,
+        try e.call(c.grow_words, &.{ held[1], index }),
+        try b.bind(covered, try e.call(c.grow_words, &.{ held[2], words }), try b.bind(
+            marked,
+            try e.call(c.mark, &.{ try b.reference(covered), index }),
+            try b.pure(placed),
         )),
     ));
+    try b.define(flush, try e.when(
+        try e.binary(.equal, mask, e.zero),
+        try b.pure(try e.param(flush, 0)),
+        try stored.unpack(c, try e.param(flush, 0), grow),
+    ));
+    return flush;
 }
 
 fn emitFill(c: Context, bindings: Id) Error!void {
     const e = c.e;
     const b = e.b;
-    const place = c.place;
-    const grow = c.grow;
-    const flush = try b.declare(&.{ c.d.blocks, c.d.block, e.integer }, c.d.blocks, &.{}, &.{});
-    const grown = try b.variable(c.d.blocks);
-    try b.define(flush, try e.when(
-        try c.none(try e.param(flush, 1)),
-        try b.pure(try e.param(flush, 0)),
-        try b.bind(grown, try e.call(grow, &.{
-            try e.param(flush, 0), try e.param(flush, 2),
-        }), try b.pure(
-            try c.append(try b.reference(grown), try e.param(flush, 1)),
-        )),
-    ));
+    const flush = try emitFlush(c);
     const fill = try b.declare(&.{
-        bindings, e.integer, c.d.blocks, c.d.block, e.integer,
-    }, c.d.blocks, &.{}, &.{});
-    try emitFillLoop(c, fill, flush, place);
-    const input = try e.param(c.d.from_public, 0);
-    const filled = try b.variable(c.d.blocks);
-    const bindings_input = try e.field(input, 2);
-    try b.define(c.d.from_public, try b.bind(filled, try e.call(fill, &.{
-        bindings_input,
-        try c.length(bindings_input),
-        try e.literal([]const []const Slot, &.{}),
-        c.hollow,
-        e.zero,
-    }), try b.pure(try e.tuple(c.d.schema, &.{
-        try e.field(input, 0),
-        try e.field(input, 1),
-        try b.reference(filled),
-        try e.field(input, 3),
-    }))));
-}
-
-fn emitFillLoop(c: Context, fill: Id, flush: Id, place: Id) Error!void {
-    const e = c.e;
-    const b = e.b;
-    const bindings = try e.param(fill, 0);
+        bindings, e.integer, c.d.store, e.integer, c.d.block, e.integer,
+    }, c.d.store, &.{}, &.{});
+    const list = try e.param(fill, 0);
     const remaining = try e.param(fill, 1);
-    const blocks = try e.param(fill, 2);
-    const block = try e.param(fill, 3);
-    const index = try e.param(fill, 4);
-    const binding = try e.required(bindings, try c.position(bindings, remaining));
-    const slot = try e.field(binding, 0);
-    const item = try e.variant(c.d.slot, 1, try e.field(binding, 1));
+    const store = try e.param(fill, 2);
+    const current = try e.param(fill, 3);
+    const block = try e.param(fill, 4);
+    const mask = try e.param(fill, 5);
+    const selected = try b.variable(try projection.schema(data.process_state.Binding, b));
     const at = try b.variable(e.integer);
-    const placed = try b.variable(c.d.block);
-    const flushed = try b.variable(c.d.blocks);
-    const started = try b.variable(c.d.block);
+    const flushed = try b.variable(c.d.store);
+    const binding = try b.reference(selected);
+    const slot = try e.field(binding, 0);
+    const offset = try c.offset(slot);
+    const item = try e.variant(c.d.slot, 1, try e.field(binding, 1));
     const after = try c.fewer(remaining);
-    const target = try b.reference(at);
-    const put = try e.call(place, &.{ block, try c.offset(slot), item });
-    const same = try b.bind(placed, put, try e.call(
-        fill,
-        &.{ bindings, after, blocks, try b.reference(placed), index },
-    ));
-    const later = try b.bind(flushed, try e.call(flush, &.{ blocks, block, index }), try b.bind(
-        started,
-        try e.call(place, &.{ c.hollow, try c.offset(slot), item }),
-        try e.call(fill, &.{
-            bindings, after, try b.reference(flushed), try b.reference(started), target,
-        }),
-    ));
+    const widened = try e.binary(.integer_bit_or, mask, try c.bit(offset));
+    const same = try e.call(fill, &.{
+        list, after, store, current, try c.set(block, offset, item), widened,
+    });
+    const restarted = try e.call(fill, &.{
+        list,
+        after,
+        try b.reference(flushed),
+        try b.reference(at),
+        try c.set(c.full, offset, item),
+        try c.bit(offset),
+    });
+    const started = try b.bind(flushed, try e.call(flush, &.{
+        store, current, block, mask,
+    }), restarted);
     const visit = try b.bind(at, try b.pure(try c.index(slot)), try e.when(
-        try e.binary(.equal, target, index),
+        try e.binary(.equal, try b.reference(at), current),
         same,
-        try e.when(try e.binary(.less, target, index), try e.fail(), later),
+        try e.when(try e.binary(.less, try b.reference(at), current), try e.fail(), started),
     ));
     try b.define(fill, try e.when(
         try c.done(remaining),
-        try e.call(flush, &.{ blocks, block, index }),
-        visit,
+        try e.call(flush, &.{ store, current, block, mask }),
+        try b.bind(selected, try b.pure(try e.required(list, try c.position(
+            list,
+            remaining,
+        ))), visit),
     ));
+    const input = try e.param(c.d.from_public, 0);
+    const filled = try b.variable(c.d.store);
+    const result = try Stored.init(c);
+    const listed = try e.field(input, 2);
+    const empty = try c.store(
+        try e.literal([]const []const Slot, &.{}),
+        try e.literal([]const u64, &.{}),
+        try e.literal([]const u64, &.{0}),
+    );
+    try b.define(c.d.from_public, try b.bind(filled, try e.call(fill, &.{
+        listed, try c.length(listed), empty, e.zero, c.full, e.zero,
+    }), try result.unpack(c, try b.reference(filled), try b.pure(try e.tuple(c.d.schema, &.{
+        try e.field(input, 0),
+        try e.field(input, 1),
+        try b.reference(result.blocks),
+        try e.field(input, 3),
+        try b.reference(result.masks),
+        try b.reference(result.summary),
+    })))));
 }
+
+const Aliased = struct {
+    fn visit(_: Aliased, c: Context, at: anytype) Error!Id {
+        const e = c.e;
+        const b = e.b;
+        const cases = try SlotCases.init(c);
+        const body = try e.field(try b.reference(cases.value), 1);
+        const blob = @backingInt(data.graph.ValueTag.blob);
+        const skip = try at.next(c, at.accumulator());
+        const same = try e.when(try e.binary(
+            .equal,
+            try e.field(try e.payload(body, blob), 0),
+            at.accumulator(),
+        ), try b.pure(try b.constant(bool, true)), skip);
+        const value = try e.when(
+            try e.binary(.equal, try c.tag(body), try b.constant(u64, blob)),
+            same,
+            skip,
+        );
+        return cases.match(c, at.slot, try e.fail(), value, skip);
+    }
+    fn finish(_: Aliased, c: Context, _: Id) Error!Id {
+        return c.e.b.pure(try c.e.b.constant(bool, false));
+    }
+};
 
 fn emitAliases(c: Context) Error!void {
     const e = c.e;
     const b = e.b;
-    const entries = try b.declare(&.{ c.d.block, e.integer, e.integer }, e.boolean, &.{}, &.{});
-    const block = try e.param(entries, 0);
-    const remaining = try e.param(entries, 1);
-    const wanted = try e.param(entries, 2);
-    const cases = try SlotCases.init(c);
-    const body = try e.field(try b.reference(cases.value), 1);
-    const blob = @backingInt(data.graph.ValueTag.blob);
-    const skip = try e.call(entries, &.{ block, try c.fewer(remaining), wanted });
-    const yes = try b.pure(try b.constant(bool, true));
-    const no = try b.pure(try b.constant(bool, false));
-    const same = try e.when(try e.binary(
-        .equal,
-        try e.field(try e.payload(body, blob), 0),
-        wanted,
-    ), yes, skip);
-    const value = try e.when(
-        try e.binary(.equal, try c.tag(body), try b.constant(u64, blob)),
-        same,
-        skip,
-    );
-    const slot = try e.required(block, try c.position(block, remaining));
-    try b.define(entries, try e.when(
-        try c.done(remaining),
-        no,
-        try cases.match(c, slot, skip, value, skip),
-    ));
-    const scan = try b.declare(&.{ c.d.blocks, e.integer, e.integer }, e.boolean, &.{}, &.{});
-    const blocks = try e.param(scan, 0);
-    const left = try e.param(scan, 1);
-    const target = try e.param(scan, 2);
-    const found = try b.variable(e.boolean);
-    const selected = try b.variable(c.d.block);
-    const current = try b.reference(selected);
-    const visit = try b.bind(found, try e.call(entries, &.{
-        current, try c.length(current), target,
-    }), try e.when(try b.reference(found), yes, try e.call(scan, &.{
-        blocks, try c.fewer(left), target,
-    })));
-    try b.define(scan, try e.when(try c.done(left), no, try b.bind(selected, try b.pure(
-        try e.required(blocks, try c.position(blocks, left)),
-    ), visit)));
-    const frame_blocks = try e.field(try e.param(c.d.aliases, 0), @backingInt(Field.bindings));
-    try b.define(c.d.aliases, try e.call(scan, &.{
-        frame_blocks,
-        try c.length(frame_blocks),
+    const scan = try Scan.init(c, e.integer, e.boolean);
+    try emitScan(c, scan, Aliased{});
+    const parts = try Unpacked.init(c);
+    try b.define(c.d.aliases, try parts.unpack(c, try e.param(c.d.aliases, 0), try scan.start(
+        c,
+        try parts.held().arguments(c),
         try e.param(c.d.aliases, 1),
-    }));
+    )));
 }
+
+const Walked = struct {
+    walk: Id,
+    refs: Id,
+
+    fn visit(self: Walked, c: Context, at: anytype) Error!Id {
+        const e = c.e;
+        const b = e.b;
+        const cases = try SlotCases.init(c);
+        const walked = try b.variable(self.refs);
+        const skip = try at.next(c, at.accumulator());
+        const value = try b.bind(walked, try e.call(self.walk, &.{
+            try b.reference(cases.value), at.accumulator(),
+        }), try at.next(c, try b.reference(walked)));
+        return cases.match(c, at.slot, try e.fail(), value, skip);
+    }
+    fn finish(_: Walked, c: Context, acc: Id) Error!Id {
+        return c.e.b.pure(acc);
+    }
+};
+
+const Rebased = struct {
+    rebase: Id,
+    result: Id,
+    outcome: Id,
+
+    fn visit(self: Rebased, c: Context, at: anytype) Error!Id {
+        const e = c.e;
+        const b = e.b;
+        const cases = try SlotCases.init(c);
+        const result = try b.variable(self.result);
+        const unchanged = try b.variable(e.unit);
+        const replacement = try b.variable(try projection.schema(data.graph.Value, b));
+        const skip = try at.next(c, at.accumulator());
+        const blocks = try e.field(at.accumulator(), 0);
+        const moved = try e.tuple(self.outcome, &.{
+            try c.set(blocks, at.block, try c.set(
+                try e.required(try e.field(at.accumulator(), 0), at.block),
+                at.offset,
+                try e.variant(c.d.slot, 1, try b.reference(replacement)),
+            )),
+            try b.constant(bool, true),
+            try e.field(at.accumulator(), 2),
+        });
+        const value = try b.bind(result, try e.call(self.rebase, &.{
+            try b.reference(cases.value), try e.field(at.accumulator(), 2),
+        }), try b.term(.{ .match_sum = .{ .value = try b.reference(result), .cases = &.{
+            .{ .variable = unchanged, .body = skip },
+            .{ .variable = replacement, .body = try at.next(c, moved) },
+        } } }));
+        return cases.match(c, at.slot, try e.fail(), value, skip);
+    }
+    fn finish(_: Rebased, c: Context, acc: Id) Error!Id {
+        return c.e.b.pure(acc);
+    }
+};
 
 fn emitReferences(c: Context) Error!void {
     const e = c.e;
     const b = e.b;
     const values = try references.define(data.graph.Value, b);
     const changes = try references.defineValueRebase(b);
-    try emitReferenceWalk(c, values);
-    const outcome = try b.schema(.{ .product = &.{ c.d.blocks, e.boolean } });
-    const rebase = try emitBlockRebase(c, changes, outcome);
+    const refs = values.refs.table;
+    const walker: Walked = .{ .walk = values.walk, .refs = refs };
+    const walk = try Scan.init(c, refs, refs);
+    try emitScan(c, walk, walker);
+    const walked = try Unpacked.init(c);
+    try b.define(c.d.walk_references, try walked.unpack(
+        c,
+        try e.param(c.d.walk_references, 0),
+        try walk.start(
+            c,
+            try walked.held().arguments(c),
+            try e.param(c.d.walk_references, 1),
+        ),
+    ));
+    const outcome = try b.schema(.{ .product = &.{ c.d.blocks, e.boolean, changes.map.tree } });
+    const rebaser: Rebased = .{
+        .rebase = changes.rebase,
+        .result = changes.result,
+        .outcome = outcome,
+    };
+    const rebase = try Scan.init(c, outcome, outcome);
+    try emitScan(c, rebase, rebaser);
     const frame = try e.param(c.d.rebase_references, 0);
     const mapping = try e.param(c.d.rebase_references, 1);
     const changed = try b.variable(outcome);
     const result = try b.reference(changed);
     const frame_blocks = try e.field(frame, @backingInt(Field.bindings));
-    const apply = try b.bind(changed, try e.call(rebase, &.{
+    const held = [_]Id{
         frame_blocks,
-        mapping,
-        try c.length(frame_blocks),
-        try b.constant(bool, false),
-    }), try e.when(
+        try e.field(frame, @backingInt(Field.masks)),
+        try e.field(frame, @backingInt(Field.summary)),
+    };
+    const apply = try b.bind(changed, try rebase.start(c, held, try e.tuple(
+        outcome,
+        &.{ frame_blocks, try b.constant(bool, false), mapping },
+    )), try e.when(
         try e.field(result, 1),
         try b.pure(try e.replace(frame, @backingInt(Field.bindings), try e.field(result, 0))),
         try b.pure(frame),
@@ -1076,184 +1475,122 @@ fn emitReferences(c: Context) Error!void {
     ));
 }
 
-fn emitReferenceWalk(c: Context, values: references.Definition) Error!void {
+fn emitOccupancy(c: Context) Error!Id {
     const e = c.e;
     const b = e.b;
-    const refs = values.refs.table;
-    const entries = try b.declare(&.{ c.d.block, e.integer, refs }, refs, &.{}, &.{});
-    const block = try e.param(entries, 0);
-    const remaining = try e.param(entries, 1);
-    const prior = try e.param(entries, 2);
-    const cases = try SlotCases.init(c);
-    const walked = try b.variable(refs);
-    const after = try c.fewer(remaining);
-    const skip = try e.call(entries, &.{ block, after, prior });
-    const value = try b.bind(walked, try e.call(values.walk, &.{
-        try b.reference(cases.value), prior,
-    }), try e.call(entries, &.{ block, after, try b.reference(walked) }));
-    const slot = try e.required(block, try c.position(block, remaining));
-    try b.define(entries, try e.when(
-        try c.done(remaining),
+    const occupancy = try b.declare(&.{ c.d.block, e.integer, e.integer }, e.integer, &.{}, &.{});
+    const block = try e.param(occupancy, 0);
+    const at = try e.param(occupancy, 1);
+    const prior = try e.param(occupancy, 2);
+    const counted = try b.variable(e.integer);
+    try b.define(occupancy, try e.when(
+        try e.binary(.equal, at, c.width),
         try b.pure(prior),
-        try cases.match(c, slot, skip, value, skip),
+        try b.bind(counted, try e.when(
+            try e.binary(.equal, try c.tag(try e.required(block, at)), e.zero),
+            try b.pure(prior),
+            try b.pure(try e.binary(.integer_bit_or, prior, try c.bit(at))),
+        ), try e.call(occupancy, &.{
+            block, try e.binary(.integer_add, at, e.one), try b.reference(counted),
+        })),
     ));
-    const walk = try b.declare(&.{ c.d.blocks, e.integer, refs }, refs, &.{}, &.{});
-    const blocks = try e.param(walk, 0);
-    const left = try e.param(walk, 1);
-    const gathered = try b.variable(refs);
-    const selected = try b.variable(c.d.block);
-    const current = try b.reference(selected);
-    const visit = try b.bind(gathered, try e.call(entries, &.{
-        current, try c.length(current), try e.param(walk, 2),
-    }), try e.call(walk, &.{ blocks, try c.fewer(left), try b.reference(gathered) }));
-    try b.define(walk, try e.when(
-        try c.done(left),
-        try b.pure(try e.param(walk, 2)),
-        try b.bind(selected, try b.pure(try e.required(
-            blocks,
-            try c.position(blocks, left),
-        )), visit),
-    ));
-    const frame_blocks = try e.field(
-        try e.param(c.d.walk_references, 0),
-        @backingInt(Field.bindings),
+    return occupancy;
+}
+
+const Validity = struct { check: Id, refused: Id };
+
+fn emitValidBlocks(c: Context) Error!Validity {
+    const e = c.e;
+    const b = e.b;
+    const occupancy = try emitOccupancy(c);
+    const check = try b.declare(&.{
+        c.d.blocks, c.d.words, c.d.words, e.integer, e.integer,
+    }, e.boolean, &.{}, &.{});
+    const blocks = try e.param(check, 0);
+    const masks = try e.param(check, 1);
+    const summary = try e.param(check, 2);
+    const width = try e.param(check, 3);
+    const remaining = try e.param(check, 4);
+    const index = try b.variable(e.integer);
+    const at = try b.reference(index);
+    const occupied = try b.variable(e.integer);
+    const found = try b.reference(occupied);
+    const no = try b.pure(try b.constant(bool, false));
+    const yes = try b.pure(try b.constant(bool, true));
+    const next = try e.call(check, &.{ blocks, masks, summary, width, try c.fewer(remaining) });
+    const listed = try e.binary(.equal, try e.binary(.equal, try e.binary(
+        .integer_bit_and,
+        try e.required(summary, try e.binary(.integer_div, at, c.summary_width)),
+        try c.bit(try e.binary(.integer_bit_and, at, c.summary_mask)),
+    ), e.zero), try e.binary(.equal, found, e.zero));
+    const start = try c.first(at);
+    const narrow = try e.binary(.less, width, try e.binary(.integer_add, start, c.width));
+    const bounded = try e.when(narrow, try e.when(try e.binary(
+        .less,
+        found,
+        try c.bit(try e.binary(.integer_sub, width, start)),
+    ), try e.when(listed, next, no), no), try e.when(listed, next, no));
+    const block = try e.required(blocks, at);
+    const visit = try e.when(try e.binary(.equal, try c.length(block), c.width), try b.bind(
+        occupied,
+        try e.call(occupancy, &.{ block, e.zero, e.zero }),
+        try e.when(try e.binary(.equal, found, try e.required(masks, at)), bounded, no),
+    ), no);
+    const count = try c.length(blocks);
+    const tail = try e.binary(.integer_bit_and, count, c.summary_mask);
+    const last = try e.required(summary, try e.binary(.integer_sub, try c.length(summary), e.one));
+    const empty = try e.when(try e.binary(.equal, last, e.zero), yes, no);
+    const closed = try e.when(
+        try e.binary(.equal, tail, e.zero),
+        try e.when(try e.binary(.equal, count, e.zero), empty, yes),
+        try e.when(try e.binary(.less, last, try c.bit(tail)), yes, no),
     );
-    try b.define(c.d.walk_references, try e.call(walk, &.{
-        frame_blocks,
-        try c.length(frame_blocks),
-        try e.param(c.d.walk_references, 1),
-    }));
-}
-
-fn emitBlockRebase(
-    c: Context,
-    changes: references.ValueRebaseDefinition,
-    outcome: Id,
-) Error!Id {
-    const e = c.e;
-    const b = e.b;
-    const rebased = try b.schema(.{ .product = &.{ c.d.block, e.boolean } });
-    const entries = try emitEntryRebase(c, changes, rebased);
-    const rebase = try b.declare(&.{
-        c.d.blocks, changes.map.tree, e.integer, e.boolean,
-    }, outcome, &.{}, &.{});
-    const blocks = try e.param(rebase, 0);
-    const mapping = try e.param(rebase, 1);
-    const remaining = try e.param(rebase, 2);
-    const changed = try e.param(rebase, 3);
-    const result = try b.variable(rebased);
-    const at = try b.variable(e.integer);
-    const selected = try b.variable(c.d.block);
-    const index = try b.reference(at);
-    const current = try b.reference(selected);
-    const moved = try b.reference(result);
-    const after = try c.fewer(remaining);
-    const visit = try b.bind(result, try e.call(entries, &.{
-        current, mapping, try c.length(current), try b.constant(bool, false),
-    }), try e.when(try e.field(moved, 1), try e.call(rebase, &.{
-        try c.set(blocks, index, try e.field(moved, 0)),
-        mapping,
-        after,
-        try b.constant(bool, true),
-    }), try e.call(rebase, &.{ blocks, mapping, after, changed })));
-    try b.define(rebase, try e.when(
-        try c.done(remaining),
-        try b.pure(try e.tuple(outcome, &.{ blocks, changed })),
-        try b.bind(at, try b.pure(try c.position(blocks, remaining)), try b.bind(
-            selected,
-            try b.pure(try e.required(blocks, index)),
-            visit,
-        )),
-    ));
-    return rebase;
-}
-
-fn emitEntryRebase(
-    c: Context,
-    changes: references.ValueRebaseDefinition,
-    rebased: Id,
-) Error!Id {
-    const e = c.e;
-    const b = e.b;
-    const entries = try b.declare(&.{
-        c.d.block, changes.map.tree, e.integer, e.boolean,
-    }, rebased, &.{}, &.{});
-    const block = try e.param(entries, 0);
-    const mapping = try e.param(entries, 1);
-    const remaining = try e.param(entries, 2);
-    const changed = try e.param(entries, 3);
-    const cases = try SlotCases.init(c);
-    const result = try b.variable(changes.result);
-    const unchanged = try b.variable(e.unit);
-    const replacement = try b.variable(try projection.schema(data.graph.Value, b));
-    const at = try b.variable(e.integer);
-    const offset = try b.reference(at);
-    const after = try c.fewer(remaining);
-    const skip = try e.call(entries, &.{ block, mapping, after, changed });
-    const moved = try c.set(block, offset, try e.variant(
-        c.d.slot,
-        1,
-        try b.reference(replacement),
-    ));
-    const value = try b.bind(result, try e.call(changes.rebase, &.{
-        try b.reference(cases.value), mapping,
-    }), try b.term(.{ .match_sum = .{ .value = try b.reference(result), .cases = &.{
-        .{ .variable = unchanged, .body = skip },
-        .{ .variable = replacement, .body = try e.call(entries, &.{
-            moved, mapping, after, try b.constant(bool, true),
-        }) },
-    } } }));
-    try b.define(entries, try e.when(
-        try c.done(remaining),
-        try b.pure(try e.tuple(rebased, &.{ block, changed })),
-        try b.bind(at, try b.pure(try c.position(block, remaining)), try cases.match(
-            c,
-            try e.required(block, offset),
-            skip,
-            value,
-            skip,
-        )),
-    ));
-    return entries;
+    try b.define(check, try e.when(try c.done(remaining), closed, try b.bind(
+        index,
+        try b.pure(try c.position(blocks, remaining)),
+        visit,
+    )));
+    return .{ .check = check, .refused = no };
 }
 
 fn emitValid(c: Context) Error!void {
     const e = c.e;
     const b = e.b;
-    const check = try b.declare(&.{ c.d.blocks, e.integer, e.integer }, e.boolean, &.{}, &.{});
-    const blocks = try e.param(check, 0);
-    const remaining = try e.param(check, 1);
-    const width = try e.param(check, 2);
-    const size = try b.variable(e.integer);
-    const count = try b.reference(size);
-    const no = try b.pure(try b.constant(bool, false));
-    const next = try e.call(check, &.{ blocks, try c.fewer(remaining), width });
-    const index = try c.position(blocks, remaining);
-    const bounded = try e.when(try e.binary(
-        .less,
-        width,
-        try e.binary(.integer_add, try c.first(index), count),
-    ), no, next);
-    const sized = try e.when(try e.binary(.less, c.width, count), no, try e.when(
-        try e.binary(.equal, count, e.zero),
-        next,
-        bounded,
-    ));
-    try b.define(check, try e.when(
-        try c.done(remaining),
-        try b.pure(try b.constant(bool, true)),
-        try b.bind(size, try b.pure(try c.length(try e.required(blocks, index))), sized),
-    ));
-    const frame_blocks = try e.field(try e.param(c.d.valid, 0), @backingInt(Field.bindings));
+    const validity = try emitValidBlocks(c);
+    const check = validity.check;
+    const no = validity.refused;
+    const frame = try e.param(c.d.valid, 0);
     const slots = try e.param(c.d.valid, 1);
+    const frame_blocks = try e.field(frame, @backingInt(Field.bindings));
+    const frame_masks = try e.field(frame, @backingInt(Field.masks));
+    const frame_summary = try e.field(frame, @backingInt(Field.summary));
+    const blocks_count = try c.length(frame_blocks);
     const limit = try e.binary(.integer_div, try e.binary(
         .integer_add,
         slots,
         try b.constant(u64, block_slots - 1),
     ), c.width);
-    try b.define(c.d.valid, try e.when(
-        try e.binary(.less, limit, try c.length(frame_blocks)),
-        no,
-        try e.call(check, &.{ frame_blocks, try c.length(frame_blocks), slots }),
+    const words = try e.binary(.integer_div, try e.binary(
+        .integer_add,
+        blocks_count,
+        try b.constant(u64, summary_blocks - 1),
+    ), c.summary_width);
+    const sized = try e.binary(.equal, try c.length(frame_summary), try e.binary(
+        .integer_add,
+        words,
+        try b.primitive(e.integer, .select, &.{
+            try e.binary(.equal, blocks_count, e.zero), e.one, e.zero,
+        }, 0),
     ));
+    try b.define(c.d.valid, try e.when(try e.binary(.less, limit, blocks_count), no, try e.when(
+        try e.binary(.equal, try c.length(frame_masks), blocks_count),
+        try e.when(
+            sized,
+            try e.call(check, &.{
+                frame_blocks, frame_masks, frame_summary, slots, blocks_count,
+            }),
+            no,
+        ),
+        no,
+    )));
 }
