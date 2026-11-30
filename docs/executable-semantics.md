@@ -238,7 +238,8 @@ source specialization and structural coalescing remain available.
 ## Representation and correspondence
 
 Guest nodes and blobs live in persistent binary forests; frame bindings use
-sparse Patricia maps. Source updates rebuild the affected paths. The base keeps
+full blocks of sixteen slots indexed by occupancy bits. Source updates rebuild the
+affected paths. The base keeps
 ordinary aggregate children as references, so these source paths remain shared
 instead of eagerly serializing the entire tree. Exported bytes are materialized
 only when demanded. Stable guest IDs and canonical PST3 projection remain the
@@ -277,9 +278,12 @@ reference-bound checks still run before the reconstructed state reaches guest
 admission. The base also uses the known end of an admitted product or sum when
 extracting its final field, avoiding another full parse of that subtree.
 
-Frames use one sparse map whose entry is either an ordinary guest value or a raw
-scalar `(schema, bits:u64)`. The map owns key uniqueness and the tagged entry
-contains exactly one representation. Define `E(n)[i] = (n / 256^i) mod 256`
+Frames hold each slot as absent, an ordinary guest value or a raw scalar
+`(schema, bits:u64)`, so a slot has exactly one representation. Block `i` holds
+slots `16i` to `16i + 15`; bit `j` of its mask is set exactly when slot `16i + j`
+is bound, and bit `i mod 64` of summary word `i / 64` is set exactly when that mask
+is nonzero. Writes and clears update the slot and its mask bit, and the summary bit
+when the mask becomes nonzero or zero. Define `E(n)[i] = (n / 256^i) mod 256`
 and `D(b) = sum(b[i] * 256^i)`, for eight bytes. The source implementations in
 `scalar.zig` satisfy `D(E(n)) = n` and `E(D(b)) = b` over their complete types:
 the positional sum is at most `2^64-1`, and every encoded digit is a byte.
@@ -293,25 +297,29 @@ The representation law therefore depends on the following frame operations:
 - `write` and `write_raw` replace the single entry and remove its old ownership;
   an owned ordinary value establishes its new owner. Raw scalars carry no owned
   guest resource.
-- `clear` removes the entry; `retain` selects the live keys from this one map.
-- `to_public` traverses the map in key order and materializes raw entries while
-  emitting ordinary guest bindings. `valid` independently rejects malformed map
-  structure, including duplicate keys. Guest admission then checks the
-  reconstructed schema, width, layout, liveness and ownership.
+- `clear` removes the entry; `drop` removes the entries a kill row lists.
+- `to_public`, the blob alias search, the reference walk and reference rebasing
+  visit bound slots in key order by the lowest set summary and mask bits, so their
+  work follows bound slots and occupied blocks rather than the highest bound slot.
+  `to_public` materializes raw entries while emitting ordinary guest bindings. A
+  set bit over an absent slot is refused. `valid` independently rejects a block
+  that is not sixteen slots long, more blocks than the layout allows, a mask or
+  summary bit that disagrees with the bound slots, and a bound slot beyond the
+  layout. Guest admission then checks the reconstructed schema, width, layout,
+  liveness and ownership.
 - Continuation cloning walks frame bindings directly in key order, retaining the
   reference accumulator's prefix and repeated occurrences. Reference rebasing
   applies the existing NodeRef map once, retains raw scalar tags and all 64 bits,
-  and rebuilds only changed leaves and their ancestors. Unchanged subtrees, frame
-  metadata and the lexical owner sequence are reused. Nonempty mappings still
-  require a full retained-binding traversal. Public projection and the independent
+  and rewrites only the blocks that hold a changed reference. Frame metadata and
+  the lexical owner sequence are reused. Public projection and the independent
   clone-phase validator remain separate from these operations.
 
 Hydration wraps each admitted ordinary binding in the ordinary-value variant, making every
 admitted guest cut available to either realization. This is a rule argument
 about these operations, not a universal claim inferred from benchmark samples.
-`frame_tests.zig` challenges mixed writes, clears, pruning, old versions and
-duplicate-key trees. The former cross-map overlap state has no representation in
-a valid single map. `scalar_tests.zig` compares arithmetic to Horos's independent scalar
+`frame_tests.zig` challenges mixed writes, clears, drops, old versions, block
+boundaries, the empty frame and wide layouts with few bound slots.
+`scalar_tests.zig` compares arithmetic to Horos's independent scalar
 oracle. `semantic_specialization_tests.zig` compares actual residual execution
 and canonical states and counts removed packing work on dynamic inputs.
 
