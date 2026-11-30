@@ -674,6 +674,7 @@ test "nested W6 begin and inspection of a poisoned compiled outer return Invalid
 const bound = @import("guest.zig").Test;
 const base_session = @import("../base/session.zig");
 const w6_publications = 11;
+const w6_guest_steps = 2320;
 
 fn publishAll(owner: Resident) !usize {
     var publisher: w6.Publisher = .{ .allocator = a, .resident = owner };
@@ -819,4 +820,39 @@ test "prepared steps cost one work unit per block, instruction and operand" {
             projection.prepare(arena.allocator(), code, admitted.traits(), &work),
         );
     }
+}
+
+test "W6 on the compiled tier copies at most sixteen words per guest step" {
+    var shared = try prepared();
+    defer shared.deinit();
+    var pair = try w6.Pair.init(a, &shared);
+    defer pair.deinit();
+    try pair.pump();
+    var steps: u64 = 0;
+    while (try pair.step()) {
+        if (!pair.observed) steps += pair.candidate.last_cut.?.guest_work;
+    }
+    try std.testing.expectEqual(w6_guest_steps, steps);
+    const statistics = pair.candidate.outer.compiled.executor.?.heap.statistics;
+    try std.testing.expect(statistics.copied_words <= 16 * steps);
+}
+
+test "a cut whose activation was taken out of its control node fails admission" {
+    const guest = try data.program_image.Admitted.decode(a, w6.image);
+    defer guest.deinit();
+    var decoded = try data.state_image.decodeGraph(a, w6.state);
+    defer decoded.deinit();
+    try data.state_admission.validateAdmitted(a, guest, decoded.state);
+    const nodes = try a.dupe(data.process_state.Node, decoded.state.nodes);
+    defer a.free(nodes);
+    const taken = for (nodes) |*node| {
+        if (node.record == .control and node.activation != null) break node;
+    } else return error.MissingActivation;
+    taken.activation = null;
+    var state = decoded.state;
+    state.nodes = nodes;
+    try std.testing.expectError(
+        error.NonCanonical,
+        data.state_admission.validateAdmitted(a, guest, state),
+    );
 }
