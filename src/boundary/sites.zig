@@ -13,7 +13,7 @@ pub fn handles(comptime Root: type) []const type {
             if (info == .@"enum" and info.@"enum".mode == .nonexhaustive)
                 found = found ++ &[_]type{value};
         }
-        return found;
+        return found ++ &[_]type{Root.Diagnostics.Certification.Replay};
     }
 }
 
@@ -34,7 +34,7 @@ pub fn containers(comptime Root: type) []const type {
                 }
             }
         }
-        return found;
+        return found ++ &[_]type{Root.Diagnostics.Certification};
     }
 }
 

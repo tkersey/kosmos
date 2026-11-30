@@ -328,3 +328,242 @@ test "an attempt without its live start or with a lost step never certifies" {
         .sequence = 2,
     }));
 }
+
+const Settlement = struct {
+    cursor: [32]u8,
+
+    fn authority(self: *Settlement) Certification.ReplayAuthority {
+        return .{ .context = self, .verify = verify };
+    }
+
+    fn verify(context: *anyopaque, supplied: [32]u8) error{UnauthorizedCapsule}!void {
+        const self: *Settlement = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, &self.cursor, &supplied)) return error.UnauthorizedCapsule;
+    }
+};
+
+fn discardReplay(host: *Host, job: Certification.Replay) void {
+    Certification.abandonReplay(host, job) catch @panic("live replay");
+}
+
+fn sliced(
+    host: *Host,
+    prepared: boundary.Prepared,
+    record: []const u8,
+    fuels: []const u64,
+    persist: bool,
+) !Certification.Replayed {
+    var job: ?Certification.Replay = try Certification.openReplay(host, prepared, a, record);
+    defer if (job) |live| discardReplay(host, live);
+    var decoded = try attempts.read(a, record);
+    defer decoded.deinit();
+    var previous: u64 = 0;
+    const rounds = try std.math.mul(usize, decoded.value.steps.len + 1, @bitSizeOf(u64) + 1);
+    for (0..rounds) |round| {
+        const fuel = fuels[round % fuels.len];
+        const bound = @max(fuel, try Certification.nextReplayWork(host, job.?));
+        const advanced = try Certification.advanceReplay(host, job.?, fuel);
+        try std.testing.expect(advanced.work >= previous);
+        try std.testing.expect(advanced.slice_work <= bound);
+        if (advanced.verdict != null) {
+            const again = Certification.advanceReplay(host, job.?, fuel);
+            try std.testing.expectError(error.InvalidState, again);
+            return .{ .verdict = advanced.verdict, .work = advanced.work };
+        }
+        previous = advanced.work;
+        if (persist) {
+            const saved = try Certification.saveReplay(host, job.?, a);
+            defer a.free(saved);
+            try Certification.abandonReplay(host, job.?);
+            job = null;
+            var settlement: Settlement = .{ .cursor = attempts.digest(saved) };
+            const authority = settlement.authority();
+            job = try Certification.restoreReplay(host, prepared, a, record, saved, authority);
+        }
+    }
+    return error.ReplayStalled;
+}
+
+fn expectSlices(
+    host: *Host,
+    prepared: boundary.Prepared,
+    bytes: []const u8,
+) !Certification.Verdict {
+    const full = try Certification.replay(host, prepared, a, bytes, std.math.maxInt(u64));
+    for ([_][]const u64{ &.{1}, &.{ 8, 1, 65536 }, &.{std.math.maxInt(u64)} }) |fuels| {
+        const observed = try sliced(host, prepared, bytes, fuels, false);
+        try std.testing.expectEqualDeep(full, observed);
+    }
+    const restored = try sliced(host, prepared, bytes, &.{1}, true);
+    try std.testing.expectEqualDeep(full, restored);
+    return full.verdict orelse error.ReplayStalled;
+}
+
+fn expectIncompleteSlices(
+    host: *Host,
+    prepared: boundary.Prepared,
+    record: attempts.Record,
+    reason: attempts.Reason,
+) !void {
+    var value = record;
+    switch (reason) {
+        .open => value.open = true,
+        .start => value.start = null,
+        .capture => value.lost = true,
+        .restore => value.start = "invalid outer",
+        .origin => value.pair.?.artifact[0] ^= 1,
+    }
+    const bytes = try projection.encode(attempts.Record, a, value);
+    defer a.free(bytes);
+    const verdict = try expectSlices(host, prepared, bytes);
+    try std.testing.expectEqual(reason, verdict.incomplete.reason);
+}
+
+fn expectUnderstatedPump(
+    host: *Host,
+    prepared: boundary.Prepared,
+    value: attempts.Record,
+) !void {
+    const steps = try a.dupe(attempts.Step, value.steps);
+    defer a.free(steps);
+    try std.testing.expect(steps[1].input == .pump and steps[1].work > 1);
+    steps[1].work = 0;
+    var wrong = value;
+    wrong.steps = steps;
+    const bytes = try projection.encode(attempts.Record, a, wrong);
+    defer a.free(bytes);
+    const mismatch = try expectSlices(host, prepared, bytes);
+    try std.testing.expectEqual(1, mismatch.mismatch.step);
+    try std.testing.expectEqual(attempts.Field.work, mismatch.mismatch.field);
+    steps[1].work = value.steps[1].work - 1;
+    steps[1].result = .{ .pumped = .{ .event = @splat(0) } };
+    const simultaneous = try projection.encode(attempts.Record, a, wrong);
+    defer a.free(simultaneous);
+    const event = try expectSlices(host, prepared, simultaneous);
+    try std.testing.expectEqual(1, event.mismatch.step);
+    try std.testing.expectEqual(attempts.Field.event, event.mismatch.field);
+}
+
+fn expectFailedReplay(host: *Host, prepared: boundary.Prepared, record: []const u8) !void {
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    const job = try Certification.openReplay(host, prepared, failing.allocator(), record);
+    defer discardReplay(host, job);
+    failing.fail_index = failing.alloc_index;
+    const failed = Certification.advanceReplay(host, job, std.math.maxInt(u64));
+    try std.testing.expectError(error.OutOfMemory, failed);
+    try std.testing.expectError(error.InvalidState, Certification.nextReplayWork(host, job));
+    try std.testing.expectError(error.InvalidState, Certification.advanceReplay(host, job, 1));
+    try std.testing.expectError(error.InvalidState, Certification.saveReplay(host, job, a));
+}
+
+fn expectReplayCustody(host: *Host, prepared: boundary.Prepared, record: []const u8) !void {
+    const other = try Host.create(a, .{ .prepared = 0, .resident = 0, .runtime = 0 });
+    defer other.destroy() catch @panic("foreign Host");
+    var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const failed = Certification.openReplay(host, prepared, exhausted.allocator(), record);
+    try std.testing.expectError(error.OutOfMemory, failed);
+    try std.testing.expectEqual(0, (try Diagnostics.census(host)).replay);
+    const job = try Certification.openReplay(host, prepared, a, record);
+    const foreign = Certification.advanceReplay(other, job, 1);
+    try std.testing.expectError(error.InvalidHandle, foreign);
+    const full = Certification.openReplay(host, prepared, a, record);
+    try std.testing.expectError(error.RegistryFull, full);
+    const paused = try Certification.advanceReplay(host, job, 1);
+    try std.testing.expectEqual(null, paused.verdict);
+    var output = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const unsaved = Certification.saveReplay(host, job, output.allocator());
+    try std.testing.expectError(error.OutOfMemory, unsaved);
+    const saved = try Certification.saveReplay(host, job, a);
+    defer a.free(saved);
+    try Certification.abandonReplay(host, job);
+    try std.testing.expectError(error.InvalidHandle, Certification.abandonReplay(host, job));
+    try std.testing.expectEqual(0, (try Diagnostics.census(host)).replay);
+    const copy = try a.dupe(u8, saved);
+    defer a.free(copy);
+    copy[copy.len / 2] ^= 1;
+    var settlement: Settlement = .{ .cursor = attempts.digest(saved) };
+    try std.testing.expect(!std.mem.eql(u8, &settlement.cursor, &attempts.digest(copy)));
+    const authority = settlement.authority();
+    const changed = Certification.restoreReplay(host, prepared, a, record, copy, authority);
+    try std.testing.expectError(error.UnauthorizedCapsule, changed);
+    const alien = try flipEnd(record);
+    defer a.free(alien);
+    const misbound = Certification.restoreReplay(host, prepared, a, alien, saved, authority);
+    try std.testing.expectError(error.InvalidInput, misbound);
+    const successor = try Certification.restoreReplay(host, prepared, a, record, saved, authority);
+    defer discardReplay(host, successor);
+    try std.testing.expectError(error.InvalidHandle, Certification.advanceReplay(host, job, 1));
+}
+
+test "every slicing and durable cursor preserves the complete certification result and work" {
+    const capacity: Host.Capacities = .{ .prepared = 1, .resident = 1, .runtime = 0 };
+    const host = try Certification.createHost(a, capacity, 1);
+    defer host.destroy() catch @panic("slice Host");
+    try Certification.attach(host, issuer);
+    const prepared = try host.prepare(a, w6.image, .core);
+    defer host.releasePrepared(prepared) catch @panic("slice preparation");
+    const resident = try restore(host, prepared);
+    defer host.discardResident(resident) catch @panic("slice resident");
+    const key: Certification.Key = .{ .issuer = issuer, .sequence = 5 };
+    try Certification.arm(host, resident, key);
+    try host.beginAdvance(resident, .none, 1, null).result;
+    try std.testing.expect((try host.pump(resident, 3).result) == .suspended);
+    const cut = try host.pump(resident, std.math.maxInt(u64)).result;
+    try std.testing.expect(cut == .cut);
+    const destination: boundary.Destination = .{ .encoded = a };
+    const publication = try host.publish(resident, destination, .none, .{ .quantum = 0 }).result;
+    defer a.free(publication.outcome.encoded);
+    const record = (try Certification.evidence(host, resident, a, key)).?;
+    defer a.free(record);
+    const agreement = try expectSlices(host, prepared, record);
+    try std.testing.expectEqual(4, agreement.agreement.steps);
+    try expectReplayCustody(host, prepared, record);
+    try expectFailedReplay(host, prepared, record);
+    const corrupt = try flipEnd(record);
+    defer a.free(corrupt);
+    const mismatch = try expectSlices(host, prepared, corrupt);
+    try std.testing.expectEqual(attempts.Field.end, mismatch.mismatch.field);
+    try std.testing.expectEqual(4, mismatch.mismatch.step);
+    var decoded = try attempts.read(a, record);
+    defer decoded.deinit();
+    try expectUnderstatedPump(host, prepared, decoded.value);
+    inline for (@typeInfo(attempts.Reason).@"enum".field_names) |name|
+        try expectIncompleteSlices(host, prepared, decoded.value, @field(attempts.Reason, name));
+}
+
+test "an understated unbounded publication retains the unsliced field order and actual work" {
+    const capacity: Host.Capacities = .{ .prepared = 1, .resident = 1, .runtime = 0 };
+    const host = try Certification.createHost(a, capacity, 1);
+    defer host.destroy() catch @panic("understated Host");
+    try Certification.attach(host, issuer);
+    const prepared = try host.prepare(a, w6.image, .core);
+    defer host.releasePrepared(prepared) catch @panic("understated preparation");
+    const resident = try restore(host, prepared);
+    defer host.discardResident(resident) catch @panic("understated resident");
+    var driven: Driven = .{};
+    defer driven.deinit();
+    const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
+    const record = try publishArmed(host, resident, &driven, key);
+    defer a.free(record);
+    var decoded = try attempts.read(a, record);
+    defer decoded.deinit();
+    var value = decoded.value;
+    var steps = [_]attempts.Step{value.steps[0]};
+    const step = &steps[0];
+    try std.testing.expectEqual(null, step.grant);
+    const original = try Certification.replay(host, prepared, a, record, std.math.maxInt(u64));
+    try std.testing.expect(original.verdict.? == .agreement and original.work > 4);
+    try std.testing.expectEqual(original.work, step.work);
+    step.work /= 4;
+    value.steps = &steps;
+    for ([_]attempts.Field{ .work, .outcome }) |field| {
+        if (field == .outcome) flipOutcome(step);
+        const bytes = try projection.encode(attempts.Record, a, value);
+        defer a.free(bytes);
+        const full = try Certification.replay(host, prepared, a, bytes, std.math.maxInt(u64));
+        try std.testing.expectEqual(original.work, full.work);
+        try std.testing.expectEqual(field, full.verdict.?.mismatch.field);
+        const observed = try sliced(host, prepared, bytes, &.{1}, true);
+        try std.testing.expectEqualDeep(full, observed);
+    }
+}

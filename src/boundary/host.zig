@@ -21,6 +21,7 @@ const lineage_root = @import("../semantic/lineage_root.zig");
 const code_types = @import("../compiled/code.zig");
 const tier_identity = @import("../compiled/identity.zig");
 const Fuel = lineage_root.Fuel;
+const attempts = @import("../semantic/certification.zig");
 
 pub const Realization = enum { core, direct };
 pub const default_realization = @field(Realization, @tagName(runtime_types.default_realization));
@@ -238,7 +239,13 @@ pub const Trial = struct {
     }
 };
 
-const Objects = registry.Registry(&.{ session.Prepared, Running, trusted.Artifact, Trial });
+const Objects = registry.Registry(&.{
+    session.Prepared,
+    Running,
+    trusted.Artifact,
+    Trial,
+    attempts.Job,
+});
 
 const fence_capacity = 64;
 
@@ -404,6 +411,7 @@ pub fn createHost(
     registry_allocator: std.mem.Allocator,
     builtin_allocator: std.mem.Allocator,
     capacities: Capacities,
+    replay_capacity: u16,
 ) std.mem.Allocator.Error!*Host {
     const owner = try registry_allocator.create(State);
     errdefer registry_allocator.destroy(owner);
@@ -416,6 +424,7 @@ pub fn createHost(
             capacities.resident,
             capacities.runtime,
             capacities.experiment,
+            replay_capacity,
         }),
     };
     return @ptrCast(owner);
@@ -439,7 +448,7 @@ pub fn HostOf(comptime compiler: type) type {
             allocator: std.mem.Allocator,
             capacities: boundary.Capacities,
         ) std.mem.Allocator.Error!*Self {
-            return createHost(Self, allocator, allocator, capacities) catch |err|
+            return createHost(Self, allocator, allocator, capacities, 0) catch |err|
                 return errors.record(err);
         }
         pub fn destroy(self: *Self) error{Busy}!void {
@@ -1217,12 +1226,14 @@ pub fn HostOf(comptime compiler: type) type {
 }
 
 pub fn Certification(comptime Host: type) type {
-    const attempts = @import("../semantic/certification.zig");
     return struct {
         pub const Key = residents.Key;
         pub const Pair = residents.Pair;
         pub const Verdict = attempts.Verdict;
-        pub const Replayed = struct { verdict: ?Verdict, work: u64 };
+        pub const Replayed = attempts.Replayed;
+        pub const Advanced = attempts.Advanced;
+        pub const Replay = registry.Handle(attempts.Job);
+        pub const ReplayAuthority = attempts.ReplayAuthority;
         pub const Executor = enum(u8) { base, compiled, direct, pending };
         pub const Description = struct {
             executor: Executor,
@@ -1294,6 +1305,84 @@ pub fn Certification(comptime Host: type) type {
             return preparedPair(held.object);
         }
 
+        pub fn createHost(
+            allocator: std.mem.Allocator,
+            capacities: Host.Capacities,
+            replay_capacity: u16,
+        ) std.mem.Allocator.Error!*Host {
+            return boundary.createHost(Host, allocator, allocator, capacities, replay_capacity);
+        }
+
+        pub fn openReplay(
+            host: *Host,
+            prepared: Prepared,
+            allocator: std.mem.Allocator,
+            record: []const u8,
+        ) errors.Error!Replay {
+            const held = try Access(Host).objects(host).lease(session.Prepared, prepared);
+            defer held.leave();
+            return held.create(attempts.Job, open, .{ allocator, held.object, record });
+        }
+
+        fn open(
+            allocator: std.mem.Allocator,
+            prepared: *const session.Prepared,
+            bytes: []const u8,
+        ) errors.Error!attempts.Job {
+            return result(attempts.Job.init(allocator, prepared, bytes));
+        }
+
+        pub fn nextReplayWork(host: *Host, replay_job: Replay) errors.Error!u64 {
+            const held = try Access(Host).objects(host).lease(attempts.Job, replay_job);
+            defer held.leave();
+            return result(held.object.nextWork());
+        }
+
+        pub fn advanceReplay(host: *Host, replay_job: Replay, fuel: u64) errors.Error!Advanced {
+            const held = try Access(Host).objects(host).lease(attempts.Job, replay_job);
+            defer held.leave();
+            return result(held.object.advance(fuel));
+        }
+
+        pub fn saveReplay(
+            host: *Host,
+            replay_job: Replay,
+            output: std.mem.Allocator,
+        ) errors.Error![]u8 {
+            const held = try Access(Host).objects(host).lease(attempts.Job, replay_job);
+            defer held.leave();
+            return result(held.object.save(output));
+        }
+
+        pub fn restoreReplay(
+            host: *Host,
+            prepared: Prepared,
+            allocator: std.mem.Allocator,
+            record: []const u8,
+            cursor: []const u8,
+            authority: ReplayAuthority,
+        ) errors.Error!Replay {
+            const held = try Access(Host).objects(host).lease(session.Prepared, prepared);
+            defer held.leave();
+            const args = .{ allocator, held.object, record, cursor, authority };
+            return held.create(attempts.Job, restore, args);
+        }
+
+        fn restore(
+            a: std.mem.Allocator,
+            prepared: *const session.Prepared,
+            record: []const u8,
+            cursor: []const u8,
+            authority: ReplayAuthority,
+        ) errors.Error!attempts.Job {
+            return result(attempts.Job.restore(a, prepared, record, cursor, authority));
+        }
+
+        pub fn abandonReplay(host: *Host, replay_job: Replay) errors.Handle!void {
+            const table = Access(Host).objects(host);
+            return table.consume(attempts.Job, replay_job, attempts.Job.discard, .{});
+        }
+
         pub fn replay(
             host: *Host,
             prepared: Prepared,
@@ -1301,14 +1390,9 @@ pub fn Certification(comptime Host: type) type {
             record: []const u8,
             budget: u64,
         ) errors.Error!Replayed {
-            var job = job: {
-                const held = try Access(Host).objects(host).lease(session.Prepared, prepared);
-                defer held.leave();
-                break :job try result(attempts.Job.init(allocator, held.object, record));
-            };
-            defer job.deinit();
-            const verdict = try result(job.run(budget));
-            return .{ .verdict = verdict, .work = job.used };
+            const held = try Access(Host).objects(host).lease(session.Prepared, prepared);
+            defer held.leave();
+            return result(attempts.Job.once(allocator, held.object, record, budget));
         }
 
         pub fn attached(host: *Host) bool {

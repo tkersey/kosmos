@@ -246,6 +246,25 @@ pub fn pumped(scratch: std.mem.Allocator, progress: *const runtime.Session.Pump)
     } };
 }
 
+const Cursor = struct {
+    contract: []const u8,
+    record: Digest,
+    guest: Digest,
+    artifact: Digest,
+    next: u64,
+    used: u64,
+    trial: ?u64,
+    state: residents.ReplayState,
+};
+
+pub const ReplayAuthority = struct {
+    context: *anyopaque,
+    verify: *const fn (*anyopaque, Digest) error{UnauthorizedCapsule}!void,
+};
+
+pub const Replayed = struct { verdict: ?Verdict, work: u64 };
+pub const Advanced = struct { verdict: ?Verdict, work: u64, slice_work: u64 };
+
 pub const Job = struct {
     allocator: std.mem.Allocator,
     record: projection.Owned(Record),
@@ -253,18 +272,84 @@ pub const Job = struct {
     resident: residents.Resident = .{},
     next: usize = 0,
     used: u64 = 0,
+    trial: ?u64 = null,
 
-    pub fn init(a: std.mem.Allocator, source: *const runtime.Prepared, bytes: []const u8) !Job {
+    record_digest: ?Digest = null,
+    verdict: ?Verdict = null,
+    invalid: bool = false,
+
+    fn decode(a: std.mem.Allocator, source: *const runtime.Prepared, bytes: []const u8) !Job {
         var record = try read(a, bytes);
         errdefer record.deinit();
         var prepared = try source.clone();
         errdefer prepared.deinit();
         prepared.force_base = true;
         prepared.realization = .core;
-        return .{ .allocator = a, .record = record, .prepared = prepared };
+        return .{
+            .allocator = a,
+            .record = record,
+            .prepared = prepared,
+        };
     }
 
-    pub fn deinit(self: *Job) void {
+    pub fn init(a: std.mem.Allocator, source: *const runtime.Prepared, bytes: []const u8) !Job {
+        var job = try decode(a, source, bytes);
+        errdefer job.discard();
+        job.record_digest = digest(bytes);
+        job.verdict = try job.begin();
+        return job;
+    }
+
+    pub fn save(self: *Job, output: std.mem.Allocator) ![]u8 {
+        if (self.invalid or self.verdict != null or !self.resident.live) return error.InvalidState;
+        const record = self.record_digest orelse return error.InvalidState;
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        return projection.encode(Cursor, output, .{
+            .contract = "kosmos.certification-cursor/1",
+            .record = record,
+            .guest = (try self.prepared.guest.admitted()).identity(),
+            .artifact = try self.prepared.runtime.identity(),
+            .next = self.next,
+            .used = self.used,
+            .trial = self.trial,
+            .state = try self.resident.replayState(scratch.allocator()),
+        });
+    }
+
+    pub fn restore(
+        a: std.mem.Allocator,
+        source: *const runtime.Prepared,
+        bytes: []const u8,
+        cursor: []const u8,
+        authority: ReplayAuthority,
+    ) !Job {
+        try authority.verify(authority.context, digest(cursor));
+        var saved = try projection.decode(Cursor, a, cursor);
+        defer saved.deinit();
+        const value = saved.value;
+        const recorded = digest(bytes);
+        if (!std.mem.eql(u8, value.contract, "kosmos.certification-cursor/1") or
+            !std.mem.eql(u8, &value.record, &recorded) or
+            !std.mem.eql(u8, &value.guest, &(try source.guest.admitted()).identity()) or
+            !std.mem.eql(u8, &value.artifact, &(try source.runtime.identity())))
+            return error.InvalidCapsule;
+        var job = try decode(a, source, bytes);
+        errdefer job.discard();
+        if (value.next > job.record.value.steps.len) return error.InvalidCapsule;
+        job.resident = try residents.Resident.restoreReplayState(a, &job.prepared, value.state);
+        job.next = @intCast(value.next);
+        job.used = value.used;
+        job.trial = value.trial;
+        job.record_digest = recorded;
+        return job;
+    }
+
+    pub fn discard(self: *Job) void {
+        self.release();
+    }
+
+    noinline fn release(self: *Job) void {
         if (self.resident.live) self.resident.discard();
         self.prepared.deinit();
         self.record.deinit();
@@ -275,35 +360,124 @@ pub const Job = struct {
         return .{ .incomplete = .{ .key = self.record.value.key, .reason = reason } };
     }
 
-    pub fn run(self: *Job, budget: u64) !?Verdict {
+    fn begin(self: *Job) !?Verdict {
         const record = &self.record.value;
         if (record.open) return self.incomplete(.open);
         if (record.lost) return self.incomplete(.capture);
         const start = record.start orelse return self.incomplete(.start);
-        if (!self.resident.live) {
-            if (record.pair) |pair| if (!std.mem.eql(
-                u8,
-                &pair.artifact,
-                &(try self.prepared.runtime.identity()),
-            )) return self.incomplete(.origin);
-            self.resident = self.open(start) catch |err| {
-                if (physical(err)) return err;
-                return self.incomplete(.restore);
-            };
+        if (record.pair) |pair| if (!std.mem.eql(
+            u8,
+            &pair.artifact,
+            &(try self.prepared.runtime.identity()),
+        )) return self.incomplete(.origin);
+        self.resident = self.open(start) catch |err| {
+            if (physical(err)) return err;
+            return self.incomplete(.restore);
+        };
+        return null;
+    }
+
+    pub fn nextWork(self: *const Job) !u64 {
+        if (self.invalid) return error.InvalidState;
+        if (self.verdict != null or self.next == self.record.value.steps.len) return 0;
+        const step = self.record.value.steps[self.next];
+        if (step.result == .physical) return 0;
+        const estimated = self.trial orelse (step.work +| 1);
+        return @min(step.grant orelse std.math.maxInt(u64), estimated);
+    }
+
+    pub fn advance(self: *Job, budget: u64) !Advanced {
+        if (self.invalid) return error.InvalidState;
+        errdefer self.invalid = true;
+        const steps = self.record.value.steps;
+        var left = budget;
+        var spent: u64 = 0;
+        while (self.verdict == null and self.next < steps.len and left > 0) {
+            const step = steps[self.next];
+            const bound = try self.nextWork();
+            if (left < budget and bound > left) break;
+            const work = try self.advanceStep(step, bound);
+            spent = try std.math.add(u64, spent, work);
+            left -|= @max(1, work);
         }
-        while (self.next < record.steps.len) {
+        if (self.verdict == null and self.next == steps.len) self.verdict = try self.finish();
+        if (self.verdict != null) self.invalid = true;
+        return .{ .verdict = self.verdict, .work = self.used, .slice_work = spent };
+    }
+
+    fn advanceStep(self: *Job, step: Step, bound: u64) !u64 {
+        if (step.result == .physical) {
+            self.next += 1;
+            return 0;
+        }
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const limited = step.grant == null or bound < step.grant.?;
+        const before = if (limited) try self.resident.replayState(arena) else null;
+        var fuel: Fuel = .{ .remaining = bound, .missing_grant = step.grant == null };
+        const actual = try execute(&self.resident, arena, step.input, &fuel);
+        if (limited and fuel.work == bound and interrupted(actual)) {
+            if (bound == std.math.maxInt(u64)) return error.Overflow;
+            self.resident.discard();
+            self.resident = try residents.Resident.restoreReplayState(
+                self.allocator,
+                &self.prepared,
+                before.?,
+            );
+            self.trial = @max(1, bound *| 2);
+        } else self.completeStep(step, actual, fuel.work);
+        return fuel.work;
+    }
+
+    fn interrupted(actual: Result) bool {
+        return switch (actual) {
+            .pumped => |progress| progress == .suspended,
+            .refused => |name| std.mem.eql(u8, name, "BaseAllowanceExhausted"),
+            else => false,
+        };
+    }
+
+    fn completeStep(self: *Job, step: Step, actual: Result, work: u64) void {
+        self.used +|= work;
+        if (compare(step, actual, work)) |field| self.verdict = self.mismatch(self.next, field);
+        self.next += 1;
+        self.trial = null;
+    }
+
+    pub fn once(
+        a: std.mem.Allocator,
+        source: *const runtime.Prepared,
+        bytes: []const u8,
+        budget: u64,
+    ) !Replayed {
+        var job = try decode(a, source, bytes);
+        defer job.discard();
+        const verdict = try job.run(budget);
+        return .{ .verdict = verdict, .work = job.used };
+    }
+
+    fn run(self: *Job, budget: u64) !?Verdict {
+        if (try self.begin()) |verdict| return verdict;
+        const steps = self.record.value.steps;
+        while (self.next < steps.len) {
             if (self.used >= budget) return null;
             const index = self.next;
             self.next += 1;
-            const expected = record.steps[index];
-            if (expected.result == .physical) continue;
+            const step = steps[index];
+            if (step.result == .physical) continue;
             var scratch = std.heap.ArenaAllocator.init(self.allocator);
             defer scratch.deinit();
-            var fuel: Fuel = .{ .remaining = expected.grant };
-            const actual = try execute(&self.resident, scratch.allocator(), expected.input, &fuel);
+            var fuel: Fuel = .{ .remaining = step.grant };
+            const actual = try execute(&self.resident, scratch.allocator(), step.input, &fuel);
             self.used +|= fuel.work;
-            if (compare(expected, actual, fuel.work)) |field| return self.mismatch(index, field);
+            if (compare(step, actual, fuel.work)) |field| return self.mismatch(index, field);
         }
+        return try self.finish();
+    }
+
+    fn finish(self: *Job) !Verdict {
+        const record = &self.record.value;
         if (record.end) |end| {
             const actual = self.resident.outerDigest() catch |err| {
                 if (physical(err)) return err;

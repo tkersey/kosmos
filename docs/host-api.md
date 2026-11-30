@@ -198,7 +198,7 @@ the last refusal reason, and the lockstep realization.
 | `kosmos.Diagnostics.Realization` | enum | `(u2) { core = 0, direct = 1, lockstep = 2 }` |
 | `kosmos.Diagnostics.Statistics` | struct | `{ state_projections: u64 = 0, pending_bindings: u64 = 0, expected_binding_checks: u64 = 0, reused_expected_bindings: u64 = 0, transitions: u64 = 0, base_transitions: u64 = 0, dispatches: u64 = 0, batched_scalar_operations: u64 = 0, tail_frame_reuses: u64 = 0, tail_frame_reuse_fallbacks: u64 = 0, stack_argument_calls: u64 = 0, heap_argument_calls: u64 = 0, early_blob_collections: u64 = 0, direct_clauses: u64 = 0, one_shot_captures: u64 = 0, multi_templates: u64 = 0, branch_activations: u64 = 0, storage: interpreter_v2.store.Statistics = .{ .added_nodes = 0, .copied_blob_bytes = 0, .traced_nodes = 0, .traced_edges = 0, .swept_slots = 0, .journal_nodes = 0, .journal_blobs = 0, .aggregate_field_copies = 0, .owned_blob_bytes = 0, .collection_index_checks = 0, .collection_range_checks = 0, .retirement_table_entries = 0, .blob_retirements = 0, .base_field_evaluations = 0, .base_move_slot_reads = 0, .field_projection_hits = 0, .field_projection_scans = 0, .element_projection_hits = 0 }, snapshot: graph_order.Statistics = .{ .nodes = 0, .edges = 0, .blobs = 0, .remapped_nodes = 0, .stored_payload_bytes = 0, .interning_hash_bytes = 0, .interning_comparisons = 0 } }` |
 | `kosmos.Diagnostics.refusal` | fn | `fn () [:0]const u8` |
-| `kosmos.Diagnostics.Census` | struct | `{ prepared: usize, resident: usize, runtime: usize, experiment: usize = 0 }` |
+| `kosmos.Diagnostics.Census` | struct | `{ prepared: usize, resident: usize, runtime: usize, experiment: usize = 0, replay: usize = 0 }` |
 | `kosmos.Diagnostics.census` | fn | `fn (*Host) error{Busy}!Diagnostics.Census` |
 | `kosmos.Diagnostics.prepare` | fn | `fn (*Host, Allocator, []const u8, Diagnostics.Realization) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!Prepared` |
 | `kosmos.Diagnostics.derive` | fn | `fn (*Host, Prepared, Diagnostics.Realization) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!Prepared` |
@@ -210,6 +210,9 @@ the last refusal reason, and the lockstep realization.
 | `kosmos.Diagnostics.Certification.Pair` | struct | `{ artifact: Digest, compiler: Digest, code: Digest }` |
 | `kosmos.Diagnostics.Certification.Verdict` | union | `(enum(u2)) { agreement: struct { key: Diagnostics.Certification.Key, pair: ?Diagnostics.Certification.Pair, steps: u64, compiled: u64 } = 0, mismatch: struct { key: Diagnostics.Certification.Key, pair: Diagnostics.Certification.Pair, step: u64, field: semantic.certification.Field } = 1, incomplete: struct { key: Diagnostics.Certification.Key, reason: semantic.certification.Reason } = 2 }` |
 | `kosmos.Diagnostics.Certification.Replayed` | struct | `{ verdict: ?Diagnostics.Certification.Verdict, work: u64 }` |
+| `kosmos.Diagnostics.Certification.Advanced` | struct | `{ verdict: ?Diagnostics.Certification.Verdict, work: u64, slice_work: u64 }` |
+| `kosmos.Diagnostics.Certification.Replay` | handle | `(u64) { _ }` |
+| `kosmos.Diagnostics.Certification.ReplayAuthority` | struct | `{ context: *anyopaque, verify: *const fn (*anyopaque, Digest) Capsule.ClaimError!void }` |
 | `kosmos.Diagnostics.Certification.Executor` | enum | `(u8) { base = 0, compiled = 1, direct = 2, pending = 3 }` |
 | `kosmos.Diagnostics.Certification.Description` | struct | `{ executor: Diagnostics.Certification.Executor, artifact: Digest, pair: ?Diagnostics.Certification.Pair, fenced: bool, owner: bool }` |
 | `kosmos.Diagnostics.Certification.attach` | fn | `fn (*Host, u64) Error!void` |
@@ -219,6 +222,13 @@ the last refusal reason, and the lockstep realization.
 | `kosmos.Diagnostics.Certification.adopt` | fn | `fn (*Host, Resident, []const u8) Error!void` |
 | `kosmos.Diagnostics.Certification.executing` | fn | `fn (*Host, Resident) Error!?Diagnostics.Certification.Pair` |
 | `kosmos.Diagnostics.Certification.planned` | fn | `fn (*Host, Prepared) Error!?Diagnostics.Certification.Pair` |
+| `kosmos.Diagnostics.Certification.createHost` | fn | `fn (Allocator, Host.Capacities, u16) error{OutOfMemory}!*Host` |
+| `kosmos.Diagnostics.Certification.openReplay` | fn | `fn (*Host, Prepared, Allocator, []const u8) Error!Diagnostics.Certification.Replay` |
+| `kosmos.Diagnostics.Certification.nextReplayWork` | fn | `fn (*Host, Diagnostics.Certification.Replay) Error!u64` |
+| `kosmos.Diagnostics.Certification.advanceReplay` | fn | `fn (*Host, Diagnostics.Certification.Replay, u64) Error!Diagnostics.Certification.Advanced` |
+| `kosmos.Diagnostics.Certification.saveReplay` | fn | `fn (*Host, Diagnostics.Certification.Replay, Allocator) Error![]u8` |
+| `kosmos.Diagnostics.Certification.restoreReplay` | fn | `fn (*Host, Prepared, Allocator, []const u8, []const u8, Diagnostics.Certification.ReplayAuthority) Error!Diagnostics.Certification.Replay` |
+| `kosmos.Diagnostics.Certification.abandonReplay` | fn | `fn (*Host, Diagnostics.Certification.Replay) error{Busy, InvalidHandle}!void` |
 | `kosmos.Diagnostics.Certification.replay` | fn | `fn (*Host, Prepared, Allocator, []const u8, u64) Error!Diagnostics.Certification.Replayed` |
 | `kosmos.Diagnostics.Certification.attached` | fn | `fn (*Host) bool` |
 | `kosmos.Diagnostics.Certification.describePrepared` | fn | `fn (*Host, Prepared) Error!Diagnostics.Certification.Description` |
@@ -340,10 +350,11 @@ passes an invalid handle of every kind in every one of these positions
 
 | Handle | Positions | Sites |
 |---|---|---|
-| `Prepared` | 13 | `derive:1, releasePrepared:1, hooksEnabled:1, retainRuntime:1, inspect:1, inspectDetailed:1, inspectOuter:1, start:1, restore:1, restoreCapsule:1, Diagnostics.derive:1, Diagnostics.deriveBase:1, Diagnostics.selection:1` |
-| `Resident` | 21 | `publish:1, beginAdvance:1, pump:1, checkpoint:1, residentRealization:1, residentRuntime:1, runtimeBinding:1, runtimeObservation:1, publishCapsule:1, realize:1, resolveRealization:1, takeCheckpoint:1, transferCheckpoint:1, transferCapsule:1, close:1, releaseResident:1, discardResident:1, Diagnostics.realization:1, Diagnostics.physical:1, Diagnostics.observeStatistics:1, Diagnostics.statistics:1` |
+| `Prepared` | 18 | `derive:1, releasePrepared:1, hooksEnabled:1, retainRuntime:1, inspect:1, inspectDetailed:1, inspectOuter:1, start:1, restore:1, restoreCapsule:1, Diagnostics.derive:1, Diagnostics.deriveBase:1, Diagnostics.selection:1, Diagnostics.Certification.planned:1, Diagnostics.Certification.openReplay:1, Diagnostics.Certification.restoreReplay:1, Diagnostics.Certification.replay:1, Diagnostics.Certification.describePrepared:1` |
+| `Resident` | 26 | `publish:1, beginAdvance:1, pump:1, checkpoint:1, residentRealization:1, residentRuntime:1, runtimeBinding:1, runtimeObservation:1, publishCapsule:1, realize:1, resolveRealization:1, takeCheckpoint:1, transferCheckpoint:1, transferCapsule:1, close:1, releaseResident:1, discardResident:1, Diagnostics.realization:1, Diagnostics.physical:1, Diagnostics.observeStatistics:1, Diagnostics.statistics:1, Diagnostics.Certification.arm:1, Diagnostics.Certification.evidence:1, Diagnostics.Certification.adopt:1, Diagnostics.Certification.executing:1, Diagnostics.Certification.describeResident:1` |
 | `RuntimeArtifact` | 16 | `copyRuntime:1, releaseRuntime:1, artifactIdentity:1, approvedRootIdentity:1, encodeRuntime:1, runtimeManifest:1, runtimeImage:1, validateRuntime:1, validateRuntimeAgainst:1, validateRuntimeAgainst:2, deriveRecord:1, prepareWithRuntime:3, restoreCapsule:5, realize:3, startExperiment:1, restoreExperiment:1` |
 | `Experiment` | 6 | `beginExperiment:1, pumpExperiment:1, experimentSegment:1, checkpointExperiment:1, experimentStatus:1, releaseExperiment:1` |
+| `Diagnostics.Certification.Replay` | 4 | `Diagnostics.Certification.nextReplayWork:1, Diagnostics.Certification.advanceReplay:1, Diagnostics.Certification.saveReplay:1, Diagnostics.Certification.abandonReplay:1` |
 
 ## Types reached without a public name
 

@@ -651,6 +651,12 @@ pub const Session = struct {
             .count = &counted.branch_activations,
         } else null);
     }
+    pub fn restoreView(self: *Session, encoded: []const u8) Error!void {
+        if (self.view != null) return error.InvalidState;
+        var event = try @import("results.zig").decode(service.Event, self.allocator, encoded);
+        errdefer event.deinit();
+        self.view = try View.init(self.allocator, event, try self.driver.guest.admitted());
+    }
     fn clearView(self: *Session) void {
         if (self.view) |*view| view.deinit();
         self.view = null;

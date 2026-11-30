@@ -39,7 +39,11 @@ pub fn contract(comptime Root: type) Policy {
     return .{
         .host = Root.Host,
         .static_text = Root.Diagnostics.refusal,
-        .lent = &.{ Root.Capsule.Verifier, Root.Capsule.SwitchOwner },
+        .lent = &.{
+            Root.Capsule.Verifier,
+            Root.Capsule.SwitchOwner,
+            Root.Diagnostics.Certification.ReplayAuthority,
+        },
         .decoded = &.{
             Root.Capsule.Envelope,
             Root.Capsule.Command,

@@ -24,6 +24,7 @@ fn DiagnosticsOf(comptime Host: type) type {
             resident: usize,
             runtime: usize,
             experiment: usize = 0,
+            replay: usize = 0,
         };
 
         pub fn census(host: *Host) error{Busy}!Census {
@@ -35,6 +36,7 @@ fn DiagnosticsOf(comptime Host: type) type {
                 .resident = table.live(boundary.Running),
                 .runtime = table.live(trusted.Artifact),
                 .experiment = table.live(boundary.Trial),
+                .replay = table.live(@import("../semantic/certification.zig").Job),
             };
         }
         pub const prepare = boundary.Access(Host).prepare;

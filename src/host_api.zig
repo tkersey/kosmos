@@ -259,7 +259,12 @@ fn positions(comptime Handle: type) []const u8 {
         for (handled.sites(kosmos)) |site| {
             if (site.handle != Handle) continue;
             const separator = if (text.len == 0) "" else ", ";
-            const owner = if (site.container == kosmos.Host) "" else "Diagnostics.";
+            const owner = switch (site.container) {
+                kosmos.Host => "",
+                kosmos.Diagnostics => "Diagnostics.",
+                kosmos.Diagnostics.Certification => "Diagnostics.Certification.",
+                else => @compileError("unknown handle namespace"),
+            };
             const shown = .{ owner, site.operation, site.position };
             const at = std.fmt.comptimePrint("{s}{s}:{d}", shown);
             text = text ++ separator ++ at;

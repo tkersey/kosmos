@@ -12,6 +12,7 @@ pub const Root = union(enum) { build: artifact.Digest, authored: Approved };
 pub const Fuel = struct {
     remaining: ?u64,
     work: u64 = 0,
+    missing_grant: bool = false,
 
     pub const unbounded: Fuel = .{ .remaining = null };
 
@@ -19,7 +20,8 @@ pub const Fuel = struct {
         return .{ .remaining = transitions };
     }
     pub fn admit(self: *const Fuel, root: Root) error{FuelRequired}!void {
-        if (root == .authored and self.remaining == null) return error.FuelRequired;
+        if (root == .authored and (self.remaining == null or self.missing_grant))
+            return error.FuelRequired;
     }
     pub fn bounded(self: *const Fuel) bool {
         return self.remaining != null;

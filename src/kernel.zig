@@ -102,6 +102,7 @@ pub fn kosmos_initialize(identity: u64) callconv(.c) u32 {
         workspace.allocator(),
         working_budget.allocator(),
         capacities,
+        0,
     ) catch return reject("InvalidCapacity");
     serials.seed(identity);
     instance = identity;

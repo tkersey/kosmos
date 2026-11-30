@@ -133,6 +133,16 @@ const State = struct {
     attempt: ?*attempts.Attempt = null,
     evidence: ?*Evidence = null,
 };
+pub const ReplayState = struct {
+    outer: []const u8,
+    closed: bool,
+    transitions: u64,
+    generation: u64,
+    expected: ?runtime.ExpectedReply,
+    reply: ?runtime.ExpectedReply,
+    view: ?[]const u8,
+};
+
 const Evidence = struct { key: Key, bytes: []u8 };
 const Fence = enum {
     diverged,
@@ -1032,6 +1042,48 @@ pub const Resident = struct {
         _ = try session.observeWithFuel(&fuel);
     }
 
+    pub fn replayState(self: *Resident, arena: std.mem.Allocator) !ReplayState {
+        const state = try self.enter();
+        defer self.leave();
+        const session = state.session.currentCore() orelse return error.InvalidState;
+        return .{
+            .outer = try captureOuter(session.allocator, arena, session),
+            .closed = session.driver.closed,
+            .transitions = session.transitions,
+            .generation = state.generation,
+            .expected = state.expected,
+            .reply = session.driver.expected_reply,
+            .view = if (session.view) |view|
+                try @import("../semantic/projection.zig").encode(
+                    @import("../semantic/service.zig").Event,
+                    arena,
+                    view.event.value,
+                )
+            else
+                null,
+        };
+    }
+
+    pub fn restoreReplayState(
+        a: std.mem.Allocator,
+        prepared: *const runtime.Prepared,
+        saved: ReplayState,
+    ) !Resident {
+        const projection = @import("../semantic/projection.zig");
+        var parts = try projection.decode(capsules.Outer, a, saved.outer);
+        defer parts.deinit();
+        var resident = try restoreOuter(a, prepared, parts.value, saved.transitions);
+        errdefer resident.discard();
+        const state = resident.owner();
+        const session = state.session.currentCore() orelse return error.InvalidState;
+        state.generation = saved.generation;
+        session.driver.closed = saved.closed;
+        state.expected = saved.expected;
+        session.driver.expected_reply = saved.reply;
+        if (saved.view) |bytes| try session.restoreView(bytes);
+        return resident;
+    }
+
     pub fn outerDigest(self: *Resident) ![32]u8 {
         const state = try self.enter();
         defer self.leave();
@@ -1096,8 +1148,17 @@ pub const Resident = struct {
     }
 
     fn capture(scratch: std.mem.Allocator, a: std.mem.Allocator, session: *runtime.Session) ![]u8 {
+        if (session.driver.closed) return error.InvalidState;
+        return captureOuter(scratch, a, session);
+    }
+
+    fn captureOuter(
+        scratch: std.mem.Allocator,
+        a: std.mem.Allocator,
+        session: *runtime.Session,
+    ) ![]u8 {
         const driver = &session.driver;
-        if (driver.closed or driver.transaction_active) return error.InvalidState;
+        if (driver.transaction_active) return error.InvalidState;
         const outer = try driver.outer.checkpoint(scratch);
         defer scratch.free(outer);
         return @import("../semantic/projection.zig").encode(capsules.Outer, a, .{

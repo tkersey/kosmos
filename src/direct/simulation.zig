@@ -1544,6 +1544,7 @@ pub fn run(allocator: std.mem.Allocator, interpreters: *Interpreters, plan: Plan
 }
 
 const kinds = sites.handles(contract);
+const comparison = contract.Diagnostics.Certification;
 
 fn kindOf(comptime Object: type) usize {
     inline for (kinds, 0..) |Known, index| if (Known == Object) return index;
@@ -1553,6 +1554,7 @@ fn kindOf(comptime Object: type) usize {
 const Observed = struct {
     states: [2]?[]u8 = @splat(null),
     experiments: [2]?contract.ExperimentStatus = @splat(null),
+    replay_work: [2]?u64 = @splat(null),
 
     fn deinit(self: *Observed, allocator: std.mem.Allocator) void {
         for (self.states) |state| if (state) |bytes| allocator.free(bytes);
@@ -1579,9 +1581,9 @@ const Handles = struct {
     };
 
     fn init(allocator: std.mem.Allocator, image: []const u8, arguments: []const u8) !Handles {
-        const host = try Host.create(allocator, capacities);
+        const host = try comparison.createHost(allocator, capacities, 2);
         errdefer destroy(host);
-        const foreign = try Host.create(allocator, capacities);
+        const foreign = try comparison.createHost(allocator, capacities, 2);
         errdefer destroy(foreign);
         var self: Handles = .{
             .host = host,
@@ -1609,6 +1611,7 @@ const Handles = struct {
             contract.RuntimeArtifact,
             contract.Resident,
             contract.Experiment,
+            comparison.Replay,
         };
         inline for (order) |Object| {
             if (Object == contract.Experiment and self.state.len == 0)
@@ -1659,8 +1662,23 @@ const Handles = struct {
                 self.state,
                 contract.packaged_root,
             ),
+            comparison.Replay => self.createReplay(allocator, host),
             else => @compileError("no misuse fixture creates " ++ @typeName(Object)),
         };
+    }
+
+    fn createReplay(self: *Handles, allocator: std.mem.Allocator, host: *Host) !comparison.Replay {
+        const attempts = @import("../semantic/certification.zig");
+        var record = std.mem.zeroes(attempts.Record);
+        record.contract = attempts.contract;
+        record.key = .{ .issuer = 1, .sequence = 1 };
+        const bytes = try @import("../semantic/projection.zig").encode(
+            attempts.Record,
+            allocator,
+            record,
+        );
+        defer allocator.free(bytes);
+        return comparison.openReplay(host, self.owned(host, contract.Prepared), allocator, bytes);
     }
 
     fn consume(self: *Handles, allocator: std.mem.Allocator, handle: anytype) !void {
@@ -1674,6 +1692,7 @@ const Handles = struct {
             ).result).state),
             contract.RuntimeArtifact => try host.releaseRuntime(handle),
             contract.Experiment => try host.releaseExperiment(handle),
+            comparison.Replay => try comparison.abandonReplay(host, handle),
             else => @compileError("no misuse fixture consumes " ++ @typeName(@TypeOf(handle))),
         }
     }
@@ -1745,6 +1764,7 @@ const Handles = struct {
             contract.Resident,
             contract.RuntimeArtifact,
             contract.Experiment,
+            comparison.Replay,
             => self.owned(self.host, T),
             contract.Destination => .{ .encoded = allocator },
             contract.Control, contract.ExperimentControl => .none,
@@ -1758,6 +1778,7 @@ const Handles = struct {
             },
             contract.Capsule.Provenance => provenance,
             contract.Capsule.Verifier => .{ .context = self, .claim = Unused.claim },
+            comparison.ReplayAuthority => .{ .context = self, .verify = Unused.verify },
             contract.Capsule.SwitchOwner => .{ .context = self, .publish = Unused.publish },
             else => std.mem.zeroes(T),
         };
@@ -1780,6 +1801,11 @@ const Handles = struct {
         for (trials, &observed.experiments) |trial, *status| if (trial) |bits| {
             status.* = try self.host.experimentStatus(@fromBackingInt(bits));
         };
+        const at = kindOf(comparison.Replay);
+        for ([_]?u64{ self.live[at], self.spare[at] }, &observed.replay_work) |job, *work|
+            if (job) |bits| {
+                work.* = try comparison.nextReplayWork(self.host, @fromBackingInt(bits));
+            };
         return observed;
     }
 
@@ -1794,6 +1820,7 @@ const Handles = struct {
             .resident = counts[kindOf(contract.Resident)],
             .runtime = counts[kindOf(contract.RuntimeArtifact)],
             .experiment = counts[kindOf(contract.Experiment)],
+            .replay = counts[kindOf(comparison.Replay)],
         };
         if (!std.meta.eql(census, expected)) return false;
         const alone: contract.Diagnostics.Census = .{
@@ -1801,6 +1828,7 @@ const Handles = struct {
             .resident = 1,
             .runtime = 1,
             .experiment = 1,
+            .replay = 1,
         };
         if (!std.meta.eql(try contract.Diagnostics.census(self.foreign), alone)) return false;
         var after = try self.observe(allocator);
@@ -1809,11 +1837,15 @@ const Handles = struct {
             if ((expected_state == null) != (observed == null)) return false;
             if (expected_state) |bytes| if (!std.mem.eql(u8, bytes, observed.?)) return false;
         }
-        return std.meta.eql(before.experiments, after.experiments);
+        return std.meta.eql(before.experiments, after.experiments) and
+            std.meta.eql(before.replay_work, after.replay_work);
     }
 };
 
 const Unused = struct {
+    fn verify(_: *anyopaque, _: [32]u8) error{UnauthorizedCapsule}!void {
+        @panic("a refused handle verified a replay checkpoint");
+    }
     fn claim(
         _: *anyopaque,
         _: contract.Capsule.Reference,

@@ -549,6 +549,31 @@ terminal, a different end cut or different guest work) is a
 `CertificationMismatch` and fences the resident. Kosmos chooses no certification
 policy.
 
+### Slicing a recorded certification attempt
+
+`Diagnostics.Certification.openReplay` retains a prepared base execution and its
+record in a Host registry slot for the lifetime of the comparison. Supply the
+number of simultaneous jobs to `Diagnostics.Certification.createHost`.
+`advanceReplay` returns a cumulative transition count and an optional verdict.
+A positive grant admits one trial when a step remains. Each additional trial
+in that advance must fit the remaining grant. Zero-work steps each
+consume one unit of scheduling fuel. The maximum base transitions in one
+advance is the larger of its fuel and `nextReplayWork`. Fuel one admits at most
+one trial. If the estimated work runs out before the original grant, the job
+returns to the step boundary and grows the trial allowance. The next slice can
+continue from that boundary. The cumulative work counts completed record steps.
+The slice transition count includes interrupted trials. CPU time for decoding,
+hashing, allocation, restoration and individual transitions varies with the input.
+
+`saveReplay` encodes the replay resident, its metadata and the verified prefix.
+`restoreReplay` checks the prepared guest, interpreter and full record identity.
+Its authority callback must verify the cursor digest against the authenticated
+settlement for this job before the verified prefix can be used again.
+Saving leaves the original job live. Call `abandonReplay` to release its slot.
+After an advance returns a verdict or an operational error, only abandonment is
+permitted. To retry an operational error, restore the last settled cursor or
+open the original record again.
+
 ## Ownership boundary
 
 The host contract is every public declaration of `root.zig`, the stable
