@@ -68,10 +68,20 @@ pub const Exact = struct {
         machine: *const engine.Engine,
         destination: data.state_image.Destination,
     ) Error!data.state_image.Serialization {
+        return self.serialize(allocator, machine, destination, null);
+    }
+
+    pub fn serialize(
+        self: Exact,
+        allocator: std.mem.Allocator,
+        machine: *const engine.Engine,
+        destination: data.state_image.Destination,
+        hasher: ?*std.crypto.hash.sha2.Sha256,
+    ) Error!data.state_image.Serialization {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const state = try self.toState(arena.allocator(), machine);
-        return data.state_image.serialize(allocator, state, destination, null);
+        return data.state_image.serialize(allocator, state, destination, hasher);
     }
 
     pub fn fromState(

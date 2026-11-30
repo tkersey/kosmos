@@ -88,13 +88,22 @@ fn mutated(record: []const u8, comptime change: fn (*attempts.Step) void) ![]u8 
 }
 
 fn flipOutcome(step: *attempts.Step) void {
-    const outcome = step.result.published.outcome;
-    const copy = @constCast(outcome);
-    copy[copy.len - 1] ^= 1;
+    const outcome = &step.result.published.outcome;
+    outcome[outcome.len - 1] ^= 1;
 }
 
 fn chargeOne(step: *attempts.Step) void {
     step.work += 1;
+}
+
+fn flipEnd(record: []const u8) ![]u8 {
+    var decoded = try attempts.read(a, record);
+    defer decoded.deinit();
+    var value = decoded.value;
+    var end = value.end.?;
+    end[end.len - 1] ^= 1;
+    value.end = end;
+    return projection.encode(attempts.Record, a, value);
 }
 
 test "rewritten execution waits for an attached publication owner" {
@@ -211,6 +220,11 @@ test "a matched-start difference fences the pair without intercepting a committe
     defer a.free(charged);
     const work = try verdictOf(host, prepared, charged);
     try std.testing.expectEqual(attempts.Field.work, work.mismatch.field);
+    const ended = try flipEnd(record);
+    defer a.free(ended);
+    const final = try verdictOf(host, prepared, ended);
+    try std.testing.expectEqual(attempts.Field.end, final.mismatch.field);
+    try std.testing.expectEqual(1, final.mismatch.step);
     const altered = try mutated(record, flipOutcome);
     defer a.free(altered);
     const verdict = try verdictOf(host, prepared, altered);

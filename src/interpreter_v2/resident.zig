@@ -356,7 +356,8 @@ pub const Resident = struct {
             if (!attempts.physical(err)) settle(state, active);
             return err;
         };
-        noted(active, input, grant, fuel.work -% work, attempts.published(a, &publication));
+        const observed = attempts.published(state.session.allocator, &publication);
+        noted(active, input, grant, fuel.work -% work, observed);
         settle(state, active);
         return publication;
     }
@@ -892,7 +893,8 @@ pub const Resident = struct {
             noted(active, .pump, grant, fuel.work -% work, attempts.failure(a, err));
             return err;
         };
-        noted(active, .pump, grant, fuel.work -% work, attempts.pumped(a, &progress));
+        const observed = attempts.pumped(state.session.allocator, &progress);
+        noted(active, .pump, grant, fuel.work -% work, observed);
         return progress;
     }
 
@@ -1030,11 +1032,11 @@ pub const Resident = struct {
         _ = try session.observeWithFuel(&fuel);
     }
 
-    pub fn outerCheckpoint(self: *Resident, output: std.mem.Allocator) ![]u8 {
+    pub fn outerDigest(self: *Resident) ![32]u8 {
         const state = try self.enter();
         defer self.leave();
         const session = state.session.currentCore() orelse return error.InvalidState;
-        return session.driver.outer.checkpoint(output);
+        return session.driver.outer.checkpointDigest();
     }
 
     pub fn executingPair(self: *Resident) Refusal!?Pair {
@@ -1079,7 +1081,8 @@ pub const Resident = struct {
         const attempt = state.attempt orelse return null;
         if (attempt.started) return attempt;
         const session = state.session.currentCore() orelse return error.InvalidState;
-        attempt.start = capture(attempt.allocator(), session) catch |err| start: {
+        const keeper = attempt.startAllocator();
+        attempt.start = capture(state.session.allocator, keeper, session) catch |err| start: {
             if (attempts.physical(err)) return err;
             break :start null;
         };
@@ -1092,10 +1095,11 @@ pub const Resident = struct {
         return attempt;
     }
 
-    fn capture(a: std.mem.Allocator, session: *runtime.Session) ![]u8 {
+    fn capture(scratch: std.mem.Allocator, a: std.mem.Allocator, session: *runtime.Session) ![]u8 {
         const driver = &session.driver;
         if (driver.closed or driver.transaction_active) return error.InvalidState;
-        const outer = try driver.outer.checkpoint(a);
+        const outer = try driver.outer.checkpoint(scratch);
+        defer scratch.free(outer);
         return @import("../semantic/projection.zig").encode(capsules.Outer, a, .{
             .checkpoint = outer,
             .initial = driver.initial,
@@ -1133,8 +1137,7 @@ pub const Resident = struct {
         defer attempt.destroy();
         const allocator = state.session.allocator;
         const session = state.session.currentCore() orelse return;
-        const end: ?[]u8 = session.driver.outer.checkpoint(allocator) catch null;
-        defer if (end) |bytes| allocator.free(bytes);
+        const end: ?attempts.Digest = session.driver.outer.checkpointDigest() catch null;
         const bytes = attempt.seal(allocator, end, false) catch return;
         const evidence = allocator.create(Evidence) catch {
             allocator.free(bytes);

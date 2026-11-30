@@ -14,7 +14,7 @@ const capsules = @import("capsule.zig");
 const Fuel = lineage_root.Fuel;
 const ExpectedReply = runtime_types.ExpectedReply;
 
-pub const contract = "kosmos.certification/1";
+pub const contract = "kosmos.certification/2";
 pub const Digest = [32]u8;
 pub const Key = struct { issuer: u64, sequence: u64 };
 pub const Pair = struct { artifact: Digest, compiler: Digest, code: Digest };
@@ -26,12 +26,12 @@ pub const Input = union(enum) {
     pump,
 };
 pub const Published = struct {
-    outcome: []const u8,
-    checkpoint: ?[]const u8,
-    trace: ?[]const u8,
+    outcome: Digest,
+    checkpoint: ?Digest,
+    trace: ?Digest,
     guest_work: u64,
 };
-pub const Pumped = union(enum) { suspended, closed, event: []const u8 };
+pub const Pumped = union(enum) { suspended, closed, event: Digest };
 pub const Result = union(enum) {
     refused: []const u8,
     physical: []const u8,
@@ -50,7 +50,7 @@ pub const Record = struct {
     view: bool,
     transitions: u64,
     steps: []const Step,
-    end: ?[]const u8,
+    end: ?Digest,
     open: bool,
     lost: bool,
     compiled: u64,
@@ -68,6 +68,12 @@ pub fn digest(bytes: []const u8) Digest {
     var result: Digest = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &result, .{});
     return result;
+}
+
+fn encodedDigest(comptime T: type, scratch: std.mem.Allocator, value: T) !Digest {
+    const bytes = try projection.encode(T, scratch, value);
+    defer scratch.free(bytes);
+    return digest(bytes);
 }
 
 pub fn physical(err: anyerror) bool {
@@ -118,7 +124,7 @@ pub const Attempt = struct {
         self.started = true;
         self.lost = value.lost;
         self.pair = value.pair;
-        self.start = try owned.dupe(u8, value.start.?);
+        self.start = try a.dupe(u8, value.start.?);
         self.expected = value.expected;
         self.reply = value.reply;
         self.view = value.view;
@@ -130,6 +136,7 @@ pub const Attempt = struct {
 
     pub fn destroy(self: *Attempt) void {
         const a = self.arena.child_allocator;
+        if (self.start) |bytes| a.free(bytes);
         self.arena.deinit();
         a.destroy(self);
     }
@@ -138,13 +145,17 @@ pub const Attempt = struct {
         return self.arena.allocator();
     }
 
+    pub fn startAllocator(self: *Attempt) std.mem.Allocator {
+        return self.arena.child_allocator;
+    }
+
     pub fn note(self: *Attempt, step: Step) void {
         self.steps.append(self.allocator(), step) catch {
             self.lost = true;
         };
     }
 
-    pub fn seal(self: *Attempt, output: std.mem.Allocator, end: ?[]const u8, open: bool) ![]u8 {
+    pub fn seal(self: *Attempt, output: std.mem.Allocator, end: ?Digest, open: bool) ![]u8 {
         assert(self.started);
         return projection.encode(Record, output, .{
             .contract = contract,
@@ -181,18 +192,7 @@ fn copyStep(a: std.mem.Allocator, step: Step) !Step {
     result.result = switch (step.result) {
         .refused => |name| .{ .refused = try a.dupe(u8, name) },
         .physical => |name| .{ .physical = try a.dupe(u8, name) },
-        .published => |value| .{ .published = .{
-            .outcome = try a.dupe(u8, value.outcome),
-            .checkpoint = if (value.checkpoint) |bytes| try a.dupe(u8, bytes) else null,
-            .trace = if (value.trace) |bytes| try a.dupe(u8, bytes) else null,
-            .guest_work = value.guest_work,
-        } },
-        .begun => .begun,
-        .pumped => |value| .{ .pumped = switch (value) {
-            .suspended => .suspended,
-            .closed => .closed,
-            .event => |bytes| .{ .event = try a.dupe(u8, bytes) },
-        } },
+        .published, .begun, .pumped => step.result,
     };
     return result;
 }
@@ -215,32 +215,33 @@ pub fn failure(a: std.mem.Allocator, err: anyerror) !Result {
 }
 
 pub fn published(
-    a: std.mem.Allocator,
+    scratch: std.mem.Allocator,
     publication: *const residents.Publication,
 ) !Result {
     const outcome = switch (publication.outcome) {
-        .record => |record| try protocol.encodeOwned(protocol.Outcome, a, record.record),
-        .encoded => |bytes| try a.dupe(u8, bytes),
-        .buffer => |bytes| try a.dupe(u8, bytes),
+        .record => |record| encoded: {
+            const bytes = try protocol.encodeOwned(protocol.Outcome, scratch, record.record);
+            defer scratch.free(bytes);
+            break :encoded digest(bytes);
+        },
+        .encoded => |bytes| digest(bytes),
+        .buffer => |bytes| digest(bytes),
     };
     const Output = @import("instrumentation.zig").Output;
     return .{ .published = .{
         .outcome = outcome,
-        .checkpoint = if (publication.checkpoint) |receipt|
-            try a.dupe(u8, receipt.bytes())
-        else
-            null,
-        .trace = if (publication.trace) |trace| try projection.encode(Output, a, trace) else null,
+        .checkpoint = if (publication.checkpoint) |receipt| digest(receipt.bytes()) else null,
+        .trace = if (publication.trace) |trace| try encodedDigest(Output, scratch, trace) else null,
         .guest_work = publication.guest_work,
     } };
 }
 
-pub fn pumped(a: std.mem.Allocator, progress: *const runtime.Session.Pump) !Result {
+pub fn pumped(scratch: std.mem.Allocator, progress: *const runtime.Session.Pump) !Result {
     return .{ .pumped = switch (progress.*) {
         .suspended => .suspended,
         .closed => .closed,
         .event => |event| .{
-            .event = try projection.encode(@import("service.zig").Event, a, event.value),
+            .event = try encodedDigest(@import("service.zig").Event, scratch, event.value),
         },
     } };
 }
@@ -304,12 +305,11 @@ pub const Job = struct {
             if (compare(expected, actual, fuel.work)) |field| return self.mismatch(index, field);
         }
         if (record.end) |end| {
-            const actual = self.resident.outerCheckpoint(self.allocator) catch |err| {
+            const actual = self.resident.outerDigest() catch |err| {
                 if (physical(err)) return err;
                 return self.mismatch(record.steps.len, .end);
             };
-            defer self.allocator.free(actual);
-            if (!std.mem.eql(u8, actual, end)) return self.mismatch(record.steps.len, .end);
+            if (!std.mem.eql(u8, &actual, &end)) return self.mismatch(record.steps.len, .end);
         }
         return .{ .agreement = .{
             .key = record.key,
@@ -383,7 +383,7 @@ fn compare(expected: Step, actual: Result, work: u64) ?Field {
         .begun => {},
         .published => |value| {
             const other = actual.published;
-            if (!std.mem.eql(u8, value.outcome, other.outcome)) return .outcome;
+            if (!std.mem.eql(u8, &value.outcome, &other.outcome)) return .outcome;
             if (!same(value.checkpoint, other.checkpoint)) return .checkpoint;
             if (!same(value.trace, other.trace)) return .trace;
             if (value.guest_work != other.guest_work) return .guest_work;
@@ -391,14 +391,14 @@ fn compare(expected: Step, actual: Result, work: u64) ?Field {
         .pumped => |value| {
             const other = actual.pumped;
             if (std.meta.activeTag(value) != std.meta.activeTag(other)) return .event;
-            if (value == .event and !std.mem.eql(u8, value.event, other.event)) return .event;
+            if (value == .event and !std.mem.eql(u8, &value.event, &other.event)) return .event;
         },
     }
     if (expected.work != work) return .work;
     return null;
 }
 
-fn same(left: ?[]const u8, right: ?[]const u8) bool {
+fn same(left: ?Digest, right: ?Digest) bool {
     if (left == null or right == null) return left == null and right == null;
-    return std.mem.eql(u8, left.?, right.?);
+    return std.mem.eql(u8, &left.?, &right.?);
 }

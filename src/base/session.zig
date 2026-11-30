@@ -569,6 +569,12 @@ pub const Session = struct {
         return (try self.serializeOn(working, .{ .allocate = allocator }, null)).bytes.?;
     }
 
+    pub fn checkpointDigest(self: *Session) Error![32]u8 {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        _ = try self.serializeOn(self.allocator, .none, &hasher);
+        return hasher.finalResult();
+    }
+
     pub fn serializeCheckpoint(
         self: *Session,
         destination: data.state_image.Destination,

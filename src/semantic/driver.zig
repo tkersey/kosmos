@@ -101,6 +101,11 @@ pub const Outer = union(enum) {
             inline else => |*session| session.checkpoint(a),
         };
     }
+    pub fn checkpointDigest(self: *Outer) ![32]u8 {
+        return switch (self.*) {
+            inline else => |*session| session.checkpointDigest(),
+        };
+    }
     pub fn program(self: *const Outer) data.activation.Program {
         return switch (self.*) {
             inline else => |*session| session.program,

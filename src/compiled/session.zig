@@ -913,6 +913,18 @@ pub const Session = struct {
         return encoded_state;
     }
 
+    fn bridgeDigest(self: *Session) Error![32]u8 {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        const serialized = self.exact().serialize(
+            self.charged(),
+            self.machine(),
+            .none,
+            &hasher,
+        ) catch |err| return internalBridge(err);
+        self.conversion_bytes +|= serialized.length;
+        return hasher.finalResult();
+    }
+
     fn internalBridge(err: Error) Error {
         return if (err == error.InvalidBridge) error.InvalidCompiledBridge else err;
     }
@@ -978,6 +990,23 @@ pub const Session = struct {
         var view = try self.baseView();
         defer view.deinit();
         return view.checkpoint(allocator);
+    }
+
+    pub fn checkpointDigest(self: *Session) Error![32]u8 {
+        if (self.poisoned) return error.InvalidState;
+        switch (self.phase) {
+            .fallback => |*fallback| return fallback.checkpointDigest(),
+            .parked => return self.bridgeDigest(),
+            .stored => |stored| if (!stored.replied) {
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(stored.state, &digest, .{});
+                return digest;
+            },
+            else => {},
+        }
+        var view = try self.baseView();
+        defer view.deinit();
+        return view.checkpointDigest();
     }
 
     pub fn begin(self: *Session) Error!Transaction {
