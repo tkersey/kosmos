@@ -138,6 +138,10 @@ test "the execution Host retains one validated tuple across independent preparat
     role_literals = 0;
     const counts = @import("literals.zig").Test;
     const initial = counts.decodes;
+    try host.releasePrepared(try host.prepare(a, w6.image, .core));
+    try std.testing.expectEqual(0, roles_checked);
+    try std.testing.expectEqual(initial, counts.decodes);
+    try w6.Public.Diagnostics.Certification.attach(host, 1);
     const first = try host.prepare(a, w6.image, .core);
     try std.testing.expect(role_literals != 0);
     try std.testing.expectEqual(role_literals, counts.decodes - initial);

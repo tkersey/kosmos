@@ -18,6 +18,8 @@ const artifact = @import("../semantic/artifact.zig");
 const errors = @import("errors.zig");
 const boundary = @This();
 const lineage_root = @import("../semantic/lineage_root.zig");
+const code_types = @import("../compiled/code.zig");
+const tier_identity = @import("../compiled/identity.zig");
 const Fuel = lineage_root.Fuel;
 
 pub const Realization = enum { core, direct };
@@ -256,17 +258,17 @@ const State = struct {
 
     const Entry = struct { identity: Digest, plan: *session.Plan };
 
-    fn fenced(self: *const State, pair: residents.Pair) bool {
+    fn fenced(self: *const State, artifact_id: Digest, compiler_id: Digest) bool {
         if (self.saturated) return true;
         for (self.fences[0..self.fence_count]) |known| {
-            if (std.mem.eql(u8, &known.artifact, &pair.artifact) and
-                std.mem.eql(u8, &known.compiler, &pair.compiler)) return true;
+            if (std.mem.eql(u8, &known.artifact, &artifact_id) and
+                std.mem.eql(u8, &known.compiler, &compiler_id)) return true;
         }
         return false;
     }
 
     fn fence(self: *State, pair: residents.Pair) void {
-        if (self.fenced(pair)) return;
+        if (self.fenced(pair.artifact, pair.compiler)) return;
         if (self.fence_count == fence_capacity) {
             self.saturated = true;
             return;
@@ -277,14 +279,29 @@ const State = struct {
 
     fn eligible(self: *const State, pair: ?residents.Pair) bool {
         const selected = pair orelse return false;
-        return self.certifier != null and !self.fenced(selected);
+        return self.certifier != null and !self.fenced(selected.artifact, selected.compiler);
     }
 
-    fn executable(self: *const State, prepared: *const session.Prepared) session.Prepared {
+    fn admits(self: *const State, prepared: *const session.Prepared) trusted.Error!bool {
+        if (comptime !code_types.supported) return false;
+        if (prepared.force_base or self.certifier == null) return false;
+        return !self.fenced(try prepared.runtime.identity(), tier_identity.digest());
+    }
+
+    fn executable(
+        self: *const State,
+        prepared: *const session.Prepared,
+    ) trusted.Error!session.Prepared {
         var selected = prepared.*;
-        if (selected.realization == .core and !self.eligible(preparedPair(prepared)))
+        if (selected.realization == .core and !try self.admits(prepared))
             selected.force_base = true;
         return selected;
+    }
+
+    fn select(self: *const State, prepared: *session.Prepared) session.Error!void {
+        if (prepared.realization != .core) return;
+        if (try self.admits(prepared)) return prepared.selectCompiled(self.registry_allocator);
+        try prepared.prepareLiterals();
     }
 
     fn gate(self: *const State, resident: *residents.Resident) !void {
@@ -333,7 +350,7 @@ const State = struct {
 };
 
 fn preparedPair(prepared: *const session.Prepared) ?residents.Pair {
-    if (comptime !@import("../compiled/code.zig").supported) return null;
+    if (comptime !code_types.supported) return null;
     if (prepared.force_base) return null;
     const plan = prepared.plan orelse return null;
     if (!plan.published.load(.acquire)) return null;
@@ -357,10 +374,9 @@ fn prepareRuntime(
     var prepared = try session.Prepared.initWithRuntime(a, image, runtime);
     errdefer prepared.deinit();
     try owner.sharePlan(&prepared);
-    const use_base = force_base or prepared.root == .authored;
-    if (selected == .core and !use_base) try prepared.selectCompiled(owner.registry_allocator);
     prepared.realization = selected;
-    prepared.force_base = use_base;
+    prepared.force_base = force_base or prepared.root == .authored;
+    try owner.select(&prepared);
     return prepared;
 }
 
@@ -665,7 +681,7 @@ pub fn HostOf(comptime compiler: type) type {
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
             defer held.leave();
-            const selected = self.ownerState().executable(held.object);
+            const selected = try held.run(self.ownerState().executable(held.object));
             return held.create(
                 Running,
                 Running.start,
@@ -694,7 +710,7 @@ pub fn HostOf(comptime compiler: type) type {
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
             defer held.leave();
-            const selected = self.ownerState().executable(held.object);
+            const selected = try held.run(self.ownerState().executable(held.object));
             const args = .{ allocator, &selected, state, producer, fuel };
             return held.create(Running, Running.restore, args);
         }
@@ -734,7 +750,7 @@ pub fn HostOf(comptime compiler: type) type {
                 prepared_root.authored.identity,
             )) return errors.checked(error.UnapprovedRoot);
             if (origin != null) try self.authorize(allocator, source, policy);
-            const selected = self.ownerState().executable(held.object);
+            const selected = try held.run(self.ownerState().executable(held.object));
             const arguments = .{ allocator, &selected, source, bytes, verifier, fuel };
             return held.create(Running, Running.restoreCapsule, arguments);
         }
@@ -1189,7 +1205,7 @@ pub fn HostOf(comptime compiler: type) type {
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
             defer held.leave();
-            const arguments = .{ held.object, selected, force_base };
+            const arguments = .{ self.ownerState(), held.object, selected, force_base };
             return held.create(session.Prepared, deriveFrom, arguments);
         }
         fn readRealization(self: *Self, resident: Resident) !runtime_types.Realization {
@@ -1333,7 +1349,10 @@ pub fn Certification(comptime Host: type) type {
                 .executor = executor,
                 .artifact = artifact_id,
                 .pair = pair,
-                .fenced = if (pair) |known| owner.fenced(known) else false,
+                .fenced = if (pair) |known|
+                    owner.fenced(known.artifact, known.compiler)
+                else
+                    false,
                 .owner = owner.certifier != null,
             };
         }
@@ -1361,7 +1380,7 @@ pub fn Certification(comptime Host: type) type {
             const table = Access(Host).objects(host);
             try table.enter();
             defer table.leave();
-            return state(host).fenced(pair);
+            return state(host).fenced(pair.artifact, pair.compiler);
         }
     };
 }
@@ -1419,6 +1438,7 @@ fn viewBinding(
     };
 }
 fn deriveFrom(
+    owner: *const State,
     source: *const session.Prepared,
     selected: runtime_types.Realization,
     force_base: ?bool,
@@ -1426,11 +1446,9 @@ fn deriveFrom(
     if (selected != .core) try @import("../direct/qualification.zig").check(source);
     var copy = try source.clone();
     errdefer copy.deinit();
-    const use_base = force_base orelse (source.root == .authored);
-    if (selected == .core and !use_base)
-        try copy.selectCompiled(copy.plan.?.allocator);
-    copy.force_base = use_base;
+    copy.force_base = force_base orelse (source.root == .authored);
     copy.realization = selected;
+    try owner.select(&copy);
     return copy;
 }
 fn readHooks(prepared: *const session.Prepared) trusted.Error!bool {

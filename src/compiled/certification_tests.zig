@@ -6,6 +6,7 @@ const boundary = @import("../boundary/host.zig");
 const attempts = @import("../semantic/certification.zig");
 const projection = @import("../semantic/projection.zig");
 const w6 = @import("w6.zig");
+const guest = @import("guest.zig");
 const Host = w6.Public.Host;
 const Diagnostics = w6.Public.Diagnostics;
 const Certification = Diagnostics.Certification;
@@ -99,12 +100,16 @@ fn chargeOne(step: *attempts.Step) void {
 test "rewritten execution waits for an attached publication owner" {
     const host = try Host.create(a, .{ .prepared = 1, .resident = 2, .runtime = 0 });
     defer host.destroy() catch @panic("owner test Host");
+    const decodes = guest.Test.decodes;
     const prepared = try host.prepare(a, w6.image, .core);
     defer host.releasePrepared(prepared) catch @panic("owner test preparation");
-    try std.testing.expect(try Diagnostics.selection(host, prepared) == .compiled);
+    try std.testing.expect(try Diagnostics.selection(host, prepared) == .pending);
     const unowned = try restore(host, prepared);
     defer host.discardResident(unowned) catch @panic("unowned resident");
     try std.testing.expectEqual(.base, (try Diagnostics.physical(host, unowned)).executor);
+    try std.testing.expect(try Diagnostics.selection(host, prepared) == .pending);
+    try std.testing.expectEqual(null, try Certification.planned(host, prepared));
+    try std.testing.expectEqual(decodes, guest.Test.decodes);
     try std.testing.expectError(error.InvalidState, Certification.arm(host, unowned, .{
         .issuer = issuer,
         .sequence = 1,
@@ -114,6 +119,8 @@ test "rewritten execution waits for an attached publication owner" {
     const owned = try restore(host, prepared);
     defer host.discardResident(owned) catch @panic("owned resident");
     try std.testing.expectEqual(.compiled, (try Diagnostics.physical(host, owned)).executor);
+    try std.testing.expect(try Diagnostics.selection(host, prepared) == .compiled);
+    try std.testing.expect(guest.Test.decodes > decodes);
     try Certification.detach(host);
     const published = try host.publish(owned, .{ .encoded = a }, .none, .{
         .quantum = w6.quantum,
@@ -122,6 +129,28 @@ test "rewritten execution waits for an attached publication owner" {
     const physical = try Diagnostics.physical(host, owned);
     try std.testing.expectEqual(.base, physical.executor);
     try std.testing.expectEqual(1, physical.deopts.retired);
+}
+
+test "a fenced pair prepares and restores on base without compiling" {
+    const host = try Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 0 });
+    defer host.destroy() catch @panic("fenced Host");
+    try Certification.attach(host, issuer);
+    const packaged = @import("packaged_runtime").bytes;
+    try Certification.importFence(host, .{
+        .artifact = @import("../semantic/artifact.zig").digest(packaged),
+        .compiler = @import("identity.zig").digest(),
+        .code = @splat(0),
+    });
+    const decodes = guest.Test.decodes;
+    const prepared = try host.prepare(a, w6.image, .core);
+    defer host.releasePrepared(prepared) catch @panic("fenced preparation");
+    try std.testing.expect(try Diagnostics.selection(host, prepared) == .pending);
+    const resident = try restore(host, prepared);
+    defer host.discardResident(resident) catch @panic("fenced resident");
+    try std.testing.expectEqual(.base, (try Diagnostics.physical(host, resident)).executor);
+    try std.testing.expect(try Diagnostics.selection(host, prepared) == .pending);
+    try std.testing.expectEqual(null, try Certification.planned(host, prepared));
+    try std.testing.expectEqual(decodes, guest.Test.decodes);
 }
 
 test "every W6 publication on T agrees with its own base replay from the live start" {

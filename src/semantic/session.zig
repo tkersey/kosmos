@@ -55,6 +55,7 @@ pub const Plan = struct {
     references: std.atomic.Value(usize) = .init(1),
     busy: std.atomic.Value(bool) = .init(false),
     published: std.atomic.Value(bool) = .init(false),
+    based: std.atomic.Value(bool) = .init(false),
     code: ?*driver.CompiledCode = null,
     refusal: ?code_types.Refusal = null,
     base_core: ?*artifact.Core = null,
@@ -84,23 +85,32 @@ pub const Plan = struct {
         if (self.published.load(.acquire)) return self.code;
         if (self.busy.swap(true, .acquire)) return null;
         defer {
-            if (self.code != null or self.base_core != null) self.published.store(true, .release);
+            if (self.settled()) self.published.store(true, .release);
             self.busy.store(false, .release);
         }
-        if (self.code) |code| return code;
-        if (self.refusal) |refusal| if (refusal != .allocation) {
-            try self.prepareBase(selected);
-            return null;
-        };
-        const args = .{ a, selected.core, &self.refusal };
-        switch (try repr.decide(.selection, driver.CompiledCode.create, args)) {
-            .done => |code| self.code = code,
-            .refused => self.refusal = .allocation,
+        if (!self.settled()) {
+            const args = .{ a, selected.core, &self.refusal };
+            switch (try repr.decide(.selection, driver.CompiledCode.create, args)) {
+                .done => |code| self.code = code,
+                .refused => self.refusal = .allocation,
+            }
         }
-        if (self.refusal) |reason| if (reason != .allocation) {
-            try self.prepareBase(selected);
-        };
+        if (self.code == null and self.settled()) try self.prepareBase(selected);
         return self.code;
+    }
+
+    fn settled(self: *const Plan) bool {
+        if (self.code != null) return true;
+        const reason = self.refusal orelse return false;
+        return reason != .allocation;
+    }
+
+    fn prepareLiterals(self: *Plan, selected: trusted.View) !void {
+        if (self.based.load(.acquire)) return;
+        if (self.published.load(.acquire) and self.code != null) return;
+        if (self.busy.swap(true, .acquire)) return;
+        defer self.busy.store(false, .release);
+        try self.prepareBase(selected);
     }
 
     fn prepareBase(self: *Plan, selected: trusted.View) !void {
@@ -118,6 +128,7 @@ pub const Plan = struct {
             count += 1;
         }
         self.base_core = selected.core;
+        self.based.store(true, .release);
     }
 
     fn keepBase(context: *anyopaque) void {
@@ -131,9 +142,9 @@ pub const Plan = struct {
     }
 
     pub fn baseLiterals(self: *Plan) ?base_literal.Lease {
-        if (!self.published.load(.acquire)) return null;
-        if (self.code) |code| return code.literalLease();
-        const core = self.base_core orelse return null;
+        if (self.published.load(.acquire)) if (self.code) |code| return code.literalLease();
+        if (!self.based.load(.acquire)) return null;
+        const core = self.base_core.?;
         return .{
             .artifact_id = core.identity,
             .roles = self.base_entries,
@@ -259,6 +270,10 @@ pub const Prepared = struct {
         const plan = self.plan orelse return error.InvalidState;
         _ = try self.selectGuest(try plan.select(a, try trusted.view(&self.runtime)));
         self.force_base = false;
+    }
+    pub fn prepareLiterals(self: *Prepared) !void {
+        const plan = self.plan orelse return error.InvalidState;
+        try plan.prepareLiterals(try trusted.view(&self.runtime));
     }
     pub fn selection(self: *const Prepared) Selection {
         if (self.force_base) return .base;

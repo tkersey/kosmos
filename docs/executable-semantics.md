@@ -350,8 +350,11 @@ the selection; `Host.residentRealization` reports a lockstep resident as
 `kernel-realization` build option selects the realization of the ABI 6 kernel and
 the native fixture peer.
 
-The first eligible core start or restore compiles the bound runtime’s main and projector.
-Derived preparations share the result. A refused translation leaves the base available.
+Tier T compiles only for a core preparation that can run it: the Host has an attached
+publication owner and the (artifact, compiler) pair is unfenced. Preparing or deriving such a
+preparation compiles the bound runtime’s five roles; otherwise its first eligible start or
+restore does. A core preparation without an owner allocates no tier T code. Preparations of
+one artifact on a Host share one plan. A refused translation leaves the base available.
 `Diagnostics.deriveBase` selects the base reference, `Diagnostics.selection` reads the
 preparation’s decision and `Diagnostics.physical` reads the resident’s executor and counters.
 A finite outer pump advances within the supplied base-transition budget.
