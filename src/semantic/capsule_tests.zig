@@ -762,7 +762,7 @@ fn advanceRecovery(selected: *trusted.Artifact, prepared: *base.Prepared) !void 
             a,
             &owner.outer,
             try driver.runtime(&owner),
-            try owner.guest.admitted(),
+            try owner.realized(),
         );
         try std.testing.expect(inspected.committed != 0);
         cuts += 1;
@@ -842,7 +842,7 @@ fn restoreTerminatorCut(
         a,
         &owner.outer,
         try driver.runtime(owner),
-        try owner.guest.admitted(),
+        try owner.realized(),
     );
     try std.testing.expect(inspected.committed > 0);
     const provenance: capsule.Provenance = .{
@@ -1744,7 +1744,7 @@ fn inspectCloneCursor(
             a,
             &owner.outer,
             try driver.runtime(owner),
-            try owner.guest.admitted(),
+            try owner.realized(),
         );
         try std.testing.expect(inspection.committed > 0);
     }
@@ -1794,7 +1794,7 @@ fn transferCloneRegion(
         a,
         &owner.outer,
         try driver.runtime(owner),
-        try owner.guest.admitted(),
+        try owner.realized(),
     );
     try std.testing.expect(inspection.committed > 0);
     const provenance: capsule.Provenance = .{

@@ -928,7 +928,7 @@ pub const Session = struct {
             self.allocator,
             &self.driver.outer,
             try driver.runtime(&self.driver),
-            try self.driver.guest.admitted(),
+            try self.driver.realized(),
             fuel,
         );
         defer state.deinit();

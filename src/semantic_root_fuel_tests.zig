@@ -439,7 +439,7 @@ fn cloneValidated(owner: *driver.Driver) !bool {
         a,
         &owner.outer,
         try driver.runtime(owner),
-        try owner.guest.admitted(),
+        try owner.realized(),
         &fuel,
     );
     return inspection.clone_contexts != 0;

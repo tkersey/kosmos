@@ -17,6 +17,29 @@ pub const Test = if (builtin.is_test) struct {
     pub threadlocal var decodes: usize = 0;
 } else void;
 
+pub const Inputs = struct {
+    proven: [4][4]std.atomic.Value(usize) = @splat(@splat(.init(unproven))),
+
+    const unproven = std.math.maxInt(usize);
+
+    pub fn holds(
+        self: *const Inputs,
+        helper: usize,
+        position: usize,
+        schema: data.program.Id,
+    ) bool {
+        if (helper >= self.proven.len or position >= self.proven[helper].len) return false;
+        const index = std.math.cast(usize, schema) orelse return false;
+        return index != unproven and self.proven[helper][position].load(.acquire) == index;
+    }
+
+    pub fn record(self: *Inputs, helper: usize, position: usize, schema: data.program.Id) void {
+        if (helper >= self.proven.len or position >= self.proven[helper].len) return;
+        const index = std.math.cast(usize, schema) orelse return;
+        self.proven[helper][position].store(index, .release);
+    }
+};
+
 pub const Binding = struct {
     allocator: std.mem.Allocator,
     references: std.atomic.Value(usize) = .init(1),
@@ -31,6 +54,7 @@ pub const Binding = struct {
     budget: Budget,
     heap: repr.Heap,
     word: repr.Word = 0,
+    inputs: Inputs = .{},
 
     pub const State = enum(u8) { cold, preparing, ready, allocation, excess };
 

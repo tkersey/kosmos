@@ -321,3 +321,31 @@ test "a live resident retains its guest and plan after Host cache eviction" {
     try std.testing.expectEqual(decodes, guest.Test.decodes);
     try std.testing.expectEqual(encodes, guest.Test.encodes);
 }
+
+test "a failed program derivation stays underived and its retry derives once" {
+    var shared = try core.Prepared.initRealization(a, w6.image, .core);
+    defer shared.deinit();
+    const binding = shared.binding.?;
+    const projection = @import("../semantic/projection.zig");
+    const expected = try projection.plannedBytes(a, try shared.guest.admitted());
+    defer a.free(expected);
+    const parent = binding.allocator;
+    defer binding.allocator = parent;
+    const encodes = guest.Test.encodes;
+    for (0..1 << 16) |index| {
+        var failing: std.testing.FailingAllocator = .init(parent, .{ .fail_index = index });
+        binding.allocator = failing.allocator();
+        const derived = binding.literal() catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(binding.encoded.load(.acquire) == null);
+            try std.testing.expectEqual(encodes, guest.Test.encodes);
+            continue;
+        };
+        binding.allocator = parent;
+        try std.testing.expect(index != 0);
+        try std.testing.expectEqualSlices(u8, expected, derived.bytes);
+        try std.testing.expectEqual(encodes + 1, guest.Test.encodes);
+        return;
+    }
+    return error.Unexhausted;
+}

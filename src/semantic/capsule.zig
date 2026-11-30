@@ -117,7 +117,7 @@ pub fn publishWithFuel(
         a,
         &pump.outer,
         selected,
-        try pump.guest.admitted(),
+        try pump.realized(),
         fuel,
     );
     if (pump.operation != .initialize and
@@ -613,7 +613,7 @@ fn custodyCut(
         a,
         &owner.outer,
         try driver.runtime(owner),
-        try owner.guest.admitted(),
+        try owner.realized(),
         fuel,
     );
 }
@@ -646,7 +646,7 @@ fn validateRestored(
             a,
             &result.outer,
             try driver.runtime(result),
-            try result.guest.admitted(),
+            try result.realized(),
             fuel,
         );
         if (result.operation != .initialize and

@@ -545,7 +545,7 @@ const Faulted = struct {
                 }
                 const guest = try pair.candidate.guest.admitted();
                 const selected = try @import("../semantic/driver.zig").runtime(&pair.candidate);
-                var cut = try realization.guestCut(a, outer, selected, guest);
+                var cut = try realization.guestCut(a, outer, selected, .{ .admitted = guest });
                 cut.deinit();
             },
             .selection => {

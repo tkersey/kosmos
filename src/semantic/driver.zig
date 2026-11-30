@@ -620,13 +620,17 @@ pub const Driver = struct {
         return data.state_image.emitWith(self.allocator, canonical.state, a);
     }
 
+    pub fn realized(self: *Driver) !@import("realization.zig").Guest {
+        return .{ .admitted = try self.guest.admitted(), .program = self.binding };
+    }
+
     fn projectState(self: *Driver, fuel: *Fuel) !data.state_image.Owned {
         if (self.operation != null) return error.GuestCutUnavailable;
         return @import("realization.zig").guestCutWithFuel(
             self.allocator,
             &self.outer,
             try runtime(self),
-            try self.guest.admitted(),
+            try self.realized(),
             fuel,
         );
     }

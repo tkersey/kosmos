@@ -264,7 +264,7 @@ test "packaged specialized realization carries independently checked recovery an
             a,
             &pump.outer,
             try driver.runtime(&pump),
-            guest,
+            try pump.realized(),
         );
         try std.testing.expect(inspected.committed > 0);
     }

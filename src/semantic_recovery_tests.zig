@@ -253,7 +253,7 @@ const Run = struct {
                 a,
                 &owner.outer,
                 try driver.runtime(owner),
-                try owner.guest.admitted(),
+                try owner.realized(),
             );
             if (anchor.role == .clone_context and inspected.clone_contexts != 0) {
                 if (self.sites.len == 0)

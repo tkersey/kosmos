@@ -258,7 +258,10 @@ const workloads = @import("../semantic_workloads.zig");
 
 fn cut(driver_value: *driver.Driver, guest: *const data.program_image.Admitted) !void {
     const selected = try driver.runtime(driver_value);
-    var state = try realization.guestCut(a, &driver_value.outer, selected, guest);
+    var state = try realization.guestCut(a, &driver_value.outer, selected, .{
+        .admitted = guest,
+        .program = driver_value.binding,
+    });
     state.deinit();
 }
 
@@ -472,7 +475,7 @@ test "W6 cuts match base bytes through the allocation sweep and count native suc
         a,
         &pair.reference.outer,
         try driver.runtime(&pair.reference),
-        guest,
+        try pair.reference.realized(),
     );
     defer expected.deinit();
     const bytes = try data.state_image.emit(a, expected.state);
@@ -487,7 +490,7 @@ test "W6 cuts match base bytes through the allocation sweep and count native suc
             injector.allocator(),
             &pair.candidate.outer,
             try driver.runtime(&pair.candidate),
-            guest,
+            .{ .admitted = guest },
         );
         defer state.deinit();
         const actual = try data.state_image.emit(a, state.state);
@@ -654,6 +657,113 @@ test "nested W6 begin and inspection of a poisoned compiled outer return Invalid
     const guest = try pair.candidate.guest.admitted();
     try std.testing.expectError(
         error.InvalidState,
-        realization.inspect(a, outer, try driver.runtime(&pair.candidate), guest),
+        realization.inspect(a, outer, try driver.runtime(&pair.candidate), .{ .admitted = guest }),
     );
+}
+
+const bound = @import("guest.zig").Test;
+const base_session = @import("../base/session.zig");
+const w6_publications = 11;
+
+fn publishAll(owner: Resident) !usize {
+    var publisher: w6.Publisher = .{ .allocator = a, .resident = owner };
+    defer publisher.deinit();
+    for (1..w6.publications_max + 1) |count| {
+        _ = try publisher.publish(a);
+        if (!publisher.finished) continue;
+        try Resident.close(&publisher.resident);
+        return count;
+    }
+    return error.Runaway;
+}
+
+test "base publications derive each prepared guest program once and decide its helper schema once" {
+    var restored = try core.Prepared.initRealization(a, w6.image, .core);
+    defer restored.deinit();
+    const chain_image = try workloads.image(a, .scalar_chain);
+    defer a.free(chain_image);
+    var started = try core.Prepared.initRealization(a, chain_image, .core);
+    defer started.deinit();
+    try std.testing.expect(restored.selection() == .base and started.selection() == .base);
+    const chain_arguments = try workloads.arguments(a, .scalar_chain, 0);
+    defer a.free(chain_arguments);
+    const encodes = bound.encodes;
+    const derivations = realization.Test.derivations;
+    const comparisons = realization.Test.comparisons;
+    const chain = try Resident.start(a, &started, chain_arguments);
+    try std.testing.expectEqual(1, try publishAll(chain));
+    for (0..3) |_| try std.testing.expectEqual(
+        w6_publications,
+        try publishAll(try Resident.restore(a, &restored, w6.state)),
+    );
+    try std.testing.expectEqual(encodes + 2, bound.encodes);
+    try std.testing.expectEqual(derivations, realization.Test.derivations);
+    try std.testing.expectEqual(comparisons + 2, realization.Test.comparisons);
+}
+
+test "a forged base program parameter is refused at the next cut through the bound guest" {
+    var shared = try core.Prepared.initRealization(a, w6.image, .core);
+    defer shared.deinit();
+    var pair = try w6.Pair.init(a, &shared);
+    defer pair.deinit();
+    const owner = &pair.reference;
+    const selected = try driver.runtime(owner);
+    const forged = try forgedKillRows(try owner.guest.admitted());
+    defer a.free(forged);
+    const arguments = try std.mem.concat(a, u8, &.{ forged, owner.initial });
+    defer a.free(arguments);
+    const replaced = try base_session.Session.start(
+        a,
+        selected.executable(),
+        arguments,
+        selected.bridge(),
+    );
+    var original = owner.outer.base;
+    owner.outer.base = replaced;
+    original.deinit();
+    var pumped = try owner.pump(null);
+    pumped.deinit();
+    try std.testing.expect(owner.binding != null);
+    const derivations = realization.Test.derivations;
+    try std.testing.expectError(error.GuestIdentityMismatch, owner.checkpoint(a));
+    try std.testing.expectEqual(derivations, realization.Test.derivations);
+}
+
+test "two guests alternating on one artifact cut against their own bound programs" {
+    var w6_shared = try core.Prepared.initRealization(a, w6.image, .core);
+    defer w6_shared.deinit();
+    const other_image = try workloads.image(a, .scalar_chain);
+    defer a.free(other_image);
+    var other_guest = try core.Prepared.Guest.init(a, other_image);
+    defer other_guest.deinit();
+    var other_shared = try core.Prepared.initWithGuestAndRuntime(
+        a,
+        &other_guest,
+        &w6_shared.runtime,
+    );
+    defer other_shared.deinit();
+    var left = try w6.Pair.init(a, &w6_shared);
+    defer left.deinit();
+    try left.pump();
+    const arguments = try workloads.arguments(a, .scalar_chain, 0);
+    defer a.free(arguments);
+    var right = try driver.Driver.startOuter(
+        a,
+        &other_shared.guest,
+        &other_shared.runtime,
+        .{ .arguments = arguments },
+        null,
+    );
+    defer right.deinit();
+    var pumped = try right.pump(null);
+    pumped.deinit();
+    const derivations = realization.Test.derivations;
+    for (0..2) |_| for ([2]*driver.Driver{ &left.reference, &right }) |owner| {
+        const checkpoint = try owner.checkpoint(a);
+        defer a.free(checkpoint);
+        const crossed = if (owner == &right) &left.reference else &right;
+        const foreign = try crossed.guest.admitted();
+        try std.testing.expectError(error.GuestIdentityMismatch, cut(owner, foreign));
+    };
+    try std.testing.expectEqual(derivations + 4, realization.Test.derivations);
 }

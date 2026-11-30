@@ -11,9 +11,26 @@ const compiled = @import("../compiled/session.zig");
 const repr = @import("../compiled/repr.zig");
 const Code = @import("../compiled/code.zig").Code;
 const Values = @import("../interpreter_v2/values.zig").Values;
+const Binding = @import("../compiled/guest.zig").Binding;
+const builtin = @import("builtin");
 const lineage_root = @import("lineage_root.zig");
 const Fuel = lineage_root.Fuel;
 const g = data.graph;
+
+pub const Guest = struct {
+    admitted: *const data.program_image.Admitted,
+    program: ?*Binding = null,
+
+    fn lease(self: Guest, selected: trusted.View) ?*Binding {
+        const owned = self.program orelse return null;
+        return if (owned.matches(self.admitted.identity(), selected.identity())) owned else null;
+    }
+};
+
+pub const Test = if (builtin.is_test) struct {
+    pub threadlocal var derivations: usize = 0;
+    pub threadlocal var comparisons: usize = 0;
+} else void;
 
 pub const Inspection = struct {
     committed: usize = 0,
@@ -25,7 +42,7 @@ pub fn inspect(
     a: std.mem.Allocator,
     outer: *driver.Outer,
     selected: trusted.View,
-    guest: *const data.program_image.Admitted,
+    guest: Guest,
 ) !Inspection {
     var fuel: Fuel = .unbounded;
     return inspectWithFuel(a, outer, selected, guest, &fuel);
@@ -35,7 +52,7 @@ pub fn inspectWithFuel(
     a: std.mem.Allocator,
     outer: *driver.Outer,
     selected: trusted.View,
-    guest: *const data.program_image.Admitted,
+    guest: Guest,
     fuel: *Fuel,
 ) !Inspection {
     try fuel.admit(try lineage_root.of(a, selected));
@@ -49,7 +66,7 @@ fn inspectBase(
     a: std.mem.Allocator,
     session: *base.Session,
     selected: trusted.View,
-    guest: *const data.program_image.Admitted,
+    guest: Guest,
     fuel: *Fuel,
 ) !Inspection {
     var result: Inspection = .{};
@@ -101,7 +118,7 @@ pub fn guestCut(
     a: std.mem.Allocator,
     outer: *driver.Outer,
     selected: trusted.View,
-    guest: *const data.program_image.Admitted,
+    guest: Guest,
 ) !data.state_image.Owned {
     var fuel: Fuel = .unbounded;
     return guestCutWithFuel(a, outer, selected, guest, &fuel);
@@ -111,7 +128,7 @@ pub fn guestCutWithFuel(
     a: std.mem.Allocator,
     outer: *driver.Outer,
     selected: trusted.View,
-    guest: *const data.program_image.Admitted,
+    guest: Guest,
     fuel: *Fuel,
 ) !data.state_image.Owned {
     try fuel.admit(try lineage_root.of(a, selected));
@@ -124,7 +141,7 @@ pub fn custodyCutWithFuel(
     a: std.mem.Allocator,
     outer: *driver.Outer,
     selected: trusted.View,
-    guest: *const data.program_image.Admitted,
+    guest: Guest,
     fuel: *Fuel,
 ) !data.state_image.Owned {
     if (outer.baseSession()) |session| return baseCutWithFuel(a, session, selected, guest, fuel);
@@ -139,7 +156,7 @@ fn served(
     a: std.mem.Allocator,
     outer: *driver.Outer,
     selected: trusted.View,
-    guest: *const data.program_image.Admitted,
+    guest: Guest,
     fuel: *Fuel,
 ) !?data.state_image.Owned {
     if (comptime !@import("../compiled/code.zig").supported) return null;
@@ -167,7 +184,7 @@ fn compiledCut(
     owner: std.mem.Allocator,
     session: *compiled.Session,
     selected: trusted.View,
-    guest: *const data.program_image.Admitted,
+    guest: Guest,
     work: *compiled.Session.ProjectionWork,
 ) !?data.state_image.Owned {
     var metered: repr.Metered = .{ .parent = owner };
@@ -204,7 +221,7 @@ fn compiledCut(
     defer projected.deinit(a);
     const native: repr.Native = .{ .word = machine, .schema = machine_schema, .owned = false };
     if (try session.project(a, native, &projected, work) != .projected) return null;
-    var canonical = try admitProjection(a, guest, projected.items);
+    var canonical = try admitProjection(a, guest.admitted, projected.items);
     session.cuts += 1;
     canonical.arena.child_allocator = owner;
     return canonical;
@@ -213,12 +230,17 @@ fn compiledCut(
 fn sameGuest(
     a: std.mem.Allocator,
     session: *compiled.Session,
-    guest: *const data.program_image.Admitted,
+    guest: Guest,
     schema: data.program.Id,
 ) !bool {
-    const identity = guest.identity();
+    const identity = guest.admitted.identity();
     if (session.verified_guest) |verified| if (std.mem.eql(u8, &verified, &identity)) return true;
-    const expected = try projection.bytesForSchema(a, guest, session.program.schemas, schema);
+    const expected = try projection.bytesForSchema(
+        a,
+        guest.admitted,
+        session.program.schemas,
+        schema,
+    );
     defer a.free(expected);
     if (!std.mem.eql(u8, expected, session.program_bytes)) return false;
     session.verified_guest = identity;
@@ -229,7 +251,7 @@ pub fn baseCut(
     a: std.mem.Allocator,
     session: *base.Session,
     selected: trusted.View,
-    guest: *const data.program_image.Admitted,
+    guest: Guest,
 ) !data.state_image.Owned {
     var fuel: Fuel = .unbounded;
     return baseCutWithFuel(a, session, selected, guest, &fuel);
@@ -239,7 +261,7 @@ pub fn baseCutWithFuel(
     a: std.mem.Allocator,
     session: *base.Session,
     selected: trusted.View,
-    guest: *const data.program_image.Admitted,
+    guest: Guest,
     fuel: *Fuel,
 ) !data.state_image.Owned {
     try fuel.admit(try lineage_root.of(a, selected));
@@ -275,25 +297,17 @@ fn reify(
     a: std.mem.Allocator,
     session: *base.Session,
     selected: trusted.View,
-    guest: *const data.program_image.Admitted,
+    guest: Guest,
     values: *Values,
     machine: g.Value,
     fuel: *Fuel,
 ) !data.state_image.Owned {
-    try bindGuest(
-        a,
-        values,
-        machine,
-        guest,
-        selected.bundle().recovery.layout.machine_program,
-    );
-    const input = try arguments(
-        a,
-        session.program.schemas,
-        values,
-        &.{machine},
-        selected.helpers()[0],
-    );
+    try bindGuest(a, values, machine, guest, selected);
+    const input = try arguments(a, session.program.schemas, values, &.{machine}, .{
+        .selected = selected,
+        .index = 0,
+        .lease = guest.lease(selected),
+    });
     defer a.free(input);
     var helper = try base.Session.start(a, selected.helperExecutable(0), input, .{});
     defer helper.deinit();
@@ -302,7 +316,7 @@ fn reify(
     }
     const outcome = try lineage_root.run(&helper, fuel);
     if (outcome != .completed) return error.InvalidRecovery;
-    return admitProjection(a, guest, try helper.bytes(&outcome.completed));
+    return admitProjection(a, guest.admitted, try helper.bytes(&outcome.completed));
 }
 
 fn admitProjection(
@@ -322,17 +336,25 @@ fn bindGuest(
     a: std.mem.Allocator,
     values: *Values,
     machine: g.Value,
-    guest: *const data.program_image.Admitted,
-    program_field: u64,
+    guest: Guest,
+    selected: trusted.View,
 ) !void {
-    const program = try privateField(values, machine, program_field);
-    const expected = try projection.bytesForSchema(a, guest, values.schemas, program.schema);
-    defer a.free(expected);
-    if (!std.mem.eql(
-        u8,
-        expected,
-        try values.bytes(&program),
-    )) return error.GuestIdentityMismatch;
+    const layout = selected.bundle().recovery.layout;
+    const program = try privateField(values, machine, layout.machine_program);
+    const lease = guest.lease(selected);
+    const bound = if (lease) |owned| owned.schema == program.schema else false;
+    const expected = if (bound) (try lease.?.literal()).bytes else derived: {
+        if (builtin.is_test) Test.derivations += 1;
+        break :derived try projection.bytesForSchema(
+            a,
+            guest.admitted,
+            values.schemas,
+            program.schema,
+        );
+    };
+    defer if (!bound) a.free(expected);
+    if (!std.mem.eql(u8, expected, try values.bytes(&program)))
+        return error.GuestIdentityMismatch;
 }
 
 fn privateField(values: *Values, value: g.Value, index: u64) !g.Value {
@@ -344,21 +366,43 @@ fn privateField(values: *Values, value: g.Value, index: u64) !g.Value {
     return fields.fields[@intCast(index)];
 }
 
+const Helper = struct {
+    selected: trusted.View,
+    index: usize,
+    lease: ?*Binding,
+
+    fn accepts(
+        self: Helper,
+        a: std.mem.Allocator,
+        schemas: []const data.program.Schema,
+        schema: data.program.Id,
+        position: usize,
+    ) !bool {
+        const program = self.selected.helpers()[self.index].program();
+        const entry = program.functions[@intCast(program.roots.entry)];
+        const input = entry.layout.slots[@intCast(entry.inputs[position])];
+        if (self.lease) |owned| if (owned.inputs.holds(self.index, position, schema)) return true;
+        if (builtin.is_test) Test.comparisons += 1;
+        if (!try Code.sameSchema(a, schemas, schema, program.schemas, input)) return false;
+        if (self.lease) |owned| owned.inputs.record(self.index, position, schema);
+        return true;
+    }
+};
+
 fn arguments(
     a: std.mem.Allocator,
     schemas: []const data.program.Schema,
     values: *Values,
     parameters: []const g.Value,
-    helper: *const data.program_image.Admitted,
+    helper: Helper,
 ) ![]u8 {
-    const program = helper.program();
+    const program = helper.selected.helpers()[helper.index].program();
     const entry = program.functions[@intCast(program.roots.entry)];
     if (entry.inputs.len != parameters.len) return error.InvalidRecovery;
     var bytes: std.ArrayList(u8) = .empty;
     errdefer bytes.deinit(a);
-    for (parameters, entry.inputs) |parameter, slot| {
-        const input = entry.layout.slots[@intCast(slot)];
-        if (!try Code.sameSchema(a, schemas, parameter.schema, program.schemas, input))
+    for (parameters, 0..) |parameter, position| {
+        if (!try helper.accepts(a, schemas, parameter.schema, position))
             return error.InvalidRecovery;
         try bytes.appendSlice(a, try values.bytes(&parameter));
     }
@@ -369,7 +413,7 @@ fn inspectAnchor(
     temporary: std.mem.Allocator,
     session: *base.Session,
     selected: trusted.View,
-    guest: *const data.program_image.Admitted,
+    guest: Guest,
     values: *Values,
     anchor: artifact.Anchor,
     parameters: []const g.Value,
@@ -397,14 +441,12 @@ fn inspectAnchor(
                 try privateField(values, parameters[0], layout.clone_machine)
             else
                 parameters[0];
-            try bindGuest(temporary, values, machine, guest, layout.machine_program);
-            const bytes = try arguments(
-                temporary,
-                session.program.schemas,
-                values,
-                parameters,
-                selected.helpers()[helper_index],
-            );
+            try bindGuest(temporary, values, machine, guest, selected);
+            const bytes = try arguments(temporary, session.program.schemas, values, parameters, .{
+                .selected = selected,
+                .index = helper_index,
+                .lease = guest.lease(selected),
+            });
             var validator = try base.Session.start(
                 temporary,
                 selected.helperExecutable(helper_index),
