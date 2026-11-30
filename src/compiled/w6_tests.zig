@@ -286,6 +286,9 @@ test "W6 cuts reject another guest and reject a changed parked program field" {
         forgedEdgeMove,
         forgedCaptureRow,
         forgedEntryRow,
+        forgedWord,
+        forgedOperandShape,
+        forgedTargetShape,
     };
     for (forgeries) |forge| {
         const bytes = try forge(try pair.candidate.guest.admitted());
@@ -721,6 +724,8 @@ test "a forged base program parameter is refused at the next cut through the bou
     try refusesForgedBase(forgedPreparedStep);
     try refusesForgedBase(forgedEdgeKill);
     try refusesForgedBase(forgedCaptureRow);
+    try refusesForgedBase(forgedWord);
+    try refusesForgedBase(forgedOperandShape);
 }
 
 fn refusesForgedBase(forge: *const fn (*const data.program_image.Admitted) anyerror![]u8) !void {
@@ -855,6 +860,45 @@ fn forgedCaptureRow(guest: *const data.program_image.Admitted) ![]u8 {
     return forgedPrepared(guest, struct {
         fn forge(record: *projection.Prepared) bool {
             for (record.exits) |exit| if (flipFirst(exit.capture)) return true;
+            return false;
+        }
+    }.forge);
+}
+
+fn forgedWord(guest: *const data.program_image.Admitted) ![]u8 {
+    return forgedPrepared(guest, struct {
+        fn forge(record: *projection.Prepared) bool {
+            for (record.steps) |block| for (block) |*step| {
+                if (step.route != .word) continue;
+                @constCast(step).word ^= 1;
+                return true;
+            };
+            return false;
+        }
+    }.forge);
+}
+
+fn forgedOperandShape(guest: *const data.program_image.Admitted) ![]u8 {
+    return forgedPrepared(guest, struct {
+        fn forge(record: *projection.Prepared) bool {
+            for (record.steps) |block| for (block) |*step| {
+                const operand = step.operand orelse continue;
+                @constCast(step).operand = .{ .mask = operand.mask, .sign = operand.sign ^ 1 };
+                return true;
+            };
+            return false;
+        }
+    }.forge);
+}
+
+fn forgedTargetShape(guest: *const data.program_image.Admitted) ![]u8 {
+    return forgedPrepared(guest, struct {
+        fn forge(record: *projection.Prepared) bool {
+            for (record.steps) |block| for (block) |*step| {
+                if (step.operand == null) continue;
+                @constCast(step).target.mask ^= 1;
+                return true;
+            };
             return false;
         }
     }.forge);

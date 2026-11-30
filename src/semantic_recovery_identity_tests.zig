@@ -88,12 +88,22 @@ fn checkVerifierWork(bundle: artifact.Bundle, proof: compiler.RecoveryDerivation
         error.Capacity,
         spec.validate(a, &definition, original, proof, bundle, scratch_bytes, &budget),
     );
+    var guest_left = guest_cost;
+    _ = try @import("semantic/projection.zig").format(
+        original.schemas,
+        definition.machine.program,
+        &guest_left,
+    );
+    try std.testing.expectError(
+        error.RelationLimit,
+        spec.validateGuest(a, guest, known, limits.lowering_bytes, &guest_left),
+    );
     var work = guest_cost;
     try std.testing.expectError(
         error.RelationLimit,
         spec.validate(a, &definition, original, proof, bundle, limits.lowering_bytes, &work),
     );
-    try std.testing.expectEqual(0, work);
+    try std.testing.expectEqual(guest_left, work);
 }
 
 fn checkHostEvidenceLimit(bundle: artifact.Bundle) !void {

@@ -40,7 +40,7 @@ pub fn define(b: *source.Builder, machine: machines.Definition) Error!Definition
             e.integer,
             instruction_schema,
             ids,
-            e.integer,
+            try projection.schema(projection.Step, b),
             e.integer,
             flags,
         }, result, &.{}, &.{}),
@@ -210,16 +210,16 @@ fn emitInstruction(machine: machines.Definition, e: Author, d: Definition) Error
         data.activation.Block,
         "instructions",
     )), at);
-    const destination_type = try e.required(slots, try e.field(descriptor, machines.index(
-        data.activation.Instruction,
-        "destination",
-    )));
+    const prepared = try e.required(try e.required(try e.field(
+        try @import("edges.zig").prepared(e, selected_program),
+        machines.index(projection.Prepared, "steps"),
+    ), address), at);
     const copies = try e.field(try e.field(
         selected_program,
         machines.index(projection.Program, "uses"),
     ), machines.index(data.traits.Facts, "copy"));
     try e.b.define(d.instruction, try e.call(d.instruction_at, &.{
-        activation, at, descriptor, slots, destination_type, address, copies,
+        activation, at, descriptor, slots, prepared, address, copies,
     }));
 }
 
@@ -611,8 +611,7 @@ const TransitionBuilder = struct {
         try b.define(self.d.instruction_at, try b.bind(self.evaluated, try e.call(
             self.evaluate.evaluate,
             &.{
-                self.input,         self.frame,  self.instruction,
-                self.result_schema, self.layout,
+                self.input, self.frame, self.instruction, self.result_schema,
             },
         ), dispatch));
         try emitInstruction(self.machine, e, self.d);
@@ -875,8 +874,7 @@ fn emitLoop(e: Author, machine: machines.Definition, d: RunParts) Error!void {
         p.machine,
         p.frame,
         try b.reference(v.descriptor),
-        try e.field(record, machines.index(projection.Step, "result")),
-        p.layout,
+        record,
     }), dispatch);
     const instruction = try e.required(p.descriptors, p.position);
     const step = try e.required(p.steps, p.position);

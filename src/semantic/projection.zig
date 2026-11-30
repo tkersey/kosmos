@@ -32,6 +32,7 @@ pub fn ReleaseProgram(comptime horos: type) type {
 
 pub const Route = enum(u8) {
     constant,
+    word,
     move,
     binary,
     unary,
@@ -44,10 +45,15 @@ pub const Route = enum(u8) {
     generic,
 };
 
+pub const ScalarShape = struct { mask: u64, sign: u64 };
+
 pub const Step = struct {
     route: Route,
     result: data.program.Id,
     consume: []const data.program.Id,
+    operand: ?ScalarShape,
+    target: ScalarShape,
+    word: u64,
 };
 
 pub const Edge = struct {
@@ -298,7 +304,7 @@ pub fn prepare(
         try data.admission.spend(work, block.instructions.len);
         const entries = try a.alloc(Step, block.instructions.len);
         for (entries, block.instructions) |*entry, instruction|
-            entry.* = try step(a, layout, uses.copy, instruction, work);
+            entry.* = try step(a, code, layout, uses.copy, instruction, work);
         target.* = entries;
         exit.* = try blockExit(a, code, layout, uses.copy, live, block, positions, work);
     }
@@ -501,14 +507,75 @@ fn entryKill(
     return outside(a, try a.dupe(data.program.Id, function.inputs), positions[0], work);
 }
 
+pub fn scalarShape(selected: data.program.Schema) ?ScalarShape {
+    return switch (selected) {
+        .boolean => .{ .mask = 1, .sign = 0 },
+        .enumeration => .{ .mask = std.math.maxInt(u32), .sign = 0 },
+        .i8 => integerShape(i8),
+        .i16 => integerShape(i16),
+        .i32 => integerShape(i32),
+        .i64 => integerShape(i64),
+        .u8 => integerShape(u8),
+        .u16 => integerShape(u16),
+        .u32 => integerShape(u32),
+        .u64 => integerShape(u64),
+        else => null,
+    };
+}
+
+fn integerShape(comptime T: type) ScalarShape {
+    const info = @typeInfo(T).int;
+    return .{
+        .mask = if (info.bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << info.bits) - 1,
+        .sign = if (info.signedness == .signed) @as(u64, 1) << (info.bits - 1) else 0,
+    };
+}
+
+pub fn scalarWidth(selected: data.program.Schema) ?u64 {
+    return switch (selected) {
+        .unit => 0,
+        .boolean, .i8, .u8 => 1,
+        .i16, .u16 => 2,
+        .i32, .u32, .enumeration => 4,
+        .i64, .u64 => 8,
+        else => null,
+    };
+}
+
+fn schemaOf(code: data.activation.Program, id: data.program.Id) !data.program.Schema {
+    if (id >= code.schemas.len) return error.InvalidValue;
+    return code.schemas[@intCast(id)];
+}
+
+fn word(code: data.activation.Program, immediate: data.program.Id) !?Step {
+    if (immediate >= code.constants.len) return error.InvalidValue;
+    const constant = code.constants[@intCast(immediate)];
+    const width = scalarWidth(try schemaOf(code, constant.schema)) orelse return null;
+    if (constant.bytes.len < width) return null;
+    var bits: u64 = 0;
+    for (constant.bytes[0..@intCast(width)], 0..) |byte, at|
+        bits |= @as(u64, byte) << @intCast(8 * at);
+    return .{
+        .route = .word,
+        .result = constant.schema,
+        .consume = &.{},
+        .operand = null,
+        .target = .{ .mask = 0, .sign = 0 },
+        .word = bits,
+    };
+}
+
 fn step(
     a: std.mem.Allocator,
+    code: data.activation.Program,
     layout: []const data.program.Id,
     copy: []const bool,
     instruction: data.activation.Instruction,
     work: *u64,
 ) !Step {
     if (instruction.destination >= layout.len) return error.InvalidValue;
+    if (instruction.opcode == .constant) if (try word(code, instruction.immediate)) |found|
+        return found;
     const borrowed = switch (instruction.opcode) {
         .variant_tag, .sequence_length, .sequence_get => true,
         else => false,
@@ -521,10 +588,26 @@ fn step(
         if (slot_schema >= copy.len) return error.InvalidValue;
         if (!copy[@intCast(slot_schema)]) try consume.append(a, slot);
     };
+    const result = layout[@intCast(instruction.destination)];
+    var selected = route(instruction.opcode);
+    var operand: ?ScalarShape = null;
+    var target: ScalarShape = .{ .mask = 0, .sign = 0 };
+    if (selected == .binary or selected == .unary or selected == .equal) {
+        if (instruction.operands.len == 0) return error.InvalidValue;
+        const first = instruction.operands[0];
+        if (first >= layout.len) return error.InvalidValue;
+        const operand_schema = try schemaOf(code, layout[@intCast(first)]);
+        if (selected == .equal and operand_schema != .array) selected = .binary;
+        operand = scalarShape(operand_schema);
+        target = scalarShape(try schemaOf(code, result)) orelse target;
+    }
     return .{
-        .route = route(instruction.opcode),
-        .result = layout[@intCast(instruction.destination)],
+        .route = selected,
+        .result = result,
         .consume = consume.items,
+        .operand = operand,
+        .target = target,
+        .word = 0,
     };
 }
 

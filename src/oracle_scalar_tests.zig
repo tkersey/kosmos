@@ -197,6 +197,42 @@ test "raw scalar width conversions agree with the direct engine at every cut" {
     }
 }
 
+fn arrayImage(arena: std.mem.Allocator, right: []const u8) ![]u8 {
+    const element: p.Id = 3;
+    const quad: p.Id = 4;
+    const program: ir.Program = .{
+        .roots = .{ .entry = 0, .result = boolean_schema, .failure = unit_schema },
+        .schemas = &.{
+            .unit, .u64, .boolean, .u8, .{ .array = .{ .element = element, .length = 4 } },
+        },
+        .constants = &.{
+            .{ .schema = unit_schema, .bytes = &.{} },
+            .{ .schema = quad, .bytes = &.{ 1, 2, 3, 4 } },
+            .{ .schema = quad, .bytes = try arena.dupe(u8, right) },
+        },
+        .effects = &.{},
+        .functions = &.{.{ .entry = 0, .inputs = &.{0}, .layout = .{
+            .slots = &.{ input_schema, quad, quad, boolean_schema },
+        }, .result = boolean_schema }},
+        .blocks = &.{.{ .function = 0, .instructions = &.{
+            .{ .destination = 1, .opcode = .constant, .immediate = 1 },
+            .{ .destination = 2, .opcode = .constant, .immediate = 2 },
+            .{ .destination = 3, .opcode = .equal, .operands = &.{ 1, 2 } },
+        }, .terminator = .{ .return_value = 3 } }},
+    };
+    return data.program_image.encodeAlloc(arena, data.program_image.Image.unhinted(program));
+}
+
+test "array equality stays on the array route and agrees with the direct engine" {
+    var runtimes = try oracle.Runtimes.init(a);
+    defer runtimes.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    for ([_][]const u8{ &.{ 1, 2, 3, 4 }, &.{ 1, 2, 3, 5 }, &.{ 0, 2, 3, 4 } }) |right|
+        try agreeAll(&runtimes, try arrayImage(scratch, right));
+}
+
 fn loopImage(arena: std.mem.Allocator) ![]u8 {
     const i32_schema: p.Id = 3;
     const pair: p.Id = 4;
@@ -255,4 +291,54 @@ test "raw counters, branches, selects and aggregates agree with the direct engin
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     try agreeAll(&runtimes, try loopImage(arena.allocator()));
+}
+
+fn constantsImage(arena: std.mem.Allocator) ![]u8 {
+    const kinds = [_]p.Schema{ .unit, .boolean, .{ .enumeration = &.{ 3, 7 } }, .u16, .i64 };
+    const bits = [_]u64{ 0, 1, 7, 0xbeef, 0xffff_ffff_ffff_fffe };
+    const record: p.Id = 3 + kinds.len;
+    var schemas: [record + 1]p.Schema = undefined;
+    schemas[0] = .unit;
+    schemas[1] = .u64;
+    schemas[2] = .boolean;
+    var fields: [kinds.len]p.Id = undefined;
+    var constants: [kinds.len + 1]p.Literal = undefined;
+    var slots: [kinds.len + 2]p.Id = undefined;
+    var code: [kinds.len + 1]ir.Instruction = undefined;
+    constants[0] = .{ .schema = unit_schema, .bytes = &.{} };
+    slots[0] = input_schema;
+    for (kinds, bits, 0..) |kind, value, at| {
+        const id: p.Id = 3 + at;
+        schemas[id] = kind;
+        fields[at] = id;
+        constants[at + 1] = .{ .schema = id, .bytes = try encoded(arena, kind, value) };
+        slots[at + 1] = id;
+        code[at] = .{ .destination = at + 1, .opcode = .constant, .immediate = at + 1 };
+    }
+    schemas[record] = .{ .product = &fields };
+    slots[kinds.len + 1] = record;
+    var operands: [kinds.len]p.Id = undefined;
+    for (&operands, 1..) |*operand, slot| operand.* = slot;
+    code[kinds.len] = .{ .destination = kinds.len + 1, .opcode = .product, .operands = &operands };
+    const program: ir.Program = .{
+        .roots = .{ .entry = 0, .result = record, .failure = unit_schema },
+        .schemas = &schemas,
+        .constants = &constants,
+        .effects = &.{},
+        .functions = &.{.{ .entry = 0, .inputs = &.{0}, .layout = .{
+            .slots = &slots,
+        }, .result = record }},
+        .blocks = &.{.{ .function = 0, .instructions = &code, .terminator = .{
+            .return_value = kinds.len + 1,
+        } }},
+    };
+    return data.program_image.encodeAlloc(arena, data.program_image.Image.unhinted(program));
+}
+
+test "raw constant words of every scalar kind build the same aggregate as the direct engine" {
+    var runtimes = try oracle.Runtimes.init(a);
+    defer runtimes.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try agreeAll(&runtimes, try constantsImage(arena.allocator()));
 }

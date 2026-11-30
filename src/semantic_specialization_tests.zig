@@ -425,17 +425,17 @@ fn expectSpecializedCuts(image: []const u8, inputs: []const []const u8, max_cuts
 fn changeAddToXor(b: *source.Builder) !void {
     const scalar = try @import("semantic/scalar.zig").define(b);
     const e = try Author.init(b);
-    const original = b.functions.items[@intCast(scalar.binary_raw)].body.?;
+    const original = b.functions.items[@intCast(scalar.binary_shaped)].body.?;
     const replacement = try b.pure(try e.variant(scalar.raw_result, 0, try e.binary(
         .integer_bit_xor,
-        try e.param(scalar.binary_raw, 2),
-        try e.param(scalar.binary_raw, 3),
+        try e.param(scalar.binary_shaped, 2),
+        try e.param(scalar.binary_shaped, 3),
     )));
-    b.functions.items[@intCast(scalar.binary_raw)].body = try e.when(
+    b.functions.items[@intCast(scalar.binary_shaped)].body = try e.when(
         try e.binary(.equal, try b.primitive(
             try b.scalar(u32),
             .enum_tag,
-            &.{try e.param(scalar.binary_raw, 0)},
+            &.{try e.param(scalar.binary_shaped, 0)},
             0,
         ), try b.constant(u32, @backingInt(data.program.Opcode.integer_add))),
         replacement,

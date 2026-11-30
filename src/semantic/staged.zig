@@ -166,15 +166,15 @@ fn emitInstructionLeaf(
         owner,
         machines.index(data.activation.Function, "layout"),
     ), 0);
-    const result = try e.required(layout, try e.field(descriptor, machines.index(
-        data.activation.Instruction,
-        "destination",
-    )));
+    const prepared = try e.required(try e.required(try e.field(
+        try @import("edges.zig").prepared(e, program),
+        machines.index(projection.Prepared, "steps"),
+    ), address), low);
     const copies = try e.field(try e.field(
         program,
         machines.index(projection.Program, "uses"),
     ), machines.index(data.traits.Facts, "copy"));
     return try e.call(step.instruction_at, &.{
-        activation, low, descriptor, layout, result, address, copies,
+        activation, low, descriptor, layout, prepared, address, copies,
     });
 }

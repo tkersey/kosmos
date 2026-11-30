@@ -33,8 +33,8 @@ pub fn define(b: *source.Builder, machine: machines.Definition) Error!Definition
     const result = try b.schema(.{ .product = &.{ machine.schema, outcome } });
     const d: Definition = .{
         .evaluate = try b.declare(&.{
-            machine.schema,                       machine.frames.schema, instruction, e.integer,
-            try projection.schema([]const Id, b),
+            machine.schema,                            machine.frames.schema, instruction,
+            try projection.schema(projection.Step, b),
         }, result, &.{}, &.{}),
         .result = result,
         .outcome = outcome,
@@ -144,6 +144,32 @@ fn slotOf(opcode: data.program.Opcode) ?Slot {
     };
 }
 
+const Prepared = union(enum) {
+    constant: void,
+    word: void,
+    move: void,
+    binary: void,
+    unary: void,
+    select: void,
+    field: void,
+    payload: void,
+    tag: void,
+    index: void,
+    equal: void,
+    generic: void,
+};
+const prepared_count = @typeInfo(Prepared).@"union".field_names.len;
+const prepared_table = table: {
+    const names = @typeInfo(projection.Route).@"enum".field_names;
+    if (names.len != prepared_count) @compileError("prepared routes differ");
+    var table: [prepared_count]Prepared = undefined;
+    for (names, 0..) |name, at| {
+        if (@backingInt(@field(projection.Route, name)) != at) @compileError("sparse route");
+        table[at] = @unionInit(Prepared, name, {});
+    }
+    break :table table;
+};
+
 const route_table = table: {
     const info = @typeInfo(data.program.Opcode).@"enum";
     var table: [@import("../base/profile.zig").guest_opcodes]Route = undefined;
@@ -198,65 +224,6 @@ fn defineRawFinish(
                 },
             },
         },
-    );
-}
-
-fn defineRawBinary(
-    machine: machines.Definition,
-    e: Author,
-    scalars: anytype,
-    frame: Id,
-    opcode: Id,
-    operands: Id,
-    left_schema: Id,
-    raw_left: Id,
-    raw_right: Id,
-    raw_result: Id,
-    raw_finish: Id,
-    raw_read_left: Id,
-) Error!Id {
-    return try e.b.bind(
-        raw_left,
-        raw_read_left,
-        try e.b.bind(
-            raw_right,
-            try e.call(machine.frames.read_raw, &.{
-                frame,
-                try e.required(operands, e.one),
-            }),
-            try e.b.bind(raw_result, try e.call(scalars.binary_raw, &.{
-                opcode, left_schema, try e.b.reference(raw_left), try e.b.reference(raw_right),
-            }), raw_finish),
-        ),
-    );
-}
-
-fn defineRawUnary(
-    e: Author,
-    scalars: anytype,
-    result_type: Id,
-    opcode: Id,
-    schemas: Id,
-    left_schema: Id,
-    raw_left: Id,
-    raw_result: Id,
-    raw_finish: Id,
-    raw_read_left: Id,
-) Error!Id {
-    return try e.b.bind(
-        raw_left,
-        raw_read_left,
-        try e.b.bind(
-            raw_result,
-            try e.call(
-                scalars.unary_raw,
-                &.{
-                    opcode,                               left_schema,
-                    try e.required(schemas, result_type), try e.b.reference(raw_left),
-                },
-            ),
-            raw_finish,
-        ),
     );
 }
 
@@ -362,7 +329,7 @@ const EvaluationBuilder = struct {
     frame: Id = undefined,
     code: Id = undefined,
     result_type: Id = undefined,
-    layout: Id = undefined,
+    step: Id = undefined,
     opcode: Id = undefined,
     operands: Id = undefined,
     schemas: Id = undefined,
@@ -372,10 +339,10 @@ const EvaluationBuilder = struct {
     l: Id = undefined,
     r: Id = undefined,
     fault: Id = undefined,
-    left_schema: Id = undefined,
     read_left: Id = undefined,
     read_right: Id = undefined,
     raw_binary: Id = undefined,
+    word: Id = undefined,
     raw_unary: Id = undefined,
     routes: [slot_count]?Id = @splat(null),
     produced: Id = undefined,
@@ -388,8 +355,8 @@ const EvaluationBuilder = struct {
         self.input = try e.param(self.d.evaluate, 0);
         self.frame = try e.param(self.d.evaluate, 1);
         self.code = try e.param(self.d.evaluate, 2);
-        self.result_type = try e.param(self.d.evaluate, 3);
-        self.layout = try e.param(self.d.evaluate, 4);
+        self.step = try e.param(self.d.evaluate, 3);
+        self.result_type = try e.field(self.step, machines.index(projection.Step, "result"));
         self.opcode = try e.field(self.code, machines.index(data.activation.Instruction, "opcode"));
         self.operands = try e.field(self.code, machines.index(
             data.activation.Instruction,
@@ -411,10 +378,6 @@ const EvaluationBuilder = struct {
         const b = self.b;
         const e = self.e;
         self.fault = try b.variable(try projection.schema(data.program.Fault, b));
-        self.left_schema = try e.required(self.schemas, try e.required(
-            self.layout,
-            try e.required(self.operands, e.zero),
-        ));
         self.read_left = try e.call(self.machine.frames.read, &.{
             self.frame, try e.required(self.operands, e.zero),
         });
@@ -466,35 +429,42 @@ const EvaluationBuilder = struct {
             raw_bits,
             raw_scalar,
         );
-        const raw_read_left = try e.call(self.machine.frames.read_raw, &.{
-            self.frame, try e.required(self.operands, e.zero),
-        });
-        self.raw_binary = try defineRawBinary(
-            self.machine,
-            e,
-            self.scalars,
-            self.frame,
-            self.opcode,
-            self.operands,
-            self.left_schema,
-            raw_left,
+        const operand = try e.payload(
+            try e.field(self.step, machines.index(projection.Step, "operand")),
+            1,
+        );
+        const read = struct {
+            fn at(s: *EvaluationBuilder, ordinal: Id) Error!Id {
+                return s.e.call(s.machine.frames.read_raw, &.{
+                    s.frame, try s.e.required(s.operands, ordinal),
+                });
+            }
+        };
+        self.raw_binary = try b.bind(raw_left, try read.at(self, e.zero), try b.bind(
             raw_right,
+            try read.at(self, e.one),
+            try b.bind(raw_result, try e.call(self.scalars.binary_shaped, &.{
+                self.opcode, operand, try b.reference(raw_left), try b.reference(raw_right),
+            }), raw_finish),
+        ));
+        self.raw_unary = try b.bind(raw_left, try read.at(self, e.zero), try b.bind(
             raw_result,
+            try e.call(self.scalars.unary_shaped, &.{
+                self.opcode,
+                operand,
+                try e.field(self.step, machines.index(projection.Step, "target")),
+                try b.reference(raw_left),
+            }),
             raw_finish,
-            raw_read_left,
-        );
-        self.raw_unary = try defineRawUnary(
-            e,
-            self.scalars,
-            self.result_type,
-            self.opcode,
-            self.schemas,
-            self.left_schema,
-            raw_left,
-            raw_result,
-            raw_finish,
-            raw_read_left,
-        );
+        ));
+        self.word = try b.pure(try e.tuple(self.result, &.{ self.input, try e.variant(
+            self.outcome,
+            2,
+            try e.tuple(raw_scalar, &.{
+                self.result_type,
+                try e.field(self.step, machines.index(projection.Step, "word")),
+            }),
+        ) }));
     }
 
     fn arrayEqual(self: *EvaluationBuilder) Error!Id {
@@ -520,17 +490,10 @@ const EvaluationBuilder = struct {
     }
 
     fn emitScalarDispatch(self: *EvaluationBuilder) Error!void {
-        const b = self.b;
         const e = self.e;
-        self.routes[@backingInt(Slot.binary)] = self.raw_binary;
-        const tag = try b.primitive(e.integer, .variant_tag, &.{self.left_schema}, 0);
-        const array = try b.constant(u64, @backingInt(data.program.SchemaTag.array));
-        self.routes[@backingInt(Slot.equal)] = try e.when(
-            try e.binary(.equal, tag, array),
-            try self.arrayEqual(),
-            self.raw_binary,
-        );
-        self.routes[@backingInt(Slot.unary)] = self.raw_unary;
+        self.routes[@backingInt(Slot.binary)] = try e.fail();
+        self.routes[@backingInt(Slot.equal)] = try e.fail();
+        self.routes[@backingInt(Slot.unary)] = try e.fail();
         self.routes[@backingInt(Slot.move)] = try self.slotOutcome(try e.call(
             self.machine.frames.take,
             &.{ self.frame, try e.required(self.operands, e.zero) },
@@ -649,11 +612,39 @@ const EvaluationBuilder = struct {
     }
 
     fn emitIndexedDispatch(self: *EvaluationBuilder) Error!Id {
+        const generic = try self.dispatch(Route, &route_table, self.opcode, &self.routes);
+        var prepared: [prepared_count]?Id = undefined;
+        const r = self.routes;
+        prepared[@backingInt(projection.Route.constant)] = r[@backingInt(Slot.constant)];
+        prepared[@backingInt(projection.Route.word)] = self.word;
+        prepared[@backingInt(projection.Route.move)] = r[@backingInt(Slot.move)];
+        prepared[@backingInt(projection.Route.binary)] = self.raw_binary;
+        prepared[@backingInt(projection.Route.unary)] = self.raw_unary;
+        prepared[@backingInt(projection.Route.select)] = r[@backingInt(Slot.select)];
+        prepared[@backingInt(projection.Route.field)] = r[@backingInt(Slot.field)];
+        prepared[@backingInt(projection.Route.payload)] = r[@backingInt(Slot.variant_payload)];
+        prepared[@backingInt(projection.Route.tag)] = r[@backingInt(Slot.variant_tag)];
+        prepared[@backingInt(projection.Route.index)] = r[@backingInt(Slot.collection)];
+        prepared[@backingInt(projection.Route.equal)] = try self.arrayEqual();
+        prepared[@backingInt(projection.Route.generic)] = generic;
+        return self.dispatch(Prepared, &prepared_table, try self.e.field(
+            self.step,
+            machines.index(projection.Step, "route"),
+        ), &prepared);
+    }
+
+    fn dispatch(
+        self: *EvaluationBuilder,
+        comptime Union: type,
+        comptime entries: []const Union,
+        selector: Id,
+        bodies: []const ?Id,
+    ) Error!Id {
         const b = self.b;
         const e = self.e;
-        const route = try projection.schema(Route, b);
-        const table = try e.literal([]const Route, &route_table);
-        const tag = try b.primitive(try b.scalar(u32), .enum_tag, &.{self.opcode}, 0);
+        const route = try projection.schema(Union, b);
+        const table = try e.literal([]const Union, entries);
+        const tag = try b.primitive(try b.scalar(u32), .enum_tag, &.{selector}, 0);
         const index = try e.convert(tag, e.integer, false);
         const optional = try b.schema(.{ .sum = &.{ e.unit, route } });
         const found = try b.primitive(optional, .sequence_get, &.{ table, index }, 0);
@@ -661,8 +652,8 @@ const EvaluationBuilder = struct {
             @FieldType(source.ast.Term, "match_sum"),
             "cases",
         )).pointer.child;
-        var cases: [slot_count]Case = undefined;
-        for (&cases, self.routes) |*case, target| case.* = .{
+        var cases: [@typeInfo(Union).@"union".field_names.len]Case = undefined;
+        for (&cases, bodies) |*case, target| case.* = .{
             .variable = try b.variable(e.unit),
             .body = target orelse return error.InvalidSource,
         };
