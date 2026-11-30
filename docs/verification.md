@@ -417,6 +417,14 @@ exports only at those restoration points; its other exported bytes were unused.
 These roots use Zig’s authenticated package cache and the ordinary `tar`
 utility. The immutable baseline fetch rechecks the global package cache even
 when a local build cache survives, so an evicted archive is restored before use.
+Both fetches, the Horos admission and the baseline, run with only `PATH`, the proxy
+variables (`http_proxy`, `https_proxy`, `all_proxy` and their upper-case forms) that are
+set, and their own `ZIG_GLOBAL_CACHE_DIR`; the extractions run with `PATH` alone. Zig
+hashes a Run step's declared environment into its output directory, so an inherited
+environment, whose step and run variables change with every CI step, moved the baseline's
+verified archive and extracted source on every invocation: each one repacked the archive
+(about a minute) and recompiled every test that imports the baseline, once when a lane
+compiled and again when it checked.
 An explicit Horos source override must produce the selected package
 hash; modules and emitters then consume that captured package, so later edits to
 the supplied directory cannot change the compiled input. They do not need Node, Python, a WASM bundle or a package producer.

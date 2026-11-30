@@ -480,14 +480,14 @@ fn authenticatedSource(
         break :pinned fetch;
     };
     admission.setCwd(b.graph.path(.global_cache, ""));
+    declareEnvironment(b, admission, &fetch_environment);
     admission.setEnvironmentVariable("ZIG_GLOBAL_CACHE_DIR", ".");
     admission.expectStdOutEqual(package.hash ++ "\n");
     admission.has_side_effects = true;
     const snapshot = b.addSystemCommand(&.{ "tar", "-xzf" });
     // Hash only extraction inputs, not caller run IDs or unrelated credentials.
     // PATH still selects tar's decompressor; ambient archive options stay absent.
-    snapshot.clearEnvironment();
-    if (b.graph.environ_map.get("PATH")) |path| snapshot.setEnvironmentVariable("PATH", path);
+    declareEnvironment(b, snapshot, &.{"PATH"});
     snapshot.addFileArg2(b.graph.path(
         .global_cache,
         "p/" ++ package.hash ++ ".tar.gz",
@@ -496,6 +496,18 @@ fn authenticatedSource(
     const source = snapshot.addOutputDirectoryArg2("horos", .{});
     snapshot.step.dependOn(&admission.step);
     return source;
+}
+
+const fetch_environment = [_][]const u8{
+    "PATH",        "http_proxy", "HTTP_PROXY", "https_proxy",
+    "HTTPS_PROXY", "all_proxy",  "ALL_PROXY",
+};
+
+fn declareEnvironment(b: *std.Build, run: *std.Build.Step.Run, names: []const []const u8) void {
+    run.clearEnvironment();
+    for (names) |name| {
+        if (b.graph.environ_map.get(name)) |value| run.setEnvironmentVariable(name, value);
+    }
 }
 
 const StorageChecks = struct {
@@ -881,6 +893,7 @@ fn configureBaseline(b: *std.Build, host_modules: HostModules) Baseline {
         "fetch-baseline",
     });
     baseline_fetch.setCwd(b.graph.path(.global_cache, ""));
+    declareEnvironment(b, baseline_fetch, &fetch_environment);
     baseline_fetch.setEnvironmentVariable("ZIG_GLOBAL_CACHE_DIR", ".");
     baseline_fetch.addFileArg2(.zig_exe, .{ .make_absolute = true });
     baseline_fetch.addArgs(&.{
@@ -891,10 +904,7 @@ fn configureBaseline(b: *std.Build, host_modules: HostModules) Baseline {
     baseline_fetch.expectStdOutEqual(baseline_hash ++ "\n");
     baseline_fetch.has_side_effects = true;
     const baseline_unpack = b.addSystemCommand(&.{ "tar", "-xzf" });
-    baseline_unpack.clearEnvironment();
-    if (b.graph.environ_map.get(
-        "PATH",
-    )) |path| baseline_unpack.setEnvironmentVariable("PATH", path);
+    declareEnvironment(b, baseline_unpack, &.{"PATH"});
     baseline_unpack.addFileArg2(verified.path(b, "p/" ++ baseline_hash ++ ".tar.gz"), .{});
     baseline_unpack.addArgs(&.{ "--strip-components=1", "--no-same-owner", "-C" });
     const baseline_source = baseline_unpack.addOutputDirectoryArg2("native-baseline", .{});
