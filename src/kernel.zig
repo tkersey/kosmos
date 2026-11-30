@@ -12,6 +12,7 @@ const options = @import("kernel_options");
 const abi = @import("kernel/abi.zig");
 const wire = @import("kernel/wire.zig");
 const Host = kosmos.Host;
+pub const panic = std.debug.no_panic;
 const realization: wire.Realization = if (@hasDecl(options, "realization"))
     std.meta.stringToEnum(wire.Realization, options.realization) orelse
         @compileError("invalid kernel realization")
