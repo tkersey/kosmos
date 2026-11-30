@@ -95,3 +95,7 @@ test "a W6-only corpus misses the coverage rule" {
     try oracle.coverDirect(a, w6, &coverage);
     try std.testing.expect(coverage.missing() != null);
 }
+
+test {
+    _ = @import("oracle_edge_tests.zig");
+}

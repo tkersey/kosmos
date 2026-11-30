@@ -28,15 +28,16 @@ pub fn execute(
     switch (code.terminator) {
         .return_value => |slot| try returnTo(session, saved.parent, try read(reader, slot)),
         .fail => |slot| try session.failCurrent(current, try read(reader, slot)),
-        .jump => |edge| try jump(session, current, saved, frame, edge, null),
+        .jump => |edge| try jump(session, current, saved, frame, edge, null, 0),
         .yield_value => |edge| {
-            try jump(session, current, saved, frame, edge, null);
+            try jump(session, current, saved, frame, edge, null, 0);
             session.status = .yielded;
         },
         .branch => |branch| {
             const condition = try read(reader, branch.condition);
-            const edge = if (condition.body.scalar[0] == 1) branch.when_true else branch.when_false;
-            try jump(session, current, saved, frame, edge, null);
+            const yes = condition.body.scalar[0] == 1;
+            const edge = if (yes) branch.when_true else branch.when_false;
+            try jump(session, current, saved, frame, edge, null, @intFromBool(!yes));
         },
         .call => |call| try callFunction(session, current, saved, frame, call, reader, scratch),
         .switch_variant, .unpack_product => try aggregateControl(
@@ -416,12 +417,14 @@ fn jump(
     frame: *bindings.Frame,
     next: ir.Edge,
     returned: ?g.Value,
+    ordinal: usize,
 ) Error!void {
     try assignEdge(session, frame, next, returned);
     var changed = saved;
     changed.block = next.block;
     try session.store.replace(current, .{ .control = changed });
     try session.frames.update(current.id, frame.*);
+    if (session.census) |counted| counted.edge(saved.block, ordinal);
 }
 
 pub fn resumeContinuation(session: *Session, reference: g.NodeRef, value: g.Value) Error!void {
@@ -437,6 +440,7 @@ pub fn resumeContinuation(session: *Session, reference: g.NodeRef, value: g.Valu
     var frame = try session.frames.getForUpdate(reference.id);
     try assignEdge(session, &frame, next, value);
     try session.frames.update(reference.id, frame);
+    if (session.census) |counted| counted.edge(saved.source_block, 0);
     session.roots.current = reference;
     session.roots.evidence = saved.evidence;
 }
@@ -716,7 +720,7 @@ fn aggregateControl(
             if (!session.uses.copy[@intCast(layout[@intCast(selected.value)])])
                 try session.frames.clear(frame, selected.value);
             const edge = selected.cases[@intCast(parts.tag)];
-            try jump(session, current, saved, frame, edge, parts.fields[0]);
+            try jump(session, current, saved, frame, edge, parts.fields[0], @intCast(parts.tag));
         },
         .unpack_product => |unpack| {
             const value = try read(reader, unpack.value);
@@ -727,7 +731,7 @@ fn aggregateControl(
             try session.frames.scope(frame, custody);
             for (parts.fields, unpack.destinations) |field, slot|
                 try session.frames.write(frame, slot, field);
-            try jump(session, current, saved, frame, unpack.next, null);
+            try jump(session, current, saved, frame, unpack.next, null, 0);
         },
         else => return error.InvalidState,
     }

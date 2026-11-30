@@ -22,6 +22,8 @@ pub const Function = struct {
 
 pub const Site = struct { block: u32, position: u32 };
 
+pub const Exit = struct { terminated: bool = false, edges: []bool };
+
 pub const Census = struct {
     allocator: std.mem.Allocator,
     functions: []Function,
@@ -30,6 +32,7 @@ pub const Census = struct {
     unwinding: u64 = 0,
     segments: u64 = 0,
     last: ?Site = null,
+    exits: ?[]Exit = null,
 
     pub fn init(allocator: std.mem.Allocator, program: ir.Program) error{OutOfMemory}!Census {
         const functions = try allocator.alloc(Function, program.functions.len);
@@ -69,6 +72,10 @@ pub const Census = struct {
         return bytes;
     }
 
+    pub fn edge(self: *Census, block: p.Id, ordinal: usize) void {
+        if (self.exits) |exits| exits[@intCast(block)].edges[ordinal] = true;
+    }
+
     pub fn record(self: *Census, program: ir.Program, site: ?Site, units: u8) void {
         self.steps += units;
         const at = site orelse {
@@ -86,6 +93,7 @@ pub const Census = struct {
             if (position < code.instructions.len) {
                 function.kinds[@backingInt(code.instructions[position].opcode)] += 1;
             } else {
+                if (self.exits) |exits| exits[at.block].terminated = true;
                 const terminator = std.meta.activeTag(code.terminator);
                 function.kinds[opcode_kinds + @backingInt(terminator)] += 1;
             }

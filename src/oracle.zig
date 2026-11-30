@@ -129,6 +129,15 @@ pub const Corpus = struct {
     }
 };
 
+pub fn buildRuntime(a: std.mem.Allocator, selected: Hooks) !trusted.Artifact {
+    const bytes = try runtime_compiler.compile(a, .{
+        .horos_package = @import("packaged_runtime").ordinary_package,
+        .hooks = selected,
+    });
+    defer a.free(bytes);
+    return trusted.Artifact.init(a, bytes, artifact.digest(bytes));
+}
+
 pub const Runtimes = struct {
     artifacts: [hooks.len]trusted.Artifact,
 
@@ -137,12 +146,7 @@ pub const Runtimes = struct {
         var built: usize = 0;
         errdefer for (result.artifacts[0..built]) |*item| item.deinit();
         for (&result.artifacts, hooks) |*item, selected| {
-            const bytes = try runtime_compiler.compile(a, .{
-                .horos_package = @import("packaged_runtime").ordinary_package,
-                .hooks = selected,
-            });
-            defer a.free(bytes);
-            item.* = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
+            item.* = try buildRuntime(a, selected);
             built += 1;
         }
         return result;
@@ -292,9 +296,25 @@ pub fn run(
         try prepared.selectCompiled(a);
         if (prepared.selection() != .compiled) return error.CompiledUnavailable;
     }
+    return drive(a, &prepared, case, hook, quantum, coverage, null);
+}
+
+pub const Interrupt = struct {
+    at: ?enum { request, yield } = null,
+};
+
+pub fn drive(
+    a: std.mem.Allocator,
+    prepared: *core.Prepared,
+    case: Case,
+    hook: usize,
+    quantum: u64,
+    coverage: ?*Coverage,
+    interrupt: ?*Interrupt,
+) !Row {
     var session = switch (case.origin) {
-        .arguments => |bytes| try core.Session.start(a, &prepared, bytes),
-        .state => |bytes| try core.Session.restore(a, &prepared, bytes),
+        .arguments => |bytes| try core.Session.start(a, prepared, bytes),
+        .state => |bytes| try core.Session.restore(a, prepared, bytes),
     };
     defer session.deinit();
     var cuts: Cuts = .{};
@@ -302,6 +322,9 @@ pub fn run(
     for (0..cuts_max) |_| {
         const observation = try session.run(quantum);
         try recordCut(a, &session, observation, &cuts, coverage);
+        if (interrupt) |command| if (command.at == null) {
+            if (try interruptBoundary(a, &session, observation, command, &cuts)) continue;
+        };
         switch (observation) {
             .progressed => {},
             .yielded => try session.resumeYield(),
@@ -327,6 +350,40 @@ pub fn run(
     };
 }
 
+fn interruptBoundary(
+    a: std.mem.Allocator,
+    session: *core.Session,
+    observation: core.Observation,
+    command: *Interrupt,
+    cuts: *Cuts,
+) !bool {
+    switch (observation) {
+        .yielded => command.at = .yield,
+        .requested => {
+            var pending = try session.pendingRequest(a);
+            defer pending.deinit();
+            var stale = pending.request.request_identity;
+            stale[0] ^= 1;
+            const response = try protocol.encodeOwned(protocol.Result, a, .{
+                .request_identity = stale,
+                .value = &.{},
+            });
+            defer a.free(response);
+            if (session.answer(response)) |_| return error.AcceptedStaleReply else |err| {
+                if (err != error.InvalidResult) return err;
+            }
+            const retained = try session.observe();
+            if (retained != .requested) return error.LostRequest;
+            try recordCut(a, session, retained, cuts, null);
+            command.at = .request;
+        },
+        else => return false,
+    }
+    try session.cancel(.{ .text = "oracle cancellation" });
+    try recordCut(a, session, try session.observe(), cuts, null);
+    return true;
+}
+
 fn eligible(opcode: data.program.Opcode) bool {
     return switch (opcode) {
         .constant, .move, .select, .field, .variant_payload, .variant_tag, .enum_tag => true,
@@ -338,6 +395,8 @@ fn eligible(opcode: data.program.Opcode) bool {
 }
 
 pub fn coverDirect(a: std.mem.Allocator, case: Case, coverage: *Coverage) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
     var prepared = try core.Prepared.initRealization(a, case.image, .direct);
     defer prepared.deinit();
     var session = switch (case.origin) {
@@ -346,6 +405,7 @@ pub fn coverDirect(a: std.mem.Allocator, case: Case, coverage: *Coverage) !void 
     };
     defer session.deinit();
     try session.observeCensus();
+    session.census.?.exits = try observedExits(arena.allocator(), session.program);
     var replies: usize = 0;
     var failed = false;
     for (0..cuts_max) |_| switch (try session.run(256)) {
@@ -374,7 +434,7 @@ pub fn coverDirect(a: std.mem.Allocator, case: Case, coverage: *Coverage) !void 
     };
     const admitted = try data.program_image.Admitted.decode(a, case.image);
     defer admitted.deinit();
-    try coverEdges(a, admitted, counted.blocks, coverage);
+    try coverEdges(a, admitted, counted.exits.?, coverage);
     const compiled = lower.compile(a, admitted, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return,
@@ -395,10 +455,20 @@ pub fn coverDirect(a: std.mem.Allocator, case: Case, coverage: *Coverage) !void 
     }
 }
 
+fn observedExits(a: std.mem.Allocator, program: data.activation.Program) ![]census.Exit {
+    const result = try a.alloc(census.Exit, program.blocks.len);
+    for (result, program.blocks) |*item, block| {
+        const successors = try projection.successors(a, block.terminator);
+        item.* = .{ .edges = try a.alloc(bool, successors.len) };
+        @memset(item.edges, false);
+    }
+    return result;
+}
+
 fn coverEdges(
     a: std.mem.Allocator,
     admitted: *const data.program_image.Admitted,
-    executed: []const u64,
+    executed: []const census.Exit,
     coverage: *Coverage,
 ) !void {
     const bytes = try projection.plannedBytes(a, admitted);
@@ -407,13 +477,13 @@ fn coverEdges(
     defer planned.deinit();
     const program = admitted.program();
     const exits = planned.value.prepared.exits;
-    for (program.blocks, exits, executed) |block, exit, steps| {
-        if (steps == 0) continue;
-        if (exit.capture.len != 0) coverage.capture_row += 1;
-        if (exit.route == .call and exit.tail) coverage.tail_call += 1;
+    for (program.blocks, exits, executed) |block, exit, observed| {
+        if (observed.terminated and exit.capture.len != 0) coverage.capture_row += 1;
+        if (observed.terminated and exit.route == .call and exit.tail) coverage.tail_call += 1;
         const targets = try projection.successors(planned.arena.allocator(), block.terminator);
         if (exit.edges.len != targets.len) continue;
-        for (exit.edges, targets) |row, edge| {
+        for (exit.edges, targets, observed.edges) |row, edge, selected| {
+            if (!selected) continue;
             if (row.moves.len < edge.assignments.len) coverage.dead_destination += 1;
             if (row.clear.len != 0) coverage.non_copy_source += 1;
             if (program.blocks[@intCast(row.block)].custody != block.custody)

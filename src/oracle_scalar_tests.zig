@@ -237,7 +237,7 @@ fn loopImage(arena: std.mem.Allocator) ![]u8 {
     const i32_schema: p.Id = 3;
     const pair: p.Id = 4;
     const program: ir.Program = .{
-        .roots = .{ .entry = 0, .result = input_schema, .failure = unit_schema },
+        .roots = .{ .entry = 0, .result = i32_schema, .failure = unit_schema },
         .schemas = &.{
             .unit, .u64, .boolean, .i32, .{ .product = &.{ i32_schema, input_schema } },
         },
@@ -250,9 +250,9 @@ fn loopImage(arena: std.mem.Allocator) ![]u8 {
         },
         .effects = &.{},
         .functions = &.{.{ .entry = 0, .inputs = &.{0}, .layout = .{ .slots = &.{
-            input_schema, i32_schema,   i32_schema, i32_schema,   boolean_schema, i32_schema,
-            pair,         input_schema, i32_schema, input_schema,
-        } }, .result = input_schema }},
+            input_schema, i32_schema,   i32_schema, i32_schema, boolean_schema, i32_schema,
+            pair,         input_schema, i32_schema, i32_schema,
+        } }, .result = i32_schema }},
         .blocks = &.{
             .{ .function = 0, .instructions = &.{
                 .{ .destination = 1, .opcode = .constant, .immediate = 1 },
@@ -276,9 +276,9 @@ fn loopImage(arena: std.mem.Allocator) ![]u8 {
             } } } },
             .{ .function = 0, .instructions = &.{
                 .{ .destination = 7, .opcode = .constant, .immediate = 4 },
-                .{ .destination = 8, .opcode = .select, .operands = &.{ 4, 3, 1 } },
+                .{ .destination = 8, .opcode = .select, .operands = &.{ 4, 2, 1 } },
                 .{ .destination = 6, .opcode = .product, .operands = &.{ 8, 7 } },
-                .{ .destination = 9, .opcode = .field, .operands = &.{6}, .immediate = 1 },
+                .{ .destination = 9, .opcode = .field, .operands = &.{6}, .immediate = 0 },
             }, .terminator = .{ .return_value = 9 } },
         },
     };
