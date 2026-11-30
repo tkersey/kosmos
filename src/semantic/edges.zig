@@ -1,4 +1,3 @@
-//! Simultaneous edge assignment over prepared edge rows, authored in Horos.
 const data = @import("horos_data");
 const source = @import("horos").source;
 const projection = @import("projection.zig");

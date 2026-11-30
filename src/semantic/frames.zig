@@ -1,6 +1,3 @@
-//! Guest activation operations over full blocks of sixteen slots, one occupancy
-//! mask per block and one summary bit per occupied block. Wire slot order and
-//! lexical owner order are recovered only when projecting the frame.
 const data = @import("horos_data");
 const source = @import("horos").source;
 const projection = @import("projection.zig");
