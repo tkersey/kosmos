@@ -17,6 +17,7 @@ pub const Definition = struct {
     execute_at: Id,
     local: Id,
     local_result: Id,
+    start: Id,
     jump: Id,
     capture: Id,
     enter: Id,
@@ -35,7 +36,7 @@ pub fn withRoots(e: Author, input: Id, changed: Id) Error!Id {
         @backingInt(machines.Field.header),
     ), machines.index(machines.Header, "roots"), changed));
 }
-fn node(e: Author, m: machines.Definition, record: Id, frame: ?Id) Error!Id {
+pub fn node(e: Author, m: machines.Definition, record: Id, frame: ?Id) Error!Id {
     const optional = e.b.schemas.items[@intCast(m.nodes.element)].product[1];
     return e.tuple(m.nodes.element, &.{ record, try e.variant(
         optional,
@@ -43,10 +44,10 @@ fn node(e: Author, m: machines.Definition, record: Id, frame: ?Id) Error!Id {
         frame orelse e.unit_value,
     ) });
 }
-fn reference(e: Author, id: Id) Error!Id {
+pub fn reference(e: Author, id: Id) Error!Id {
     return e.tuple(try projection.schema(g.NodeRef, e.b), &.{id});
 }
-fn optionalRef(e: Author, ref: ?Id) Error!Id {
+pub fn optionalRef(e: Author, ref: ?Id) Error!Id {
     return e.variant(
         try projection.schema(?g.NodeRef, e.b),
         if (ref != null) 1 else 0,
@@ -420,7 +421,6 @@ fn emitEnter(
     const parent = try e.param(d.enter, 3);
     const evidence = try e.param(d.enter, 4);
     const region = try e.param(d.enter, 5);
-    const frame = try e.b.variable(m.frames.schema);
     const pruned = try e.b.variable(m.frames.schema);
     const chosen = try e.b.variable(e.integer);
     const table = try e.b.variable(m.nodes.table);
@@ -455,6 +455,16 @@ fn emitEnter(
         current,
         record_tag,
     );
+    try emitStart(m, e, edge, d);
+    try e.b.define(d.enter, try e.b.bind(pruned, try e.call(d.start, &.{
+        program, try e.param(d.enter, 1), try e.param(d.enter, 2),
+    }), try e.b.bind(chosen, select, save)));
+}
+
+fn emitStart(m: machines.Definition, e: Author, edge: edges.Definition, d: Definition) Error!void {
+    const program = try e.param(d.start, 0);
+    const function = try e.param(d.start, 1);
+    const frame = try e.b.variable(m.frames.schema);
     const empty_frame = try e.tuple(
         m.frames.schema,
         &.{
@@ -462,11 +472,13 @@ fn emitEnter(
             try m.frames.slots.empty(e), try e.literal([]const data.process_state.Owner, &.{}),
         },
     );
-    try e.b.define(d.enter, try e.b.bind(frame, try e.call(edge.write, &.{
-        empty_frame, try field(e, fn_code, ir.Function, "inputs"), try e.param(d.enter, 2),
-    }), try e.b.bind(pruned, try e.call(m.frames.drop, &.{
-        try e.b.reference(frame), try entryRow(e, program, try e.param(d.enter, 1)),
-    }), try e.b.bind(chosen, select, save))));
+    try e.b.define(d.start, try e.b.bind(frame, try e.call(edge.write, &.{
+        empty_frame,
+        try field(e, try edges.function(e, program, function), ir.Function, "inputs"),
+        try e.param(d.start, 2),
+    }), try e.call(m.frames.drop, &.{
+        try e.b.reference(frame), try entryRow(e, program, function),
+    })));
 }
 
 fn emitResumeContinuation(
@@ -549,6 +561,9 @@ fn defineD(
             e.integer, try projection.schema(ir.Terminator, e.b),
         }, local_result, &.{}, &.{}),
         .local_result = local_result,
+        .start = try e.b.declare(&.{
+            m.program, e.integer, try projection.schema([]const g.Value, e.b),
+        }, m.frames.schema, &.{}, &.{}),
         .jump = try e.b.declare(&.{
             m.schema, ref_type, control_type, m.frames.schema, edge_type, maybe_value,
         }, m.schema, &.{}, &.{}),

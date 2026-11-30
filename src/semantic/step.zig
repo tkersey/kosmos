@@ -701,6 +701,7 @@ pub fn defineRun(
         machine.schema, machine.frames.schema, control, e.integer, e.integer, e.integer,
     } });
     const controls = try @import("control.zig").define(b, machine);
+    const edge = try @import("edges.zig").define(b, machine);
     const parts: RunParts = .{
         .run = run,
         .loop = try b.declare(&.{
@@ -722,6 +723,9 @@ pub fn defineRun(
         .activation = step.activation,
         .local = controls.local,
         .local_result = controls.local_result,
+        .start = controls.start,
+        .collect = edge.collect,
+        .assign = edge.assign,
     };
     try emitRelease(e, machine, parts.release);
     try emitLoop(e, machine, parts);
@@ -749,6 +753,9 @@ const RunParts = struct {
     activation: Id,
     local: Id,
     local_result: Id,
+    start: Id,
+    collect: Id,
+    assign: Id,
 };
 
 fn emitRelease(e: Author, machine: machines.Definition, release: Id) Error!void {
@@ -801,6 +808,15 @@ const LoopVariables = struct {
     written: Id,
     pruned: Id,
     localized: Id,
+    arguments: Id,
+    started: Id,
+    saved: Id,
+    parked: Id,
+    appended: Id,
+    returned: Id,
+    found: Id,
+    absent: Id,
+    present: Id,
 
     fn init(
         e: Author,
@@ -811,6 +827,15 @@ const LoopVariables = struct {
         const b = e.b;
         return .{
             .localized = try b.variable(localized),
+            .arguments = try b.variable(try projection.schema([]const data.graph.Value, b)),
+            .started = try b.variable(machine.frames.schema),
+            .saved = try b.variable(machine.frames.schema),
+            .parked = try b.variable(machine.nodes.table),
+            .appended = try b.variable(machine.nodes.table),
+            .returned = try b.variable(try projection.schema(data.graph.Value, b)),
+            .found = try b.variable(machine.nodes.optional),
+            .absent = try b.variable(e.unit),
+            .present = try b.variable(try projection.schema(data.graph.NodeRef, b)),
             .record = try b.variable(try projection.schema(projection.Step, b)),
             .descriptor = try b.variable(try projection.schema(data.activation.Instruction, b)),
             .evaluated = try b.variable(evaluated),
@@ -991,12 +1016,264 @@ fn loopControl(
         try @import("edges.zig").block(e, program, block),
         machines.index(data.activation.Block, "terminator"),
     );
-    return e.when(try local(e, try transferTag(e, program, block)), try b.bind(
+    const route = try transferTag(e, program, block);
+    const s: Site = .{ .e = e, .m = machine, .d = d, .p = p, .v = v, .program = program };
+    return e.when(try local(e, route), try b.bind(
         v.localized,
         try e.call(d.local, &.{ p.machine, p.frame, block, terminator }),
         moved,
-    ), exit);
+    ), try e.when(try s.is(route, .call), try s.call(block, terminator), try e.when(
+        try s.is(route, .return_value),
+        try s.returned(terminator, exit),
+        exit,
+    )));
 }
+
+const Site = struct {
+    e: Author,
+    m: machines.Definition,
+    d: RunParts,
+    p: LoopParams,
+    v: LoopVariables,
+    program: Id,
+
+    fn is(s: Site, route: Id, comptime transfer: projection.Transfer) Error!Id {
+        return s.e.binary(.equal, route, try s.e.b.constant(u32, @backingInt(transfer)));
+    }
+
+    fn roots(s: Site, current: Id, evidence: Id) Error!Id {
+        const e = s.e;
+        const header = try s.m.field(e, s.p.machine, .header);
+        const index = machines.index(machines.Header, "roots");
+        const selected = try e.replace(try e.replace(
+            try e.field(header, index),
+            machines.index(data.graph.Roots, "current"),
+            current,
+        ), machines.index(data.graph.Roots, "evidence"), evidence);
+        return e.replace(header, index, selected);
+    }
+
+    fn machine(s: Site, nodes: ?Id, current: Id, evidence: Id) Error!Id {
+        const e = s.e;
+        var result = try e.replace(
+            s.p.machine,
+            @backingInt(machines.Field.header),
+            try s.roots(current, evidence),
+        );
+        if (nodes) |table| result = try e.replace(result, @backingInt(machines.Field.nodes), table);
+        return e.replace(result, @backingInt(machines.Field.work), try e.binary(
+            .integer_add,
+            try s.m.field(e, s.p.machine, .work),
+            e.one,
+        ));
+    }
+
+    fn layout(s: Site, function: Id) Error!Id {
+        const e = s.e;
+        const code = try @import("edges.zig").function(e, s.program, function);
+        return e.field(try e.field(code, machines.index(data.activation.Function, "layout")), 0);
+    }
+
+    fn enter(
+        s: Site,
+        machine_value: Id,
+        frame: Id,
+        control: Id,
+        current: Id,
+        block: Id,
+        layout_value: Id,
+    ) Error!Id {
+        const e = s.e;
+        const next = try entered(e, s.program, block);
+        return e.call(s.d.loop, &.{
+            machine_value,
+            frame,
+            control,
+            current,
+            next.descriptors,
+            next.steps,
+            next.kills,
+            layout_value,
+            e.zero,
+            try e.binary(.integer_sub, s.p.budget, e.one),
+            try e.binary(.integer_add, s.p.done, e.one),
+        });
+    }
+
+    fn node(s: Site, tag: data.graph.NodeTag, record: Id, frame: ?Id) Error!Id {
+        const node_type = try projection.schema(data.graph.Node, s.e.b);
+        return @import("control.zig").node(
+            s.e,
+            s.m,
+            try s.e.variant(node_type, @backingInt(tag), record),
+            frame,
+        );
+    }
+
+    fn here(s: Site) Error!Id {
+        const control = @import("control.zig");
+        return control.optionalRef(s.e, try control.reference(s.e, s.p.current));
+    }
+
+    fn call(s: Site, block: Id, terminator: Id) Error!Id {
+        const e = s.e;
+        const b = e.b;
+        const v = s.v;
+        const p = s.p;
+        const T = @FieldType(data.activation.Terminator, "call");
+        const operation = try e.payload(terminator, @backingInt(data.program.TerminatorTag.call));
+        const function = try e.field(operation, machines.index(T, "function"));
+        const entry = try e.field(
+            try @import("edges.zig").function(e, s.program, function),
+            machines.index(data.activation.Function, "entry"),
+        );
+        const evidence = try e.field(p.control, 2);
+        const started = try b.reference(v.started);
+        const layout_value = try s.layout(function);
+        const tail = try s.enter(
+            try s.machine(null, try s.here(), evidence),
+            started,
+            try e.replace(p.control, 0, entry),
+            p.current,
+            entry,
+            layout_value,
+        );
+        const saved_call = try s.nested(block, entry, layout_value);
+        const tail_flag = try e.field(
+            try @import("edges.zig").exit(e, s.program, block),
+            machines.index(projection.Exit, "tail"),
+        );
+        return b.bind(v.arguments, try e.call(s.d.collect, &.{
+            p.frame, try e.field(operation, machines.index(T, "arguments")),
+        }), try b.bind(v.started, try e.call(s.d.start, &.{
+            s.program, function, try b.reference(v.arguments),
+        }), try e.when(tail_flag, tail, saved_call)));
+    }
+
+    fn nested(s: Site, block: Id, entry: Id, layout_value: Id) Error!Id {
+        const e = s.e;
+        const b = e.b;
+        const v = s.v;
+        const p = s.p;
+        const control = @import("control.zig");
+        const evidence = try e.field(p.control, 2);
+        const continuation = try e.tuple(try projection.schema(data.graph.Continuation, b), &.{
+            try e.field(p.control, 0),
+            try e.field(p.control, 1),
+            evidence,
+            try e.field(p.control, 3),
+        });
+        const saved = try e.call(s.m.frames.drop, &.{
+            try e.replace(p.frame, @backingInt(@import("frames.zig").Field.position), p.position),
+            try control.captureRow(e, s.program, block),
+        });
+        const callee = try e.tuple(try projection.schema(data.graph.Control, b), &.{
+            entry, try s.here(), evidence, try e.field(p.control, 3),
+        });
+        const count = try e.field(try b.reference(v.parked), 0);
+        const called = try s.enter(
+            try s.machine(
+                try b.reference(v.appended),
+                try control.optionalRef(e, try control.reference(e, count)),
+                evidence,
+            ),
+            try b.reference(v.started),
+            callee,
+            count,
+            entry,
+            layout_value,
+        );
+        return b.bind(v.saved, saved, try b.bind(v.parked, try e.call(s.m.nodes.set, &.{
+            try s.m.field(e, p.machine, .nodes),
+            p.current,
+            try s.node(.continuation, continuation, try b.reference(v.saved)),
+        }), try b.bind(v.appended, try e.call(s.m.nodes.append, &.{
+            try b.reference(v.parked), try s.node(.control, callee, null),
+        }), called)));
+    }
+
+    fn resumed(s: Site, saved_node: Id, saved: Id, parent_id: Id) Error!Id {
+        const e = s.e;
+        const b = e.b;
+        const v = s.v;
+        const p = s.p;
+        const edges = @import("edges.zig");
+        const row = try edges.exitEdge(e, s.program, try e.field(saved, 0), e.zero);
+        const target = try e.field(row, machines.index(projection.Edge, "block"));
+        const control = try e.tuple(try projection.schema(data.graph.Control, b), &.{
+            target, try e.field(saved, 1), try e.field(saved, 2), try e.field(saved, 3),
+        });
+        const callee = try s.node(.control, p.control, try e.replace(
+            p.frame,
+            @backingInt(@import("frames.zig").Field.position),
+            p.position,
+        ));
+        const maybe_value = try projection.schema(?data.graph.Value, b);
+        const function = try e.field(try edges.block(e, s.program, target), machines.index(
+            data.activation.Block,
+            "function",
+        ));
+        return b.bind(v.parked, try e.call(s.m.nodes.set, &.{
+            try s.m.field(e, p.machine, .nodes), p.current, callee,
+        }), try b.bind(v.started, try e.call(s.d.assign, &.{
+            s.program,
+            try e.payload(try e.field(saved_node, 1), 1),
+            row,
+            try e.variant(maybe_value, 1, try b.reference(v.returned)),
+        }), try b.bind(v.appended, try e.call(s.m.nodes.set, &.{
+            try b.reference(v.parked), parent_id, try s.node(.control, control, null),
+        }), try s.enter(
+            try s.machine(try b.reference(v.appended), try e.field(p.control, 1), try e.field(
+                saved,
+                2,
+            )),
+            try b.reference(v.started),
+            control,
+            parent_id,
+            target,
+            try s.layout(function),
+        ))));
+    }
+
+    fn returned(s: Site, terminator: Id, exit: Id) Error!Id {
+        const e = s.e;
+        const b = e.b;
+        const v = s.v;
+        const p = s.p;
+        const slot = try e.payload(
+            terminator,
+            @backingInt(data.program.TerminatorTag.return_value),
+        );
+        const parent = try b.reference(v.present);
+        const parent_id = try e.field(parent, 0);
+        const saved_node = try e.payload(try b.reference(v.found), 1);
+        const tag = try b.primitive(e.integer, .variant_tag, &.{try e.field(saved_node, 0)}, 0);
+        const saved = try e.payload(
+            try e.field(saved_node, 0),
+            @backingInt(data.graph.NodeTag.continuation),
+        );
+        const source_block = try e.field(saved, 0);
+        const resumption = try s.resumed(saved_node, saved, parent_id);
+        const read = try b.bind(v.returned, try e.call(s.m.frames.read, &.{
+            p.frame, slot,
+        }), resumption);
+        const continued = try e.when(try e.binary(.equal, tag, try b.constant(
+            u64,
+            @backingInt(data.graph.NodeTag.continuation),
+        )), try e.when(
+            try s.is(try transferTag(e, s.program, source_block), .call),
+            read,
+            exit,
+        ), exit);
+        const present = try b.bind(v.found, try e.call(s.m.nodes.get, &.{
+            try s.m.field(e, p.machine, .nodes), parent_id,
+        }), continued);
+        return b.term(.{ .match_sum = .{ .value = try e.field(p.control, 1), .cases = &.{
+            .{ .variable = v.absent, .body = exit },
+            .{ .variable = v.present, .body = present },
+        } } });
+    }
+};
 
 fn generic(e: Author, record: Id) Error!Id {
     const route = try e.b.primitive(try e.b.scalar(u32), .enum_tag, &.{
@@ -1043,7 +1320,11 @@ fn emitRun(e: Author, machine: machines.Definition, d: RunParts) Error!void {
     const steps = try b.reference(v.steps);
     const looping = try emitRunLoop(e, machine, d, v, state, stepped_at);
     const block = try e.field(try e.payload(try e.field(record, 0), 0), 0);
-    const routed = try local(e, try transferTag(e, try machine.field(e, state, .program), block));
+    const routed = try e.binary(
+        .less,
+        try transferTag(e, try machine.field(e, state, .program), block),
+        try b.constant(u32, @backingInt(projection.Transfer.generic)),
+    );
     const eligible = try e.when(try e.binary(
         .less,
         position,

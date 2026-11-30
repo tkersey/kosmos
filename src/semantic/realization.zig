@@ -30,6 +30,7 @@ pub const Guest = struct {
 pub const Test = if (builtin.is_test) struct {
     pub threadlocal var derivations: usize = 0;
     pub threadlocal var comparisons: usize = 0;
+    pub threadlocal var projections: ?*std.crypto.hash.sha2.Sha256 = null;
 } else void;
 
 pub const Inspection = struct {
@@ -324,6 +325,10 @@ fn admitProjection(
     guest: *const data.program_image.Admitted,
     bytes: []const u8,
 ) !data.state_image.Owned {
+    if (builtin.is_test) if (Test.projections) |hash| {
+        hash.update(std.mem.asBytes(&@as(u64, bytes.len)));
+        hash.update(bytes);
+    };
     var decoded = try projection.decode(data.process_state.State, a, bytes);
     defer decoded.deinit();
     var canonical = try data.state_image.canonicalize(a, decoded.value);
