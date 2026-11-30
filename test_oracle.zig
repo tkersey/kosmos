@@ -4,4 +4,5 @@ test {
     _ = @import("src/oracle_raw_tests.zig");
     _ = @import("src/oracle_scalar_tests.zig");
     _ = @import("src/oracle_unpack_tests.zig");
+    _ = @import("src/oracle_call_tests.zig");
 }
