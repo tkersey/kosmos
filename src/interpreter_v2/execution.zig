@@ -13,8 +13,8 @@ const trusted = @import("../semantic/trusted.zig");
 const capsules = @import("../semantic/capsule.zig");
 const lineage_root = @import("../semantic/lineage_root.zig");
 const Fuel = lineage_root.Fuel;
-const fixed_core = @import("compiler_options").fixed_core;
 pub const Realization = runtime_types.Realization;
+const linked = std.meta.stringToEnum(Realization, @import("compiler_options").linked).?;
 pub const Observation = runtime_types.Observation;
 pub const ExpectedReply = runtime_types.ExpectedReply;
 pub const Statistics = runtime_types.Statistics;
@@ -75,12 +75,17 @@ pub const Execution = struct {
     };
 
     pub fn admit(prepared: *const core.Prepared) Error!Realization {
-        if (fixed_core) {
-            if (prepared.realization != .core) return error.RealizationUnqualified;
-            return .core;
-        }
+        if (!links(prepared.realization)) return error.RealizationUnqualified;
         if (prepared.realization != .core) try qualification.check(prepared);
         return prepared.realization;
+    }
+
+    fn links(selected: Realization) bool {
+        return switch (linked) {
+            .core => selected == .core,
+            .direct => selected != .lockstep,
+            .lockstep => true,
+        };
     }
 
     pub fn start(
@@ -140,6 +145,7 @@ pub const Execution = struct {
                     try core.Session.startWithFuel(allocator, prepared, input, fuel) },
             },
             .direct => {
+                if (comptime !links(.direct)) unreachable;
                 var session = if (@TypeOf(root) != void)
                     try direct.Session.restore(allocator, prepared, input)
                 else
@@ -152,6 +158,7 @@ pub const Execution = struct {
                 };
             },
             .lockstep => {
+                if (comptime !links(.lockstep)) unreachable;
                 const pair = try allocator.create(lockstep.Lockstep);
                 errdefer allocator.destroy(pair);
                 try pair.initialize(allocator, prepared, input, root, fuel);
@@ -232,11 +239,16 @@ pub const Execution = struct {
     };
 
     fn engine(self: *Execution) Engine {
-        if (fixed_core) return .{ .core = &self.realized.core };
         return switch (self.realized) {
             .core => |*session| .{ .core = session },
-            .direct => |*session| .{ .direct = session },
-            .lockstep => |pair| .{ .lockstep = pair },
+            .direct => |*session| if (comptime links(.direct))
+                .{ .direct = session }
+            else
+                unreachable,
+            .lockstep => |pair| if (comptime links(.lockstep))
+                .{ .lockstep = pair }
+            else
+                unreachable,
         };
     }
 

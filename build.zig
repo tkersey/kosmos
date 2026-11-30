@@ -1,5 +1,6 @@
 const std = @import("std");
 const kernel_abi = @import("src/kernel/abi.zig");
+const default_realization = @import("src/interpreter_v2/runtime_types.zig").default_realization;
 pub const packaged_direct_qualified = std.mem.eql(
     u8,
     @import("src/semantic_packaged.zig").artifact_sha256,
@@ -1543,9 +1544,11 @@ fn configureWasmModules(
             .{ .name = "packaged_runtime", .module = wasm_runtime },
         },
     });
-    const fixed_core = if (realization) |name| std.mem.eql(u8, name, "core") else false;
-    current_module.addOptions("compiler_options", if (fixed_core)
+    const linked = realization orelse @tagName(default_realization);
+    current_module.addOptions("compiler_options", if (std.mem.eql(u8, linked, "core"))
         dependencies.compiler.kernel_core
+    else if (std.mem.eql(u8, linked, "direct"))
+        dependencies.compiler.kernel_direct
     else
         dependencies.compiler.kernel);
     current_module.addOptions("kernel_options", current_options);
@@ -2403,6 +2406,7 @@ const CompilerOptions = struct {
     comparison: *std.Build.Step.Options,
     kernel_comparison: *std.Build.Step.Options,
     kernel_core: *std.Build.Step.Options,
+    kernel_direct: *std.Build.Step.Options,
     host: *std.Build.Step.Options,
     kernel: *std.Build.Step.Options,
     source_paths: []const []const u8,
@@ -2449,13 +2453,14 @@ fn compilerOptions(b: *std.Build, options: Options) CompilerOptions {
     result.source_paths = closure.embeddedPaths() catch |err|
         std.debug.panic("compiler identity inputs: {t}", .{err});
     inline for (.{
-        .{ &result.ordinary, options.target, false },
-        .{ &result.strict, options.target, true },
-        .{ &result.comparison, options.host, false },
-        .{ &result.kernel_comparison, kernelTarget(b, options.profile), false },
-        .{ &result.kernel_core, kernelTarget(b, options.profile), false },
-        .{ &result.host, options.host, false },
-        .{ &result.kernel, kernelTarget(b, options.profile), false },
+        .{ &result.ordinary, options.target, false, "lockstep" },
+        .{ &result.strict, options.target, true, "lockstep" },
+        .{ &result.comparison, options.host, false, "lockstep" },
+        .{ &result.kernel_comparison, kernelTarget(b, options.profile), false, "lockstep" },
+        .{ &result.kernel_core, kernelTarget(b, options.profile), false, "core" },
+        .{ &result.kernel_direct, kernelTarget(b, options.profile), false, "direct" },
+        .{ &result.host, options.host, false, "lockstep" },
+        .{ &result.kernel, kernelTarget(b, options.profile), false, "lockstep" },
     }) |selected| {
         const target = selected[1].result;
         const name = b.fmt("{t}-{t}-{t}", .{ target.cpu.arch, target.os.tag, target.abi });
@@ -2471,7 +2476,7 @@ fn compilerOptions(b: *std.Build, options: Options) CompilerOptions {
         const compare = selected[0] == &result.comparison or
             selected[0] == &result.kernel_comparison;
         item.addOption(bool, "compare_candidate", compare);
-        item.addOption(bool, "fixed_core", selected[0] == &result.kernel_core);
+        item.addOption([]const u8, "linked", selected[3]);
         selected[0].* = item;
     }
     return result;
