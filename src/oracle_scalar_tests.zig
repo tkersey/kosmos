@@ -104,7 +104,7 @@ fn agree(runtimes: *const oracle.Runtimes, image: []const u8, quantum: u64) !voi
     return error.Runaway;
 }
 
-fn agreeAll(runtimes: *const oracle.Runtimes, image: []const u8) !void {
+pub fn agreeAll(runtimes: *const oracle.Runtimes, image: []const u8) !void {
     for (quanta) |quantum| try agree(runtimes, image, quantum);
 }
 

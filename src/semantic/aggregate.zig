@@ -705,12 +705,133 @@ fn emitSplit(
         tag,
         payload,
     );
+    const scanned = try emitScanProduct(m, e, v, fields, parts, split_result, table, output, .{
+        .machine = machine,
+        .argument = argument,
+        .types = try e.payload(shape, @backingInt(p.SchemaTag.product)),
+    });
+    const encoded = try e.binary(.equal, try e.b.primitive(
+        e.integer,
+        .variant_tag,
+        &.{try e.field(argument, 1)},
+        0,
+    ), e.one);
     try e.b.define(d.split, try e.when(try e.binary(.equal, try e.b.primitive(
         e.integer,
         .variant_tag,
         &.{shape},
         0,
-    ), try schemaTag(e, .sum)), sum, product));
+    ), try schemaTag(e, .sum)), sum, try e.when(encoded, scanned, product)));
+}
+
+const Scanned = struct { machine: Id, argument: Id, types: Id };
+
+fn emitScanProduct(
+    m: machines.Definition,
+    e: Author,
+    v: values.Definition,
+    fields: Id,
+    parts: Id,
+    split_result: Id,
+    table: @import("table.zig").Definition,
+    output: Id,
+    input: Scanned,
+) Error!Id {
+    const b = e.b;
+    const bytes = try b.schema(.bytes);
+    const scan = try b.declare(&.{
+        m.schema,
+        v.value,
+        bytes,
+        try projection.schema([]const Id, b),
+        e.integer,
+        e.integer,
+        table.table,
+    }, output, &.{}, &.{});
+    try emitScanStep(m, e, v, table, output, scan);
+    const held = try b.variable(bytes);
+    const result = try b.variable(output);
+    const collected = try b.variable(fields);
+    const scanned = try e.call(scan, &.{
+        input.machine,
+        input.argument,
+        try b.reference(held),
+        input.types,
+        try b.primitive(e.integer, .sequence_length, &.{input.types}, 0),
+        e.zero,
+        try table.empty(b),
+    });
+    const split = try e.tuple(split_result, &.{
+        try e.field(try b.reference(result), 0),
+        try e.tuple(parts, &.{ e.zero, try b.reference(collected) }),
+    });
+    return b.bind(held, try e.call(v.bytes, &.{ input.machine, input.argument }), try b.bind(
+        result,
+        scanned,
+        try b.bind(collected, try e.call(table.to_sequence, &.{
+            try e.field(try b.reference(result), 1),
+        }), try b.pure(split)),
+    ));
+}
+
+fn emitScanStep(
+    m: machines.Definition,
+    e: Author,
+    v: values.Definition,
+    table: @import("table.zig").Definition,
+    output: Id,
+    scan: Id,
+) Error!void {
+    const b = e.b;
+    const codec = try codecs.define(b, m);
+    const input = try e.param(scan, 0);
+    const value = try e.param(scan, 1);
+    const encoded = try e.param(scan, 2);
+    const types = try e.param(scan, 3);
+    const remaining = try e.param(scan, 4);
+    const start = try e.param(scan, 5);
+    const prior = try e.param(scan, 6);
+    const at = try b.variable(e.integer);
+    const index = try b.reference(at);
+    const child = try b.variable(e.integer);
+    const end = try b.variable(e.integer);
+    const selected = try b.variable(v.result);
+    const appended = try b.variable(table.table);
+    const last = try e.binary(.equal, remaining, e.one);
+    const finish = try e.when(
+        last,
+        try b.pure(try b.primitive(e.integer, .blob_length, &.{encoded}, 0)),
+        try e.call(codec.skip, &.{
+            try m.field(e, input, .program), try b.reference(child), encoded, start,
+        }),
+    );
+    const range = try b.pure(try e.tuple(m.cache.range, &.{
+        try b.reference(child), start, try b.reference(end),
+    }));
+    const read = try @import("projection_cache.zig").read(e, m, input, value, index, .field, range);
+    const next = try e.call(scan, &.{
+        try e.field(try b.reference(selected), 0),
+        value,
+        encoded,
+        types,
+        try e.binary(.integer_sub, remaining, e.one),
+        try b.reference(end),
+        try b.reference(appended),
+    });
+    const located = try b.primitive(e.integer, .sequence_length, &.{types}, 0);
+    const position = try e.binary(.integer_sub, located, remaining);
+    const more = try b.bind(at, try b.pure(position), try b.bind(
+        child,
+        try b.pure(try e.required(types, index)),
+        try b.bind(end, finish, try b.bind(selected, read, try b.bind(
+            appended,
+            try e.call(table.append, &.{ prior, try e.field(try b.reference(selected), 1) }),
+            next,
+        ))),
+    ));
+    try b.define(scan, try e.when(try e.binary(.equal, remaining, e.zero), try b.pure(
+        try e.tuple(output, &.{ input, prior }),
+    ), more));
 }
 
 fn readChild(
