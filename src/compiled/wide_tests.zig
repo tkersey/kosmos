@@ -179,15 +179,10 @@ fn qualify(width: usize, shape: Inputs) !void {
     try std.testing.expectEqual(width * 5, report.work.operand_visits);
     try std.testing.expect(compiled.work.live_members <= width * 3 + sites * 9 + 3);
     try std.testing.expect(report.work.live_members <= width * 3 + sites * 9 + 3);
-    if (width + 2 > kci.inline_slots) {
+    if (width + 2 > 256) {
         try std.testing.expect(compiled.work.live_members <= 2);
         try std.testing.expect(report.work.live_members <= 2);
-        const edge = &@constCast(compiled.image.edges)[0];
-        try std.testing.expectEqual(1, edge.drop_block);
-        edge.drop_block = 0;
-        const altered = verify.validate(a, .of(compiled), &at);
-        try std.testing.expectError(error.InvalidTranslation, altered);
-        edge.drop_block = 1;
+        for (compiled.image.edges) |edge| try std.testing.expectEqual(0, edge.drops.len);
     }
     try std.testing.expectEqual(width, compiled.image.moves.len);
     for (0..sites) |site| {
@@ -211,35 +206,126 @@ test "wide products calls and cyclic moves share suspension rows and execute the
     }
 }
 
-test "edges expand within eight live slots of the fewest assignments and count at most nine past" {
-    var pool: data.analysis_sets.Pool = .{ .allocator = a, .limit = kci.inline_slots };
-    defer pool.deinit();
-    const assignment: ir.Assignment = .{ .destination = 0, .source = .{ .slot = 1 } };
-    const three: [3]ir.Assignment = @splat(assignment);
-    const branch: ir.Terminator = .{ .branch = .{
-        .condition = 0,
-        .when_true = .{ .block = 1, .assignments = &three },
-        .when_false = .{ .block = 2, .assignments = three[0..2] },
-    } };
-    const cases = [_]struct { live: u64, slots: usize, expanded: bool, visits: u64 }{
-        .{ .live = 10, .slots = kci.inline_slots, .expanded = true, .visits = 10 },
-        .{ .live = 11, .slots = kci.inline_slots, .expanded = false, .visits = 11 },
-        .{ .live = 200, .slots = kci.inline_slots, .expanded = false, .visits = 11 },
-        .{ .live = 2, .slots = kci.inline_slots + 1, .expanded = false, .visits = 0 },
-    };
-    for (cases) |case| {
-        var work: kci.Work = .{};
-        const live = try pool.run(0, case.live);
-        try std.testing.expectEqual(
-            case.expanded,
-            lower.expandEdges(branch, case.slots, &pool, live, &work),
-        );
-        try std.testing.expectEqual(case.visits, work.live_members);
+fn switchImage(arena: std.mem.Allocator, width: usize, cases: usize) ![]const u8 {
+    const slots = try arena.alloc(ir.Id, width + 2);
+    @memset(slots[0..width], 1);
+    slots[width..][0..2].* = .{ 2, 3 };
+    const inputs = try arena.alloc(ir.Id, width + 1);
+    for (inputs, 0..) |*input, i| input.* = i;
+    const variants = try arena.alloc(ir.Id, cases);
+    @memset(variants, 0);
+    const edges = try arena.alloc(ir.Edge, cases);
+    for (edges, 0..) |*edge, i| edge.* = .{ .block = 1 + i % 3 };
+    var blocks: [4]ir.Block = undefined;
+    blocks[0] = .{ .function = 0, .instructions = &.{}, .terminator = .{ .switch_variant = .{
+        .value = width,
+        .cases = edges,
+    } } };
+    for (blocks[1..], 0..) |*block, arm| {
+        const args = try arena.dupe(ir.Id, inputs[0..width]);
+        for (args, 0..) |*slot, i| {
+            if (arm == 0 and i % 4 == 3) slot.* = 0;
+            if (arm == 1 and i % 4 == 1) slot.* = 2;
+        }
+        const inst = try arena.alloc(ir.Instruction, 1);
+        inst[0] = .{ .opcode = .product, .destination = width + 1, .operands = args };
+        block.* = .{ .function = 0, .instructions = inst, .terminator = .{
+            .return_value = width + 1,
+        } };
     }
-    var returned: kci.Work = .{};
-    const wide = try pool.run(0, 200);
-    try std.testing.expect(lower.expandEdges(.{ .return_value = 0 }, 200, &pool, wide, &returned));
-    try std.testing.expectEqual(0, returned.live_members);
+    const program: ir.Program = .{
+        .roots = .{ .entry = 0, .result = 3, .failure = 0 },
+        .schemas = &.{ .unit, .bytes, .{ .sum = variants }, .{ .product = slots[0..width] } },
+        .constants = &.{},
+        .effects = &.{},
+        .functions = &.{.{
+            .entry = 0,
+            .inputs = inputs,
+            .result = 3,
+            .layout = .{ .slots = slots },
+        }},
+        .blocks = &blocks,
+    };
+    return data.program_image.encodeAlloc(arena, .unhinted(program));
+}
+
+fn switchFan(arena: std.mem.Allocator, width: usize, cases: usize) ![2]kci.Work {
+    const bytes = try switchImage(arena, width, cases);
+    const admitted = try data.program_image.Admitted.decode(a, bytes);
+    defer admitted.deinit();
+    const quarter = width / 4;
+    const drop_count: u32 = @intCast(2 * quarter + 2);
+    try std.testing.expectError(
+        error.LimitExceeded,
+        lower.compile(a, admitted, .{ .drops = drop_count - 1 }),
+    );
+    const compiled = try lower.compile(a, admitted, .{ .drops = drop_count });
+    defer compiled.deinit();
+    var diagnostic: verify.Diagnostic = .{};
+    const checked = try verify.validate(a, .of(compiled), &diagnostic);
+    const image = compiled.image;
+    try std.testing.expectEqual(cases, image.edges.len);
+    try std.testing.expectEqual(drop_count, image.drops.len);
+    for (image.edges, 0..) |edge, i| {
+        const arm = i % 3;
+        const expected: usize = if (arm == 2) 0 else quarter;
+        try std.testing.expectEqual(expected, edge.drops.len);
+        if (expected == 0) continue;
+        try std.testing.expectEqual(image.edges[arm].drops, edge.drops);
+        const offset: usize = if (arm == 0) 3 else 1;
+        for (edge.drops.of(kci.Drop, image.drops), 0..) |drop, j| {
+            try std.testing.expectEqual(j * 4 + offset, drop.slot);
+            try std.testing.expectEqual(1, drop.schema);
+        }
+    }
+    const results = [2]kci.Work{ compiled.work, checked.work };
+    for (results) |work| {
+        try std.testing.expect(work.live_members <= 2 * quarter + 3);
+        try std.testing.expect(work.edge_visits <= 8 * (width + cases + image.drops.len));
+        try std.testing.expect(work.set_visits <= 24 * (width + cases + image.drops.len));
+    }
+    try corruptFan(compiled);
+    return results;
+}
+
+fn rejectsDrop(compiled: *lower.Compiled, field: anytype, replacement: @TypeOf(field.*)) !void {
+    const old = field.*;
+    field.* = replacement;
+    defer field.* = old;
+    var diagnostic: verify.Diagnostic = .{};
+    try std.testing.expectError(
+        error.InvalidTranslation,
+        verify.validate(a, .of(compiled), &diagnostic),
+    );
+    try std.testing.expectEqual(0, diagnostic.block);
+}
+
+fn corruptFan(compiled: *lower.Compiled) !void {
+    const edges = @constCast(compiled.image.edges);
+    const drops = @constCast(compiled.image.drops);
+    const first = edges[0].drops;
+    const drop = &drops[first.start];
+    try rejectsDrop(compiled, &drop.slot, drop.slot - 1);
+    try rejectsDrop(compiled, &drop.schema, 0);
+    try rejectsDrop(compiled, drop, drops[first.start + 1]);
+    try rejectsDrop(compiled, &edges[3].drops.len, first.len - 1);
+    try rejectsDrop(compiled, &edges[2].drops, first);
+    try rejectsDrop(compiled, &edges[3].drops, edges[1].drops);
+}
+
+test "wide switch fans share drop lists and bound work independently of pass-through slots" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    _ = try switchFan(arena.allocator(), 128, 128);
+    const extra = 192;
+    const few = try switchFan(arena.allocator(), 1024, 24);
+    const many = try switchFan(arena.allocator(), 1024, 24 + extra);
+    for (few, many) |base_work, fan_work| {
+        try std.testing.expectEqual(base_work.operand_visits, fan_work.operand_visits);
+        try std.testing.expectEqual(base_work.live_members, fan_work.live_members);
+        try std.testing.expect(fan_work.set_visits <= base_work.set_visits + 6 * extra);
+        try std.testing.expect(fan_work.edge_visits <= base_work.edge_visits + 8 * extra);
+    }
 }
 
 test "compiled table extents check the final u32 entry before addition" {
@@ -250,7 +336,7 @@ test "compiled table extents check the final u32 entry before addition" {
 }
 
 test "a wide branch releases exactly the untaken predecessor values" {
-    const width = kci.inline_slots + 1;
+    const width = 257;
     var slots: [width]ir.Id = @splat(2);
     slots[0..3].* = .{ 0, 1, 1 };
     const program: ir.Program = .{

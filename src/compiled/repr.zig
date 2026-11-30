@@ -426,13 +426,17 @@ pub const Heap = struct {
         return std.math.add(usize, count, extra) catch refuse();
     }
 
+    pub fn extentBytes(comptime T: type, count: usize) error{OutOfMemory}!usize {
+        return std.math.mul(usize, count, @sizeOf(T)) catch refuse();
+    }
+
     pub fn extent(_: *const Heap, count: u64) error{OutOfMemory}!u32 {
         return std.math.cast(u32, count) orelse refuse();
     }
 
     pub fn allocate(self: *Heap, words: usize) Error!Word {
         std.debug.assert(words >= 2);
-        if (words > std.math.maxInt(usize) / @sizeOf(Word)) return refuse();
+        _ = try extentBytes(Word, words);
         if (words > self.limit_words -| self.live_words) return refuse();
         const cell = self.claim(words) catch return refuse();
         self.live_words += words;

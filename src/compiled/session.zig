@@ -74,7 +74,7 @@ const Executor = struct {
 
 pub const Service = struct {
     function: u32,
-    registers: [*]const Word,
+    registers: engine.Registers,
     spills: @import("lower.zig").SpillRow,
 };
 
@@ -321,27 +321,23 @@ pub const Session = struct {
         const resident = executor.metered.allocator();
         executor.heap = .{ .backing = resident, .limit_words = self.limits.heap_words };
         executor.guest = .{ .backing = resident, .mortal = false };
-        executor.projector = null;
         executor.main = try engine.Engine.init(
             resident,
             self.code.main,
             &executor.heap,
             self.limits.main,
         );
+        executor.projector = null;
+        if (self.code.roleImage(.projector)) |helper| {
+            executor.projector = engine.Engine.dormant(
+                resident,
+                helper,
+                &executor.heap,
+                self.limits.projector,
+            );
+        }
         self.executor = executor;
         return executor;
-    }
-
-    fn projectorEngine(self: *Session) Error!*engine.Engine {
-        const executor = self.executor.?;
-        if (executor.projector) |*existing| return existing;
-        executor.projector = try engine.Engine.init(
-            executor.metered.allocator(),
-            self.code.roleImage(.projector).?,
-            &executor.heap,
-            self.limits.projector,
-        );
-        return &executor.projector.?;
     }
 
     fn dropExecutor(self: *Session) void {
@@ -552,7 +548,7 @@ pub const Session = struct {
         machine_.returns = .{ .functions = if (self.return_counter) |c| c.functions else &.{} };
         machine_.transitions = self.transitions;
         if (self.phase == .initial) {
-            const inputs = try self.decodeArguments(machine_.inputScratch());
+            const inputs = try self.decodeArguments(try machine_.inputScratch());
             try machine_.start(self.code.main.image.entry, inputs);
         } else {
             const schema = self.program.effects[@intCast(machine_.suspension().effect)].result;
@@ -696,8 +692,8 @@ pub const Session = struct {
             var spills = self.machine().spillsAt(index).iterator();
             while (spills.next()) |member| {
                 const slot: u32 = @intCast(member);
-                result.words[at] = registers[slot];
-                self.dupCounted(self.slotSchema(frame.function, slot), registers[slot]);
+                result.words[at] = registers.get(slot);
+                self.dupCounted(self.slotSchema(frame.function, slot), result.words[at]);
                 at += 1;
             }
         }
@@ -751,11 +747,10 @@ pub const Session = struct {
         self.machine().reinstate(pinned.suspension);
         var at: usize = 0;
         for (0..pinned.suspension.frames.len) |index| {
-            const registers = self.machine().registersOf(index);
             var spills = self.machine().spillsAt(index).iterator();
             while (spills.next()) |member| {
                 const slot: u32 = @intCast(member);
-                registers[slot] = pinned.words[at];
+                self.machine().setRegister(index, slot, pinned.words[at]);
                 at += 1;
             }
         }
@@ -1112,8 +1107,9 @@ pub const Session = struct {
             defer arena.deinit();
             var reached = try fallback.reachable(arena.allocator(), scratch);
             defer reached.deinit();
-            _ = try self.executorFor();
-            try self.adopt(reached.state);
+            const executor = try self.executorFor();
+            executor.main.abandon();
+            try self.exact().fromReachable(scratch, &executor.heap, &reached, &executor.main);
         }
         errdefer self.event.clearAndFree(self.allocator);
         try self.encode(self.machine().suspension().payload);
@@ -1188,7 +1184,8 @@ pub const Session = struct {
         if (entry.inputs.len != 1) return error.InvalidState;
         const input = entry.layout.slots[@intCast(entry.inputs[0])];
         if (work.grant != null) work.anchor = try self.intervalStart(true);
-        const projector = try self.projectorEngine();
+        const projector = &self.executor.?.projector.?;
+        try projector.prepareScratch();
         const heap = &self.executor.?.heap;
         projector.reset();
         const outcome = outcome: {

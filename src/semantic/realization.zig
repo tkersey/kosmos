@@ -189,7 +189,7 @@ fn compiledCut(
     const machine_layout = catalog.layouts[@intCast(machine_schema)];
     if (machine_layout.kind != .product or
         recovery.layout.machine_program >= machine_layout.children.len) return null;
-    const saved = parked.registers[@intCast(parameter.slot)];
+    const saved = parked.registers.get(@intCast(parameter.slot));
     const machine = repr.fields(saved)[@intCast(recovery.layout.service_machine)];
     const program = repr.fields(machine)[@intCast(recovery.layout.machine_program)];
     if (program != session.guestProgramWord() orelse return null) return null;

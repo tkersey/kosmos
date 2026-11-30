@@ -130,20 +130,22 @@ Errors propagated by `fuzz.sessions` through `try` can reach the caller directly
 
 - `verify.validate` takes its catalog and liveness facts from the lowering's
   output (`verify.Subject.of`), uses the lowering's `kci.fromOpcode`,
-  `kci.terminates`, `kci.consumes`, `kci.classify`, `kci.transfer`,
-  `kci.Image.terminator`, `kci.returned`, `kci.operands_max`,
-  `lower.moves_max` and `repr.Catalog.counted`, and the base's `ops.isTail`.
-  It derives straightness itself (`verify.straight`).
+  `kci.terminates`, `kci.consumes`, `kci.classify`, `kci.Image.terminator`,
+  `kci.returned`, `kci.EdgeDifferences.subtract`, `repr.Catalog.counted` and the
+  base's `ops.isTail`. It derives the drop set and straightness for each edge. Edges
+  in one function with the same nonempty drop set share a validated table range.
 - The KCI mutation corpus (`applied and rejected mutation counts match in each seeded class`) seeds deviations from the lowering's output and requires the validator to reject each; see `768 paired session drives agree and exercise all three deopt causes and reoptimization` and `three-way drives complete for 256 seeds and encounter requests and rejections`.
 - Selection keeps the core on a lowering or validation refusal, including an
   entry, operation or call wider than `kci.operands_max`.
-- `Exact.fromState` places a state without admitting it. In `Session` its
-  inputs are the session's own `Exact.toBytes` read back with
-  `data.state_image.decodeGraph` and a fallback base's `base.Session.reachable`
-  projection.
+- The bridge relies on its caller for state admission. `Session` restores
+  its own `Exact.toBytes` output through `data.state_image.decodeGraph` and
+  `Exact.fromState`. Fallback promotion passes `base.Session.reachable` to
+  `Exact.fromReachable`, which releases the projected node table once it has
+  identified the bindings needed by the active frames.
 - The deep-fixture bound accounts for node, discovery-order, hash-table,
   site and frame storage. Hash-table capacity rounds up by powers of two.
-- Register files are allocated whole when first needed.
+- Register and frame storage grows geometrically up to the configured limits.
+  During growth the resident allocator accounts for both old and replacement storage.
 - After a deoptimization the session holds no decoded guest program, so its
   guest cuts take the base's path.
 - A fallback's history stays in its footprint until the compiled state is

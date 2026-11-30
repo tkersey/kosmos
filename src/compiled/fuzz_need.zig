@@ -98,17 +98,15 @@ const Shape = struct {
     }
 
     fn bound(self: Shape, graph: u64) ?Bound {
-        const limits = self.session.limits.main;
         const executor = @sizeOf(@TypeOf(self.session.executor.?.*));
-        const files = @as(u64, limits.frames) * @sizeOf(engine.Frame) +
-            @as(u64, limits.registers) * @sizeOf(repr.Word);
+        const files = self.frames *| @sizeOf(engine.Frame) +| self.registers *| @sizeOf(repr.Word);
         const image = self.session.code.main.image;
-        const moves = @max(image.moves_max, std.mem.alignForward(u64, image.slots_max, 8) / 8);
         const arguments = if (image.operands_max > kci.operands_max) image.operands_max else 0;
-        const move_words = if (moves > lower.moves_max) moves else 0;
+        const move_words: u64 = if (image.moves_max > lower.moves_max) image.moves_max else 0;
         const wide = @as(u64, arguments) * (@sizeOf(repr.Native) + @sizeOf(repr.Word)) +
             move_words * @sizeOf(repr.Word);
-        const sites = self.frames *| @sizeOf(engine.Site);
+        const rows = @min(self.frames, self.bindings);
+        const sites = self.frames *| @sizeOf(engine.Site) +| rows *| @sizeOf([]const ps.Binding);
         const heap = if (self.cells == 0) 0 else @sizeOf(repr.Word) *|
             (256 +| self.heap_words *| 5) +| 1024 +| self.cells *| 256;
         const codec: u64 = if (self.blobs == 0) 0 else 2 * 512;

@@ -93,6 +93,7 @@ const Fields = struct {
                 try self.changed(name, s.value, row, refused);
             }
         }
+        if (undo.drop) |s| try self.changed("drop", s.value, m.drops.items[s.index], refused);
         if (undo.move) |s| if (s.value.source == kci.returned and
             m.moves[s.index].source != s.value.source)
             try self.note("sample.returned_move_source", refused);
@@ -676,27 +677,30 @@ test "consuming the forwarded scrutinee in the pinned fixture reports a released
 test "straightness agrees for four registers and up to three nonduplicating moves" {
     const registers = 4;
     const sites = (registers + 1) * registers;
+    var pool: data.analysis_sets.Pool = .{ .allocator = a, .limit = registers };
+    defer pool.deinit();
     var marks: std.DynamicBitSetUnmanaged = try .initEmpty(a, registers);
     defer marks.deinit(a);
+    var reads: std.DynamicBitSetUnmanaged = try .initEmpty(a, registers);
+    defer reads.deinit(a);
     var moves: [3]kci.Move = undefined;
-    var drops: [registers]kci.Drop = undefined;
     for (0..moves.len + 1) |count| for (0..std.math.pow(usize, sites, count)) |code| {
         var rest = code;
+        reads.unsetAll();
         for (moves[0..count]) |*move| {
             const source: u32 = @intCast(rest % (registers + 1));
             const destination: u32 = @intCast(rest / (registers + 1) % registers);
             move.* = .{ .destination = destination, .source = source, .dup = false };
-            if (source == registers) move.source = kci.returned;
+            if (source == registers) move.source = kci.returned else reads.set(source);
             rest /= sites;
         }
         for (0..1 << registers) |dropped| {
-            var len: usize = 0;
+            var root = data.analysis_sets.empty;
             for (0..registers) |slot| if (dropped >> @intCast(slot) & 1 != 0) {
-                drops[len] = .{ .slot = @intCast(slot), .schema = 0 };
-                len += 1;
+                root = try pool.insert(root, slot);
             };
-            const lowered = kci.straight(moves[0..count], drops[0..len], &marks);
-            const derived = verify.straight(moves[0..count], drops[0..len], &marks);
+            const lowered = kci.straight(moves[0..count], &pool, root, &marks);
+            const derived = verify.straight(moves[0..count], &pool, root, &reads);
             try std.testing.expectEqual(lowered, derived);
         }
     };

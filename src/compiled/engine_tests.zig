@@ -164,6 +164,51 @@ test "countdown reports depth at eight frames and fuel at half the base count" {
     try std.testing.expect(starved.machine.transitions < reference.transitions);
 }
 
+test "register and frame growth commits both reservations after the depth check" {
+    const bytes = try countdown();
+    defer a.free(bytes);
+    const admitted = try data.program_image.Admitted.decode(a, bytes);
+    defer admitted.deinit();
+    const code = try lower.compile(a, admitted, .{});
+    defer code.deinit();
+    var allocations: std.testing.FailingAllocator = .init(a, .{ .fail_index = 1 });
+    var budget: repr.Metered = .{ .parent = allocations.allocator() };
+    var heap: repr.Heap = .{ .backing = a };
+    defer heap.deinit();
+    var machine = try engine.Engine.init(budget.allocator(), code, &heap, .{});
+    defer machine.deinit();
+    const entry = code.program.functions[code.image.entry];
+    const inputs = [_]repr.Native{.{
+        .schema = entry.layout.slots[@intCast(entry.inputs[0])],
+        .word = 40,
+    }};
+    const run = .{ &machine, code.image.entry, &inputs };
+    const denied = try repr.decide(.segment, engine.Engine.start, run);
+    try std.testing.expectEqual(.allocation, denied.refused);
+    try std.testing.expectEqual(0, machine.frames.len);
+    try std.testing.expectEqual(0, machine.registers.len);
+    allocations.fail_index = std.math.maxInt(usize);
+    try machine.start(code.image.entry, &inputs);
+    try std.testing.expectEqual(1, machine.frames.len);
+    try std.testing.expectEqual(entry.layout.slots.len, machine.registers.len);
+    const stack = machine.frames;
+    const file = machine.registers;
+    allocations.fail_index = allocations.alloc_index + 1;
+    const tick = .{ &machine, std.math.maxInt(u64) };
+    const refused = try repr.decide(.segment, engine.Engine.run, tick);
+    try std.testing.expectEqual(.allocation, refused.refused);
+    try std.testing.expectEqual(stack, machine.frames);
+    try std.testing.expectEqual(file, machine.registers);
+    try std.testing.expectEqual(0, machine.depth);
+    machine.reset();
+    allocations.fail_index = std.math.maxInt(usize);
+    try machine.start(code.image.entry, &inputs);
+    const result = try machine.run(std.math.maxInt(u64));
+    try std.testing.expectEqual(40, result.completed.word);
+    try std.testing.expect(machine.frames.len >= 41 and machine.frames.len < machine.limits.frames);
+    try std.testing.expect(machine.registers.len < machine.limits.registers);
+}
+
 test "building a three-element sequence with three heap words reports allocation" {
     var b = source.Builder.init(a);
     defer b.deinit();

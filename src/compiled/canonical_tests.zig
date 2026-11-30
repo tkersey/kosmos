@@ -12,12 +12,18 @@ const no_result_schema = "edge.no_result_schema";
 const empty_operands = "instruction.empty_operands_start";
 
 pub const cases = .{
-    source_order, edge_order,       identical_edges, operand_drop,
-    consume_drop, no_result_schema, empty_operands,
+    source_order,                 edge_order,
+    identical_edges,              operand_drop,
+    consume_drop,                 no_result_schema,
+    empty_operands,               "static_drop.jump",
+    "static_drop.yield_value",    "static_drop.branch",
+    "static_drop.switch_variant", "static_drop.unpack_product",
+    "static_drop.call",           "static_drop.perform",
 };
 
 pub fn probe(p: anytype, m: *mutate.Mutable) !void {
     if (!p.fields.counts.contains(source_order)) try sources(p, m);
+    try wrongDropRows(p, m);
     for (m.ops) |*op| {
         if (op.code == .branch and !p.fields.counts.contains(identical_edges) and
             std.meta.eql(m.edges[op.target], m.edges[op.alternate]))
@@ -61,6 +67,39 @@ pub fn probe(p: anytype, m: *mutate.Mutable) !void {
     }
 }
 
+fn wrongDropRows(p: anytype, m: *mutate.Mutable) !void {
+    const donor = for (m.edges) |edge| {
+        if (edge.drops.len != 0) break edge.drops;
+    } else return;
+    for (m.ops) |op| switch (op.code) {
+        inline .jump,
+        .yield_value,
+        .branch,
+        .switch_variant,
+        .unpack_product,
+        .call,
+        .perform,
+        => |code| {
+            const name = "static_drop." ++ @tagName(code);
+            if (p.fields.counts.contains(name)) continue;
+            var pair: [2]u32 = undefined;
+            for (m.edgesOf(op, &pair)) |id| {
+                const field = &m.edges[id].drops;
+                const original = field.*;
+                if (original.len == donor.len and std.meta.eql(
+                    m.drops.items[original.start],
+                    m.drops.items[donor.start],
+                )) continue;
+                field.* = donor;
+                defer field.* = original;
+                try p.check(name);
+                break;
+            }
+        },
+        else => {},
+    };
+}
+
 fn sources(p: anytype, m: *mutate.Mutable) !void {
     if (p.image.sources.len < 2) return;
     const initial = p.image.sources;
@@ -100,12 +139,40 @@ fn compensateConsume(p: anytype, m: *mutate.Mutable, op: kci.Op, edge: *kci.Edge
     try withDrop(p, m, &edge.drops, .{ .slot = op.slot, .schema = op.schema }, consume_drop);
 }
 
-fn shift(range: *kci.Range, target: *const kci.Range, after: *bool) void {
-    if (range == target) {
-        range.len += 1;
-        after.* = true;
-    } else if (after.*) range.start += 1;
-}
+const DropEdit = struct {
+    allocator: std.mem.Allocator,
+    drops: []const kci.Drop,
+    target: *const kci.Range,
+    addition: kci.Drop,
+    table: std.ArrayList(kci.Drop) = .empty,
+    shared: std.AutoHashMapUnmanaged(u32, kci.Range) = .empty,
+
+    fn copy(self: *DropEdit, range: *kci.Range, edge: bool) !void {
+        const old = range.*;
+        if (edge and old.len != 0 and range != self.target) {
+            if (self.shared.get(old.start)) |prior| {
+                range.* = prior;
+                return;
+            }
+        }
+        const initial = old.of(kci.Drop, self.drops);
+        range.start = @intCast(self.table.items.len);
+        if (range == self.target) {
+            var offset: usize = 0;
+            for (initial) |item| {
+                if (item.slot >= self.addition.slot) break;
+                offset += 1;
+            }
+            try self.table.appendSlice(self.allocator, initial[0..offset]);
+            try self.table.append(self.allocator, self.addition);
+            try self.table.appendSlice(self.allocator, initial[offset..]);
+            range.len += 1;
+        } else {
+            try self.table.appendSlice(self.allocator, initial);
+            if (edge and old.len != 0) try self.shared.put(self.allocator, old.start, range.*);
+        }
+    }
+};
 
 fn withDrop(
     p: anytype,
@@ -115,32 +182,28 @@ fn withDrop(
     name: []const u8,
 ) !void {
     const original = m.compiled.image;
-    const expanded = try m.allocator.alloc(kci.Drop, original.drops.len + 1);
-    defer m.allocator.free(expanded);
-    var index: usize = target.start;
-    for (target.of(kci.Drop, original.drops)) |item| {
-        if (item.slot >= drop.slot) break;
-        index += 1;
-    }
-    @memcpy(expanded[0..index], original.drops[0..index]);
-    expanded[index] = drop;
-    @memcpy(expanded[index + 1 ..], original.drops[index..]);
-    const initial = p.image.drops;
-    p.image.drops = expanded;
-    defer p.image.drops = initial;
+    var edit: DropEdit = .{
+        .allocator = m.allocator,
+        .drops = original.drops,
+        .target = target,
+        .addition = drop,
+    };
+    defer edit.table.deinit(m.allocator);
+    defer edit.shared.deinit(m.allocator);
     defer @memcpy(m.ops, original.ops);
     defer @memcpy(m.edges, original.edges);
     defer @memcpy(m.functions, original.functions);
-    var after = false;
     var pair: [2]u32 = undefined;
     for (m.ops) |*op| {
         switch (op.code) {
             .jump, .yield_value, .branch, .switch_variant, .unpack_product => {},
-            else => shift(&op.drops, target, &after),
+            else => try edit.copy(&op.drops, false),
         }
-        for (m.edgesOf(op.*, &pair)) |id| shift(&m.edges[id].drops, target, &after);
+        for (m.edgesOf(op.*, &pair)) |id| try edit.copy(&m.edges[id].drops, true);
     }
-    for (m.functions) |*function| shift(&function.input_drops, target, &after);
-    std.debug.assert(after);
+    for (m.functions) |*function| try edit.copy(&function.input_drops, false);
+    const initial = p.image.drops;
+    p.image.drops = edit.table.items;
+    defer p.image.drops = initial;
     try p.check(name);
 }

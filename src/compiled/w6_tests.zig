@@ -223,7 +223,7 @@ fn referenceCounts(session: *@import("session.zig").Session, out: []u32) ![]u32 
     while (spills.next()) |member| {
         const slot: usize = @intCast(member);
         if (!session.catalog().counted(layout[slot])) continue;
-        const word = parked.registers[slot];
+        const word = parked.registers.get(slot);
         if (word == 0 or repr.header(word).rc == repr.immortal) continue;
         out[count] = repr.header(word).rc;
         count += 1;
@@ -282,7 +282,7 @@ test "W6 cuts reject another guest and reject a changed parked program field" {
     const anchor = for ((try driver.runtime(&pair.candidate)).bundle().recovery.anchors) |anchor| {
         if (anchor.function == parked.function and anchor.role == .published_service) break anchor;
     } else return error.MissingRecoveryAnchor;
-    const saved = parked.registers[@intCast(anchor.parameters[0].slot)];
+    const saved = parked.registers.get(@intCast(anchor.parameters[0].slot));
     const machine = repr.fields(saved)[@intCast(layout.service_machine)];
     const field = &repr.fields(machine)[@intCast(layout.machine_program)];
     const bytes = try forgedKillRows(try pair.candidate.guest.admitted());

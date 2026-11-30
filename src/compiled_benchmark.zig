@@ -456,7 +456,7 @@ const Replay = struct {
                 break anchor;
         } else return error.MissingRecoveryAnchor;
         if (anchor.parameters.len != 1) return error.InvalidRecovery;
-        const saved = parked.registers[@intCast(anchor.parameters[0].slot)];
+        const saved = parked.registers.get(@intCast(anchor.parameters[0].slot));
         const main = self.compiled.main;
         const service_schema = main.catalog.layouts[@intCast(anchor.parameters[0].schema)];
         const machine: repr.Native = .{

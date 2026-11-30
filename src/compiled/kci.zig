@@ -9,11 +9,30 @@ const repr = @import("repr.zig");
 
 pub const returned: u32 = std.math.maxInt(u32);
 pub const operands_max = 64;
-pub const inline_slots = 256;
 
 pub const Work = struct {
     operand_visits: u64 = 0,
     live_members: u64 = 0,
+    set_visits: u64 = 0,
+    edge_visits: u64 = 0,
+};
+
+pub const EdgeDifferences = struct {
+    const sets = data.analysis_sets;
+    rows: std.AutoHashMapUnmanaged([2]sets.Root, sets.Root) = .empty,
+
+    pub fn subtract(
+        self: *EdgeDifferences,
+        pool: *sets.Pool,
+        left: sets.Root,
+        right: sets.Root,
+    ) sets.Error!sets.Root {
+        if (left == right or left == sets.empty) return sets.empty;
+        if (right == sets.empty) return left;
+        const row = try self.rows.getOrPut(pool.allocator, .{ left, right });
+        if (!row.found_existing) row.value_ptr.* = try pool.difference(left, right);
+        return row.value_ptr.*;
+    }
 };
 
 pub fn extent(count: usize, extra: usize) error{LimitExceeded}!u32 {
@@ -130,7 +149,6 @@ pub const Move = struct { destination: u32, source: u32, dup: bool };
 
 pub const Edge = struct {
     block: u32,
-    drop_block: u32 = 0,
     moves: Range = .{},
     drops: Range = .{},
     returned_schema: u32 = 0,
@@ -141,13 +159,16 @@ pub const Edge = struct {
 
 pub fn straight(
     moves: []const Move,
-    drops: []const Drop,
+    pool: *const data.analysis_sets.Pool,
+    drops: data.analysis_sets.Root,
     marks: *std.DynamicBitSetUnmanaged,
 ) bool {
     for (moves) |move| marks.set(move.destination);
     defer for (moves) |move| marks.unset(move.destination);
-    for (moves) |move| if (move.source != returned and marks.isSet(move.source)) return false;
-    for (drops) |item| if (marks.isSet(item.slot)) return false;
+    for (moves) |move| {
+        if (move.source != returned and marks.isSet(move.source)) return false;
+        if (pool.contains(drops, move.destination)) return false;
+    }
     return true;
 }
 

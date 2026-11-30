@@ -335,6 +335,15 @@ fn wrongDrop(m: *Mutable, random: std.Random, undo: *Undo) !bool {
     const index = if (on_edge) edges[random.uintLessThan(usize, edges.len)] else 0;
     const range = if (on_edge) m.edges[index].drops else op.drops;
     if (range.len == 0) return false;
+    if (on_edge and random.boolean()) {
+        const at = range.start + random.uintLessThan(u32, range.len);
+        undo.drop = .{ .index = at, .value = m.drops.items[at] };
+        if (range.len >= 2 and random.boolean()) {
+            const next = range.start + (at - range.start + 1) % range.len;
+            m.drops.items[at] = m.drops.items[next];
+        } else m.drops.items[at].slot ^= 1;
+        return true;
+    }
     const start: u32 = @intCast(m.drops.items.len);
     const removed = random.boolean();
     const chosen = range.start + random.uintLessThan(u32, range.len);

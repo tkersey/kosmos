@@ -20,6 +20,7 @@ pub const Limits = struct {
     blocks: u32 = 1 << 20,
     slots: u32 = 1 << 16,
     ops: u32 = 1 << 22,
+    drops: u32 = 1 << 22,
     moves: u32 = std.math.maxInt(u32),
 };
 
@@ -105,8 +106,10 @@ pub fn compileAt(
     };
     const analysis = try admitted.analysis(arena);
     self.facts = analysis.facts;
+    const visits_before = self.facts.pool.visits;
     self.anchored = try anchoredRows(arena, program, analysis.facts);
     self.image = try build(allocator, arena, self, limits, block);
+    self.work.set_visits += self.facts.pool.visits - visits_before;
     self.facts.pool.allocator = .failing;
     return self;
 }
@@ -163,6 +166,7 @@ fn build(
         slots_max = @max(slots_max, function.layout.slots.len);
         if (slots_max > limits.slots) return error.LimitExceeded;
     }
+    const multiplicity = try arena.alloc(u8, slots_max);
     var b: Builder = .{
         .allocator = scratch,
         .program = program,
@@ -171,17 +175,20 @@ fn build(
         .catalog = &compiled.catalog,
         .anchored = compiled.anchored,
         .limits = limits,
-        .uses = try arena.alloc(u32, @min(slots_max, kci.inline_slots)),
-        .multiplicity = try arena.alloc(u8, slots_max),
+        .rows = .overlay(scratch, facts.pool.base.?),
+        .plain_roots = try scratch.alloc(?sets.Root, program.functions.len),
+        .multiplicity = multiplicity,
     };
     defer b.deinit();
+    @memset(b.plain_roots, null);
     @memset(b.multiplicity, 0);
-    inline for (.{ "before", "target", "assigned", "extended" }) |name|
-        @field(b, name) = try .initEmpty(arena, @min(slots_max, kci.inline_slots));
     inline for (.{ "resume_assigned", "resume_read", "taken", "marks" }) |name|
         @field(b, name) = try .initEmpty(arena, slots_max);
     try b.reserve(arena, refused);
-    defer compiled.work = b.work;
+    defer {
+        compiled.work = b.work;
+        compiled.work.set_visits += b.rows.visits;
+    }
     const blocks = try arena.alloc(kci.Block, program.blocks.len);
     for (program.blocks, blocks, 0..) |block, *lowered, id| {
         errdefer refused.* = id;
@@ -233,29 +240,6 @@ pub fn successors(terminator: ir.Terminator, pair: *[2]ir.Edge) []const ir.Edge 
     return pair[0..1];
 }
 
-pub fn expandEdges(
-    terminator: ir.Terminator,
-    slots: usize,
-    pool: *const sets.Pool,
-    live: sets.Root,
-    work: *kci.Work,
-) bool {
-    if (slots > kci.inline_slots or ops.continuation(terminator) != null) return false;
-    var pair: [2]ir.Edge = undefined;
-    const edges = successors(terminator, &pair);
-    if (edges.len == 0) return true;
-    var live_max = edges[0].assignments.len + 8;
-    for (edges[1..]) |next| live_max = @min(live_max, next.assignments.len + 8);
-    var members = pool.iterator(live);
-    var count: usize = 0;
-    while (members.next()) |_| {
-        work.live_members += 1;
-        count += 1;
-        if (count > live_max) return false;
-    }
-    return true;
-}
-
 fn guard(
     program: ir.Program,
     live: []const []const sets.Root,
@@ -286,23 +270,21 @@ const Builder = struct {
     anchored: []const sets.Root,
     current: u32 = 0,
     before_row: sets.Root = sets.empty,
-    expanded: bool = false,
+    rows: sets.Pool,
+    plain_roots: []?sets.Root,
+    differences: kci.EdgeDifferences = .{},
+    drop_ranges: std.AutoHashMapUnmanaged([2]u32, kci.Range) = .empty,
     catalog: *const repr.Catalog,
     limits: Limits,
-    uses: []u32,
     multiplicity: []u8,
     operands_max: u32 = 0,
     layout: []const p.Id = &.{},
     function: usize = 0,
     moves_max: u32 = 0,
-    before: Bits = .{},
     work: kci.Work = .{},
-    target: Bits = .{},
-    assigned: Bits = .{},
     resume_assigned: Bits = .{},
     resume_read: Bits = .{},
     taken: Bits = .{},
-    extended: Bits = .{},
     marks: Bits = .{},
     ops: std.ArrayList(kci.Op) = .empty,
     edges: std.ArrayList(kci.Edge) = .empty,
@@ -319,11 +301,18 @@ const Builder = struct {
         value: std.meta.Elem(@FieldType(@FieldType(Builder, name), "items")),
     ) Error!void {
         const list = &@field(self, name);
+        if (comptime std.mem.eql(u8, name, "drops")) {
+            if (list.items.len == self.limits.drops) return error.LimitExceeded;
+        }
         _ = try kci.extent(list.items.len, 1);
         try list.append(self.allocator, value);
     }
 
     fn deinit(self: *Builder) void {
+        self.allocator.free(self.plain_roots);
+        self.rows.deinit();
+        self.differences.rows.deinit(self.allocator);
+        self.drop_ranges.deinit(self.allocator);
         inline for (.{ "edges", "moves", "drops", "indices", "cases" }) |name|
             @field(self, name).deinit(self.allocator);
     }
@@ -360,27 +349,9 @@ const Builder = struct {
         for (block.instructions, 0..) |*instruction, position|
             try self.lowerInstruction(id, position, instruction, block.instructions.len);
         self.before_row = self.live[id][block.instructions.len];
-        self.expanded = expandEdges(
-            block.terminator,
-            self.layout.len,
-            self.pool,
-            self.before_row,
-            &self.work,
-        );
-        if (self.expanded) try self.load(&self.before, self.before_row);
         var terminator = try self.lowerTerminator(block.terminator);
         terminator.block = @intCast(id);
         self.ops.appendAssumeCapacity(terminator);
-    }
-
-    fn load(self: *Builder, bits: *Bits, root: sets.Root) Error!void {
-        bits.unsetAll();
-        var members = self.pool.iterator(root);
-        while (members.next()) |member| {
-            self.work.live_members += 1;
-            if (member >= self.layout.len) return error.LivenessShape;
-            bits.set(@intCast(member));
-        }
     }
 
     fn slot(self: *const Builder, raw: p.Id) Error!u32 {
@@ -495,10 +466,13 @@ const Builder = struct {
         return switch (terminator) {
             .return_value => |s| self.returning(.return_value, s),
             .fail => |s| self.returning(.fail, s),
-            .jump => |e| .{ .code = .jump, .target = try self.edge(&self.before, e, null, null) },
+            .jump => |e| .{
+                .code = .jump,
+                .target = try self.edge(self.before_row, e, null, null),
+            },
             .yield_value => |e| .{
                 .code = .yield_value,
-                .target = try self.edge(&self.before, e, null, null),
+                .target = try self.edge(self.before_row, e, null, null),
             },
             .branch => |branch| self.branching(branch),
             .switch_variant => |selected| self.switching(selected),
@@ -511,16 +485,12 @@ const Builder = struct {
 
     fn returning(self: *Builder, code: kci.Code, raw: p.Id) Error!kci.Op {
         const s = try self.read(raw);
-        const drop_start = self.drops.items.len;
-        var members = self.before.iterator(.{});
-        if (self.expanded) {
-            while (members.next()) |member| if (member != s) try self.drop(@intCast(member));
-        }
+        if (try self.rows.remove(self.before_row, s) != sets.empty) return error.LivenessShape;
         return .{
             .code = code,
             .slot = s,
             .schema = self.schema(s),
-            .drops = range(drop_start, self.drops.items.len),
+            .drops = range(self.drops.items.len, self.drops.items.len),
         };
     }
 
@@ -530,8 +500,8 @@ const Builder = struct {
             .code = .branch,
             .slot = condition,
             .schema = self.schema(condition),
-            .target = try self.edge(&self.before, branch.when_true, null, null),
-            .alternate = try self.edge(&self.before, branch.when_false, null, null),
+            .target = try self.edge(self.before_row, branch.when_true, null, null),
+            .alternate = try self.edge(self.before_row, branch.when_false, null, null),
         };
     }
 
@@ -548,7 +518,7 @@ const Builder = struct {
         for (selected.cases, layout.children) |case, child|
             try self.cases.append(
                 self.allocator,
-                try self.edge(&self.before, case, child, scrutinee),
+                try self.edge(self.before_row, case, child, scrutinee),
             );
         const start = self.indices.items.len;
         _ = try kci.extent(self.indices.items.len, self.cases.items.len);
@@ -569,17 +539,14 @@ const Builder = struct {
         const layout = try self.slotLayout(s);
         if (layout.kind != .product and layout.kind != .empty) return error.LivenessShape;
         if (unpack.destinations.len != layout.children.len) return error.LivenessShape;
-        if (self.expanded) {
-            self.extended.unsetAll();
-            self.extended.setUnion(self.before);
-        }
+        var available = self.before_row;
         const start = self.indices.items.len;
         for (unpack.destinations) |raw| {
+            self.work.edge_visits += 1;
             const destination = try self.slot(raw);
-            if (self.expanded) {
-                if (self.extended.isSet(destination)) return error.LivenessShape;
-                self.extended.set(destination);
-            }
+            const extended = try self.rows.insert(available, destination);
+            if (extended == available) return error.LivenessShape;
+            available = extended;
             try self.append("indices", destination);
         }
         const scrutinee: ?u32 = if (layout.kind == .product) s else null;
@@ -588,7 +555,7 @@ const Builder = struct {
             .slot = s,
             .schema = self.schema(s),
             .list = range(start, self.indices.items.len),
-            .target = try self.edge(&self.extended, unpack.next, null, scrutinee),
+            .target = try self.edge(available, unpack.next, null, scrutinee),
         };
     }
 
@@ -621,7 +588,7 @@ const Builder = struct {
             .target = @intCast(call.function),
             .operands = range(start, self.operands.items.len),
             .drops = range(self.drops.items.len, self.drops.items.len),
-            .alternate = if (tail) 0 else try self.mappedEdge(call.next, callee.result, null, 0),
+            .alternate = if (tail) 0 else try self.edge(null, call.next, callee.result, null),
             .spill = if (tail) 0 else self.current + 1,
         };
     }
@@ -638,7 +605,7 @@ const Builder = struct {
             .schema = self.schema(payload),
             .drops = range(drop_start, self.drops.items.len),
             .target = @intCast(perform.effect),
-            .alternate = try self.mappedEdge(perform.next, effect.result, null, 0),
+            .alternate = try self.edge(null, perform.next, effect.result, null),
             .spill = self.current + 1,
         };
     }
@@ -651,16 +618,76 @@ const Builder = struct {
         return block;
     }
 
-    fn mappedEdge(
+    fn plainRoot(self: *Builder) Error!sets.Root {
+        const cached = &self.plain_roots[self.function];
+        if (cached.*) |root| return root;
+        var root = sets.empty;
+        var first: usize = 0;
+        for (self.layout, 0..) |schema_id, index| {
+            self.work.edge_visits += 1;
+            if (!self.catalog.counted(schema_id)) continue;
+            if (first < index) root = try self.rows.unite(root, try self.rows.run(first, index));
+            first = index + 1;
+        }
+        if (first < self.layout.len) {
+            root = try self.rows.unite(root, try self.rows.run(first, self.layout.len));
+        }
+        cached.* = root;
+        return root;
+    }
+
+    fn dropRoot(
         self: *Builder,
+        available: ?sets.Root,
+        live: sets.Root,
+        moves: []const kci.Move,
+        consumed: ?u32,
+    ) Error!sets.Root {
+        const before = available orelse return sets.empty;
+        var unused = try self.differences.subtract(&self.rows, before, live);
+        if (unused != sets.empty) {
+            unused = try self.differences.subtract(&self.rows, unused, try self.plainRoot());
+        }
+        self.work.edge_visits += moves.len;
+        for (moves) |move| {
+            if (move.source != kci.returned) unused = try self.rows.remove(unused, move.source);
+            const dest = move.destination;
+            if (self.resume_read.isSet(dest) or !self.counted(dest)) continue;
+            if (self.rows.contains(before, dest)) unused = try self.rows.insert(unused, dest);
+        }
+        if (consumed) |s| unused = try self.rows.remove(unused, s);
+        return unused;
+    }
+
+    fn dropRange(self: *Builder, root: sets.Root) Error!kci.Range {
+        const first = self.drops.items.len;
+        if (root == sets.empty) return range(first, first);
+        const entry_range = try self.drop_ranges.getOrPut(
+            self.allocator,
+            .{ @intCast(self.function), root },
+        );
+        if (entry_range.found_existing) return entry_range.value_ptr.*;
+        var members = self.rows.iterator(root);
+        while (members.next()) |member| {
+            self.work.live_members += 1;
+            const s = try self.slot(member);
+            try self.append("drops", .{ .slot = s, .schema = self.schema(s) });
+        }
+        entry_range.value_ptr.* = range(first, self.drops.items.len);
+        return entry_range.value_ptr.*;
+    }
+
+    fn edge(
+        self: *Builder,
+        available: ?sets.Root,
         next: ir.Edge,
         result: ?p.Id,
         scrutinee: ?u32,
-        drop_block: u32,
     ) Error!u32 {
         const block = try self.successor(next.block);
         const live = self.live[block][0];
         const first = self.moves.items.len;
+        self.work.edge_visits += 3 * @as(u64, next.assignments.len);
         for (next.assignments) |arg| self.resume_assigned.set(try self.slot(arg.destination));
         defer for (next.assignments) |arg| self.resume_assigned.unset(@intCast(arg.destination));
         var has_returned = false;
@@ -686,116 +713,23 @@ const Builder = struct {
                     self.layout[source]),
             });
         }
-        const consume = if (scrutinee) |slot_id| self.counted(slot_id) and
-            !self.resume_read.isSet(slot_id) and (self.resume_assigned.isSet(slot_id) or
-            !self.pool.contains(live, slot_id)) else false;
-        for (self.moves.items[first..]) |move| {
-            if (move.source != kci.returned) self.resume_read.unset(move.source);
-        }
+        const consume = if (scrutinee) |s| self.counted(s) and !self.resume_read.isSet(s) and
+            (self.resume_assigned.isSet(s) or !self.pool.contains(live, s)) else false;
         const moves = self.moves.items[first..];
+        self.work.edge_visits += 4 * @as(u64, moves.len) + 1;
+        const drops = try self.dropRoot(available, live, moves, if (consume) scrutinee else null);
+        for (moves) |move| if (move.source != kci.returned) self.resume_read.unset(move.source);
         self.moves_max = @max(self.moves_max, @as(u32, @intCast(moves.len)));
         try self.append("edges", .{
             .block = @intCast(block),
             .moves = range(first, self.moves.items.len),
-            .drops = range(self.drops.items.len, self.drops.items.len),
-            .drop_block = drop_block,
+            .drops = try self.dropRange(drops),
             .consume = consume,
             .returned_schema = @intCast(result orelse 0),
             .returned_drop = !has_returned and result != null and self.catalog.counted(result.?),
-            .straight = drop_block == 0 and kci.straight(moves, &.{}, &self.marks),
+            .straight = kci.straight(moves, &self.rows, drops, &self.marks),
         });
         return @intCast(self.edges.items.len - 1);
-    }
-
-    fn edge(
-        self: *Builder,
-        available: *const Bits,
-        next: ir.Edge,
-        result: ?p.Id,
-        scrutinee: ?u32,
-    ) Error!u32 {
-        if (!self.expanded)
-            return self.mappedEdge(next, result, scrutinee, self.current + 1);
-        const block = try self.successor(next.block);
-        try self.load(&self.target, self.live[block][0]);
-        @memset(self.uses[0..self.layout.len], 0);
-        self.assigned.unsetAll();
-        for (next.assignments) |assignment| self.assigned.set(
-            try self.slot(assignment.destination),
-        );
-        var live = self.target.iterator(.{});
-        while (live.next()) |member| {
-            if (self.assigned.isSet(member)) continue;
-            if (!available.isSet(member)) return error.LivenessShape;
-            self.uses[member] = 1;
-        }
-        const move_start = self.moves.items.len;
-        const returned_uses = try self.assign(available, next.assignments, result);
-        const moved = self.moves.items.len - move_start;
-        self.moves_max = @max(self.moves_max, @as(u32, @intCast(moved)));
-        const drop_start = self.drops.items.len;
-        var consume = false;
-        var members = available.iterator(.{});
-        while (members.next()) |member| {
-            const s: u32 = @intCast(member);
-            if (self.uses[s] != 0 or !self.counted(s)) continue;
-            if (scrutinee == s) consume = true else try self.drop(s);
-        }
-        try self.append("edges", .{
-            .block = @intCast(block),
-            .moves = range(move_start, self.moves.items.len),
-            .drops = range(drop_start, self.drops.items.len),
-            .returned_schema = if (result) |schema_id| @intCast(schema_id) else 0,
-            .returned_drop = if (result) |schema_id|
-                returned_uses == 0 and self.catalog.counted(schema_id)
-            else
-                false,
-            .consume = consume,
-            .straight = kci.straight(
-                self.moves.items[move_start..],
-                self.drops.items[drop_start..],
-                &self.marks,
-            ),
-        });
-        return @intCast(self.edges.items.len - 1);
-    }
-
-    fn assign(
-        self: *Builder,
-        available: *const Bits,
-        assignments: []const ir.Assignment,
-        result: ?p.Id,
-    ) Error!u32 {
-        var returned_uses: u32 = 0;
-        const first = self.moves.items.len;
-        for (assignments) |assignment| {
-            const destination = try self.slot(assignment.destination);
-            if (!self.target.isSet(destination)) continue;
-            const move: kci.Move = switch (assignment.source) {
-                .slot => |raw| move: {
-                    const s = try self.slot(raw);
-                    if (!available.isSet(s)) return error.LivenessShape;
-                    defer self.uses[s] += 1;
-                    break :move .{
-                        .destination = destination,
-                        .source = s,
-                        .dup = self.uses[s] != 0 and self.counted(s),
-                    };
-                },
-                .returned => move: {
-                    const schema_id = result orelse return error.LivenessShape;
-                    defer returned_uses += 1;
-                    break :move .{
-                        .destination = destination,
-                        .source = kci.returned,
-                        .dup = returned_uses != 0 and self.catalog.counted(schema_id),
-                    };
-                },
-            };
-            if (self.moves.items.len - first == self.limits.moves) return error.LimitExceeded;
-            try self.append("moves", move);
-        }
-        return returned_uses;
     }
 
     fn entry(self: *Builder, function: ir.Function) Error!kci.Function {

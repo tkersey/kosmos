@@ -10,6 +10,7 @@ const repr = @import("repr.zig");
 const lower = @import("lower.zig");
 const engine = @import("engine.zig");
 const codec = @import("codec.zig");
+const Reachable = @import("../interpreter_v2/value_projection.zig").Reachable;
 
 pub const Error = codec.Error || engine.Error || data.state_image.Error ||
     error{ InvalidBridge, UnsupportedValue };
@@ -101,6 +102,27 @@ pub const Exact = struct {
         state: ps.State,
         machine: *engine.Engine,
     ) Error!void {
+        return self.restore(scratch, heap, state, machine, null);
+    }
+
+    pub fn fromReachable(
+        self: Exact,
+        scratch: std.mem.Allocator,
+        heap: *repr.Heap,
+        graph: *Reachable,
+        machine: *engine.Engine,
+    ) Error!void {
+        return self.restore(scratch, heap, graph.state, machine, graph);
+    }
+
+    fn restore(
+        self: Exact,
+        scratch: std.mem.Allocator,
+        heap: *repr.Heap,
+        state: ps.State,
+        machine: *engine.Engine,
+        graph: ?*Reachable,
+    ) Error!void {
         if (state.status != .parked or !std.mem.eql(u8, &state.program_identity, &self.identity))
             return error.InvalidBridge;
         const pending = try node(state, state.roots.pending orelse return error.InvalidBridge);
@@ -111,7 +133,30 @@ pub const Exact = struct {
         const perform = self.compiled.image.terminator(chain[chain.len - 1].block);
         if (request.effect != perform.target or request.payload.schema != perform.schema)
             return error.InvalidBridge;
-        var decoding: Decoding = .{ .exact = self, .heap = heap, .state = state };
+        var decoding: Decoding = .{ .exact = self, .heap = heap, .blobs = state.blobs };
+        var count: usize = 0;
+        for (chain) |site| count += @intFromBool(
+            self.compiled.anchored[site.block] != data.analysis_sets.empty,
+        );
+        const rows = try scratch.alloc([]const ps.Binding, count);
+        defer scratch.free(rows);
+        var reference: ?g.NodeRef = request.continuation;
+        var index = chain.len;
+        while (reference) |current| {
+            index -= 1;
+            const frame = try node(state, current);
+            const activation = frame.activation orelse return error.InvalidBridge;
+            const bindings = try decoding.bindings(activation, chain[index]);
+            if (bindings.len != 0) {
+                count -= 1;
+                rows[count] = bindings;
+            }
+            reference = frame.record.continuation.parent;
+        }
+        if (graph) |projection| {
+            projection.nodes.clearAndFree(projection.scratch);
+            projection.state.nodes = &.{};
+        }
         defer decoding.deinit();
         const payload = try decoding.value(request.payload);
         {
@@ -119,14 +164,13 @@ pub const Exact = struct {
             try machine.park(chain, payload);
         }
         errdefer machine.discard();
-        var reference: ?g.NodeRef = request.continuation;
-        var index = chain.len;
-        while (reference) |current| {
-            index -= 1;
-            const frame = try node(state, current);
-            const activation = frame.activation orelse return error.InvalidBridge;
-            try decoding.activation(activation, chain[index], machine.registersOf(index));
-            reference = frame.record.continuation.parent;
+        for (chain, 0..) |site, frame| {
+            if (self.compiled.anchored[site.block] == data.analysis_sets.empty) continue;
+            for (rows[count]) |binding| {
+                const value = try decoding.value(binding.value);
+                machine.setRegister(frame, @intCast(binding.slot), value.word);
+            }
+            count += 1;
         }
     }
 
@@ -153,6 +197,10 @@ pub const Exact = struct {
             const record = state.nodes[@intCast(current.id)].record;
             chain[count] = continuationSite(self.compiled.program, record) orelse
                 return error.InvalidBridge;
+            const block = chain[count].block;
+            if (self.compiled.facts.live[block].len == 0) return error.InvalidBridge;
+            const expected: kci.Code = if (count + 1 == chain.len) .perform else .call;
+            if (self.compiled.image.terminator(block).code != expected) return error.InvalidBridge;
             reference = record.continuation.parent;
         }
         return chain;
@@ -183,7 +231,7 @@ const Encoding = struct {
         self: *Encoding,
         function: u32,
         block: u32,
-        registers: [*]const repr.Word,
+        registers: engine.Registers,
     ) Error!ps.Activation {
         const compiled = self.exact.compiled;
         const code = compiled.program.blocks[block];
@@ -195,7 +243,7 @@ const Encoding = struct {
             const slot: usize = @intCast(members.next().?);
             binding.* = .{
                 .slot = slot,
-                .value = try self.value(registers[slot], @intCast(layout[slot])),
+                .value = try self.value(registers.get(slot), @intCast(layout[slot])),
             };
         }
         return .{
@@ -227,7 +275,7 @@ const Encoding = struct {
 const Decoding = struct {
     exact: Exact,
     heap: *repr.Heap,
-    state: ps.State,
+    blobs: []const g.Blob,
     codec: ?codec.Codec = null,
 
     fn deinit(self: *Decoding) void {
@@ -246,8 +294,8 @@ const Decoding = struct {
                 return .{ .word = ops.index(bits), .schema = schema };
             },
             .blob => |reference| {
-                if (reference.id >= self.state.blobs.len) return error.InvalidBridge;
-                const blob = self.state.blobs[@intCast(reference.id)];
+                if (reference.id >= self.blobs.len) return error.InvalidBridge;
+                const blob = self.blobs[@intCast(reference.id)];
                 if (blob.schema != input.schema) return error.InvalidBridge;
                 if (self.exact.known) |known| if (known.schema == schema and
                     std.mem.eql(u8, known.bytes, blob.bytes))
@@ -260,12 +308,11 @@ const Decoding = struct {
         }
     }
 
-    fn activation(
+    fn bindings(
         self: *Decoding,
         activation_value: ps.Activation,
         site: engine.Site,
-        registers: [*]repr.Word,
-    ) Error!void {
+    ) Error![]const ps.Binding {
         const compiled = self.exact.compiled;
         const spills = compiled.spills(site.block);
         const code = compiled.program.blocks[site.block];
@@ -278,7 +325,7 @@ const Decoding = struct {
             const slot: usize = @intCast(members.next().?);
             if (binding.slot != slot or binding.value.schema != layout[slot])
                 return error.InvalidBridge;
-            registers[slot] = (try self.value(binding.value)).word;
         }
+        return activation_value.bindings;
     }
 };
