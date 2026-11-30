@@ -80,10 +80,13 @@ pub const Exit = struct {
     capture: []const data.program.Id,
 };
 
+pub const Layout = struct { fixed: bool, width: u64, offsets: []const u64 };
+
 pub const Prepared = struct {
     steps: []const []const Step,
     exits: []const Exit,
     entries: []const []const data.program.Id,
+    layouts: []const Layout,
 };
 
 pub const PlannedProgram = struct {
@@ -312,7 +315,118 @@ pub fn prepare(
     const entries = try a.alloc([]const data.program.Id, code.functions.len);
     for (entries, code.functions) |*target, function|
         target.* = try entryKill(a, function, live, work);
-    return .{ .steps = steps, .exits = exits, .entries = entries };
+    return .{
+        .steps = steps,
+        .exits = exits,
+        .entries = entries,
+        .layouts = try layouts(a, code.schemas, work),
+    };
+}
+
+const Visit = struct { id: usize, child: usize };
+const Mark = enum { unknown, visiting, done };
+
+fn children(selected: *const data.program.Schema) []const data.program.Id {
+    return switch (selected.*) {
+        .product => |fields| fields,
+        .array => |*array| (&array.element)[0..1],
+        else => &.{},
+    };
+}
+
+fn resolved(widths: []const ?u64, marks: []const Mark, id: data.program.Id) ?u64 {
+    if (marks[@intCast(id)] != .done) return null;
+    return widths[@intCast(id)];
+}
+
+fn fixedWidth(
+    schemas: []const data.program.Schema,
+    widths: []const ?u64,
+    marks: []const Mark,
+    id: usize,
+) ?u64 {
+    const selected = schemas[id];
+    if (scalarWidth(selected)) |width| return width;
+    return switch (selected) {
+        .product => |fields| total: {
+            var width: u64 = 0;
+            for (fields) |child| width = std.math.add(
+                u64,
+                width,
+                resolved(widths, marks, child) orelse return null,
+            ) catch return null;
+            break :total width;
+        },
+        .array => |array| std.math.mul(
+            u64,
+            resolved(widths, marks, array.element) orelse return null,
+            array.length,
+        ) catch null,
+        else => null,
+    };
+}
+
+fn layouts(
+    a: std.mem.Allocator,
+    schemas: []const data.program.Schema,
+    work: *u64,
+) ![]const Layout {
+    try data.admission.spend(work, schemas.len);
+    const widths = try a.alloc(?u64, schemas.len);
+    const marks = try a.alloc(Mark, schemas.len);
+    @memset(marks, .unknown);
+    var stack: std.ArrayList(Visit) = .empty;
+    for (0..schemas.len) |root| {
+        if (marks[root] != .unknown) continue;
+        marks[root] = .visiting;
+        try stack.append(a, .{ .id = root, .child = 0 });
+        while (stack.items.len != 0) {
+            const top = stack.items.len - 1;
+            const visit = stack.items[top];
+            const edges = children(&schemas[visit.id]);
+            if (visit.child < edges.len) {
+                stack.items[top].child += 1;
+                try data.admission.spend(work, 1);
+                const child = edges[visit.child];
+                if (child >= schemas.len) return error.InvalidValue;
+                if (marks[@intCast(child)] != .unknown) continue;
+                marks[@intCast(child)] = .visiting;
+                try stack.append(a, .{ .id = @intCast(child), .child = 0 });
+                continue;
+            }
+            widths[visit.id] = fixedWidth(schemas, widths, marks, visit.id);
+            marks[visit.id] = .done;
+            _ = stack.pop();
+        }
+    }
+    const result = try a.alloc(Layout, schemas.len);
+    for (result, schemas, widths) |*layout, selected, width| layout.* = .{
+        .fixed = width != null,
+        .width = width orelse 0,
+        .offsets = try offsets(a, selected, widths, work),
+    };
+    return result;
+}
+
+fn offsets(
+    a: std.mem.Allocator,
+    selected: data.program.Schema,
+    widths: []const ?u64,
+    work: *u64,
+) ![]const u64 {
+    const fields = switch (selected) {
+        .product => |fields| fields,
+        else => return &.{},
+    };
+    try data.admission.spend(work, fields.len);
+    var starts: std.ArrayList(u64) = .empty;
+    var start: u64 = 0;
+    for (fields) |field| {
+        try starts.append(a, start);
+        const width = widths[@intCast(field)] orelse break;
+        start = std.math.add(u64, start, width) catch break;
+    }
+    return starts.items;
 }
 
 fn transfer(terminator: data.activation.Terminator) Transfer {

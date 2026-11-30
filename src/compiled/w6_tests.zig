@@ -289,6 +289,8 @@ test "W6 cuts reject another guest and reject a changed parked program field" {
         forgedWord,
         forgedOperandShape,
         forgedTargetShape,
+        forgedLayout,
+        forgedWidth,
     };
     for (forgeries) |forge| {
         const bytes = try forge(try pair.candidate.guest.admitted());
@@ -726,6 +728,7 @@ test "a forged base program parameter is refused at the next cut through the bou
     try refusesForgedBase(forgedCaptureRow);
     try refusesForgedBase(forgedWord);
     try refusesForgedBase(forgedOperandShape);
+    try refusesForgedBase(forgedLayout);
 }
 
 fn refusesForgedBase(forge: *const fn (*const data.program_image.Admitted) anyerror![]u8) !void {
@@ -904,6 +907,32 @@ fn forgedTargetShape(guest: *const data.program_image.Admitted) ![]u8 {
     }.forge);
 }
 
+fn forgedLayout(guest: *const data.program_image.Admitted) ![]u8 {
+    return forgedPrepared(guest, struct {
+        fn forge(record: *projection.Prepared) bool {
+            for (record.layouts) |*layout| {
+                if (layout.offsets.len < 2) continue;
+                @constCast(layout.offsets)[1] +%= 1;
+                return true;
+            }
+            return false;
+        }
+    }.forge);
+}
+
+fn forgedWidth(guest: *const data.program_image.Admitted) ![]u8 {
+    return forgedPrepared(guest, struct {
+        fn forge(record: *projection.Prepared) bool {
+            for (record.layouts) |*layout| {
+                if (!layout.fixed) continue;
+                @constCast(layout).width +%= 1;
+                return true;
+            }
+            return false;
+        }
+    }.forge);
+}
+
 fn forgedEntryRow(guest: *const data.program_image.Admitted) ![]u8 {
     return forgedPrepared(guest, struct {
         fn forge(record: *projection.Prepared) bool {
@@ -955,6 +984,12 @@ fn preparedUnits(
         const positions = live[@intCast(function.entry)];
         if (positions.len != 0) units += function.inputs.len + positions[0].len;
     }
+    units += code.schemas.len;
+    for (code.schemas) |schema| units += switch (schema) {
+        .product => |fields| 2 * fields.len,
+        .array => 1,
+        else => 0,
+    };
     return units;
 }
 

@@ -593,6 +593,7 @@ pub fn encodedRange(
         variant,
         encoding,
         program,
+        try e.field(value, 0),
         types,
         index,
         try b.reference(encoded),
@@ -718,6 +719,7 @@ fn readChild(
     comptime variant: bool,
     comptime encoding: Encoding,
     program: Id,
+    schema: Id,
     types: Id,
     index: Id,
     bytes_value: Id,
@@ -753,21 +755,39 @@ fn readChild(
         )), read);
         read = try b.bind(decoded, try e.call(codec.read, &.{ bytes_value, e.zero }), read);
     } else {
-        const prefix = try b.primitive(
-            try projection.schema([]const Id, b),
-            .sequence_take,
-            &.{ types, index },
-            0,
-        );
-        const scan_prefix = try e.call(codec.skip_fields, &.{
-            program, prefix, bytes_value, e.zero,
-        });
-        read = try b.bind(start, try e.when(
-            try e.binary(.equal, index, e.zero),
-            try b.pure(e.zero),
-            scan_prefix,
-        ), read);
+        const first = try fieldStart(e, codec, program, schema, types, index, bytes_value);
+        read = try b.bind(start, first, read);
         read = try b.bind(child_schema, try b.pure(try e.required(types, index)), read);
     }
     return read;
+}
+
+fn fieldStart(
+    e: Author,
+    codec: codecs.Definition,
+    program: Id,
+    schema: Id,
+    types: Id,
+    index: Id,
+    bytes_value: Id,
+) Error!Id {
+    const b = e.b;
+    const prefix = try b.primitive(
+        try projection.schema([]const Id, b),
+        .sequence_take,
+        &.{ types, index },
+        0,
+    );
+    const scan_prefix = try e.call(codec.skip_fields, &.{ program, prefix, bytes_value, e.zero });
+    const starts = try field(e, try e.required(try field(
+        e,
+        try access.prepared(e, program),
+        projection.Prepared,
+        "layouts",
+    ), schema), projection.Layout, "offsets");
+    return e.when(
+        try e.binary(.less, index, try b.primitive(e.integer, .sequence_length, &.{starts}, 0)),
+        try b.pure(try e.required(starts, index)),
+        scan_prefix,
+    );
 }

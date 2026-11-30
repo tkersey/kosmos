@@ -342,3 +342,108 @@ test "raw constant words of every scalar kind build the same aggregate as the di
     defer arena.deinit();
     try agreeAll(&runtimes, try constantsImage(arena.allocator()));
 }
+
+const Read = struct { constant: p.Id, index: p.Id, schema: p.Id };
+
+const field_pair_bytes = [_]u8{ 9, 1, 2, 3, 4, 5, 6, 7, 8 };
+const field_array_bytes = field_pair_bytes ++ field_pair_bytes ++ field_pair_bytes;
+const field_first = [_]u8{ 0x11, 0x44, 0x33, 0x22, 0x11, 3, 'a', 'b', 'c', 0x66, 0x55 } ++
+    field_array_bytes ++ [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+const field_second = [_]u8{0x7f} ++ field_array_bytes ++
+    [_]u8{ 0xbb, 0xaa, 8, 7, 6, 5, 4, 3, 2, 1 };
+const field_recursive = [_]u8{ 5, 1, 6, 0 };
+const field_schemas = [_]p.Schema{
+    .unit,
+    .u64,
+    .boolean,
+    .u8,
+    .u32,
+    .bytes,
+    .u16,
+    .i64,
+    .{ .product = &.{ 3, 7 } },
+    .{ .array = .{ .element = 8, .length = 3 } },
+    .{ .product = &.{ 3, 0, 4, 5, 6, 9, 1 } },
+    .{ .product = &.{ 3, 9, 6, 0, 1 } },
+    .{ .product = &.{ 3, 13 } },
+    .{ .seq = 12 },
+    .{ .product = &.{ 3, 0, 4, 6, 9, 1, 1, 6, 3 } },
+};
+const field_reads = [_]Read{
+    .{ .constant = 1, .index = 0, .schema = 3 },
+    .{ .constant = 1, .index = 1, .schema = 0 },
+    .{ .constant = 1, .index = 2, .schema = 4 },
+    .{ .constant = 1, .index = 4, .schema = 6 },
+    .{ .constant = 1, .index = 5, .schema = 9 },
+    .{ .constant = 1, .index = 6, .schema = 1 },
+    .{ .constant = 2, .index = 4, .schema = 1 },
+    .{ .constant = 2, .index = 2, .schema = 6 },
+    .{ .constant = 3, .index = 0, .schema = 3 },
+};
+const field_sources = [_]p.Id{ 10, 11, 12 };
+const field_result: p.Id = 14;
+const field_slots = 2 + 2 * field_reads.len;
+
+const FieldCode = struct {
+    slots: [field_slots]p.Id,
+    code: [field_slots - 1]ir.Instruction,
+    operands: [field_reads.len]p.Id,
+
+    fn fill(self: *FieldCode, arena: std.mem.Allocator) !void {
+        self.slots[0] = input_schema;
+        for (field_reads, 0..) |read, at| {
+            const held: p.Id = 1 + 2 * at;
+            self.slots[held] = field_sources[read.constant - 1];
+            self.slots[held + 1] = read.schema;
+            self.code[2 * at] = .{
+                .destination = held,
+                .opcode = .constant,
+                .immediate = read.constant,
+            };
+            self.code[2 * at + 1] = .{
+                .destination = held + 1,
+                .opcode = .field,
+                .operands = try arena.dupe(p.Id, &.{held}),
+                .immediate = read.index,
+            };
+            self.operands[at] = held + 1;
+        }
+        self.slots[field_slots - 1] = field_result;
+        self.code[field_slots - 2] = .{
+            .destination = field_slots - 1,
+            .opcode = .product,
+            .operands = &self.operands,
+        };
+    }
+};
+
+fn fieldsImage(arena: std.mem.Allocator) ![]u8 {
+    const built = try arena.create(FieldCode);
+    try built.fill(arena);
+    const program: ir.Program = .{
+        .roots = .{ .entry = 0, .result = field_result, .failure = unit_schema },
+        .schemas = &field_schemas,
+        .constants = &.{
+            .{ .schema = unit_schema, .bytes = &.{} },
+            .{ .schema = 10, .bytes = &field_first },
+            .{ .schema = 11, .bytes = &field_second },
+            .{ .schema = 12, .bytes = &field_recursive },
+        },
+        .effects = &.{},
+        .functions = &.{.{ .entry = 0, .inputs = &.{0}, .layout = .{
+            .slots = &built.slots,
+        }, .result = field_result }},
+        .blocks = &.{.{ .function = 0, .instructions = &built.code, .terminator = .{
+            .return_value = field_slots - 1,
+        } }},
+    };
+    return data.program_image.encodeAlloc(arena, data.program_image.Image.unhinted(program));
+}
+
+test "static and scanned field offsets agree with the direct engine on every field kind" {
+    var runtimes = try oracle.Runtimes.init(a);
+    defer runtimes.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try agreeAll(&runtimes, try fieldsImage(arena.allocator()));
+}
