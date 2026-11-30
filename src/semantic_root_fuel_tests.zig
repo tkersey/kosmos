@@ -43,7 +43,7 @@ test "authored initialization obeys the Host base transition allowance" {
     try @import("semantic_root_host_tests.zig").expectInitialLimit(&root, image);
 }
 
-fn unchanged(_: *compiler.SourceDefinition) !void {}
+pub fn unchanged(_: *compiler.SourceDefinition) !void {}
 
 pub fn loopAdvance(definition: *compiler.SourceDefinition) !void {
     try selfLoop(&definition.builder, definition.service.commit);
@@ -66,7 +66,7 @@ fn loopHydrate(definition: *compiler.SourceDefinition) !void {
     try selfLoop(&definition.builder, definition.machine.hydrate);
 }
 
-fn approvedPrepared(root: *const artifact.Admitted, image: []const u8) !facade.Prepared {
+pub fn approvedPrepared(root: *const artifact.Admitted, image: []const u8) !facade.Prepared {
     const approved = [_]artifact.Digest{root.identity};
     try compiler.validateWithPolicy(a, root, .{ .approved_roots = &approved });
     return roots.prepare(image, root);
@@ -612,7 +612,7 @@ test "each call receives exactly its own fuel and an exhausted call can be retri
     }
 }
 
-fn deepImage() ![]u8 {
+pub fn deepImage() ![]u8 {
     var b = source.Builder.init(a);
     defer b.deinit();
     const e = try Author.init(&b);
@@ -669,7 +669,7 @@ fn sharedImage() ![]u8 {
     return support.encode(b.module(entry, e.unit));
 }
 
-fn expectPumpedCompletion(session: *facade.Session, quantum: u64) !void {
+pub fn expectPumpedCompletion(session: *facade.Session, quantum: u64) !void {
     var fuel = roots.fuel();
     try session.submitAdvanceWithFuel(.none, quantum, null, &fuel);
     for (0..1 << 24) |_| switch (try session.pump(1 << 12)) {
@@ -701,30 +701,6 @@ test "a shared heap DAG completes under enough fuel and when pumped" {
     try expectPumpedCompletion(&pumped, 64);
     try expectPumpedCompletion(&pumped, std.math.maxInt(u64));
     try std.testing.expect(try roots.run(&pumped, 0) == .completed);
-}
-
-test "the packaged core as an authored root collects a growing heap over a large quantum" {
-    const image = try deepImage();
-    defer a.free(image);
-    var root = try roots.compileEdited(unchanged);
-    defer root.deinit();
-    var prepared = try approvedPrepared(&root, image);
-    defer prepared.deinit();
-    const depth = std.mem.toBytes(@as(u64, 1 << 11));
-    var fueled = try roots.start(&prepared, &depth);
-    defer fueled.deinit();
-    try std.testing.expect(try roots.complete(&fueled, 1 << 13) == .completed);
-    var pumped = try roots.start(&prepared, &depth);
-    defer pumped.deinit();
-    for (0..1 << 20) |_| {
-        if (pumped.isTerminal()) break;
-        try expectPumpedCompletion(&pumped, 1 << 13);
-    } else return error.TestUnexpectedResult;
-    const expected = try roots.driverCheckpoint(&fueled.driver);
-    defer a.free(expected);
-    const actual = try roots.driverCheckpoint(&pumped.driver);
-    defer a.free(actual);
-    try std.testing.expectEqualSlices(u8, expected, actual);
 }
 
 test "an outer capsule and an experiment record of an authored root carry no fuel" {

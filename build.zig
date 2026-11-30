@@ -1072,10 +1072,42 @@ fn configureDriver(
     );
     check_driver.dependOn(&run_driver_tests.step);
     configureRecoveryDriver(b, host_modules, baseline, runtime_modules, build_driver, check_driver);
+    configureRootHeap(b, host_modules, retained_runtime, build_driver, check_driver);
     native_checks.dependOn(check_driver);
     configureDiagnosticExample(b, host_modules, retained_runtime);
 
     return .{ .native_checks = native_checks };
+}
+
+fn configureRootHeap(
+    b: *std.Build,
+    host: HostModules,
+    retained_runtime: *std.Build.Module,
+    build_driver: *std.Build.Step,
+    check_driver: *std.Build.Step,
+) void {
+    const tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test_semantic_root_heap.zig"),
+            .target = host.target,
+            .optimize = host.host_mode,
+            .imports = &.{
+                .{ .name = "horos_data", .module = host.source_data },
+                .{ .name = "horos", .module = host.horos },
+                .{ .name = "packaged_runtime", .module = retained_runtime },
+            },
+        }),
+        .filters = &.{"src.semantic_root_heap_tests."},
+    });
+    host.bindCompiler(tests.root_module);
+    const run = b.addRunArtifact(tests);
+    run.has_side_effects = true;
+    build_driver.dependOn(&tests.step);
+    check_driver.dependOn(&run.step);
+    b.step(
+        "check-semantic-root-heap",
+        "Check that an authored packaged core collects a growing heap over a large quantum",
+    ).dependOn(&run.step);
 }
 
 fn configureRecoveryDriver(

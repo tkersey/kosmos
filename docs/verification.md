@@ -474,8 +474,8 @@ retaining every restore, transfer checkpoint, byte comparison and source asserti
 
 CI distributes the aggregate `check` dependencies across session behavior,
 session ownership/failure, source regression, native owners, ordinary and checked
-drivers, ordinary and recovery specialization, publication, source agreement and
-portable qualification. The session partitions retain all 90 named cases
+drivers, authored root heap collection, ordinary and recovery specialization, publication, source
+agreement and portable qualification. The session partitions retain all 90 named cases
 (58 behavior, 16 ownership/failure and 16 source regressions) and the anonymous
 import sentinel. Standalone test executables show each case and require the
 complete selected count. The ordinary `check-sessions` target runs all 91 cases
@@ -836,12 +836,16 @@ A run that fails the gate or is cancelled keeps, for each lane, its compile save
 lane finished compiling and its job save if the lane succeeded; the full rerun restores
 them.
 The native owners, ordinary driver and checked recovery driver each compile on
-a separate runner.
+a separate runner, and so does the authored root's growing-heap collection over a large
+quantum (`check-semantic-root-heap`, root `test_semantic_root_heap.zig`, which selects
+exactly the tests of `src/semantic_root_heap_tests.zig`). That one test took 218 of the
+400 seconds the driver tests ran locally, and alone it compiles in half the driver's
+time, so it runs on its own runner while the ordinary driver tests run on theirs.
 The ordinary driver uses the legacy compiler and compares the shipped artifact
 byte for byte with the independently regenerated core. The checked recovery
 driver uses the optional compiler and the authenticated packaged core to exercise
 both branch paths and restore interrupted phases. The local `check-semantic-driver`
-and `check-native` targets include both suites.
+and `check-native` targets include all three suites.
 The ordinary specialization lane compares the legacy compiler's transitions to the
 frozen native baseline. The recovery specialization lane checks compiler identity and
 source export with the optional compiler. Both belong to `check-semantic-specialization`
