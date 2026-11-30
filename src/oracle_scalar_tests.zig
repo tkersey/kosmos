@@ -78,17 +78,11 @@ fn binaryImage(arena: std.mem.Allocator, case: Binary) ![]u8 {
     return data.program_image.encodeAlloc(arena, data.program_image.Image.unhinted(program));
 }
 
-fn agree(runtimes: *const oracle.Runtimes, image: []const u8, quantum: u64) !void {
+fn agree(prepared: *core.Prepared, reference: *core.Prepared, quantum: u64) !void {
     const input = std.mem.toBytes(@as(u64, 5));
-    var prepared = try core.Prepared.initWithRuntime(a, image, &runtimes.artifacts[0]);
-    defer prepared.deinit();
-    try prepared.selectCompiled(a);
-    try std.testing.expect(prepared.selection() == .compiled);
-    var reference = try core.Prepared.initRealization(a, image, .direct);
-    defer reference.deinit();
-    var session = try core.Session.start(a, &prepared, &input);
+    var session = try core.Session.start(a, prepared, &input);
     defer session.deinit();
-    var other = try direct.Session.start(a, &reference, &input);
+    var other = try direct.Session.start(a, reference, &input);
     defer other.deinit();
     for (0..64) |_| {
         const left = try session.run(quantum);
@@ -104,8 +98,14 @@ fn agree(runtimes: *const oracle.Runtimes, image: []const u8, quantum: u64) !voi
     return error.Runaway;
 }
 
-pub fn agreeAll(runtimes: *const oracle.Runtimes, image: []const u8) !void {
-    for (quanta) |quantum| try agree(runtimes, image, quantum);
+pub fn agreeAll(runtime: *const @import("semantic/trusted.zig").Artifact, image: []const u8) !void {
+    var prepared = try core.Prepared.initWithRuntime(a, image, runtime);
+    defer prepared.deinit();
+    try prepared.selectCompiled(a);
+    try std.testing.expect(prepared.selection() == .compiled);
+    var reference = try core.Prepared.initRealization(a, image, .direct);
+    defer reference.deinit();
+    for (quanta) |quantum| try agree(&prepared, &reference, quantum);
 }
 
 const signed_min = [_]struct { p.Schema, u64 }{
@@ -123,15 +123,15 @@ const unsigned_max = [_]struct { p.Schema, u64 }{
 };
 
 test "raw scalar arithmetic faults at every width agree with the direct engine at every cut" {
-    var runtimes = try oracle.Runtimes.init(a);
-    defer runtimes.deinit();
+    var runtime = try oracle.buildRuntime(a, .{});
+    defer runtime.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
     for (signed_min) |entry| {
         const minus_one = (entry[1] << 1) -% 1;
         inline for (.{ p.Opcode.integer_div, .integer_rem, .integer_sub, .integer_mul, .less }) |op|
-            try agreeAll(&runtimes, try binaryImage(scratch, .{
+            try agreeAll(&runtime, try binaryImage(scratch, .{
                 .width = entry[0],
                 .opcode = op,
                 .left = entry[1],
@@ -140,7 +140,7 @@ test "raw scalar arithmetic faults at every width agree with the direct engine a
     }
     for (unsigned_max) |entry| {
         inline for (.{ p.Opcode.integer_add, .integer_mul, .integer_div, .equal }) |op|
-            try agreeAll(&runtimes, try binaryImage(scratch, .{
+            try agreeAll(&runtime, try binaryImage(scratch, .{
                 .width = entry[0],
                 .opcode = op,
                 .left = entry[1],
@@ -178,8 +178,8 @@ fn convertImage(arena: std.mem.Allocator, from: p.Schema, to: p.Schema, bits: u6
 }
 
 test "raw scalar width conversions agree with the direct engine at every cut" {
-    var runtimes = try oracle.Runtimes.init(a);
-    defer runtimes.deinit();
+    var runtime = try oracle.buildRuntime(a, .{});
+    defer runtime.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -193,7 +193,7 @@ test "raw scalar width conversions agree with the direct engine at every cut" {
     };
     for (cases) |entry| {
         const image = try convertImage(scratch, entry[0], entry[1], entry[2]);
-        try agreeAll(&runtimes, image);
+        try agreeAll(&runtime, image);
     }
 }
 
@@ -224,13 +224,13 @@ fn arrayImage(arena: std.mem.Allocator, right: []const u8) ![]u8 {
 }
 
 test "array equality stays on the array route and agrees with the direct engine" {
-    var runtimes = try oracle.Runtimes.init(a);
-    defer runtimes.deinit();
+    var runtime = try oracle.buildRuntime(a, .{});
+    defer runtime.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
     for ([_][]const u8{ &.{ 1, 2, 3, 4 }, &.{ 1, 2, 3, 5 }, &.{ 0, 2, 3, 4 } }) |right|
-        try agreeAll(&runtimes, try arrayImage(scratch, right));
+        try agreeAll(&runtime, try arrayImage(scratch, right));
 }
 
 fn loopImage(arena: std.mem.Allocator) ![]u8 {
@@ -286,11 +286,11 @@ fn loopImage(arena: std.mem.Allocator) ![]u8 {
 }
 
 test "raw counters, branches, selects and aggregates agree with the direct engine" {
-    var runtimes = try oracle.Runtimes.init(a);
-    defer runtimes.deinit();
+    var runtime = try oracle.buildRuntime(a, .{});
+    defer runtime.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    try agreeAll(&runtimes, try loopImage(arena.allocator()));
+    try agreeAll(&runtime, try loopImage(arena.allocator()));
 }
 
 fn constantsImage(arena: std.mem.Allocator) ![]u8 {
@@ -336,11 +336,11 @@ fn constantsImage(arena: std.mem.Allocator) ![]u8 {
 }
 
 test "raw constant words of every scalar kind build the same aggregate as the direct engine" {
-    var runtimes = try oracle.Runtimes.init(a);
-    defer runtimes.deinit();
+    var runtime = try oracle.buildRuntime(a, .{});
+    defer runtime.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    try agreeAll(&runtimes, try constantsImage(arena.allocator()));
+    try agreeAll(&runtime, try constantsImage(arena.allocator()));
 }
 
 const Read = struct { constant: p.Id, index: p.Id, schema: p.Id };
@@ -441,9 +441,9 @@ fn fieldsImage(arena: std.mem.Allocator) ![]u8 {
 }
 
 test "static and scanned field offsets agree with the direct engine on every field kind" {
-    var runtimes = try oracle.Runtimes.init(a);
-    defer runtimes.deinit();
+    var runtime = try oracle.buildRuntime(a, .{});
+    defer runtime.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    try agreeAll(&runtimes, try fieldsImage(arena.allocator()));
+    try agreeAll(&runtime, try fieldsImage(arena.allocator()));
 }

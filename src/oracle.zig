@@ -290,13 +290,25 @@ pub fn run(
     executor: Executor,
     coverage: ?*Coverage,
 ) !Row {
-    var prepared = try core.Prepared.initWithRuntime(a, case.image, &runtimes.artifacts[hook]);
+    var prepared = try prepare(a, runtimes, case, hook, executor);
     defer prepared.deinit();
+    return drive(a, &prepared, case, hook, quantum, coverage, null);
+}
+
+pub fn prepare(
+    a: std.mem.Allocator,
+    runtimes: *const Runtimes,
+    case: Case,
+    hook: usize,
+    executor: Executor,
+) !core.Prepared {
+    var prepared = try core.Prepared.initWithRuntime(a, case.image, &runtimes.artifacts[hook]);
+    errdefer prepared.deinit();
     if (executor == .compiled) {
         try prepared.selectCompiled(a);
         if (prepared.selection() != .compiled) return error.CompiledUnavailable;
     }
-    return drive(a, &prepared, case, hook, quantum, coverage, null);
+    return prepared;
 }
 
 pub const Interrupt = struct {

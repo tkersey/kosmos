@@ -11,12 +11,8 @@ test "the recorded raw helper-0 states are the committed recording" {
     try std.testing.expectEqualStrings(recorded_sha256, &std.fmt.bytesToHex(digest, .lower));
 }
 
-test "the core over T reproduces the raw helper-0 states recorded at its parent" {
-    var rows: std.Io.Writer.Allocating = .init(a);
-    defer rows.deinit();
-    try raw.write(a, &rows.writer);
-    const original = recorded[0 .. recorded.len - storageRows().len];
-    try std.testing.expectEqualStrings(original, rows.written());
+pub fn expectOriginal(rows: []const u8) !void {
+    try std.testing.expectEqualStrings(recorded[0 .. recorded.len - storageRows().len], rows);
 }
 
 test "storage-only raw cuts survive rejected replies and cancellation on both core executors" {

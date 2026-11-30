@@ -16,13 +16,6 @@ fn firstMismatch(expected: []const u8, actual: []const u8) ?usize {
     return if (right.next() == null) null else line;
 }
 
-fn recordedLine(index: usize) ?[]const u8 {
-    var lines = std.mem.splitScalar(u8, recorded, '\n');
-    var line: usize = 0;
-    while (lines.next()) |text| : (line += 1) if (line == index) return text;
-    return null;
-}
-
 test "the recorded oracle digests are the committed recording" {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(recorded, &digest, .{});
@@ -36,15 +29,30 @@ test "the core over T reproduces every recorded row and covers the corpus" {
     defer runtimes.deinit();
     var rows: std.Io.Writer.Allocating = .init(a);
     defer rows.deinit();
+    var raw: std.Io.Writer.Allocating = .init(a);
+    defer raw.deinit();
     var coverage: oracle.Coverage = .{};
     for (corpus.cases) |case| {
-        for (oracle.hooks, 0..) |_, hook| for (oracle.quanta) |quantum| {
-            const row = try oracle.run(a, &runtimes, case, hook, quantum, .compiled, &coverage);
-            try oracle.writeRow(&rows.writer, row);
-        };
+        for (oracle.hooks, 0..) |_, hook| {
+            var prepared = try oracle.prepare(a, &runtimes, case, hook, .compiled);
+            defer prepared.deinit();
+            for (oracle.quanta) |quantum| {
+                const row = try @import("oracle_raw.zig").run(
+                    a,
+                    &prepared,
+                    case,
+                    hook,
+                    quantum,
+                    &coverage,
+                    &raw.writer,
+                );
+                try oracle.writeRow(&rows.writer, row);
+            }
+        }
         try oracle.coverDirect(a, case, &coverage);
     }
     try std.testing.expectEqual(null, firstMismatch(recorded, rows.written()));
+    try @import("oracle_raw_tests.zig").expectOriginal(raw.written());
     try std.testing.expectEqual(null, coverage.missing());
 }
 
@@ -53,18 +61,22 @@ test "the core over base reproduces the recorded rows of its subset" {
     defer corpus.deinit();
     var runtimes = try oracle.Runtimes.init(a);
     defer runtimes.deinit();
-    var index: usize = 0;
+    var lines = std.mem.splitScalar(u8, recorded, '\n');
     var compared: usize = 0;
-    for (corpus.cases) |case| for (oracle.hooks, 0..) |_, hook| for (oracle.quanta) |quantum| {
-        defer index += 1;
-        if (!oracle.baseSelected(case, quantum)) continue;
-        const row = try oracle.run(a, &runtimes, case, hook, quantum, .base, null);
-        var line: std.Io.Writer.Allocating = .init(a);
-        defer line.deinit();
-        try oracle.writeRow(&line.writer, row);
-        const written = line.written();
-        try std.testing.expectEqualStrings(recordedLine(index).?, written[0 .. written.len - 1]);
-        compared += 1;
+    for (corpus.cases) |case| for (oracle.hooks, 0..) |_, hook| {
+        var prepared = try oracle.prepare(a, &runtimes, case, hook, .base);
+        defer prepared.deinit();
+        for (oracle.quanta) |quantum| {
+            const expected = lines.next() orelse return error.MissingRecordedRow;
+            if (!oracle.baseSelected(case, quantum)) continue;
+            const row = try oracle.drive(a, &prepared, case, hook, quantum, null, null);
+            var line: std.Io.Writer.Allocating = .init(a);
+            defer line.deinit();
+            try oracle.writeRow(&line.writer, row);
+            const written = line.written();
+            try std.testing.expectEqualStrings(expected, written[0 .. written.len - 1]);
+            compared += 1;
+        }
     };
     try std.testing.expect(compared >= 50 * oracle.hooks.len);
 }

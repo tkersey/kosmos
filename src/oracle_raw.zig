@@ -6,20 +6,25 @@ const realization = @import("semantic/realization.zig");
 pub const hooks = [_]usize{ 0, 3 };
 pub const quanta = [_]u64{ 1, 64, 256 };
 
-pub fn write(a: std.mem.Allocator, writer: *std.Io.Writer) !void {
-    var corpus = try oracle.Corpus.init(a);
-    defer corpus.deinit();
-    var runtimes = try oracle.Runtimes.init(a);
-    defer runtimes.deinit();
-    for (corpus.cases) |case| for (hooks) |hook| for (quanta) |quantum| {
-        var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
-        realization.Test.projections = &hash;
-        defer realization.Test.projections = null;
-        const row = try oracle.run(a, &runtimes, case, hook, quantum, .compiled, null);
-        try writer.print("{s} {d} {d} {d} {x}\n", .{
-            case.name, hook, quantum, row.cuts, hash.finalResult(),
-        });
-    };
+pub fn run(
+    a: std.mem.Allocator,
+    prepared: *@import("semantic/session.zig").Prepared,
+    case: oracle.Case,
+    hook: usize,
+    quantum: u64,
+    coverage: *oracle.Coverage,
+    raw: *std.Io.Writer,
+) !oracle.Row {
+    const sampled = std.mem.indexOfScalar(usize, &hooks, hook) != null and
+        std.mem.indexOfScalar(u64, &quanta, quantum) != null;
+    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+    if (sampled) realization.Test.projections = &hash;
+    defer realization.Test.projections = null;
+    const row = try oracle.drive(a, prepared, case, hook, quantum, coverage, null);
+    if (sampled) try raw.print("{s} {d} {d} {d} {x}\n", .{
+        case.name, hook, quantum, row.cuts, hash.finalResult(),
+    });
+    return row;
 }
 
 pub fn writeStorage(

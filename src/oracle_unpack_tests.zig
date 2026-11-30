@@ -175,18 +175,21 @@ fn unpackImage(arena: std.mem.Allocator, case: Case, bytes: []const u8) ![]u8 {
 }
 
 test "one pass product unpack agrees with the direct engine at every field position" {
-    var runtimes = try oracle.Runtimes.init(a);
-    defer runtimes.deinit();
+    var runtime = try oracle.buildRuntime(a, .{});
+    defer runtime.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
     for (cases) |case|
-        try scalars.agreeAll(&runtimes, try unpackImage(scratch, case, try encoded(scratch, case)));
+        try scalars.agreeAll(&runtime, try unpackImage(scratch, case, try encoded(scratch, case)));
 }
 
-fn refusal(runtimes: *const oracle.Runtimes, image: []const u8) ![2]anyerror {
+fn refusal(
+    runtime: *const @import("semantic/trusted.zig").Artifact,
+    image: []const u8,
+) ![2]anyerror {
     var outcomes: [2]anyerror = undefined;
-    if (core.Prepared.initWithRuntime(a, image, &runtimes.artifacts[0])) |prepared| {
+    if (core.Prepared.initWithRuntime(a, image, runtime)) |prepared| {
         var owned = prepared;
         owned.deinit();
         return error.TestUnexpectedResult;
@@ -200,8 +203,8 @@ fn refusal(runtimes: *const oracle.Runtimes, image: []const u8) ![2]anyerror {
 }
 
 test "a malformed unpacked product is refused before any unpack on the core and direct engine" {
-    var runtimes = try oracle.Runtimes.init(a);
-    defer runtimes.deinit();
+    var runtime = try oracle.buildRuntime(a, .{});
+    defer runtime.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -225,6 +228,6 @@ test "a malformed unpacked product is refused before any unpack on the core and 
     const at = std.mem.indexOf(u8, image, full).?;
     const changed = try scratch.dupe(u8, image);
     changed[at + flag] = 2;
-    const refused = try refusal(&runtimes, changed);
+    const refused = try refusal(&runtime, changed);
     try std.testing.expectEqual(refused[1], refused[0]);
 }

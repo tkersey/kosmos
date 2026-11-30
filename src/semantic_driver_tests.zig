@@ -35,9 +35,9 @@ test "downstream packaged core equals independently rebuilt and validated source
     defer a.free(rebuilt);
     var admitted = try trusted.Artifact.init(a, rebuilt, artifact.digest(rebuilt));
     defer admitted.deinit();
-    try expectSourceExport(&admitted);
     var exported = try @import("semantic/runtime_compiler.zig").exportSource(a, &admitted);
     defer exported.deinit();
+    try expectExportedSource(&admitted, &exported);
     try @import("semantic/analysis_tests.zig").expectDisclosedAnalysis(exported.value);
     try retained.check((try admitted.bundle()).manifest.compiler.horos_package);
     try std.testing.expectEqualSlices(u8, rebuilt, retained.bytes);
@@ -899,6 +899,13 @@ fn expectSourceExport(runtime: *const trusted.Artifact) !void {
     const compiler = @import("semantic/runtime_compiler.zig");
     var exported = try compiler.exportSource(a, runtime);
     defer exported.deinit();
+    try expectExportedSource(runtime, &exported);
+}
+
+fn expectExportedSource(
+    runtime: *const trusted.Artifact,
+    exported: *const @import("semantic/runtime_compiler.zig").ExportedSource,
+) !void {
     const value = exported.value;
     try std.testing.expectEqual(runtime.identity(), value.realization);
     try std.testing.expectEqual((try runtime.bundle()).manifest.image, value.image);
