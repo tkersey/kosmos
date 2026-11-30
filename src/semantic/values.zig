@@ -15,6 +15,35 @@ pub const Outcome = union(enum) {
     scalar: @import("frames.zig").Scalar,
 };
 
+pub fn scalarResult(e: Author, result: Id, machine: Id, schema_id: Id, bits: Id) Error!Id {
+    const outcome = e.b.schemas.items[@intCast(result)].product[1];
+    const raw = e.b.schemas.items[@intCast(outcome)].sum[2];
+    return e.b.pure(try e.tuple(result, &.{
+        machine, try e.variant(outcome, 2, try e.tuple(raw, &.{ schema_id, bits })),
+    }));
+}
+
+pub fn valueResult(e: Author, result: Id, machine: Id, value: Id) Error!Id {
+    const outcome = e.b.schemas.items[@intCast(result)].product[1];
+    const scalar = try @import("scalar.zig").define(e.b);
+    const bits = try e.b.variable(e.integer);
+    const body = try e.field(value, 1);
+    const tag = try e.b.primitive(e.integer, .variant_tag, &.{body}, 0);
+    const graph = try e.variant(outcome, 0, value);
+    const ordinary = try e.b.pure(try e.tuple(result, &.{ machine, graph }));
+    return e.when(
+        try e.binary(.equal, tag, e.zero),
+        try e.b.bind(bits, try e.call(scalar.decode, &.{try e.payload(body, 0)}), try scalarResult(
+            e,
+            result,
+            machine,
+            try e.field(value, 0),
+            try e.b.reference(bits),
+        )),
+        ordinary,
+    );
+}
+
 pub const Definition = struct {
     result: Id,
     value: Id,

@@ -230,25 +230,18 @@ fn defineRawFinish(
 fn defineLiteral(
     e: Author,
     ordinary: anytype,
-    outcome: Id,
     result: Id,
     input: Id,
     literal_result: Id,
     constant: Id,
 ) Error!Id {
-    return try e.b.bind(literal_result, try e.call(
-        ordinary.literal,
-        &.{ input, constant },
-    ), try e.b.pure(
-        try e.tuple(
-            result,
-            &.{
-                try e.field(try e.b.reference(
-                    literal_result,
-                ), 0),
-                try e.variant(outcome, 0, try e.field(try e.b.reference(literal_result), 1)),
-            },
-        ),
+    const pair = try e.b.reference(literal_result);
+    const literal = try e.call(ordinary.literal, &.{ input, constant });
+    return e.b.bind(literal_result, literal, try values.valueResult(
+        e,
+        result,
+        try e.field(pair, 0),
+        try e.field(pair, 1),
     ));
 }
 
@@ -260,41 +253,6 @@ fn defineSuccess(e: Author, outcome: Id, result: Id, produced_value: Id) Error!I
                 try e.field(produced_value, 0),
                 try e.variant(outcome, 0, try e.field(produced_value, 1)),
             },
-        ),
-    );
-}
-
-fn defineVariantTag(
-    e: Author,
-    ordinary: anytype,
-    outcome: Id,
-    result: Id,
-    input: Id,
-    result_type: Id,
-    left: Id,
-    read_left: Id,
-    tag: Id,
-    tag_result: Id,
-    read_tag: Id,
-) Error!Id {
-    return try e.b.bind(
-        left,
-        read_left,
-        try e.b.bind(
-            tag,
-            read_tag,
-            try e.b.bind(
-                tag_result,
-                try e.call(ordinary.natural, &.{
-                    result_type,
-                    try e.b.reference(tag),
-                }),
-                try e.b.pure(try e.tuple(result, &.{ input, try e.variant(
-                    outcome,
-                    0,
-                    try e.b.reference(tag_result),
-                ) })),
-            ),
         ),
     );
 }
@@ -404,7 +362,12 @@ const EvaluationBuilder = struct {
             .value = try b.reference(found),
             .cases = &.{
                 .{ .variable = absent, .body = try e.fail() },
-                .{ .variable = held, .body = try finish.outcome(self, 0, try b.reference(held)) },
+                .{ .variable = held, .body = try values.valueResult(
+                    e,
+                    self.result,
+                    self.input,
+                    try b.reference(held),
+                ) },
                 .{ .variable = raw, .body = try finish.outcome(self, 2, try b.reference(raw)) },
             },
         } }));
@@ -457,14 +420,12 @@ const EvaluationBuilder = struct {
             }),
             raw_finish,
         ));
-        self.word = try b.pure(try e.tuple(self.result, &.{ self.input, try e.variant(
-            self.outcome,
-            2,
-            try e.tuple(raw_scalar, &.{
-                self.result_type,
-                try e.field(self.step, machines.index(projection.Step, "word")),
-            }),
-        ) }));
+        const bits = try e.field(self.step, machines.index(projection.Step, "word"));
+        self.word = try self.rawWord(bits);
+    }
+
+    fn rawWord(self: *EvaluationBuilder, bits: Id) Error!Id {
+        return values.scalarResult(self.e, self.result, self.input, self.result_type, bits);
     }
 
     fn arrayEqual(self: *EvaluationBuilder) Error!Id {
@@ -478,11 +439,7 @@ const EvaluationBuilder = struct {
         }, 0);
         const same = try e.binary(.equal, order, try b.constant(i8, 0));
         const bits = try b.primitive(e.integer, .select, &.{ same, e.one, e.zero }, 0);
-        const raw_scalar = try projection.schema(@import("frames.zig").Scalar, b);
-        const finish = try b.pure(try e.tuple(self.result, &.{
-            self.input,
-            try e.variant(self.outcome, 2, try e.tuple(raw_scalar, &.{ self.result_type, bits })),
-        }));
+        const finish = try self.rawWord(bits);
         const lhs = try e.call(self.ordinary.bytes, &.{ self.input, self.l });
         const rhs = try e.call(self.ordinary.bytes, &.{ self.input, self.r });
         const compare = try b.bind(left, lhs, try b.bind(right, rhs, finish));
@@ -511,7 +468,6 @@ const EvaluationBuilder = struct {
         const literal = try defineLiteral(
             e,
             self.ordinary,
-            self.outcome,
             self.result,
             self.input,
             literal_result,
@@ -520,12 +476,28 @@ const EvaluationBuilder = struct {
         self.routes[@backingInt(Slot.constant)] = literal;
     }
 
+    fn projectedResult(self: *EvaluationBuilder, pair: Id) Error!Id {
+        const e = self.e;
+        const machine = try e.field(pair, 0);
+        const value = try e.field(pair, 1);
+        const target = try e.field(self.step, machines.index(projection.Step, "target"));
+        const octet = try e.binary(.equal, try e.field(target, 0), try e.b.constant(u64, 255));
+        const bytes = try e.payload(try e.field(value, 1), 0);
+        const bits = try e.convert(try e.required(bytes, e.zero), e.integer, false);
+        return e.when(
+            octet,
+            try values.scalarResult(e, self.result, machine, self.result_type, bits),
+            try values.valueResult(e, self.result, machine, value),
+        );
+    }
+
     fn emitAggregateDispatch(self: *EvaluationBuilder) Error!void {
         const b = self.b;
         const e = self.e;
         self.produced = try b.variable(self.ordinary.result);
         const produced_value = try b.reference(self.produced);
-        self.success = try defineSuccess(e, self.outcome, self.result, produced_value);
+        const constructed = try defineSuccess(e, self.outcome, self.result, produced_value);
+        self.success = try self.projectedResult(produced_value);
         self.immediate = try e.field(self.code, machines.index(
             data.activation.Instruction,
             "immediate",
@@ -536,7 +508,7 @@ const EvaluationBuilder = struct {
             &.{ self.frame, self.operands },
         ), try b.bind(self.produced, try e.call(self.aggregate.construct, &.{
             self.input, self.result_type, self.immediate, try b.reference(children),
-        }), self.success));
+        }), constructed));
         self.routes[@backingInt(Slot.construct)] = construct;
         const project_field = try b.bind(
             self.left,
@@ -553,21 +525,12 @@ const EvaluationBuilder = struct {
         const b = self.b;
         const e = self.e;
         const tag = try b.variable(e.integer);
-        const tag_result = try b.variable(self.ordinary.value);
         const read_tag = try e.call(self.aggregate.tag, &.{ self.input, self.l });
-        const variant_tag = try defineVariantTag(
-            e,
-            self.ordinary,
-            self.outcome,
-            self.result,
-            self.input,
-            self.result_type,
-            self.left,
-            self.read_left,
+        const variant_tag = try b.bind(self.left, self.read_left, try b.bind(
             tag,
-            tag_result,
             read_tag,
-        );
+            try self.rawWord(try b.reference(tag)),
+        ));
         self.routes[@backingInt(Slot.variant_tag)] = variant_tag;
         const mismatch = try defineMismatch(e, self.outcome, self.result, self.input);
         const payload = try b.bind(

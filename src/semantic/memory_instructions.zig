@@ -313,9 +313,12 @@ const MemoryBuilder = struct {
                     try b.reference(resource),
                     @backingInt(g.NodeTag.resource),
                 ), 1);
-                returned = try b.bind(resource, select, try b.pure(try e.tuple(self.result, &.{
-                    self.input, try e.variant(self.outcome, 0, value),
-                })));
+                returned = try b.bind(resource, select, try values.valueResult(
+                    e,
+                    self.result,
+                    self.input,
+                    value,
+                ));
             } else {
                 const value = if (kind == .cell_get) try e.payload(try e.field(
                     try e.payload(self.saved, @backingInt(g.NodeTag.cell)),
@@ -324,9 +327,7 @@ const MemoryBuilder = struct {
                     self.saved,
                     @backingInt(g.NodeTag.package),
                 ), 1);
-                returned = try b.pure(try e.tuple(self.result, &.{
-                    self.input, try e.variant(self.outcome, 0, value),
-                }));
+                returned = try values.valueResult(e, self.result, self.input, value);
             }
             const body = try b.bind(
                 self.left_var,
@@ -352,7 +353,6 @@ const MemoryBuilder = struct {
         const e = self.e;
         {
             const machine = try b.variable(self.m.schema);
-            const unit = try b.variable(self.v.value);
             const cell = try e.replace(
                 try e.payload(self.saved, @backingInt(
                     g.NodeTag.cell,
@@ -365,12 +365,13 @@ const MemoryBuilder = struct {
             const finish_set = try b.bind(machine, try e.call(
                 self.graph.replace,
                 &.{ self.input, self.ref, updated },
-            ), try b.bind(unit, try e.call(
-                self.v.natural,
-                &.{ self.result_schema, e.zero },
-            ), try b.pure(try e.tuple(self.result, &.{
-                try b.reference(machine), try e.variant(self.outcome, 0, try b.reference(unit)),
-            }))));
+            ), try values.scalarResult(
+                e,
+                self.result,
+                try b.reference(machine),
+                self.result_schema,
+                e.zero,
+            ));
             const body = try b.bind(
                 self.left_var,
                 self.left_read,

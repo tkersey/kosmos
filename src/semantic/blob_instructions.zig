@@ -436,13 +436,12 @@ fn emitBlobCompare(o: Operands, blob_body_initial: Id) Error!Id {
             try e.b.bind(
                 numeric,
                 choose,
-                try e.b.bind(
-                    o.natural,
-                    try e.call(c.v.natural, &.{
-                        o.result_type,
-                        try e.b.reference(numeric),
-                    }),
-                    try c.success(o.input, try e.b.reference(o.natural)),
+                try values.scalarResult(
+                    e,
+                    c.result,
+                    o.input,
+                    o.result_type,
+                    try e.b.reference(numeric),
                 ),
             ),
         ),
@@ -714,10 +713,7 @@ fn emitEvaluation(
     };
     var blob_body = try e.fail();
     {
-        const body = try b.bind(natural, try e.call(
-            c.v.natural,
-            &.{ result_type, length },
-        ), try c.success(input, try b.reference(natural)));
+        const body = try values.scalarResult(e, c.result, input, result_type, length);
         blob_body = try e.when(try c.is(opcode, .blob_length), body, blob_body);
     }
     blob_body = try emitBlobConcat(o, blob_body);

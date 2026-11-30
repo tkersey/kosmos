@@ -180,3 +180,124 @@ const aggregate_program: data.activation.Program = .{
         .{ .function = 0, .instructions = &.{}, .terminator = .{ .return_value = 9 } },
     },
 };
+
+const ScalarProbe = struct {
+    cut: usize,
+    instruction: data.activation.Instruction,
+    route: projection.Route,
+    bits: u64,
+};
+
+test "scalar producers and transferred graph scalars return raw instruction results" {
+    const instructions = aggregate_program.blocks[0].instructions;
+    const probes = [_]ScalarProbe{
+        .{ .cut = 3, .instruction = instructions[3], .route = .tag, .bits = 1 },
+        .{ .cut = 5, .instruction = instructions[5], .route = .field, .bits = 17 },
+        .{ .cut = 0, .instruction = .{
+            .destination = 0,
+            .opcode = .move,
+            .operands = &.{0},
+        }, .route = .move, .bits = 17 },
+        .{ .cut = 1, .instruction = .{
+            .destination = 0,
+            .opcode = .blob_length,
+            .operands = &.{1},
+        }, .route = .generic, .bits = 3 },
+    };
+    const image = try data.program_image.encodeAlloc(
+        a,
+        data.program_image.Image.unhinted(aggregate_program),
+    );
+    defer a.free(image);
+    const guest = try data.program_image.Admitted.decode(a, image);
+    defer guest.deinit();
+    const record = try projection.plannedBytes(a, guest);
+    defer a.free(record);
+    var program = try projection.decode(projection.PlannedProgram, a, record);
+    defer program.deinit();
+    var core = try prepareScalarEvaluator();
+    defer core.deinit();
+    var mismatches: usize = 0;
+    for (probes) |probe| {
+        const outcome = try probeScalar(&core, image, program.value, probe);
+        const expected = @import("instructions.zig").Outcome{ .scalar = .{
+            .schema = 1,
+            .bits = probe.bits,
+        } };
+        if (std.meta.eql(outcome, expected)) continue;
+        std.debug.print("{t} returned {any}, expected {any}\n", .{
+            probe.instruction.opcode, outcome, expected,
+        });
+        mismatches += 1;
+    }
+    try std.testing.expectEqual(0, mismatches);
+}
+
+fn probeScalar(
+    core: *base.Prepared,
+    image: []const u8,
+    program: projection.PlannedProgram,
+    probe: ScalarProbe,
+) !@import("instructions.zig").Outcome {
+    var reference = try native.Session.initImage(a, image, &std.mem.toBytes(@as(u64, 17)));
+    defer reference.deinit();
+    for (0..probe.cut) |_| try reference.step();
+    const checkpoint = try reference.checkpoint(a);
+    defer a.free(checkpoint);
+    var decoded = try data.state_image.decodeGraph(a, checkpoint);
+    defer decoded.deinit();
+    const state = decoded.state;
+    const frame = state.nodes[@intCast(state.roots.current.?.id)].activation.?;
+    try std.testing.expectEqual(probe.cut, frame.position);
+    var step = program.prepared.steps[0][probe.cut];
+    step.result = 1;
+    step.route = probe.route;
+    const input = try projection.encode(struct {
+        projection.PlannedProgram,
+        projection.State,
+        data.process_state.Activation,
+        data.activation.Instruction,
+        projection.Step,
+    }, a, .{ program, state, frame, probe.instruction, step });
+    defer a.free(input);
+    var session = try base.Session.start(a, core, input, .{});
+    defer session.deinit();
+    const result = try session.run(null);
+    try std.testing.expect(result == .completed);
+    const Outcome = @import("instructions.zig").Outcome;
+    var outcome = try projection.decode(Outcome, a, try session.bytes(&result.completed));
+    defer outcome.deinit();
+    return outcome.value;
+}
+
+fn prepareScalarEvaluator() !base.Prepared {
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const e = try @import("author.zig").Author.init(&b);
+    const m = try @import("machine.zig").define(&b);
+    const d = try @import("instructions.zig").define(&b, m);
+    const entry = try b.declare(&.{
+        m.program,
+        m.state,
+        m.frames.public,
+        try projection.schema(data.activation.Instruction, &b),
+        try projection.schema(projection.Step, &b),
+    }, d.outcome, &.{}, &.{});
+    const machine = try b.variable(m.schema);
+    const active = try b.variable(m.frames.schema);
+    const evaluated = try b.variable(d.result);
+    const evaluate = try e.call(d.evaluate, &.{
+        try b.reference(machine),
+        try b.reference(active),
+        try e.param(entry, 3),
+        try e.param(entry, 4),
+    });
+    try b.define(entry, try b.bind(machine, try e.call(m.hydrate, &.{
+        try e.param(entry, 0), try e.param(entry, 1),
+    }), try b.bind(active, try e.call(m.frames.from_public, &.{try e.param(entry, 2)}), try b.bind(
+        evaluated,
+        evaluate,
+        try b.pure(try e.field(try b.reference(evaluated), 1)),
+    ))));
+    return support.prepare(b.module(entry, e.unit));
+}

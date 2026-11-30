@@ -538,11 +538,7 @@ fn emitEvaluation(
     };
     var body = try e.fail();
     {
-        const natural = try b.variable(c.v.value);
-        const length = try b.bind(natural, try e.call(
-            c.v.natural,
-            &.{ result_schema, count },
-        ), try c.success(c.input, try b.reference(natural)));
+        const length = try values.scalarResult(e, c.result, c.input, result_schema, count);
         body = try e.when(try c.is(opcode, .sequence_length), length, body);
     }
     body = try emitSequenceGet(o, body);

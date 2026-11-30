@@ -299,6 +299,11 @@ pub fn prepare(
 ) !Prepared {
     if (code.blocks.len != live.len) return error.InvalidValue;
     try data.admission.spend(work, code.blocks.len);
+    try data.admission.spend(work, code.functions.len);
+    var slot_count: usize = 0;
+    for (code.functions) |function| slot_count = @max(slot_count, function.layout.slots.len);
+    const marks = try a.alloc(SlotMembership, slot_count);
+    defer a.free(marks);
     const steps = try a.alloc([]const Step, code.blocks.len);
     const exits = try a.alloc(Exit, code.blocks.len);
     for (steps, exits, code.blocks, live) |*target, *exit, block, positions| {
@@ -309,12 +314,21 @@ pub fn prepare(
         for (entries, block.instructions) |*entry, instruction|
             entry.* = try step(a, code, layout, uses.copy, instruction, work);
         target.* = entries;
-        exit.* = try blockExit(a, code, layout, uses.copy, live, block, positions, work);
+        exit.* = try blockExit(
+            a,
+            marks[0..layout.len],
+            code,
+            layout,
+            uses.copy,
+            live,
+            block,
+            positions,
+            work,
+        );
     }
-    try data.admission.spend(work, code.functions.len);
     const entries = try a.alloc([]const data.program.Id, code.functions.len);
     for (entries, code.functions) |*target, function|
-        target.* = try entryKill(a, function, live, work);
+        target.* = try entryKill(a, marks[0..function.layout.slots.len], function, live, work);
     return .{
         .steps = steps,
         .exits = exits,
@@ -357,7 +371,7 @@ fn fixedWidth(
             ) catch return null;
             break :total width;
         },
-        .array => |array| std.math.mul(
+        .array => |array| if (array.length == 0) 0 else std.math.mul(
             u64,
             resolved(widths, marks, array.element) orelse return null,
             array.length,
@@ -389,6 +403,8 @@ fn layouts(
                 try data.admission.spend(work, 1);
                 const child = edges[visit.child];
                 if (child >= schemas.len) return error.InvalidValue;
+                const parent = schemas[visit.id];
+                if (parent == .array and parent.array.length == 0) continue;
                 if (marks[@intCast(child)] != .unknown) continue;
                 marks[@intCast(child)] = .visiting;
                 try stack.append(a, .{ .id = @intCast(child), .child = 0 });
@@ -483,6 +499,7 @@ fn tailOf(code: data.activation.Program, terminator: data.activation.Terminator)
 
 fn blockExit(
     a: std.mem.Allocator,
+    marks: []SlotMembership,
     code: data.activation.Program,
     layout: []const data.program.Id,
     copy: []const bool,
@@ -508,11 +525,20 @@ fn blockExit(
     const targets = try successors(a, terminator);
     try data.admission.spend(work, targets.len);
     const edges = try a.alloc(Edge, targets.len);
-    for (edges, targets) |*edge, target|
-        edge.* = try edgeRow(a, layout, copy, live, before, written, target, work);
+    for (edges, targets) |*edge, target| edge.* = try edgeRow(
+        a,
+        marks,
+        layout,
+        copy,
+        live,
+        before,
+        written,
+        target,
+        work,
+        if (captures(terminator)) &exit.capture else null,
+        SlotOrder{},
+    );
     exit.edges = edges;
-    if (captures(terminator))
-        exit.capture = try captureKill(a, live, before, targets[0], work);
     return exit;
 }
 
@@ -523,16 +549,27 @@ fn targetLive(live: Rows, block: data.program.Id) ![]const data.program.Id {
     return positions[0];
 }
 
-fn contains(sorted: []const data.program.Id, slot: data.program.Id) bool {
-    return std.sort.binarySearch(data.program.Id, sorted, slot, order) != null;
-}
+const SlotOrder = struct {
+    fn compare(_: @This(), left: u64, right: u64) std.math.Order {
+        return std.math.order(left, right);
+    }
+};
 
-fn order(slot: data.program.Id, item: data.program.Id) std.math.Order {
-    return std.math.order(slot, item);
-}
+const SlotMembership = packed struct(u8) {
+    live: bool = false,
+    held: bool = false,
+    retained: bool = false,
+    padding: u5 = 0,
+
+    fn at(marks: []SlotMembership, slot: u64) !*SlotMembership {
+        if (slot >= marks.len) return error.InvalidValue;
+        return &marks[@intCast(slot)];
+    }
+};
 
 fn edgeRow(
     a: std.mem.Allocator,
+    marks: []SlotMembership,
     layout: []const data.program.Id,
     copy: []const bool,
     live: Rows,
@@ -540,77 +577,147 @@ fn edgeRow(
     written: []const data.program.Id,
     edge: data.activation.Edge,
     work: *u64,
+    capture: ?*[]const data.program.Id,
+    ordering: anytype,
 ) !Edge {
     const after = try targetLive(live, edge.block);
     try data.admission.spend(work, edge.assignments.len);
+    try data.admission.spend(work, written.len);
+    try data.admission.spend(work, before.len);
+    try data.admission.spend(work, after.len);
+    var kill = try orderedDifference(a, before, after, ordering);
     var moves: std.ArrayList(data.activation.Assignment) = .empty;
     var clear: std.ArrayList(data.program.Id) = .empty;
-    var held: std.ArrayList(data.program.Id) = .empty;
-    try held.appendSlice(a, before);
-    try held.appendSlice(a, written);
-    for (edge.assignments) |assignment| {
-        if (contains(after, assignment.destination)) try moves.append(a, assignment);
-        const slot = switch (assignment.source) {
-            .slot => |slot| slot,
-            .returned => continue,
+    if (edge.assignments.len != 0 or written.len != 0 or capture != null) {
+        for (written) |slot| (try SlotMembership.at(marks, slot)).* = .{};
+        for (edge.assignments) |assignment| {
+            (try SlotMembership.at(marks, assignment.destination)).* = .{};
+            if (assignment.source == .slot)
+                (try SlotMembership.at(marks, assignment.source.slot)).* = .{};
+        }
+        for (before) |slot| (try SlotMembership.at(marks, slot)).* = .{ .held = true };
+        for (after) |slot| (try SlotMembership.at(marks, slot)).* = .{
+            .live = true,
+            .retained = true,
         };
-        if (slot >= layout.len) return error.InvalidValue;
-        const slot_schema = layout[@intCast(slot)];
-        if (slot_schema >= copy.len) return error.InvalidValue;
-        if (!copy[@intCast(slot_schema)]) try clear.append(a, slot);
-        try held.append(a, slot);
+        const ordered_count = kill.items.len;
+        for (written) |slot| try appendDead(a, marks, slot, &kill);
+        for (edge.assignments) |assignment| {
+            if (marks[@intCast(assignment.destination)].live) try moves.append(a, assignment);
+            if (assignment.source != .slot) continue;
+            try data.admission.spend(work, 1);
+            const slot = assignment.source.slot;
+            const slot_schema = layout[@intCast(slot)];
+            if (slot_schema >= copy.len) return error.InvalidValue;
+            if (!copy[@intCast(slot_schema)]) try clear.append(a, slot);
+            try appendDead(a, marks, slot, &kill);
+        }
+        if (ordered_count != kill.items.len) try orderBySlot(a, kill.items);
+        if (capture) |out| out.* = try captureKill(a, marks, before, after.len, edge, work);
     }
-    return .{
-        .block = edge.block,
-        .moves = moves.items,
-        .clear = clear.items,
-        .kill = try outside(a, held.items, after, work),
-    };
+    return .{ .block = edge.block, .moves = moves.items, .clear = clear.items, .kill = kill.items };
 }
 
-fn outside(
+fn appendDead(
     a: std.mem.Allocator,
-    held: []data.program.Id,
-    kept: []const data.program.Id,
-    work: *u64,
-) ![]const data.program.Id {
-    try data.admission.spend(work, held.len);
-    try data.admission.spend(work, kept.len);
-    std.mem.sort(data.program.Id, held, {}, std.sort.asc(data.program.Id));
-    var result: std.ArrayList(data.program.Id) = .empty;
-    for (held, 0..) |slot, at| {
-        if (at != 0 and held[at - 1] == slot) continue;
-        if (!contains(kept, slot)) try result.append(a, slot);
+    marks: []SlotMembership,
+    slot: u64,
+    dead: *std.ArrayList(u64),
+) !void {
+    const mark = &marks[@intCast(slot)];
+    if (mark.live or mark.held) return;
+    try dead.append(a, slot);
+    mark.held = true;
+}
+
+fn orderedDifference(
+    a: std.mem.Allocator,
+    before: []const u64,
+    after: []const u64,
+    ordering: anytype,
+) !std.ArrayList(u64) {
+    var result: std.ArrayList(u64) = .empty;
+    var left: usize = 0;
+    var right: usize = 0;
+    while (left < before.len and right < after.len) {
+        switch (ordering.compare(before[left], after[right])) {
+            .lt => {
+                try result.append(a, before[left]);
+                left += 1;
+            },
+            .gt => right += 1,
+            .eq => {
+                left += 1;
+                right += 1;
+            },
+        }
     }
-    return result.items;
+    try result.appendSlice(a, before[left..]);
+    return result;
+}
+
+fn orderBySlot(a: std.mem.Allocator, slots: []u64) !void {
+    if (slots.len < 2) return;
+    var varying: u64 = 0;
+    for (slots) |slot| varying |= slot ^ slots[0];
+    var source_slots = slots;
+    var scratch = try a.alloc(u64, slots.len);
+    const buffer = scratch;
+    defer a.free(buffer);
+    var shift: u6 = 0;
+    while (varying != 0) : (varying >>= 8) {
+        if (@as(u8, @truncate(varying)) != 0) {
+            var positions: [256]usize = @splat(0);
+            for (source_slots) |slot| positions[@as(u8, @truncate(slot >> shift))] += 1;
+            var total: usize = 0;
+            for (&positions) |*offset| {
+                const count = offset.*;
+                offset.* = total;
+                total += count;
+            }
+            for (source_slots) |slot| {
+                const bucket = &positions[@as(u8, @truncate(slot >> shift))];
+                scratch[bucket.*] = slot;
+                bucket.* += 1;
+            }
+            std.mem.swap([]u64, &scratch, &source_slots);
+        }
+        shift +%= 8;
+    }
+    if (source_slots.ptr != slots.ptr) @memcpy(slots, source_slots);
 }
 
 fn captureKill(
     a: std.mem.Allocator,
-    live: Rows,
+    marks: []SlotMembership,
     before: []const data.program.Id,
+    after_count: usize,
     next: data.activation.Edge,
     work: *u64,
 ) ![]const data.program.Id {
-    const after = try targetLive(live, next.block);
     try data.admission.spend(work, next.assignments.len);
-    try data.admission.spend(work, after.len);
-    const assigned = try a.alloc(data.program.Id, next.assignments.len);
-    for (assigned, next.assignments) |*slot, assignment| slot.* = assignment.destination;
-    std.mem.sort(data.program.Id, assigned, {}, std.sort.asc(data.program.Id));
-    var retained: std.ArrayList(data.program.Id) = .empty;
-    for (after) |slot| if (!contains(assigned, slot)) try retained.append(a, slot);
-    for (next.assignments) |assignment| switch (assignment.source) {
-        .slot => |slot| if (contains(after, assignment.destination))
-            try retained.append(a, slot),
-        .returned => {},
-    };
-    std.mem.sort(data.program.Id, retained.items, {}, std.sort.asc(data.program.Id));
-    return outside(a, try a.dupe(data.program.Id, before), retained.items, work);
+    try data.admission.spend(work, after_count);
+    var unchanged = after_count;
+    for (next.assignments) |assignment| {
+        const destination = &marks[@intCast(assignment.destination)];
+        if (destination.retained) unchanged -= 1;
+        destination.retained = false;
+    }
+    try data.admission.spend(work, before.len);
+    try data.admission.spend(work, unchanged);
+    for (next.assignments) |assignment| {
+        if (assignment.source != .slot or !marks[@intCast(assignment.destination)].live) continue;
+        try data.admission.spend(work, 1);
+        marks[@intCast(assignment.source.slot)].retained = true;
+    }
+    var kill: std.ArrayList(data.program.Id) = .empty;
+    for (before) |slot| if (!marks[@intCast(slot)].retained) try kill.append(a, slot);
+    return kill.items;
 }
 
 fn entryKill(
     a: std.mem.Allocator,
+    marks: []SlotMembership,
     function: data.activation.Function,
     live: Rows,
     work: *u64,
@@ -618,7 +725,14 @@ fn entryKill(
     if (function.entry >= live.len) return error.InvalidValue;
     const positions = live[@intCast(function.entry)];
     if (positions.len == 0) return &.{};
-    return outside(a, try a.dupe(data.program.Id, function.inputs), positions[0], work);
+    try data.admission.spend(work, function.inputs.len);
+    try data.admission.spend(work, positions[0].len);
+    for (function.inputs) |slot| (try SlotMembership.at(marks, slot)).* = .{};
+    for (positions[0]) |slot| (try SlotMembership.at(marks, slot)).* = .{ .live = true };
+    var kill: std.ArrayList(u64) = .empty;
+    for (function.inputs) |slot| try appendDead(a, marks, slot, &kill);
+    try orderBySlot(a, kill.items);
+    return kill.items;
 }
 
 pub fn scalarShape(selected: data.program.Schema) ?ScalarShape {
@@ -713,6 +827,10 @@ fn step(
         const operand_schema = try schemaOf(code, layout[@intCast(first)]);
         if (selected == .equal and operand_schema != .array) selected = .binary;
         operand = scalarShape(operand_schema);
+    }
+    if (selected == .binary or selected == .unary or selected == .equal or
+        selected == .field or selected == .payload)
+    {
         target = scalarShape(try schemaOf(code, result)) orelse target;
     }
     return .{
@@ -1062,4 +1180,49 @@ fn readSlice(comptime Child: type, a: std.mem.Allocator, input: *wire.Reader) Er
     } else for (result) |*element|
         element.* = try Reader(Child).read(a, input);
     return result;
+}
+
+test "zero repetitions of variable width elements have a fixed product offset" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const schemas: []const data.program.Schema = &.{
+        .bytes,
+        .{ .array = .{ .element = 0, .length = 0 } },
+        .u32,
+        .{ .product = &.{ 1, 2 } },
+    };
+    var work: u64 = std.math.maxInt(u64);
+    const prepared = try layouts(arena.allocator(), schemas, &work);
+    try std.testing.expectEqualSlices(u64, &.{ 0, 0 }, prepared[3].offsets);
+    try std.testing.expect(prepared[3].fixed);
+    try std.testing.expectEqual(4, prepared[3].width);
+}
+
+test "jump retaining distinct slots keeps comparisons within its linear charge" {
+    const Count = struct {
+        comparisons: usize = 0,
+
+        fn compare(self: *@This(), left: u64, right: u64) std.math.Order {
+            self.comparisons += 1;
+            return std.math.order(left, right);
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    for ([_]usize{ 8, 64, 512, 4096 }) |length| {
+        const slots = try allocator.alloc(u64, length);
+        for (slots, 0..) |*slot, index| slot.* = index;
+        const after = try allocator.dupe(u64, slots);
+        const charged = 2 * length;
+        var work: u64 = charged;
+        var count: Count = .{};
+        const row_result = try edgeRow(allocator, &.{}, slots, &.{}, &.{&.{after}}, slots, &.{}, .{
+            .block = 0,
+        }, &work, null, &count);
+        try std.testing.expectEqual(0, work);
+        try std.testing.expectEqual(0, row_result.kill.len);
+        try std.testing.expect(count.comparisons > 0);
+        try std.testing.expect(count.comparisons <= charged);
+    }
 }
