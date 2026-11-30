@@ -151,8 +151,37 @@ pub const Encoder = struct {
     }
 
     pub fn encode(self: *Encoder, schema: p.Id, word: Word, out: *std.ArrayList(u8)) Error!void {
+        const length = try self.measure(schema, word);
+        try out.ensureTotalCapacityPrecise(self.allocator, out.items.len + length);
+        var writer: data.wire.Writer = .{ .output = out.unusedCapacitySlice()[0..length] };
+        try self.write(schema, word, &writer);
+        std.debug.assert(writer.position == length);
+        out.items.len += length;
+    }
+
+    pub fn encodeAlloc(
+        self: *Encoder,
+        schema: p.Id,
+        word: Word,
+        a: std.mem.Allocator,
+    ) Error![]u8 {
+        const bytes = try a.alloc(u8, try self.measure(schema, word));
+        errdefer a.free(bytes);
+        var writer: data.wire.Writer = .{ .output = bytes };
+        try self.write(schema, word, &writer);
+        std.debug.assert(writer.position == bytes.len);
+        return bytes;
+    }
+
+    fn measure(self: *Encoder, schema: p.Id, word: Word) Error!usize {
+        var writer: data.wire.Writer = .{};
+        try self.write(schema, word, &writer);
+        return writer.position;
+    }
+
+    fn write(self: *Encoder, schema: p.Id, word: Word, writer: *data.wire.Writer) Error!void {
         self.frames.clearRetainingCapacity();
-        try self.emit(schema, word, out);
+        try self.emit(schema, word, writer);
         while (self.frames.items.len != 0) {
             const top = &self.frames.items[self.frames.items.len - 1];
             if (top.index == top.count) {
@@ -162,28 +191,23 @@ pub const Encoder = struct {
             const child = top.child();
             const value = top.base[top.index];
             top.index += 1;
-            try self.emit(child, value, out);
+            try self.emit(child, value, writer);
         }
     }
 
-    fn emit(self: *Encoder, schema: p.Id, word: Word, out: *std.ArrayList(u8)) Error!void {
+    fn emit(self: *Encoder, schema: p.Id, word: Word, writer: *data.wire.Writer) Error!void {
         const layout = self.catalog.layouts[@intCast(schema)];
         const shape = self.catalog.schemas[@intCast(schema)];
         if (layout.kind == .scalar) {
             const bits = ops.bitsOf(word);
-            return out.appendSlice(self.allocator, bits[0..data.scalar.width(shape).?]);
+            return writer.put(bits[0..data.scalar.width(shape).?]);
         }
-        const contents = if (layout.kind == .blob) repr.bytes(word) else &.{};
-        const reserve = try repr.Heap.addExtent(contents.len, 10);
-        try out.ensureUnusedCapacity(self.allocator, reserve);
-        var writer: data.wire.Writer = .{ .output = out.unusedCapacitySlice() };
-        defer out.items.len += writer.position;
-        if (layout.kind == .blob) return writer.bytes(contents);
+        if (layout.kind == .blob) return writer.bytes(repr.bytes(word));
         const tagged = layout.kind == .tag or layout.kind == .sum;
         const tag = if (tagged) repr.discriminant(word, layout.kind) else 0;
         if (tagged and tag >= layout.children.len) return error.InvalidValue;
         const count = if (layout.kind == .sequence) repr.length(word) else layout.children.len;
-        try encoding.prefix(&writer, shape, tag, count);
+        try encoding.prefix(writer, shape, tag, count);
         switch (layout.kind) {
             .product => try self.push(layout.children, false, repr.fields(word), count),
             .sum => {

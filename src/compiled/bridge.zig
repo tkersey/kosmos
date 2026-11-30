@@ -24,6 +24,8 @@ pub const Exact = struct {
     pub fn toState(
         self: Exact,
         arena: std.mem.Allocator,
+        backing: std.mem.Allocator,
+        encoded: *std.ArrayList([]u8),
         machine: *const engine.Engine,
     ) Error!ps.State {
         if (!machine.isParked()) return error.InvalidBridge;
@@ -31,7 +33,13 @@ pub const Exact = struct {
         const frames = suspended.frames;
         const nodes = try arena.alloc(ps.Node, frames.len + 1);
         var blobs: std.ArrayList(g.Blob) = .empty;
-        var encoder: Encoding = .{ .exact = self, .arena = arena, .blobs = &blobs };
+        var encoder: Encoding = .{
+            .exact = self,
+            .arena = arena,
+            .backing = backing,
+            .encoded = encoded,
+            .blobs = &blobs,
+        };
         for (frames, 0..) |frame, index| {
             const block = suspended.siteAt(index);
             nodes[index + 1] = .{
@@ -80,7 +88,9 @@ pub const Exact = struct {
     ) Error!data.state_image.Serialization {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        const state = try self.toState(arena.allocator(), machine);
+        var encoded: std.ArrayList([]u8) = .empty;
+        defer for (encoded.items) |bytes| allocator.free(bytes);
+        const state = try self.toState(arena.allocator(), allocator, &encoded, machine);
         return data.state_image.serialize(allocator, state, destination, hasher);
     }
 
@@ -165,6 +175,8 @@ fn node(state: ps.State, reference: g.NodeRef) Error!ps.Node {
 const Encoding = struct {
     exact: Exact,
     arena: std.mem.Allocator,
+    backing: std.mem.Allocator,
+    encoded: *std.ArrayList([]u8),
     blobs: *std.ArrayList(g.Blob),
 
     fn activation(
@@ -203,10 +215,11 @@ const Encoding = struct {
             try self.blobs.append(self.arena, .{ .schema = schema, .bytes = known.bytes });
             return .{ .schema = schema, .body = .{ .blob = .{ .id = id } } };
         };
-        var bytes: std.ArrayList(u8) = .empty;
         var encoder: codec.Encoder = .{ .catalog = &compiled.catalog, .allocator = self.arena };
-        try encoder.encode(schema, word, &bytes);
-        try self.blobs.append(self.arena, .{ .schema = schema, .bytes = bytes.items });
+        try self.encoded.ensureUnusedCapacity(self.arena, 1);
+        const bytes = try encoder.encodeAlloc(schema, word, self.backing);
+        self.encoded.appendAssumeCapacity(bytes);
+        try self.blobs.append(self.arena, .{ .schema = schema, .bytes = bytes });
         return .{ .schema = schema, .body = .{ .blob = .{ .id = id } } };
     }
 };
