@@ -427,6 +427,7 @@ const GuestProjection = struct {
     live: projection.Rows,
     hints: []const data.binding_time.Hint,
     kill: projection.Rows,
+    prepared: projection.Prepared,
 };
 
 const PublicGuest = struct {
@@ -496,6 +497,9 @@ fn checkGuest(
     defer scratch.deinit();
     const kill = try projection.killRows(scratch.allocator(), value.code, value.live, work);
     if (!try data.record.equalWithWork(projection.Rows, kill, value.kill, work))
+        return error.InvalidRealization;
+    const prepared = try projection.prepare(scratch.allocator(), value.code, value.uses, work);
+    if (!try data.record.equalWithWork(projection.Prepared, prepared, value.prepared, work))
         return error.InvalidRealization;
 }
 

@@ -279,6 +279,18 @@ test "W6 cuts reject another guest and reject a changed parked program field" {
         try std.testing.expectError(error.GuestIdentityMismatch, cut(owner, other));
         try cut(owner, try pair.reference.guest.admitted());
     }
+    const forgeries = [_]*const fn (*const data.program_image.Admitted) anyerror![]u8{
+        forgedKillRows,
+        forgedPreparedStep,
+    };
+    for (forgeries) |forge| {
+        const bytes = try forge(try pair.candidate.guest.admitted());
+        defer a.free(bytes);
+        try refusesParkedProgram(&pair, bytes);
+    }
+}
+
+fn refusesParkedProgram(pair: *w6.Pair, bytes: []const u8) !void {
     const session = &pair.candidate.outer.compiled;
     const layout = (try driver.runtime(&pair.candidate)).bundle().recovery.layout;
     const parked = session.service().?;
@@ -288,8 +300,6 @@ test "W6 cuts reject another guest and reject a changed parked program field" {
     const saved = parked.registers.get(@intCast(anchor.parameters[0].slot));
     const machine = repr.fields(saved)[@intCast(layout.service_machine)];
     const field = &repr.fields(machine)[@intCast(layout.machine_program)];
-    const bytes = try forgedKillRows(try pair.candidate.guest.admitted());
-    defer a.free(bytes);
     const program = session.program;
     const entry = program.functions[@intCast(program.roots.entry)];
     const schema = entry.layout.slots[@intCast(entry.inputs[0])];
@@ -702,13 +712,18 @@ test "base publications derive each prepared guest program once and decide its h
 }
 
 test "a forged base program parameter is refused at the next cut through the bound guest" {
+    try refusesForgedBase(forgedKillRows);
+    try refusesForgedBase(forgedPreparedStep);
+}
+
+fn refusesForgedBase(forge: *const fn (*const data.program_image.Admitted) anyerror![]u8) !void {
     var shared = try core.Prepared.initRealization(a, w6.image, .core);
     defer shared.deinit();
     var pair = try w6.Pair.init(a, &shared);
     defer pair.deinit();
     const owner = &pair.reference;
     const selected = try driver.runtime(owner);
-    const forged = try forgedKillRows(try owner.guest.admitted());
+    const forged = try forge(try owner.guest.admitted());
     defer a.free(forged);
     const arguments = try std.mem.concat(a, u8, &.{ forged, owner.initial });
     defer a.free(arguments);
@@ -766,4 +781,42 @@ test "two guests alternating on one artifact cut against their own bound program
         try std.testing.expectError(error.GuestIdentityMismatch, cut(owner, foreign));
     };
     try std.testing.expectEqual(derivations + 4, realization.Test.derivations);
+}
+
+fn forgedPreparedStep(guest: *const data.program_image.Admitted) ![]u8 {
+    const bytes = try projection.plannedBytes(a, guest);
+    defer a.free(bytes);
+    var record = try projection.decode(projection.PlannedProgram, a, bytes);
+    defer record.deinit();
+    for (record.value.prepared.steps) |block| for (block) |*step| {
+        if (step.route == .generic) continue;
+        @constCast(step).route = .generic;
+        return projection.encode(projection.PlannedProgram, a, record.value);
+    };
+    return error.MissingPreparedStep;
+}
+
+test "prepared steps cost one work unit per block, instruction and operand" {
+    const chain_image = try workloads.image(a, .scalar_chain);
+    defer a.free(chain_image);
+    for ([_][]const u8{ w6.image, chain_image }) |image| {
+        const admitted = try data.program_image.Admitted.decode(a, image);
+        defer admitted.deinit();
+        const code = admitted.program();
+        var units: u64 = code.blocks.len;
+        for (code.blocks) |block| {
+            units += block.instructions.len;
+            for (block.instructions) |instruction| units += instruction.operands.len;
+        }
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var work = units;
+        _ = try projection.prepare(arena.allocator(), code, admitted.traits(), &work);
+        try std.testing.expectEqual(0, work);
+        work = units - 1;
+        try std.testing.expectError(
+            error.RelationLimit,
+            projection.prepare(arena.allocator(), code, admitted.traits(), &work),
+        );
+    }
 }

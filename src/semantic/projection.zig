@@ -30,6 +30,30 @@ pub fn ReleaseProgram(comptime horos: type) type {
     };
 }
 
+pub const Route = enum(u8) {
+    constant,
+    move,
+    binary,
+    unary,
+    select,
+    field,
+    payload,
+    tag,
+    index,
+    equal,
+    generic,
+};
+
+pub const Step = struct {
+    route: Route,
+    result: data.program.Id,
+    consume: []const data.program.Id,
+};
+
+pub const Prepared = struct {
+    steps: []const []const Step,
+};
+
 pub const PlannedProgram = struct {
     identity: [32]u8,
     code: data.activation.Program,
@@ -38,6 +62,7 @@ pub const PlannedProgram = struct {
     live: Rows,
     hints: []const data.binding_time.Hint,
     kill: Rows,
+    prepared: Prepared,
 };
 
 pub fn bytesForSchema(
@@ -201,7 +226,80 @@ pub fn plan(a: std.mem.Allocator, program: Program, work: *u64) !PlannedProgram 
         @field(selected, name) = @field(program, name);
     }
     selected.kill = try killRows(a, program.code, program.live, work);
+    selected.prepared = try prepare(a, program.code, program.uses, work);
     return selected;
+}
+
+fn route(opcode: data.program.Opcode) Route {
+    return switch (opcode) {
+        .constant => .constant,
+        .move => .move,
+        .integer_add,
+        .integer_sub,
+        .integer_mul,
+        .integer_div,
+        .integer_rem,
+        .integer_bit_and,
+        .integer_bit_or,
+        .integer_bit_xor,
+        .less,
+        => .binary,
+        .integer_bit_not, .integer_convert, .enum_tag, .boolean_not => .unary,
+        .select => .select,
+        .field => .field,
+        .variant_payload => .payload,
+        .variant_tag => .tag,
+        .sequence_get => .index,
+        .equal => .equal,
+        else => .generic,
+    };
+}
+
+pub fn prepare(
+    a: std.mem.Allocator,
+    code: data.activation.Program,
+    uses: data.traits.Facts,
+    work: *u64,
+) !Prepared {
+    try data.admission.spend(work, code.blocks.len);
+    const steps = try a.alloc([]const Step, code.blocks.len);
+    for (steps, code.blocks) |*target, block| {
+        if (block.function >= code.functions.len) return error.InvalidValue;
+        const layout = code.functions[@intCast(block.function)].layout.slots;
+        try data.admission.spend(work, block.instructions.len);
+        const entries = try a.alloc(Step, block.instructions.len);
+        for (entries, block.instructions) |*entry, instruction|
+            entry.* = try step(a, layout, uses.copy, instruction, work);
+        target.* = entries;
+    }
+    return .{ .steps = steps };
+}
+
+fn step(
+    a: std.mem.Allocator,
+    layout: []const data.program.Id,
+    copy: []const bool,
+    instruction: data.activation.Instruction,
+    work: *u64,
+) !Step {
+    if (instruction.destination >= layout.len) return error.InvalidValue;
+    const borrowed = switch (instruction.opcode) {
+        .variant_tag, .sequence_length, .sequence_get => true,
+        else => false,
+    };
+    try data.admission.spend(work, instruction.operands.len);
+    var consume: std.ArrayList(data.program.Id) = .empty;
+    if (!borrowed) for (instruction.operands) |slot| {
+        if (slot >= layout.len) return error.InvalidValue;
+        const slot_schema = layout[@intCast(slot)];
+        if (slot_schema >= copy.len) return error.InvalidValue;
+        if (!copy[@intCast(slot_schema)]) try consume.append(a, slot);
+    };
+    return .{
+        .route = route(instruction.opcode),
+        .result = layout[@intCast(instruction.destination)],
+        .consume = consume.items,
+    };
 }
 
 pub fn killRows(a: std.mem.Allocator, code: anytype, live: Rows, work: *u64) !Rows {

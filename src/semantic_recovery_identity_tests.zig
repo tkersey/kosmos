@@ -279,3 +279,34 @@ test "specialization binds the complete original or planned projection schema" {
     defer a.free(selected);
     try spec.validateForFormat(a, guest.identity(), selected, capture, &work, .planned);
 }
+
+test "the specialization check refuses a planned program with a changed prepared step" {
+    const projection = @import("semantic/projection.zig");
+    const image = try @import("semantic/test_support.zig").guestImage();
+    defer a.free(image);
+    const guest = try data.program_image.Admitted.decode(a, image);
+    defer guest.deinit();
+    const capture = compiler.recovery_limits.lowering_bytes;
+    const exact = try projection.plannedBytes(a, guest);
+    defer a.free(exact);
+    var work = compiler.recovery_limits.source_work;
+    try spec.validateForFormat(a, guest.identity(), exact, capture, &work, .planned);
+    var record = try projection.decode(projection.PlannedProgram, a, exact);
+    defer record.deinit();
+    const step = for (record.value.prepared.steps) |block| {
+        if (block.len != 0) break &block[0];
+    } else return error.MissingPreparedStep;
+    for (std.enums.values(projection.Route)) |route| {
+        if (route == step.route) continue;
+        const original = step.route;
+        @constCast(step).route = route;
+        defer @constCast(step).route = original;
+        const forged = try projection.encode(projection.PlannedProgram, a, record.value);
+        defer a.free(forged);
+        work = compiler.recovery_limits.source_work;
+        try std.testing.expectError(
+            error.InvalidRealization,
+            spec.validateForFormat(a, guest.identity(), forged, capture, &work, .planned),
+        );
+    }
+}
