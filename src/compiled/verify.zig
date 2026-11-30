@@ -362,7 +362,13 @@ const Validator = struct {
             try self.instruction(op, source, length - position);
         }
         self.position = @intCast(length);
-        self.expanded = lower.expandEdges(code.terminator, self.layout.len);
+        self.expanded = lower.expandEdges(
+            code.terminator,
+            self.layout.len,
+            self.pool,
+            rows[length],
+            &self.work,
+        );
         if (self.expanded) {
             try self.load(&self.before, rows[length]);
             self.owned.unsetAll();

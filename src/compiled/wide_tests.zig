@@ -177,8 +177,8 @@ fn qualify(width: usize, shape: Inputs) !void {
     try std.testing.expectEqual(drops, compiled.image.drops.len);
     try std.testing.expectEqual(width * 5, compiled.work.operand_visits);
     try std.testing.expectEqual(width * 5, report.work.operand_visits);
-    try std.testing.expect(compiled.work.live_members <= width * 2 + 4);
-    try std.testing.expect(report.work.live_members <= width * 2 + 4);
+    try std.testing.expect(compiled.work.live_members <= width * 3 + sites * 9 + 3);
+    try std.testing.expect(report.work.live_members <= width * 3 + sites * 9 + 3);
     if (width + 2 > kci.inline_slots) {
         try std.testing.expect(compiled.work.live_members <= 2);
         try std.testing.expect(report.work.live_members <= 2);
@@ -209,6 +209,37 @@ test "wide products calls and cyclic moves share suspension rows and execute the
     for ([_]usize{ 64, 65, 128, 256, 384 }) |width| {
         for (std.enums.values(Inputs)) |shape| try qualify(width, shape);
     }
+}
+
+test "edges expand within eight live slots of the fewest assignments and count at most nine past" {
+    var pool: data.analysis_sets.Pool = .{ .allocator = a, .limit = kci.inline_slots };
+    defer pool.deinit();
+    const assignment: ir.Assignment = .{ .destination = 0, .source = .{ .slot = 1 } };
+    const three: [3]ir.Assignment = @splat(assignment);
+    const branch: ir.Terminator = .{ .branch = .{
+        .condition = 0,
+        .when_true = .{ .block = 1, .assignments = &three },
+        .when_false = .{ .block = 2, .assignments = three[0..2] },
+    } };
+    const cases = [_]struct { live: u64, slots: usize, expanded: bool, visits: u64 }{
+        .{ .live = 10, .slots = kci.inline_slots, .expanded = true, .visits = 10 },
+        .{ .live = 11, .slots = kci.inline_slots, .expanded = false, .visits = 11 },
+        .{ .live = 200, .slots = kci.inline_slots, .expanded = false, .visits = 11 },
+        .{ .live = 2, .slots = kci.inline_slots + 1, .expanded = false, .visits = 0 },
+    };
+    for (cases) |case| {
+        var work: kci.Work = .{};
+        const live = try pool.run(0, case.live);
+        try std.testing.expectEqual(
+            case.expanded,
+            lower.expandEdges(branch, case.slots, &pool, live, &work),
+        );
+        try std.testing.expectEqual(case.visits, work.live_members);
+    }
+    var returned: kci.Work = .{};
+    const wide = try pool.run(0, 200);
+    try std.testing.expect(lower.expandEdges(.{ .return_value = 0 }, 200, &pool, wide, &returned));
+    try std.testing.expectEqual(0, returned.live_members);
 }
 
 test "compiled table extents check the final u32 entry before addition" {

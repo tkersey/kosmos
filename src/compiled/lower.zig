@@ -233,11 +233,26 @@ pub fn successors(terminator: ir.Terminator, pair: *[2]ir.Edge) []const ir.Edge 
     return pair[0..1];
 }
 
-pub fn expandEdges(terminator: ir.Terminator, slots: usize) bool {
+pub fn expandEdges(
+    terminator: ir.Terminator,
+    slots: usize,
+    pool: *const sets.Pool,
+    live: sets.Root,
+    work: *kci.Work,
+) bool {
     if (slots > kci.inline_slots or ops.continuation(terminator) != null) return false;
     var pair: [2]ir.Edge = undefined;
-    for (successors(terminator, &pair)) |next|
-        if (slots -| 8 > next.assignments.len) return false;
+    const edges = successors(terminator, &pair);
+    if (edges.len == 0) return true;
+    var live_max = edges[0].assignments.len + 8;
+    for (edges[1..]) |next| live_max = @min(live_max, next.assignments.len + 8);
+    var members = pool.iterator(live);
+    var count: usize = 0;
+    while (members.next()) |_| {
+        work.live_members += 1;
+        count += 1;
+        if (count > live_max) return false;
+    }
     return true;
 }
 
@@ -345,7 +360,13 @@ const Builder = struct {
         for (block.instructions, 0..) |*instruction, position|
             try self.lowerInstruction(id, position, instruction, block.instructions.len);
         self.before_row = self.live[id][block.instructions.len];
-        self.expanded = expandEdges(block.terminator, self.layout.len);
+        self.expanded = expandEdges(
+            block.terminator,
+            self.layout.len,
+            self.pool,
+            self.before_row,
+            &self.work,
+        );
         if (self.expanded) try self.load(&self.before, self.before_row);
         var terminator = try self.lowerTerminator(block.terminator);
         terminator.block = @intCast(id);
