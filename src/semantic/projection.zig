@@ -50,8 +50,34 @@ pub const Step = struct {
     consume: []const data.program.Id,
 };
 
+pub const Edge = struct {
+    block: data.program.Id,
+    moves: []const data.activation.Assignment,
+    clear: []const data.program.Id,
+    kill: []const data.program.Id,
+};
+
+pub const Transfer = enum(u8) {
+    jump,
+    branch,
+    switch_variant,
+    unpack_product,
+    call,
+    return_value,
+    generic,
+};
+
+pub const Exit = struct {
+    route: Transfer,
+    tail: bool,
+    edges: []const Edge,
+    capture: []const data.program.Id,
+};
+
 pub const Prepared = struct {
     steps: []const []const Step,
+    exits: []const Exit,
+    entries: []const []const data.program.Id,
 };
 
 pub const PlannedProgram = struct {
@@ -226,7 +252,7 @@ pub fn plan(a: std.mem.Allocator, program: Program, work: *u64) !PlannedProgram 
         @field(selected, name) = @field(program, name);
     }
     selected.kill = try killRows(a, program.code, program.live, work);
-    selected.prepared = try prepare(a, program.code, program.uses, work);
+    selected.prepared = try prepare(a, program.code, program.uses, program.live, work);
     return selected;
 }
 
@@ -259,11 +285,14 @@ pub fn prepare(
     a: std.mem.Allocator,
     code: data.activation.Program,
     uses: data.traits.Facts,
+    live: Rows,
     work: *u64,
 ) !Prepared {
+    if (code.blocks.len != live.len) return error.InvalidValue;
     try data.admission.spend(work, code.blocks.len);
     const steps = try a.alloc([]const Step, code.blocks.len);
-    for (steps, code.blocks) |*target, block| {
+    const exits = try a.alloc(Exit, code.blocks.len);
+    for (steps, exits, code.blocks, live) |*target, *exit, block, positions| {
         if (block.function >= code.functions.len) return error.InvalidValue;
         const layout = code.functions[@intCast(block.function)].layout.slots;
         try data.admission.spend(work, block.instructions.len);
@@ -271,8 +300,205 @@ pub fn prepare(
         for (entries, block.instructions) |*entry, instruction|
             entry.* = try step(a, layout, uses.copy, instruction, work);
         target.* = entries;
+        exit.* = try blockExit(a, code, layout, uses.copy, live, block, positions, work);
     }
-    return .{ .steps = steps };
+    try data.admission.spend(work, code.functions.len);
+    const entries = try a.alloc([]const data.program.Id, code.functions.len);
+    for (entries, code.functions) |*target, function|
+        target.* = try entryKill(a, function, live, work);
+    return .{ .steps = steps, .exits = exits, .entries = entries };
+}
+
+fn transfer(terminator: data.activation.Terminator) Transfer {
+    return switch (terminator) {
+        .jump => .jump,
+        .branch => .branch,
+        .switch_variant => .switch_variant,
+        .unpack_product => .unpack_product,
+        .call => .call,
+        .return_value => .return_value,
+        else => .generic,
+    };
+}
+
+pub fn successors(
+    a: std.mem.Allocator,
+    terminator: data.activation.Terminator,
+) ![]const data.activation.Edge {
+    const Edges = []const data.activation.Edge;
+    return switch (terminator) {
+        .return_value, .fail => @as(Edges, &.{}),
+        .branch => |branch| try a.dupe(data.activation.Edge, &.{
+            branch.when_true, branch.when_false,
+        }),
+        .switch_variant => |selected| selected.cases,
+        inline else => |operation| try a.dupe(data.activation.Edge, &.{
+            if (@TypeOf(operation) == data.activation.Edge) operation else operation.next,
+        }),
+    };
+}
+
+pub fn captures(terminator: data.activation.Terminator) bool {
+    return switch (terminator) {
+        .return_value, .fail, .jump, .yield_value, .branch, .switch_variant => false,
+        .unpack_product => false,
+        else => true,
+    };
+}
+
+fn tailOf(code: data.activation.Program, terminator: data.activation.Terminator) !bool {
+    const next = switch (terminator) {
+        .call => |call| call.next,
+        .apply => |apply| apply.next,
+        else => return false,
+    };
+    if (next.block >= code.blocks.len) return error.InvalidValue;
+    const target = code.blocks[@intCast(next.block)];
+    if (target.instructions.len != 0 or target.terminator != .return_value) return false;
+    if (next.assignments.len != 1) return false;
+    const assignment = next.assignments[0];
+    return assignment.source == .returned and
+        assignment.destination == target.terminator.return_value;
+}
+
+fn blockExit(
+    a: std.mem.Allocator,
+    code: data.activation.Program,
+    layout: []const data.program.Id,
+    copy: []const bool,
+    live: Rows,
+    block: data.activation.Block,
+    positions: []const []const data.program.Id,
+    work: *u64,
+) !Exit {
+    const terminator = block.terminator;
+    var exit: Exit = .{
+        .route = transfer(terminator),
+        .tail = try tailOf(code, terminator),
+        .edges = &.{},
+        .capture = &.{},
+    };
+    if (positions.len == 0) return exit;
+    if (positions.len - 1 != block.instructions.len) return error.InvalidValue;
+    const before = positions[block.instructions.len];
+    const written: []const data.program.Id = switch (terminator) {
+        .unpack_product => |unpack| unpack.destinations,
+        else => &.{},
+    };
+    const targets = try successors(a, terminator);
+    try data.admission.spend(work, targets.len);
+    const edges = try a.alloc(Edge, targets.len);
+    for (edges, targets) |*edge, target|
+        edge.* = try edgeRow(a, layout, copy, live, before, written, target, work);
+    exit.edges = edges;
+    if (captures(terminator))
+        exit.capture = try captureKill(a, live, before, targets[0], work);
+    return exit;
+}
+
+fn targetLive(live: Rows, block: data.program.Id) ![]const data.program.Id {
+    if (block >= live.len) return error.InvalidValue;
+    const positions = live[@intCast(block)];
+    if (positions.len == 0) return error.InvalidValue;
+    return positions[0];
+}
+
+fn contains(sorted: []const data.program.Id, slot: data.program.Id) bool {
+    return std.sort.binarySearch(data.program.Id, sorted, slot, order) != null;
+}
+
+fn order(slot: data.program.Id, item: data.program.Id) std.math.Order {
+    return std.math.order(slot, item);
+}
+
+fn edgeRow(
+    a: std.mem.Allocator,
+    layout: []const data.program.Id,
+    copy: []const bool,
+    live: Rows,
+    before: []const data.program.Id,
+    written: []const data.program.Id,
+    edge: data.activation.Edge,
+    work: *u64,
+) !Edge {
+    const after = try targetLive(live, edge.block);
+    try data.admission.spend(work, edge.assignments.len);
+    var moves: std.ArrayList(data.activation.Assignment) = .empty;
+    var clear: std.ArrayList(data.program.Id) = .empty;
+    var held: std.ArrayList(data.program.Id) = .empty;
+    try held.appendSlice(a, before);
+    try held.appendSlice(a, written);
+    for (edge.assignments) |assignment| {
+        if (contains(after, assignment.destination)) try moves.append(a, assignment);
+        const slot = switch (assignment.source) {
+            .slot => |slot| slot,
+            .returned => continue,
+        };
+        if (slot >= layout.len) return error.InvalidValue;
+        const slot_schema = layout[@intCast(slot)];
+        if (slot_schema >= copy.len) return error.InvalidValue;
+        if (!copy[@intCast(slot_schema)]) try clear.append(a, slot);
+        try held.append(a, slot);
+    }
+    return .{
+        .block = edge.block,
+        .moves = moves.items,
+        .clear = clear.items,
+        .kill = try outside(a, held.items, after, work),
+    };
+}
+
+fn outside(
+    a: std.mem.Allocator,
+    held: []data.program.Id,
+    kept: []const data.program.Id,
+    work: *u64,
+) ![]const data.program.Id {
+    try data.admission.spend(work, held.len);
+    try data.admission.spend(work, kept.len);
+    std.mem.sort(data.program.Id, held, {}, std.sort.asc(data.program.Id));
+    var result: std.ArrayList(data.program.Id) = .empty;
+    for (held, 0..) |slot, at| {
+        if (at != 0 and held[at - 1] == slot) continue;
+        if (!contains(kept, slot)) try result.append(a, slot);
+    }
+    return result.items;
+}
+
+fn captureKill(
+    a: std.mem.Allocator,
+    live: Rows,
+    before: []const data.program.Id,
+    next: data.activation.Edge,
+    work: *u64,
+) ![]const data.program.Id {
+    const after = try targetLive(live, next.block);
+    try data.admission.spend(work, next.assignments.len);
+    try data.admission.spend(work, after.len);
+    const assigned = try a.alloc(data.program.Id, next.assignments.len);
+    for (assigned, next.assignments) |*slot, assignment| slot.* = assignment.destination;
+    std.mem.sort(data.program.Id, assigned, {}, std.sort.asc(data.program.Id));
+    var retained: std.ArrayList(data.program.Id) = .empty;
+    for (after) |slot| if (!contains(assigned, slot)) try retained.append(a, slot);
+    for (next.assignments) |assignment| switch (assignment.source) {
+        .slot => |slot| if (contains(after, assignment.destination))
+            try retained.append(a, slot),
+        .returned => {},
+    };
+    std.mem.sort(data.program.Id, retained.items, {}, std.sort.asc(data.program.Id));
+    return outside(a, try a.dupe(data.program.Id, before), retained.items, work);
+}
+
+fn entryKill(
+    a: std.mem.Allocator,
+    function: data.activation.Function,
+    live: Rows,
+    work: *u64,
+) ![]const data.program.Id {
+    if (function.entry >= live.len) return error.InvalidValue;
+    const positions = live[@intCast(function.entry)];
+    if (positions.len == 0) return &.{};
+    return outside(a, try a.dupe(data.program.Id, function.inputs), positions[0], work);
 }
 
 fn step(

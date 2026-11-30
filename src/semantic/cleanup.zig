@@ -1228,7 +1228,6 @@ fn bindProtection(
         bindings.current,
         bindings.saved,
         bindings.frame,
-        try field(e, bindings.operation, T, "next"),
     }), body);
     body = try e.b.bind(prefix_pair, prefix, body);
     body = try e.b.bind(arguments, try e.call(edge.collect, &.{

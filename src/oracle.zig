@@ -52,6 +52,11 @@ pub const Coverage = struct {
     large_blob: u64 = 0,
     fault_eligible: u64 = 0,
     collection_in_run: u64 = 0,
+    dead_destination: u64 = 0,
+    non_copy_source: u64 = 0,
+    scope_change: u64 = 0,
+    capture_row: u64 = 0,
+    tail_call: u64 = 0,
 
     pub fn missing(self: Coverage) ?[]const u8 {
         inline for (@typeInfo(Coverage).@"struct".field_names) |name| {
@@ -369,6 +374,7 @@ pub fn coverDirect(a: std.mem.Allocator, case: Case, coverage: *Coverage) !void 
     };
     const admitted = try data.program_image.Admitted.decode(a, case.image);
     defer admitted.deinit();
+    try coverEdges(a, admitted, counted.blocks, coverage);
     const compiled = lower.compile(a, admitted, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return,
@@ -385,6 +391,33 @@ pub fn coverDirect(a: std.mem.Allocator, case: Case, coverage: *Coverage) !void 
                 if (operand.owned and kci.consumes(op.code, position) and
                     compiled.catalog.counted(operand.schema)) coverage.non_copy_consume += 1;
             }
+        }
+    }
+}
+
+fn coverEdges(
+    a: std.mem.Allocator,
+    admitted: *const data.program_image.Admitted,
+    executed: []const u64,
+    coverage: *Coverage,
+) !void {
+    const bytes = try projection.plannedBytes(a, admitted);
+    defer a.free(bytes);
+    var planned = try projection.decode(projection.PlannedProgram, a, bytes);
+    defer planned.deinit();
+    const program = admitted.program();
+    const exits = planned.value.prepared.exits;
+    for (program.blocks, exits, executed) |block, exit, steps| {
+        if (steps == 0) continue;
+        if (exit.capture.len != 0) coverage.capture_row += 1;
+        if (exit.route == .call and exit.tail) coverage.tail_call += 1;
+        const targets = try projection.successors(planned.arena.allocator(), block.terminator);
+        if (exit.edges.len != targets.len) continue;
+        for (exit.edges, targets) |row, edge| {
+            if (row.moves.len < edge.assignments.len) coverage.dead_destination += 1;
+            if (row.clear.len != 0) coverage.non_copy_source += 1;
+            if (program.blocks[@intCast(row.block)].custody != block.custody)
+                coverage.scope_change += 1;
         }
     }
 }

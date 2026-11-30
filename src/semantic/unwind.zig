@@ -524,7 +524,6 @@ fn emitDispose(
         current,
         saved,
         frame,
-        try e.field(operation, 1),
     }), body);
     body = try e.b.bind(taken, try e.call(
         captures.take,

@@ -286,7 +286,6 @@ fn emitPerform(
         current,
         control,
         frame,
-        operation,
         captured,
         local.handler,
         local.clause,
@@ -430,14 +429,13 @@ fn emitPerformTail(
     current: Id,
     control: Id,
     frame: Id,
-    operation: Id,
     captured: Id,
     handler: Id,
     clause: Id,
     state_and_payload: Id,
 ) Error!Id {
     return try e.b.bind(captured, try e.call(calls.capture, &.{
-        input, current, control, frame, try field(e, operation, ir.Perform, "next"),
+        input, current, control, frame,
     }), try e.call(calls.enter, &.{
         try e.b.reference(captured),
         try field(e, clause, ir.Clause, "function"),
@@ -731,7 +729,6 @@ fn bindInstalledHandler(
         current,
         control,
         frame,
-        try field(e, operation, T, "next"),
     }), install);
     const handler_record = try emitInstallHandlerRecord(e, control, operation, T, state);
     install = try e.b.bind(handler, try e.call(
@@ -787,7 +784,7 @@ fn externalEffect(
         try e.literal(data.process_state.Status, .parked),
     ));
     const external = try e.b.bind(captured, try e.call(ctx.calls.capture, &.{
-        input, current, control, frame, try field(e, operation, ir.Perform, "next"),
+        input, current, control, frame,
     }), try e.b.bind(pending, try e.call(ctx.graph.append, &.{
         try e.b.reference(captured), pending_record,
     }), try e.b.pure(parked)));
@@ -973,7 +970,6 @@ fn resumeOperation(
         current,
         control,
         frame,
-        try field(e, operation, T, "next"),
     }), body_result);
     if (tag == .resume_with) body_result = try e.b.bind(state, try e.call(ctx.edge.collect, &.{
         frame, try field(e, operation, T, "state"),
@@ -1077,7 +1073,7 @@ fn bindCapturedEffect(
     general = try e.b.bind(capture_terms.token_value, capture_terms.choose_value, general);
     general = try e.b.bind(capture_terms.token, capture_terms.choose_token, general);
     general = try e.b.bind(captured, try e.call(ctx.calls.capture, &.{
-        input, current, control, frame, try field(e, operation, ir.Perform, "next"),
+        input, current, control, frame,
     }), general);
     general = try e.b.bind(capture_terms.multi, try e.b.pure(capture_terms.is_multi), general);
     general = try e.b.bind(capture_terms.bodies, try e.call(ctx.edge.collect, &.{

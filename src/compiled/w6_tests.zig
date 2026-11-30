@@ -282,6 +282,10 @@ test "W6 cuts reject another guest and reject a changed parked program field" {
     const forgeries = [_]*const fn (*const data.program_image.Admitted) anyerror![]u8{
         forgedKillRows,
         forgedPreparedStep,
+        forgedEdgeKill,
+        forgedEdgeMove,
+        forgedCaptureRow,
+        forgedEntryRow,
     };
     for (forgeries) |forge| {
         const bytes = try forge(try pair.candidate.guest.admitted());
@@ -715,6 +719,8 @@ test "base publications derive each prepared guest program once and decide its h
 test "a forged base program parameter is refused at the next cut through the bound guest" {
     try refusesForgedBase(forgedKillRows);
     try refusesForgedBase(forgedPreparedStep);
+    try refusesForgedBase(forgedEdgeKill);
+    try refusesForgedBase(forgedCaptureRow);
 }
 
 fn refusesForgedBase(forge: *const fn (*const data.program_image.Admitted) anyerror![]u8) !void {
@@ -797,27 +803,143 @@ fn forgedPreparedStep(guest: *const data.program_image.Admitted) ![]u8 {
     return error.MissingPreparedStep;
 }
 
-test "prepared steps cost one work unit per block, instruction and operand" {
+const Planned = projection.Owned(projection.PlannedProgram);
+
+fn planned(guest: *const data.program_image.Admitted) !Planned {
+    const bytes = try projection.plannedBytes(a, guest);
+    defer a.free(bytes);
+    return projection.decode(projection.PlannedProgram, a, bytes);
+}
+
+fn forgedPrepared(
+    guest: *const data.program_image.Admitted,
+    comptime forge: fn (*projection.Prepared) bool,
+) ![]u8 {
+    var record = try planned(guest);
+    defer record.deinit();
+    if (!forge(&record.value.prepared)) return error.MissingPreparedRow;
+    return projection.encode(projection.PlannedProgram, a, record.value);
+}
+
+fn flipFirst(rows: []const data.program.Id) bool {
+    if (rows.len == 0) return false;
+    @constCast(rows)[0] ^= 1;
+    return true;
+}
+
+fn forgedEdgeKill(guest: *const data.program_image.Admitted) ![]u8 {
+    return forgedPrepared(guest, struct {
+        fn forge(record: *projection.Prepared) bool {
+            for (record.exits) |exit| for (exit.edges) |edge| {
+                if (flipFirst(edge.kill)) return true;
+            };
+            return false;
+        }
+    }.forge);
+}
+
+fn forgedEdgeMove(guest: *const data.program_image.Admitted) ![]u8 {
+    return forgedPrepared(guest, struct {
+        fn forge(record: *projection.Prepared) bool {
+            for (record.exits) |exit| for (exit.edges) |*edge| {
+                if (edge.moves.len == 0) continue;
+                @constCast(edge).moves = edge.moves[1..];
+                return true;
+            };
+            return false;
+        }
+    }.forge);
+}
+
+fn forgedCaptureRow(guest: *const data.program_image.Admitted) ![]u8 {
+    return forgedPrepared(guest, struct {
+        fn forge(record: *projection.Prepared) bool {
+            for (record.exits) |exit| if (flipFirst(exit.capture)) return true;
+            return false;
+        }
+    }.forge);
+}
+
+fn forgedEntryRow(guest: *const data.program_image.Admitted) ![]u8 {
+    return forgedPrepared(guest, struct {
+        fn forge(record: *projection.Prepared) bool {
+            for (record.entries) |row| if (flipFirst(row)) return true;
+            for (record.entries) |*row| {
+                if (row.len != 0) continue;
+                @constCast(row).* = &.{0};
+                return true;
+            }
+            return false;
+        }
+    }.forge);
+}
+
+fn preparedUnits(
+    arena: std.mem.Allocator,
+    code: data.activation.Program,
+    live: projection.Rows,
+) !u64 {
+    var units: u64 = code.blocks.len + code.functions.len;
+    for (code.blocks, live) |block, positions| {
+        units += block.instructions.len;
+        for (block.instructions) |instruction| units += instruction.operands.len;
+        if (positions.len == 0) continue;
+        const before = positions[block.instructions.len].len;
+        const written = if (block.terminator == .unpack_product)
+            block.terminator.unpack_product.destinations.len
+        else
+            0;
+        const targets = try projection.successors(arena, block.terminator);
+        units += targets.len;
+        for (targets) |edge| {
+            const after = live[@intCast(edge.block)][0];
+            units += 2 * edge.assignments.len + before + written + after.len;
+            for (edge.assignments) |assignment|
+                units -= @intFromBool(assignment.source == .returned);
+        }
+        if (!projection.captures(block.terminator)) continue;
+        const next = targets[0];
+        const after = live[@intCast(next.block)][0];
+        units += next.assignments.len + after.len + before;
+        for (after) |slot| units += @intFromBool(for (next.assignments) |assignment| {
+            if (assignment.destination == slot) break false;
+        } else true);
+        for (next.assignments) |assignment| units += @intFromBool(assignment.source == .slot and
+            std.mem.indexOfScalar(data.program.Id, after, assignment.destination) != null);
+    }
+    for (code.functions) |function| {
+        const positions = live[@intCast(function.entry)];
+        if (positions.len != 0) units += function.inputs.len + positions[0].len;
+    }
+    return units;
+}
+
+test "prepared derivation spends one unit per element it reads" {
     const chain_image = try workloads.image(a, .scalar_chain);
     defer a.free(chain_image);
     for ([_][]const u8{ w6.image, chain_image }) |image| {
         const admitted = try data.program_image.Admitted.decode(a, image);
         defer admitted.deinit();
+        var record = try planned(admitted);
+        defer record.deinit();
         const code = admitted.program();
-        var units: u64 = code.blocks.len;
-        for (code.blocks) |block| {
-            units += block.instructions.len;
-            for (block.instructions) |instruction| units += instruction.operands.len;
-        }
+        const live = record.value.live;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
+        const units = try preparedUnits(arena.allocator(), code, live);
         var work = units;
-        _ = try projection.prepare(arena.allocator(), code, admitted.traits(), &work);
+        const traits = admitted.traits();
+        const derived = try projection.prepare(arena.allocator(), code, traits, live, &work);
         try std.testing.expectEqual(0, work);
+        try std.testing.expect(data.record.equal(
+            projection.Prepared,
+            derived,
+            record.value.prepared,
+        ));
         work = units - 1;
         try std.testing.expectError(
             error.RelationLimit,
-            projection.prepare(arena.allocator(), code, admitted.traits(), &work),
+            projection.prepare(arena.allocator(), code, admitted.traits(), live, &work),
         );
     }
 }
