@@ -928,6 +928,19 @@ pub fn share(guest: *const GuestPrepared, runtime: *const trusted.Artifact) Erro
 }
 
 pub fn builtin(a: std.mem.Allocator) Error!trusted.Artifact {
-    const bytes = packaged_bytes;
+    if (!@hasDecl(packaged_runtime, "deflated"))
+        return trusted.Artifact.init(a, packaged_bytes, artifact.digest(packaged_bytes));
+    const bytes = try a.alloc(u8, packaged_bytes.len);
+    defer a.free(bytes);
+    try inflate(packaged_runtime.deflated, bytes);
     return trusted.Artifact.init(a, bytes, artifact.digest(bytes));
+}
+
+fn inflate(deflated: []const u8, bytes: []u8) error{ArtifactIdentityMismatch}!void {
+    var input: std.Io.Reader = .fixed(deflated);
+    var output: std.Io.Writer = .fixed(bytes);
+    var stream: std.compress.flate.Decompress = .init(&input, .raw, &.{});
+    const length = stream.reader.streamRemaining(&output) catch
+        return error.ArtifactIdentityMismatch;
+    if (length != bytes.len or input.seek != input.end) return error.ArtifactIdentityMismatch;
 }

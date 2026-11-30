@@ -705,6 +705,7 @@ fn configureArtifactImages(
 
 const RuntimeModules = struct {
     runtime_source: std.Build.LazyPath,
+    kernel_source: std.Build.LazyPath,
     packaged_runtime: *std.Build.Module,
     rebuilt_directory: std.Build.LazyPath,
 };
@@ -746,9 +747,34 @@ fn configureRuntimeModules(
 
     return .{
         .runtime_source = runtime_source,
+        .kernel_source = kernelRuntimeSource(b, options, host_modules, artifact_images),
         .packaged_runtime = packaged_runtime,
         .rebuilt_directory = rebuilt_directory,
     };
+}
+
+fn kernelRuntimeSource(
+    b: *std.Build,
+    options: Options,
+    host_modules: HostModules,
+    artifact_images: ArtifactImages,
+) std.Build.LazyPath {
+    const deflate = b.addRunArtifact(b.addExecutable(.{
+        .name = "packaged-deflate",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/packaged_deflate.zig"),
+            .target = options.host,
+            .optimize = host_modules.host_mode,
+        }),
+    }));
+    deflate.addFileArg2(artifact_images.selected_artifact, .{});
+    const files = b.addWriteFiles();
+    _ = files.addCopyFile(artifact_images.selected_artifact, "semantic-core.kar");
+    _ = files.addCopyFile(deflate.captureStdOut(.{}), "semantic-core.kar.deflate");
+    return files.add("runtime.zig", b.fmt(
+        "{s}pub const deflated = @embedFile(\"semantic-core.kar.deflate\");\n",
+        .{host_modules.runtime_bindings},
+    ));
 }
 
 const Publication = struct {
@@ -1525,7 +1551,7 @@ fn configureWasmModules(
         .optimize = options.kernel_mode,
     });
     const wasm_runtime = b.createModule(.{
-        .root_source_file = runtime_modules.runtime_source,
+        .root_source_file = runtime_modules.kernel_source,
         .target = wasm_target,
         .optimize = options.kernel_mode,
     });
