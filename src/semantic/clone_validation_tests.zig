@@ -176,14 +176,10 @@ fn rawFrameNode(
     const changed = try b.variable(m.frames.schema);
     const nodes = try b.variable(m.nodes.table);
     const optional = b.schemas.items[@intCast(m.nodes.element)].product[1];
-    const raw = try e.literal(@import("frames.zig").Scalar, .{ .schema = 0, .bits = mixed_bits });
-    const slot = try e.variant(m.frames.slot, 1, raw);
-    const leaf = try e.variant(m.frames.slots.tree, 1, try e.tuple(m.frames.slots.entry, &.{
-        e.one, slot,
-    }));
-    const duplicate = try e.variant(m.frames.slots.tree, 2, try e.tuple(m.frames.slots.branch, &.{
-        e.one, leaf, leaf,
-    }));
+    const frames = @import("frames.zig");
+    const raw = try e.literal(frames.Scalar, .{ .schema = 0, .bits = mixed_bits });
+    const oversized: [frames.block_slots + 1]frames.Slot = @splat(.absent);
+    const malformed_blocks = try e.literal([]const []const frames.Slot, &.{&oversized});
     const edited = try e.replace(node, 1, try e.variant(optional, 1, try b.reference(changed)));
     const install = try b.bind(nodes, try e.call(m.nodes.set, &.{
         try m.field(e, machine, .nodes), try b.constant(u64, index), edited,
@@ -194,18 +190,19 @@ fn rawFrameNode(
     )));
     const choose = try b.bind(changed, try e.when(malformed, try b.pure(try e.replace(
         try b.reference(written),
-        2,
-        duplicate,
+        @backingInt(frames.Field.bindings),
+        malformed_blocks,
     )), try b.pure(try b.reference(written))), install);
-    const retained = try b.variable(m.frames.slots.optional);
-    const observed = try e.payload(try e.payload(try b.reference(retained), 1), 1);
-    const checked = try b.bind(retained, try e.call(m.frames.slots.get, &.{
-        try e.field(try b.reference(written), 2), e.one,
-    }), try e.when(
+    const stored = try e.required(try e.required(try e.field(
+        try b.reference(written),
+        @backingInt(frames.Field.bindings),
+    ), e.zero), e.one);
+    const observed = try e.payload(stored, @backingInt(std.meta.Tag(frames.Slot).scalar));
+    const checked = try e.when(
         try e.binary(.equal, try e.field(observed, 1), try b.constant(u64, mixed_bits)),
         choose,
         try e.fail(),
-    ));
+    );
     return b.bind(found, try e.call(m.nodes.get, &.{
         try m.field(e, machine, .nodes), try b.constant(u64, index),
     }), try b.bind(written, try e.call(m.frames.write_raw, &.{ frame, e.one, raw }), checked));

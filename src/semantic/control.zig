@@ -465,13 +465,7 @@ fn emitStart(m: machines.Definition, e: Author, edge: edges.Definition, d: Defin
     const program = try e.param(d.start, 0);
     const function = try e.param(d.start, 1);
     const frame = try e.b.variable(m.frames.schema);
-    const empty_frame = try e.tuple(
-        m.frames.schema,
-        &.{
-            e.zero,                      e.zero,
-            try m.frames.slots.empty(e), try e.literal([]const data.process_state.Owner, &.{}),
-        },
-    );
+    const empty_frame = try m.frames.empty(e);
     try e.b.define(d.start, try e.b.bind(frame, try e.call(edge.write, &.{
         empty_frame,
         try field(e, try edges.function(e, program, function), ir.Function, "inputs"),

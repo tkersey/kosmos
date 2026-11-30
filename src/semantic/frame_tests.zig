@@ -99,7 +99,8 @@ test "portable scalar frames reconstruct retained bits with one representation p
         try std.testing.expect(result == .completed);
         var decoded = try projection.decode(Output, a, try restored.bytes(&result.completed));
         defer decoded.deinit();
-        try std.testing.expect(decoded.value.valid and !decoded.value.duplicate_valid);
+        try std.testing.expect(decoded.value.valid);
+        try std.testing.expect(!decoded.value.oversized_valid and !decoded.value.narrow_valid);
         try std.testing.expectEqual(input, decoded.value.bits);
         try std.testing.expectEqualDeep(initial, decoded.value.original);
         const expected: Activation = .{
@@ -181,8 +182,8 @@ fn prepareScalarFrames() !base.Prepared {
     const generic = try b.variable(d.schema);
     const bits = try b.variable(e.integer);
     const valid = try b.variable(e.boolean);
-    const duplicate_valid = try b.variable(e.boolean);
-    const duplicate = try b.variable(d.slots.tree);
+    const oversized_valid = try b.variable(e.boolean);
+    const narrow_valid = try b.variable(e.boolean);
     const projected = try b.variable(d.public);
     const overwritten = try b.variable(d.public);
     const saved = try b.variable(d.public);
@@ -198,7 +199,8 @@ fn prepareScalarFrames() !base.Prepared {
         try b.reference(saved),
         try b.reference(bits),
         try b.reference(valid),
-        try b.reference(duplicate_valid),
+        try b.reference(oversized_valid),
+        try b.reference(narrow_valid),
     }));
     body = try b.bind(saved, try e.call(d.to_public, &.{try b.reference(original)}), body);
     body = try b.bind(overwritten, try e.call(d.to_public, &.{try b.reference(generic)}), body);
@@ -206,19 +208,16 @@ fn prepareScalarFrames() !base.Prepared {
     body = try b.bind(generic, try e.call(d.write, &.{
         try b.reference(pruned), slot, generic_value,
     }), body);
-    body = try b.bind(duplicate_valid, try e.call(d.valid, &.{try e.replace(
+    const width = try b.constant(u64, frames.block_slots);
+    body = try b.bind(narrow_valid, try e.call(d.valid, &.{
+        try b.reference(pruned), try b.constant(u64, 9),
+    }), body);
+    body = try b.bind(oversized_valid, try e.call(d.valid, &.{ try e.replace(
         try b.reference(pruned),
-        2,
-        try b.reference(duplicate),
-    )}), body);
-    body = try b.bind(duplicate, try b.pure(try duplicateSlots(
-        e,
-        d,
-        slot,
-        generic_value,
-        scalar_value,
-    )), body);
-    body = try b.bind(valid, try e.call(d.valid, &.{try b.reference(pruned)}), body);
+        @backingInt(frames.Field.bindings),
+        try e.literal([]const []const frames.Slot, &.{&oversized_block}),
+    ), try b.constant(u64, 1000) }), body);
+    body = try b.bind(valid, try e.call(d.valid, &.{ try b.reference(pruned), width }), body);
     body = try b.bind(bits, try e.call(d.read_raw, &.{ try b.reference(pruned), slot }), body);
     body = try b.bind(pruned, try e.call(d.prune, &.{
         try b.reference(written), try e.literal([]const u64, &.{ 1, 5 }),
@@ -241,8 +240,11 @@ const Output = struct {
     original: Activation,
     bits: u64,
     valid: bool,
-    duplicate_valid: bool,
+    oversized_valid: bool,
+    narrow_valid: bool,
 };
+
+const oversized_block: [frames.block_slots + 1]frames.Slot = @splat(.absent);
 
 const frame_scalar: data.graph.Value = .{ .schema = 1, .body = .{ .scalar = @splat(0) } };
 
@@ -285,22 +287,6 @@ const sparse_cases = [_]struct {
     } },
     .{ .target = 2, .value = frame_scalar, .owners = &.{.{ .scope = 0, .slot = 1 }} },
 };
-
-fn duplicateSlots(
-    e: Author,
-    d: frames.Definition,
-    slot: data.program.Id,
-    generic_value: data.program.Id,
-    scalar_value: data.program.Id,
-) !data.program.Id {
-    const leaf = try e.variant(d.slots.tree, 1, try e.tuple(d.slots.entry, &.{
-        slot, try e.variant(d.slot, 0, generic_value),
-    }));
-    const raw = try e.variant(d.slots.tree, 1, try e.tuple(d.slots.entry, &.{
-        slot, try e.variant(d.slot, 1, scalar_value),
-    }));
-    return e.variant(d.slots.tree, 2, try e.tuple(d.slots.branch, &.{ e.one, leaf, raw }));
-}
 
 const references = @import("references.zig");
 const Id = data.program.Id;
@@ -393,17 +379,101 @@ fn prepareReferenceDriver(c: ReferenceDriver) !ReferencePrepared {
     return .{ .core = core, .conversions = try conversions.toOwnedSlice(a) };
 }
 
+fn installSlots(e: Author, d: frames.Definition) !Id {
+    const b = e.b;
+    const entries = try projection.schema([]const SlotEntry, b);
+    const install = try b.declare(&.{ entries, e.integer, d.schema }, d.schema, &.{}, &.{});
+    const list = try e.param(install, 0);
+    const index = try e.param(install, 1);
+    const frame = try e.param(install, 2);
+    const entry = try e.required(list, index);
+    const key = try e.field(entry, 0);
+    const absent = try b.variable(e.unit);
+    const value = try b.variable(try projection.schema(data.graph.Value, b));
+    const raw = try b.variable(try projection.schema(frames.Scalar, b));
+    const written = try b.variable(d.schema);
+    const after = try e.binary(.integer_add, index, e.one);
+    const next = try e.call(install, &.{ list, after, try b.reference(written) });
+    const visit = try b.term(.{ .match_sum = .{ .value = try e.field(entry, 1), .cases = &.{
+        .{ .variable = absent, .body = try e.call(install, &.{ list, after, frame }) },
+        .{ .variable = value, .body = try b.bind(written, try e.call(d.write, &.{
+            frame, key, try b.reference(value),
+        }), next) },
+        .{ .variable = raw, .body = try b.bind(written, try e.call(d.write_raw, &.{
+            frame, key, try b.reference(raw),
+        }), next) },
+    } } });
+    try b.define(install, try e.when(
+        try e.binary(.less, index, try b.primitive(e.integer, .sequence_length, &.{list}, 0)),
+        visit,
+        try b.pure(frame),
+    ));
+    return install;
+}
+
+fn observedSlots(e: Author, d: frames.Definition) !Id {
+    const b = e.b;
+    const entries = try projection.schema([]const SlotEntry, b);
+    const entry = try projection.schema(SlotEntry, b);
+    const observe = try b.declare(&.{
+        d.blocks, e.integer, e.integer, entries,
+    }, entries, &.{}, &.{});
+    const blocks = try e.param(observe, 0);
+    const index = try e.param(observe, 1);
+    const offset = try e.param(observe, 2);
+    const prior = try e.param(observe, 3);
+    const length = struct {
+        fn of(author: Author, sequence: Id) !Id {
+            return author.b.primitive(author.integer, .sequence_length, &.{sequence}, 0);
+        }
+    };
+    const block = try e.required(blocks, index);
+    const slot = try e.required(block, offset);
+    const key = try e.binary(.integer_add, try e.binary(
+        .integer_mul,
+        index,
+        try b.constant(u64, frames.block_slots),
+    ), offset);
+    const after = try e.binary(.integer_add, offset, e.one);
+    const kept = try b.primitive(entries, .sequence_append, &.{
+        prior, try e.tuple(entry, &.{ key, slot }),
+    }, 0);
+    const tag = try b.primitive(e.integer, .variant_tag, &.{slot}, 0);
+    const within = try e.when(
+        try e.binary(.equal, tag, e.zero),
+        try e.call(observe, &.{ blocks, index, after, prior }),
+        try e.call(observe, &.{ blocks, index, after, kept }),
+    );
+    const advance = try e.call(observe, &.{
+        blocks, try e.binary(.integer_add, index, e.one), e.zero, prior,
+    });
+    try b.define(observe, try e.when(
+        try e.binary(.less, index, try length.of(e, blocks)),
+        try e.when(try e.binary(.less, offset, try length.of(e, block)), within, advance),
+        try b.pure(prior),
+    ));
+    return observe;
+}
+
 fn referenceConstruction(c: ReferenceDriver, tail: Id) !Id {
     const e = c.e;
     const b = e.b;
-    const slots = try b.variable(c.d.slots.tree);
+    const written = try b.variable(c.d.schema);
     const frame = try e.tuple(c.d.schema, &.{
-        try b.constant(u64, 7), try b.constant(u64, 7),
-        try b.reference(slots), try e.field(c.input, 3),
+        try b.constant(u64, 7),
+        try b.constant(u64, 7),
+        try e.field(try b.reference(written), @backingInt(frames.Field.bindings)),
+        try e.field(c.input, 3),
     });
     var body = try b.bind(c.saved, try b.pure(frame), tail);
-    body = try b.bind(slots, try e.call(c.d.slots.from_sequence, &.{
-        try e.field(c.input, 0),
+    body = try b.bind(written, try e.call(try installSlots(e, c.d), &.{
+        try e.field(c.input, 0), e.zero,
+        try e.tuple(c.d.schema, &.{
+            try b.constant(u64, 7),
+            try b.constant(u64, 7),
+            try e.literal([]const []const frames.Slot, &.{}),
+            try e.literal([]const data.process_state.Owner, &.{}),
+        }),
     }), body);
     body = try b.bind(c.mapping, try e.call(c.refs.map.from_sequence, &.{
         try e.field(c.input, 1),
@@ -449,17 +519,20 @@ fn referenceObservations(c: ReferenceDriver, output: Id) !Id {
     const walked = try b.variable(c.refs.refs.sequence);
     const changed = try b.variable(c.d.public);
     const original = try b.variable(c.d.public);
-    const slots = try b.variable(c.d.slots.entries);
-    const original_slots = try b.variable(c.d.slots.entries);
+    const entries = try projection.schema([]const SlotEntry, b);
+    const slots = try b.variable(entries);
+    const original_slots = try b.variable(entries);
+    const observe = try observedSlots(e, c.d);
+    const empty = try e.literal([]const SlotEntry, &.{});
     var body = try b.pure(try e.tuple(output, &.{
         try b.reference(walked), try b.reference(changed),        try b.reference(original),
         try b.reference(slots),  try b.reference(original_slots),
     }));
-    body = try b.bind(original_slots, try e.call(c.d.slots.to_sequence, &.{
-        try e.field(try b.reference(c.saved), 2),
+    body = try b.bind(original_slots, try e.call(observe, &.{
+        try e.field(try b.reference(c.saved), 2), e.zero, e.zero, empty,
     }), body);
-    body = try b.bind(slots, try e.call(c.d.slots.to_sequence, &.{
-        try e.field(try b.reference(c.rebased), 2),
+    body = try b.bind(slots, try e.call(observe, &.{
+        try e.field(try b.reference(c.rebased), 2), e.zero, e.zero, empty,
     }), body);
     body = try b.bind(original, try e.call(c.d.to_public, &.{try b.reference(c.saved)}), body);
     body = try b.bind(changed, try e.call(c.d.to_public, &.{try b.reference(c.rebased)}), body);
@@ -509,8 +582,8 @@ fn runReferenceFrames(prepared: *ReferencePrepared, input: ReferenceInput) !Refe
 
 const raw_reference_slots = [_]SlotEntry{
     .{ .key = 0, .value = .{ .scalar = .{ .schema = 7, .bits = 0 } } },
-    .{ .key = 1 << 63, .value = .{ .scalar = .{ .schema = 7, .bits = 0xfedcba9876543210 } } },
-    .{ .key = std.math.maxInt(u64), .value = .{ .scalar = .{
+    .{ .key = 17, .value = .{ .scalar = .{ .schema = 7, .bits = 0xfedcba9876543210 } } },
+    .{ .key = 255, .value = .{ .scalar = .{
         .schema = 7,
         .bits = std.math.maxInt(u64),
     } } },
@@ -522,7 +595,7 @@ const mixed_reference_slots = [_]SlotEntry{
     .{ .key = 5, .value = .{ .value = .{ .schema = 7, .body = .{ .reference = .{ .id = 7 } } } } },
     .{ .key = 7, .value = .{ .value = owned(8) } },
     .{ .key = 9, .value = .{ .value = owned(9) } },
-    .{ .key = 1 << 63, .value = .{ .value = .{
+    .{ .key = 200, .value = .{ .value = .{
         .schema = 7,
         .body = .{ .reference = .{ .id = 7 } },
     } } },
@@ -544,7 +617,7 @@ fn mappedReference(id: u64, mapping: []const MappingEntry) u64 {
 fn expectedReferenceSlot(slot: frames.Slot, mapping: []const MappingEntry) frames.Slot {
     var result = slot;
     switch (result) {
-        .scalar => {},
+        .absent, .scalar => {},
         .value => |*value| switch (value.body) {
             .scalar, .blob => {},
             .reference => |*node| node.id = mappedReference(node.id, mapping),
@@ -682,7 +755,7 @@ test "value rebase changes exactly mapped node ids in each graph value variant" 
 fn measuredReferenceSlots(width: usize, reference_count: usize) ![]SlotEntry {
     const slots = try a.alloc(SlotEntry, width);
     for (slots, 0..) |*slot, i| slot.* = .{
-        .key = @as(u64, @intCast(i)) * 1024,
+        .key = @as(u64, @intCast(i)) * 3,
         .value = if (i < reference_count)
             .{ .value = .{ .schema = 7, .body = .{ .reference = .{
                 .id = 7 + @as(u64, @intCast(i % 2)),
@@ -735,5 +808,186 @@ test "direct frame traversal reduces base work across scalar widths and referenc
                 actual.rebase_steps,
             },
         );
+    }
+}
+
+const BoundaryInput = struct {
+    frame: Activation,
+    cleared: u64,
+    raw_slot: u64,
+    raw: frames.Scalar,
+    width: u64,
+};
+const BoundaryOutput = struct {
+    roundtrip: Activation,
+    changed: Activation,
+    bits: u64,
+    valid: bool,
+    narrow: bool,
+};
+
+fn prepareBoundaries() !base.Prepared {
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const d = try frames.define(&b);
+    const output = try projection.schema(BoundaryOutput, &b);
+    const entry = try b.declare(&.{try projection.schema(BoundaryInput, &b)}, output, &.{}, &.{});
+    const input = try e.param(entry, 0);
+    const saved = try b.variable(d.schema);
+    const cleared = try b.variable(d.schema);
+    const written = try b.variable(d.schema);
+    const roundtrip = try b.variable(d.public);
+    const changed = try b.variable(d.public);
+    const bits = try b.variable(e.integer);
+    const valid = try b.variable(e.boolean);
+    const narrow = try b.variable(e.boolean);
+    const width = try e.field(input, 4);
+    var body = try b.pure(try e.tuple(output, &.{
+        try b.reference(roundtrip), try b.reference(changed), try b.reference(bits),
+        try b.reference(valid),     try b.reference(narrow),
+    }));
+    body = try b.bind(narrow, try e.call(d.valid, &.{
+        try b.reference(written), try e.binary(.integer_sub, width, e.one),
+    }), body);
+    body = try b.bind(valid, try e.call(d.valid, &.{ try b.reference(written), width }), body);
+    body = try b.bind(bits, try e.call(d.read_raw, &.{
+        try b.reference(written), try e.field(input, 2),
+    }), body);
+    body = try b.bind(changed, try e.call(d.to_public, &.{try b.reference(written)}), body);
+    body = try b.bind(written, try e.call(d.write_raw, &.{
+        try b.reference(cleared), try e.field(input, 2), try e.field(input, 3),
+    }), body);
+    body = try b.bind(cleared, try e.call(d.clear, &.{
+        try b.reference(saved), try e.field(input, 1),
+    }), body);
+    body = try b.bind(roundtrip, try e.call(d.to_public, &.{try b.reference(saved)}), body);
+    const hydrated = try e.call(d.from_public, &.{try e.field(input, 0)});
+    try b.define(entry, try b.bind(saved, hydrated, body));
+    return support.prepare(b.module(entry, e.unit));
+}
+
+fn boundaryBinding(slot: u64) data.process_state.Binding {
+    const value: data.graph.Value = .{ .schema = 1, .body = .{ .scalar = std.mem.toBytes(slot) } };
+    return .{ .slot = slot, .value = value };
+}
+
+fn expectBoundaries(
+    prepared: *base.Prepared,
+    slots: []const u64,
+    cleared: u64,
+    raw_slot: u64,
+    width: u64,
+) !void {
+    var bindings: [8]data.process_state.Binding = undefined;
+    for (slots, 0..) |slot, i| bindings[i] = boundaryBinding(slot);
+    const frame: Activation = .{
+        .position = 3,
+        .scope = 0,
+        .bindings = bindings[0..slots.len],
+        .owners = &.{},
+    };
+    const raw: frames.Scalar = .{ .schema = 2, .bits = 0xfedcba9876543210 };
+    const bytes = try projection.encode(BoundaryInput, a, .{
+        .frame = frame,
+        .cleared = cleared,
+        .raw_slot = raw_slot,
+        .raw = raw,
+        .width = width,
+    });
+    defer a.free(bytes);
+    var session = try base.Session.start(a, prepared, bytes, .{});
+    defer session.deinit();
+    const outcome = try session.run(null);
+    try std.testing.expect(outcome == .completed);
+    var result = try projection.decode(BoundaryOutput, a, try session.bytes(&outcome.completed));
+    defer result.deinit();
+    try std.testing.expectEqualDeep(frame, result.value.roundtrip);
+    var expected: [9]data.process_state.Binding = undefined;
+    var count: usize = 0;
+    var placed = false;
+    for (slots) |slot| {
+        if (!placed and raw_slot < slot) {
+            expected[count] = .{ .slot = raw_slot, .value = .{
+                .schema = raw.schema,
+                .body = .{ .scalar = std.mem.toBytes(raw.bits) },
+            } };
+            count += 1;
+            placed = true;
+        }
+        if (slot == cleared or slot == raw_slot) continue;
+        expected[count] = boundaryBinding(slot);
+        count += 1;
+    }
+    if (!placed) {
+        expected[count] = .{ .slot = raw_slot, .value = .{
+            .schema = raw.schema,
+            .body = .{ .scalar = std.mem.toBytes(raw.bits) },
+        } };
+        count += 1;
+    }
+    try std.testing.expectEqualDeep(expected[0..count], result.value.changed.bindings);
+    try std.testing.expectEqual(raw.bits, result.value.bits);
+    try std.testing.expect(result.value.valid and !result.value.narrow);
+}
+
+test "block frames keep bindings across block boundaries, a single high slot and the empty frame" {
+    var prepared = try prepareBoundaries();
+    defer prepared.deinit();
+    try expectBoundaries(&prepared, &.{ 15, 16, 17, 255, 256 }, 16, 31, 257);
+    try expectBoundaries(&prepared, &.{ 15, 16, 17, 255, 256 }, 255, 15, 257);
+    try expectBoundaries(&prepared, &.{1000}, 5, 0, 1001);
+    try expectBoundaries(&prepared, &.{1000}, 1000, 1000, 1001);
+    try expectBoundaries(&prepared, &.{}, 0, 17, 18);
+    try expectBoundaries(&prepared, &.{ 0, 16 }, 0, 256, 257);
+}
+
+fn prepareAliases() !base.Prepared {
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const d = try frames.define(&b);
+    const Query = struct { frame: Activation, raw_slot: u64, blob: u64 };
+    const entry = try b.declare(&.{try projection.schema(Query, &b)}, e.boolean, &.{}, &.{});
+    const input = try e.param(entry, 0);
+    const saved = try b.variable(d.schema);
+    const written = try b.variable(d.schema);
+    const raw = try e.tuple(try projection.schema(frames.Scalar, &b), &.{
+        e.one, try e.field(input, 2),
+    });
+    try b.define(entry, try b.bind(saved, try e.call(d.from_public, &.{
+        try e.field(input, 0),
+    }), try b.bind(written, try e.call(d.write_raw, &.{
+        try b.reference(saved), try e.field(input, 1), raw,
+    }), try e.call(d.aliases, &.{ try b.reference(written), try e.field(input, 2) }))));
+    return support.prepare(b.module(entry, e.unit));
+}
+
+test "block frames find a blob alias in any block and ignore raw scalar bits" {
+    var prepared = try prepareAliases();
+    defer prepared.deinit();
+    const blob: data.graph.Value = .{ .schema = 3, .body = .{ .blob = .{ .id = 7 } } };
+    const bindings = [_]data.process_state.Binding{
+        .{ .slot = 3, .value = .{ .schema = 4, .body = .{ .reference = .{ .id = 7 } } } },
+        .{ .slot = 33, .value = blob },
+    };
+    const Query = struct { frame: Activation, raw_slot: u64, blob: u64 };
+    for ([_]struct { blob: u64, found: bool }{
+        .{ .blob = 7, .found = true },
+        .{ .blob = 8, .found = false },
+    }) |case| {
+        const bytes = try projection.encode(Query, a, .{
+            .frame = .{ .position = 0, .scope = 0, .bindings = &bindings, .owners = &.{} },
+            .raw_slot = 20,
+            .blob = case.blob,
+        });
+        defer a.free(bytes);
+        var session = try base.Session.start(a, &prepared, bytes, .{});
+        defer session.deinit();
+        const outcome = try session.run(null);
+        try std.testing.expect(outcome == .completed);
+        var found = try projection.decode(bool, a, try session.bytes(&outcome.completed));
+        defer found.deinit();
+        try std.testing.expectEqual(case.found, found.value);
     }
 }

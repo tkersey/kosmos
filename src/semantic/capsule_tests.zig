@@ -1495,7 +1495,6 @@ const CloneRegion = struct {
     function: data.program.Id,
     slot: data.program.Id,
     schema: data.program.Id,
-    tree: bool,
 };
 
 fn cloneRegions(exported: *const ExportedSource) ![]CloneRegion {
@@ -1511,13 +1510,12 @@ fn cloneRegions(exported: *const ExportedSource) ![]CloneRegion {
             const function = module.functions[original];
             if (function.parameters.len != 2) continue;
             const schema = module.variables[@intCast(function.parameters[0])];
-            if (schema != frames.schema and schema != frames.slots.tree) continue;
+            if (schema != frames.schema) continue;
             try appendCloneRegions(exported, @intCast(original), .{
                 .kind = @fromBackingInt(@intCast(kind)),
                 .function = 0,
                 .slot = 0,
                 .schema = 0,
-                .tree = schema == frames.slots.tree,
             }, &regions);
         }
     }
@@ -1561,37 +1559,32 @@ const RawSlot = struct { key: u64, schema: u64, bits: u64 };
 const FrameContents = struct { raw: []RawSlot, references: usize };
 const OuterValues = @import("../interpreter_v2/values.zig").Values;
 
-fn rawFrameContents(values: *OuterValues, root: data.graph.Value) !FrameContents {
-    var pending: std.ArrayList(data.graph.Value) = .empty;
+fn rawFrameContents(values: *OuterValues, blocks: data.graph.Value) !FrameContents {
     var raw: std.ArrayList(RawSlot) = .empty;
     var references_found: usize = 0;
-    try pending.append(values.allocator, root);
-    while (pending.pop()) |current| {
-        const tree = try values.split(current);
-        switch (tree.tag) {
-            0 => {},
-            1 => {
-                const entry = try values.split(tree.fields[0]);
-                const slot = try values.split(entry.fields[1]);
-                if (slot.tag == 1) {
-                    const scalar = try values.split(slot.fields[0]);
-                    try raw.append(values.allocator, .{
-                        .key = try outerNatural(values, entry.fields[0]),
-                        .schema = try outerNatural(values, scalar.fields[0]),
-                        .bits = try outerNatural(values, scalar.fields[1]),
-                    });
-                } else {
+    const sequence = try values.collection(blocks);
+    for (0..@intCast(sequence.count)) |index| {
+        const block = try values.collection(try values.get(sequence, index));
+        for (0..@intCast(block.count)) |offset| {
+            const slot = try values.split(try values.get(block, offset));
+            const key = index * @import("frames.zig").block_slots + offset;
+            switch (slot.tag) {
+                0 => {},
+                1 => {
                     const value = try values.split(slot.fields[0]);
                     const body = try values.split(value.fields[1]);
                     if (body.tag == 2 or body.tag == 3) references_found += 1;
-                }
-            },
-            2 => {
-                const branch = try values.split(tree.fields[0]);
-                try pending.append(values.allocator, branch.fields[2]);
-                try pending.append(values.allocator, branch.fields[1]);
-            },
-            else => return error.InvalidFrame,
+                },
+                2 => {
+                    const scalar = try values.split(slot.fields[0]);
+                    try raw.append(values.allocator, .{
+                        .key = key,
+                        .schema = try outerNatural(values, scalar.fields[0]),
+                        .bits = try outerNatural(values, scalar.fields[1]),
+                    });
+                },
+                else => return error.InvalidFrame,
+            }
         }
     }
     return .{ .raw = try raw.toOwnedSlice(values.allocator), .references = references_found };
@@ -1769,8 +1762,8 @@ fn mixedCloneRegion(owner: *driver.Driver, regions: []const CloneRegion) !?Clone
             .store = &owner.outer.base.store,
             .aggregate_storage = .structured,
         };
-        const tree = if (region.tree) argument else (try values.split(argument)).fields[2];
-        const contents = try rawFrameContents(&values, tree);
+        const blocks = (try values.split(argument)).fields[2];
+        const contents = try rawFrameContents(&values, blocks);
         const unbound = (try driver.runtime(owner)).bundle().guest == null;
         const raw_present = contents.raw.len > 0 or unbound;
         if (raw_present and contents.references > 0) return region;

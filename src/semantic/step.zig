@@ -76,9 +76,6 @@ pub fn define(b: *source.Builder, machine: machines.Definition) Error!Definition
 
 fn emitBlobRetention(e: Author, machine: machines.Definition) Error!Id {
     const b = e.b;
-    const slots = machine.frames.slots;
-    const aliases = try b.declare(&.{ slots.tree, e.integer }, e.boolean, &.{}, &.{});
-    try emitAliases(e, slots, aliases);
     const entry = try b.declare(&.{
         machine.schema, machine.frames.schema, machine.frames.schema, e.integer, machine.schema,
     }, machine.schema, &.{}, &.{});
@@ -100,8 +97,7 @@ fn emitBlobRetention(e: Author, machine: machines.Definition) Error!Id {
     const retain = try b.pure(next);
     const collect = try emitBlobRetentionCollect(
         e,
-
-        aliases,
+        machine.frames.aliases,
         entry,
         next,
         blob_id,
@@ -361,55 +357,10 @@ fn emitBlobRetentionCollect(
         live,
         try e.call(
             aliases,
-            &.{
-                try e.field(
-                    try e.param(entry, 2),
-                    @backingInt(@import("frames.zig").Field.bindings),
-                ),
-                blob_id,
-            },
+            &.{ try e.param(entry, 2), blob_id },
         ),
         try e.when(try e.b.reference(live), retain, try e.call(collector.run, &.{next})),
     );
-}
-
-fn emitAliases(e: Author, slots: anytype, aliases: Id) Error!void {
-    const input = try e.param(aliases, 0);
-    const wanted = try e.param(aliases, 1);
-    const nil = try e.b.variable(e.unit);
-    const leaf = try e.b.variable(slots.entry);
-    const fork = try e.b.variable(slots.branch);
-    const slot = try e.field(try e.b.reference(leaf), 1);
-    const body = try e.field(try e.payload(slot, 0), 1);
-    const absent = try e.b.pure(try e.b.constant(bool, false));
-    const is_value = try @import("unwind.zig").is(e, slot, 0);
-    const is_blob = try @import("unwind.zig").is(
-        e,
-        body,
-        @backingInt(data.graph.ValueTag.blob),
-    );
-    const same = try e.b.pure(try e.binary(.equal, try e.field(try e.payload(
-        body,
-        @backingInt(data.graph.ValueTag.blob),
-    ), 0), wanted));
-    const left = try e.b.variable(e.boolean);
-    const branch = try e.b.reference(fork);
-    const search = try e.b.bind(left, try e.call(
-        aliases,
-        &.{ try e.field(branch, 1), wanted },
-    ), try e.when(try e.b.reference(left), try e.b.pure(try e.b.reference(left)), try e.call(
-        aliases,
-        &.{ try e.field(branch, 2), wanted },
-    )));
-    try e.b.define(aliases, try e.b.term(.{ .match_sum = .{ .value = input, .cases = &.{
-        .{ .variable = nil, .body = absent },
-        .{ .variable = leaf, .body = try e.when(
-            is_value,
-            try e.when(is_blob, same, absent),
-            absent,
-        ) },
-        .{ .variable = fork, .body = search },
-    } } }));
 }
 
 const TransitionBuilder = struct {
