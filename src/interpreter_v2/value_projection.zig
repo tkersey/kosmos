@@ -233,7 +233,16 @@ pub fn projectOrdinary(
         if (id >= nodes.len) return error.InvalidReference;
         if (visited[id]) continue;
         visited[id] = true;
-        nodes[id] = try projection.convert(Node, state.nodes[id]);
+        nodes[id] = if (Node == g.Node)
+            try projection.convert(g.Node, state.nodes[id])
+        else
+            .{
+                .record = try projection.convert(g.Node, state.nodes[id].record),
+                .activation = try projection.convert(
+                    @FieldType(Node, "activation"),
+                    state.nodes[id].activation,
+                ),
+            };
         try data.graph_order.references(Node, nodes[id], &pending, allocator);
     };
     var result = state;
