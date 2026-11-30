@@ -6,6 +6,10 @@ const lower = @import("lower.zig");
 const facade = @import("../semantic/session.zig");
 const trusted = @import("../semantic/trusted.zig");
 const w6 = @import("w6.zig");
+const compiler = @import("../semantic/runtime_compiler.zig");
+const boundary = @import("../boundary/host.zig");
+const errors = @import("../boundary/errors.zig");
+const ValidationPolicy = @import("../boundary/functions.zig").ValidationPolicy;
 const a = std.testing.allocator;
 
 threadlocal var selected: code.Role = .main;
@@ -144,4 +148,82 @@ test "the execution Host retains one validated tuple across independent preparat
     defer host.releasePrepared(second) catch @panic("lost preparation");
     try std.testing.expectEqual(5, roles_checked);
     try std.testing.expectEqual(role_literals, counts.decodes - initial);
+}
+
+const Counted = struct {
+    threadlocal var validations: usize = 0;
+
+    pub fn validateWithPolicy(
+        allocator: std.mem.Allocator,
+        admitted: *const trusted.Artifact,
+        policy: compiler.ValidationPolicy,
+    ) !void {
+        validations += 1;
+        return compiler.validateWithPolicy(allocator, admitted, policy);
+    }
+};
+
+fn derivedRuntime() ![]u8 {
+    var root = try facade.builtin(a);
+    defer root.deinit();
+    const program = try @import("horos_data").program_image.Admitted.decode(a, w6.image);
+    defer program.deinit();
+    var rewritten = try @import("w6_setup.zig").derived(a, &root, program);
+    defer rewritten.deinit();
+    return @import("../semantic/artifact.zig").encode(a, try rewritten.bundle());
+}
+
+fn prepareOnce(
+    host: *boundary.HostOf(Counted),
+    runtime: boundary.RuntimeArtifact,
+    policy: ValidationPolicy,
+) !void {
+    const prepared = try host.prepareWithRuntime(a, w6.image, runtime, policy);
+    try host.releasePrepared(prepared);
+}
+
+test "the Host validates a runtime once per artifact identity and validation policy" {
+    const bytes = try derivedRuntime();
+    defer a.free(bytes);
+    const identity = @import("../semantic/artifact.zig").digest(bytes);
+    const Host = boundary.HostOf(Counted);
+    const host = try Host.create(a, .{ .prepared = 1, .resident = 0, .runtime = 3 });
+    defer host.destroy() catch @panic("busy authorization Host");
+    const first = try host.admitRuntime(a, bytes, identity);
+    defer host.releaseRuntime(first) catch @panic("lost first runtime");
+    const second = try host.admitRuntime(a, bytes, identity);
+    defer host.releaseRuntime(second) catch @panic("lost second runtime");
+    Counted.validations = 0;
+    for ([_]boundary.RuntimeArtifact{ first, second, first }) |runtime| {
+        try prepareOnce(host, runtime, .{});
+    }
+    try std.testing.expectEqual(1, Counted.validations);
+    for (2..4) |validations| {
+        const scant = host.prepareWithRuntime(a, w6.image, second, .{ .work = 1 });
+        try std.testing.expectError(error.Limit, scant);
+        try std.testing.expectEqualStrings("RelationLimit", errors.refusal());
+        try std.testing.expectEqual(validations, Counted.validations);
+    }
+    const widened: ValidationPolicy = .{ .work = (ValidationPolicy{}).work + 1 };
+    try prepareOnce(host, second, widened);
+    try prepareOnce(host, first, widened);
+    try std.testing.expectEqual(4, Counted.validations);
+    try prepareOnce(host, first, .{ .approved_roots = &.{identity} });
+    try std.testing.expectEqual(5, Counted.validations);
+    try prepareOnce(host, second, .{});
+    try std.testing.expectEqual(5, Counted.validations);
+}
+
+test "the Host never validates the packaged runtime under any policy" {
+    const Host = boundary.HostOf(Counted);
+    const host = try Host.create(a, .{ .prepared = 1, .resident = 0, .runtime = 1 });
+    defer host.destroy() catch @panic("busy packaged Host");
+    const first = try host.prepare(a, w6.image, .core);
+    const runtime = try host.retainRuntime(first);
+    defer host.releaseRuntime(runtime) catch @panic("lost packaged runtime");
+    try host.releasePrepared(first);
+    Counted.validations = 0;
+    try prepareOnce(host, runtime, .{});
+    try prepareOnce(host, runtime, .{ .work = 1 });
+    try std.testing.expectEqual(0, Counted.validations);
 }

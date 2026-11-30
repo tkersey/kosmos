@@ -51,6 +51,13 @@ before selecting an evaluator. `Host.prepareWithRuntime` admits an image under a
 resident and experiment holds its own references, so the handles a host releases
 do not affect live objects made from them.
 
+`prepareWithRuntime`, `restoreCapsule` with an origin and `realize` validate a
+runtime other than the packaged one with the Host's compiler under the caller's
+`ValidationPolicy`. The Host records each acceptance as a digest of the compiler,
+the artifact identity and every policy field, and reuses it while all three are
+unchanged. It records no refusal, so a refused runtime is validated again on
+every request.
+
 ## Host algebra
 
 The stable contract of Kosmos 9.4.0 is the Host's operations, the functions that

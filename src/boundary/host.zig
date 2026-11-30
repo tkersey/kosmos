@@ -249,6 +249,7 @@ const State = struct {
     plans_max: usize,
     next_plan: usize = 0,
     certifier: ?u64 = null,
+    authorized: functions.Authorizations = .{},
     fences: [fence_capacity]residents.Pair = undefined,
     fence_count: usize = 0,
     saturated: bool = false,
@@ -549,12 +550,22 @@ pub fn HostOf(comptime compiler: type) type {
             const table = self.objects();
             const held = try table.lease(trusted.Artifact, runtime);
             defer held.leave();
-            try functions.authorize(compiler, allocator, held.object, policy);
+            try self.authorize(allocator, held.object, policy);
             return held.create(
                 session.Prepared,
                 prepareRuntime,
                 .{ self.ownerState(), allocator, image, held.object, .core, false },
             );
+        }
+        fn authorize(
+            self: *Self,
+            scratch: std.mem.Allocator,
+            runtime: *const trusted.Artifact,
+            policy: functions.ValidationPolicy,
+        ) errors.Error!void {
+            const owner = self.ownerState();
+            assert(owner.objects.busy);
+            return functions.authorize(compiler, scratch, runtime, policy, &owner.authorized);
         }
         pub fn derive(
             self: *Self,
@@ -722,7 +733,7 @@ pub fn HostOf(comptime compiler: type) type {
                 policy.approved_roots,
                 prepared_root.authored.identity,
             )) return errors.checked(error.UnapprovedRoot);
-            if (origin != null) try functions.authorize(compiler, allocator, source, policy);
+            if (origin != null) try self.authorize(allocator, source, policy);
             const selected = self.ownerState().executable(held.object);
             const arguments = .{ allocator, &selected, source, bytes, verifier, fuel };
             return held.create(Running, Running.restoreCapsule, arguments);
@@ -960,12 +971,7 @@ pub fn HostOf(comptime compiler: type) type {
             defer held.leave();
             const selected = try table.resolve(trusted.Artifact, target);
             const resident_held = &held.object.resident;
-            try functions.authorize(
-                compiler,
-                self.ownerState().registry_allocator,
-                selected,
-                policy,
-            );
+            try self.authorize(self.ownerState().registry_allocator, selected, policy);
             return held.run(resident_held.realizeWithFuel(
                 expected,
                 selected,

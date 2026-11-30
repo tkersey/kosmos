@@ -19,7 +19,9 @@ const exported = @import("../semantic/exported_source.zig");
 const functions = @This();
 
 const errors = @import("errors.zig");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const Sha256 = std.crypto.hash.sha2.Sha256;
 const Digest = trusted.Artifact.Digest;
 
 pub const Capsule = struct {
@@ -164,15 +166,67 @@ pub const pinned: Digest = pinned: {
     break :pinned decoded;
 };
 
+pub const Authorizations = struct {
+    bindings: [capacity]Digest = undefined,
+    count: usize = 0,
+    next: usize = 0,
+
+    pub const capacity = 64;
+
+    fn holds(self: *const Authorizations, binding: Digest) bool {
+        assert(self.count <= capacity and self.next < capacity);
+        for (self.bindings[0..self.count]) |known| {
+            if (std.mem.eql(u8, &known, &binding)) return true;
+        }
+        return false;
+    }
+
+    fn record(self: *Authorizations, binding: Digest) void {
+        assert(!self.holds(binding));
+        self.bindings[self.next] = binding;
+        self.next = (self.next + 1) % capacity;
+        self.count = @min(self.count + 1, capacity);
+    }
+};
+
 pub fn authorize(
     comptime backend: type,
     scratch: Allocator,
     runtime: *const trusted.Artifact,
     policy: ValidationPolicy,
+    authorized: *Authorizations,
 ) errors.Error!void {
     const identity = try errors.stable(runtime.identity());
     if (std.mem.eql(u8, &identity, &pinned)) return;
-    return compilerCall(backend, "validateWithPolicy", .{ scratch, runtime, validation(policy) });
+    const checked = validation(policy);
+    const binding = authorization(backend, identity, checked);
+    if (authorized.holds(binding)) return;
+    try compilerCall(backend, "validateWithPolicy", .{ scratch, runtime, checked });
+    authorized.record(binding);
+}
+
+fn authorization(
+    comptime backend: type,
+    identity: Digest,
+    policy: legacy.ValidationPolicy,
+) Digest {
+    var hash = Sha256.init(.{});
+    field(&hash, @typeName(backend));
+    hash.update(&identity);
+    word(&hash, policy.work);
+    word(&hash, policy.approved_roots.len);
+    for (policy.approved_roots) |root| hash.update(&root);
+    field(&hash, policy.horos_package.?);
+    return hash.finalResult();
+}
+
+fn word(hash: *Sha256, value: u64) void {
+    hash.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, value)));
+}
+
+fn field(hash: *Sha256, bytes: []const u8) void {
+    word(hash, bytes.len);
+    hash.update(bytes);
 }
 
 const StableOptions = struct {
