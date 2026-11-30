@@ -696,13 +696,16 @@ pub fn defineRun(
     const rows = try projection.schema([]const []const Id, b);
     const descriptors = try projection.schema([]const data.activation.Instruction, b);
     const steps = try projection.schema([]const projection.Step, b);
+    const control = try projection.schema(data.graph.Control, b);
     const looped = try b.schema(.{ .product = &.{
-        machine.schema, machine.frames.schema, e.integer, e.integer,
+        machine.schema, machine.frames.schema, control, e.integer, e.integer, e.integer,
     } });
+    const controls = try @import("control.zig").define(b, machine);
     const parts: RunParts = .{
         .run = run,
         .loop = try b.declare(&.{
-            machine.schema, machine.frames.schema, descriptors, steps, rows, ids,
+            machine.schema, machine.frames.schema, control,   e.integer,
+            descriptors,    steps,                 rows,      ids,
             e.integer,      e.integer,             e.integer,
         }, looped, &.{}, &.{}),
         .release = try b.declare(
@@ -717,6 +720,8 @@ pub fn defineRun(
         .fallback_result = step.result,
         .activated = step.activated,
         .activation = step.activation,
+        .local = controls.local,
+        .local_result = controls.local_result,
     };
     try emitRelease(e, machine, parts.release);
     try emitLoop(e, machine, parts);
@@ -742,6 +747,8 @@ const RunParts = struct {
     fallback_result: Id,
     activated: Id,
     activation: Id,
+    local: Id,
+    local_result: Id,
 };
 
 fn emitRelease(e: Author, machine: machines.Definition, release: Id) Error!void {
@@ -765,6 +772,8 @@ fn emitRelease(e: Author, machine: machines.Definition, release: Id) Error!void 
 const LoopParams = struct {
     machine: Id,
     frame: Id,
+    control: Id,
+    current: Id,
     descriptors: Id,
     steps: Id,
     kills: Id,
@@ -791,10 +800,17 @@ const LoopVariables = struct {
     cleared: Id,
     written: Id,
     pruned: Id,
+    localized: Id,
 
-    fn init(e: Author, machine: machines.Definition, evaluated: Id) Error!LoopVariables {
+    fn init(
+        e: Author,
+        machine: machines.Definition,
+        evaluated: Id,
+        localized: Id,
+    ) Error!LoopVariables {
         const b = e.b;
         return .{
+            .localized = try b.variable(localized),
             .record = try b.variable(try projection.schema(projection.Step, b)),
             .descriptor = try b.variable(try projection.schema(data.activation.Instruction, b)),
             .evaluated = try b.variable(evaluated),
@@ -825,6 +841,8 @@ fn loopNext(
     return e.call(d.loop, &.{
         next_machine,
         try b.reference(v.pruned),
+        p.control,
+        p.current,
         p.descriptors,
         p.steps,
         p.kills,
@@ -868,8 +886,10 @@ fn emitLoop(e: Author, machine: machines.Definition, d: RunParts) Error!void {
     const b = e.b;
     const p = try loopParams(e, d.loop);
     const evaluate = try instructions.define(b, machine);
-    const v = try LoopVariables.init(e, machine, evaluate.result);
-    const exit = try b.pure(try e.tuple(d.looped, &.{ p.machine, p.frame, p.position, p.done }));
+    const v = try LoopVariables.init(e, machine, evaluate.result, d.local_result);
+    const exit = try b.pure(try e.tuple(d.looped, &.{
+        p.machine, p.frame, p.control, p.current, p.position, p.done,
+    }));
     const record = try b.reference(v.record);
     const dispatch = try b.term(.{ .match_sum = .{
         .value = try e.field(try b.reference(v.evaluated), 1),
@@ -898,8 +918,84 @@ fn emitLoop(e: Author, machine: machines.Definition, d: RunParts) Error!void {
     try b.define(d.loop, try e.when(try e.binary(.equal, p.budget, e.zero), exit, try e.when(
         try e.binary(.less, p.position, length),
         fetched,
-        exit,
+        try loopControl(e, machine, d, p, v, exit),
     )));
+}
+
+const Entered = struct { descriptors: Id, steps: Id, kills: Id };
+
+fn entered(e: Author, program: Id, block: Id) Error!Entered {
+    const edges = @import("edges.zig");
+    return .{
+        .descriptors = try e.field(try edges.block(e, program, block), machines.index(
+            data.activation.Block,
+            "instructions",
+        )),
+        .steps = try e.required(try e.field(
+            try edges.prepared(e, program),
+            machines.index(projection.Prepared, "steps"),
+        ), block),
+        .kills = try e.required(try e.field(
+            program,
+            machines.index(projection.PlannedProgram, "kill"),
+        ), block),
+    };
+}
+
+fn transferTag(e: Author, program: Id, block: Id) Error!Id {
+    return e.b.primitive(try e.b.scalar(u32), .enum_tag, &.{try e.field(
+        try @import("edges.zig").exit(e, program, block),
+        machines.index(projection.Exit, "route"),
+    )}, 0);
+}
+
+fn local(e: Author, route: Id) Error!Id {
+    return e.binary(.less, route, try e.b.constant(
+        u32,
+        @backingInt(projection.Transfer.call),
+    ));
+}
+
+fn loopControl(
+    e: Author,
+    machine: machines.Definition,
+    d: RunParts,
+    p: LoopParams,
+    v: LoopVariables,
+    exit: Id,
+) Error!Id {
+    const b = e.b;
+    const program = try machine.field(e, p.machine, .program);
+    const block = try e.field(p.control, 0);
+    const outcome = try b.reference(v.localized);
+    const target = try e.field(outcome, 2);
+    const next = try entered(e, program, target);
+    const moved = try e.call(d.loop, &.{
+        try e.replace(
+            try e.field(outcome, 0),
+            @backingInt(machines.Field.work),
+            try e.binary(.integer_add, try machine.field(e, p.machine, .work), e.one),
+        ),
+        try e.field(outcome, 1),
+        try e.replace(p.control, 0, target),
+        p.current,
+        next.descriptors,
+        next.steps,
+        next.kills,
+        p.layout,
+        e.zero,
+        try e.binary(.integer_sub, p.budget, e.one),
+        try e.binary(.integer_add, p.done, e.one),
+    });
+    const terminator = try e.field(
+        try @import("edges.zig").block(e, program, block),
+        machines.index(data.activation.Block, "terminator"),
+    );
+    return e.when(try local(e, try transferTag(e, program, block)), try b.bind(
+        v.localized,
+        try e.call(d.local, &.{ p.machine, p.frame, block, terminator }),
+        moved,
+    ), exit);
 }
 
 fn generic(e: Author, record: Id) Error!Id {
@@ -946,6 +1042,8 @@ fn emitRun(e: Author, machine: machines.Definition, d: RunParts) Error!void {
     const position = try e.field(frame, @backingInt(@import("frames.zig").Field.position));
     const steps = try b.reference(v.steps);
     const looping = try emitRunLoop(e, machine, d, v, state, stepped_at);
+    const block = try e.field(try e.payload(try e.field(record, 0), 0), 0);
+    const routed = try local(e, try transferTag(e, try machine.field(e, state, .program), block));
     const eligible = try e.when(try e.binary(
         .less,
         position,
@@ -954,7 +1052,7 @@ fn emitRun(e: Author, machine: machines.Definition, d: RunParts) Error!void {
         try generic(e, try e.required(steps, position)),
         stepped_at,
         looping,
-    ), stepped_at);
+    ), try e.when(routed, looping, stepped_at));
     const fetched = try emitRunFetch(e, machine, v, state, record, eligible);
     const status = try b.primitive(try b.scalar(u32), .enum_tag, &.{try e.field(
         try machine.field(e, state, .header),
@@ -1005,6 +1103,44 @@ fn emitRunFetch(
     ));
 }
 
+fn emitRunFinish(e: Author, machine: machines.Definition, d: RunParts, v: RunVariables) Error!Id {
+    const b = e.b;
+    const optional_frame = b.schemas.items[@intCast(machine.nodes.element)].product[1];
+    const node_type = try projection.schema(data.graph.Node, b);
+    const outcome = try b.reference(v.looped);
+    const after = try e.field(outcome, 0);
+    const placed = try e.tuple(machine.nodes.element, &.{
+        try e.variant(node_type, @backingInt(data.graph.NodeTag.control), try e.field(outcome, 2)),
+        try e.variant(optional_frame, 1, try e.replace(
+            try e.field(outcome, 1),
+            @backingInt(@import("frames.zig").Field.position),
+            try e.field(outcome, 4),
+        )),
+    });
+    const restored = try e.replace(
+        after,
+        @backingInt(machines.Field.nodes),
+        try b.reference(v.restored),
+    );
+    const done = try e.field(outcome, 5);
+    const counted = try b.variable(e.integer);
+    const stopped = try b.bind(v.stepped, try e.call(d.activated, &.{
+        try e.tuple(d.activation, &.{ restored, placed }),
+    }), try b.bind(counted, try b.pure(try e.binary(.integer_add, done, e.one)), try b.pure(
+        try e.tuple(d.result, &.{
+            try e.payload(try b.reference(v.stepped), 0),
+            try b.reference(counted),
+        }),
+    )));
+    return b.bind(v.restored, try e.call(machine.nodes.set, &.{
+        try machine.field(e, after, .nodes), try e.field(outcome, 3), placed,
+    }), try e.when(
+        try e.binary(.less, done, try e.param(d.run, 1)),
+        stopped,
+        try b.pure(try e.tuple(d.result, &.{ restored, done })),
+    ));
+}
+
 fn emitRunLoop(
     e: Author,
     machine: machines.Definition,
@@ -1039,20 +1175,8 @@ fn emitRunLoop(
         machines.index(projection.PlannedProgram, "kill"),
     ), block);
     const optional_frame = b.schemas.items[@intCast(machine.nodes.element)].product[1];
-    const outcome = try b.reference(v.looped);
-    const after = try e.field(outcome, 0);
-    const done = try e.field(outcome, 3);
-    const placed = try e.replace(record, 1, try e.variant(optional_frame, 1, try e.replace(
-        try e.field(outcome, 1),
-        @backingInt(@import("frames.zig").Field.position),
-        try e.field(outcome, 2),
-    )));
-    const finish = try b.bind(v.restored, try e.call(machine.nodes.set, &.{
-        try machine.field(e, after, .nodes), try b.reference(v.current), placed,
-    }), try b.pure(try e.tuple(d.result, &.{
-        try e.replace(after, @backingInt(machines.Field.nodes), try b.reference(v.restored)),
-        done,
-    })));
+    const done = try e.field(try b.reference(v.looped), 5);
+    const finish = try emitRunFinish(e, machine, d, v);
     const taken = try e.call(machine.nodes.set, &.{
         try machine.field(e, state, .nodes),
         try b.reference(v.current),
@@ -1061,6 +1185,8 @@ fn emitRunLoop(
     return b.bind(v.taken, taken, try b.bind(v.looped, try e.call(d.loop, &.{
         try e.replace(state, @backingInt(machines.Field.nodes), try b.reference(v.taken)),
         frame,
+        try e.payload(try e.field(record, 0), 0),
+        try b.reference(v.current),
         try e.field(code_block, machines.index(data.activation.Block, "instructions")),
         try b.reference(v.steps),
         kills,
