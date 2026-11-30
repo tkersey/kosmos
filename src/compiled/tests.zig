@@ -18,4 +18,5 @@ test {
     _ = @import("source_tests.zig");
     _ = @import("role_contract_tests.zig");
     _ = @import("certification_tests.zig");
+    _ = @import("closure_tests.zig");
 }
