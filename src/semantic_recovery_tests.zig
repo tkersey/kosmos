@@ -540,10 +540,25 @@ fn expectIdentity(legacy: *const trusted.Artifact, optimized: *const trusted.Art
     var unknown = try altered(optimized, "kosmos.source-lower/unknown", candidate.evidence);
     defer unknown.deinit();
     try std.testing.expectError(error.UnsupportedSource, compiler.validate(a, &unknown));
-    var wrong = try altered(optimized, compiler.recovery_policy, original.evidence);
-    defer wrong.deinit();
-    const refused = if (compiler.validate(a, &wrong)) |_| error.Accepted else |err| err;
-    try std.testing.expect(refused == error.InvalidTag or refused == error.InvalidRealization);
+    const evidence = try a.dupe(u8, original.evidence);
+    defer a.free(evidence);
+    var reader: transport.data.wire.Reader = .{ .input = evidence };
+    _ = try reader.bytes();
+    const presence = reader.position;
+    _ = try reader.byte();
+    var refused: [2]anyerror = undefined;
+    for ([_]u8{ 2, 1 }, &refused) |tag, *reason| {
+        evidence[presence] = tag;
+        var wrong = try altered(optimized, compiler.recovery_policy, evidence);
+        defer wrong.deinit();
+        reason.* = if (compiler.validate(a, &wrong)) |_|
+            return error.TestUnexpectedResult
+        else |err|
+            err;
+    }
+    try std.testing.expectEqualSlices(anyerror, &.{
+        error.InvalidTag, error.InvalidRealization,
+    }, &refused);
 }
 
 fn expectBuildFamily(legacy: *const trusted.Artifact, checked: *const trusted.Artifact) !void {
