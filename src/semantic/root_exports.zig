@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const Digest = artifact.Digest;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Counter = std.atomic.Value(u64);
+const Bytes = std.atomic.Value(usize);
 const Policy = construction.ValidationPolicy;
 const assert = std.debug.assert;
 
@@ -70,7 +71,7 @@ pub fn key(checked_by: Digest, identity: Digest, policy: Policy) Digest {
 
 const Entry = struct {
     allocator: Allocator,
-    retained: *Counter,
+    retained: *Bytes,
     key: Digest,
     references: std.atomic.Value(usize) = .init(1),
     root: compiler.CheckedRoot,
@@ -78,7 +79,7 @@ const Entry = struct {
 
     fn create(
         allocator: Allocator,
-        retained: *Counter,
+        retained: *Bytes,
         wanted: Digest,
         root: compiler.CheckedRoot,
     ) Allocator.Error!*Entry {
@@ -161,7 +162,7 @@ pub const Exports = struct {
     misses: Counter = .init(0),
     evictions: Counter = .init(0),
     contended: Counter = .init(0),
-    retained: Counter = .init(0),
+    retained: Bytes = .init(0),
 
     pub const capacity = 4;
 

@@ -16,7 +16,7 @@ pub const Statistics = struct {
 
 pub const Checks = opaque {
     pub fn create() Allocator.Error!*Checks {
-        return handle(try Ledger.create(std.heap.page_allocator, true));
+        return handle(try Ledger.sharing(std.heap.page_allocator));
     }
 
     pub fn retain(self: *Checks) error{Capacity}!*Checks {
@@ -41,9 +41,12 @@ pub fn statistics(checks: *Checks) Statistics {
     return ledger(checks).observe();
 }
 
+const Exports = root_exports.Exports;
+const Kept = struct { table: Exports, drop: *const fn (*Exports) void };
+
 pub const Ledger = struct {
     allocator: Allocator,
-    exports: ?root_exports.Exports,
+    exports: ?Kept,
     references: std.atomic.Value(usize) = .init(1),
     lock: root_exports.Lock = .{},
     bindings: [capacity]Digest = undefined,
@@ -56,11 +59,17 @@ pub const Ledger = struct {
 
     pub const capacity = 64;
 
-    pub fn create(allocator: Allocator, sharing: bool) Allocator.Error!*Ledger {
+    pub fn create(allocator: Allocator) Allocator.Error!*Ledger {
+        const self = try allocator.create(Ledger);
+        self.* = .{ .allocator = allocator, .exports = null };
+        return self;
+    }
+
+    pub fn sharing(allocator: Allocator) Allocator.Error!*Ledger {
         const self = try allocator.create(Ledger);
         self.* = .{
             .allocator = allocator,
-            .exports = if (sharing) .init(allocator) else null,
+            .exports = .{ .table = .init(allocator), .drop = Exports.deinit },
         };
         return self;
     }
@@ -79,15 +88,15 @@ pub const Ledger = struct {
         }
     }
 
-    pub fn shared(self: *Ledger) ?*root_exports.Exports {
-        return if (self.exports) |*exports| exports else null;
+    pub fn shared(self: *Ledger) ?*Exports {
+        return if (self.exports) |*exports| &exports.table else null;
     }
 
     pub fn release(self: *Ledger) void {
         const prior = self.references.fetchSub(1, .acq_rel);
         assert(prior != 0);
         if (prior != 1) return;
-        if (self.exports) |*exports| exports.deinit();
+        if (self.exports) |*exports| exports.drop(&exports.table);
         self.allocator.destroy(self);
     }
 
@@ -123,7 +132,7 @@ pub const Ledger = struct {
             .misses = self.misses.load(.monotonic),
             .records = self.records.load(.monotonic),
             .contended = self.contended.load(.monotonic),
-            .exports = if (self.exports) |*exports| exports.statistics() else null,
+            .exports = if (self.exports) |*exports| exports.table.statistics() else null,
         };
     }
 };

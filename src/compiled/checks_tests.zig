@@ -466,7 +466,7 @@ test "a shared root export that cannot be stored leaves every result as without 
     defer root.deinit();
     const proposal = try proposalFor(arena.allocator(), &root);
     var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
-    const shared = checks.handle(try checks.Ledger.create(exhausted.allocator(), true));
+    const shared = checks.handle(try checks.Ledger.sharing(exhausted.allocator()));
     defer shared.release();
     const host = try boundary.HostOf(First).createWithChecks(a, capacities, shared);
     defer destroyHost(host);
@@ -655,7 +655,7 @@ test "a root export the shared checks cannot keep leaves every result as without
         var index: usize = 1;
         while (true) : (index += 1) {
             var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
-            const shared = checks.handle(try checks.Ledger.create(exhausted.allocator(), true));
+            const shared = checks.handle(try checks.Ledger.sharing(exhausted.allocator()));
             defer shared.release();
             const actual = try swept(&trial, op, shared, std.math.maxInt(usize));
             try std.testing.expectEqualStrings(expected.failure, actual.failure);
