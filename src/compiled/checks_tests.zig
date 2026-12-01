@@ -484,6 +484,8 @@ test "a shared root export that cannot be stored leaves every result as without 
     try std.testing.expect(observed.misses >= 4);
 }
 
+const Public = functions.Compiler(compiler);
+
 const Trial = struct {
     fixtures: Fixtures,
     arena: std.heap.ArenaAllocator,
@@ -518,6 +520,8 @@ const Operation = enum {
     ancestry,
     derivation,
     descendant,
+    root_source,
+    descendant_source,
 };
 
 const Swept = struct {
@@ -538,6 +542,26 @@ fn admittedBy(host: anytype, bytes: []const u8) !boundary.RuntimeArtifact {
     return host.admitRuntime(a, bytes, artifact.digest(bytes));
 }
 
+fn sourceDigest(value: Public.ExportedSource) ![32]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(&value.approved_root);
+    var writer: data.wire.Writer = .{ .hasher = &hash };
+    try data.record.writeAlloc(compiler.SourceBundle, a, value.source.lowering, &writer);
+    return hash.finalResult();
+}
+
+fn exportedDigest(scratch: std.mem.Allocator, bytes: []const u8, shared: ?*checks.Checks) ![32]u8 {
+    var arena = std.heap.ArenaAllocator.init(scratch);
+    defer arena.deinit();
+    const storage = arena.allocator();
+    const identity = artifact.digest(bytes);
+    const value = if (shared) |selected|
+        try Public.exportSourceWithChecks(storage, bytes, identity, .{}, selected)
+    else
+        try Public.exportSource(storage, bytes, identity, .{});
+    return sourceDigest(value);
+}
+
 fn derivedDigest(
     host: anytype,
     scratch: std.mem.Allocator,
@@ -555,6 +579,7 @@ fn perform(
     trial: *const Trial,
     operation: Operation,
     host: anytype,
+    shared: ?*checks.Checks,
     scratch: std.mem.Allocator,
 ) ![32]u8 {
     const fixtures = &trial.fixtures;
@@ -573,6 +598,8 @@ fn perform(
         },
         .derivation => return derivedDigest(host, scratch, fixtures.root, trial.proposal),
         .descendant => return derivedDigest(host, scratch, fixtures.candidate, trial.next),
+        .root_source => return exportedDigest(scratch, fixtures.root, shared),
+        .descendant_source => return exportedDigest(scratch, fixtures.candidate, shared),
     }
 }
 
@@ -604,7 +631,7 @@ fn swept(
     defer destroyHost(host);
     var failing = std.testing.FailingAllocator.init(rigid, .{ .fail_index = fail_index });
     var result: Swept = .{};
-    if (perform(trial, operation, host, failing.allocator())) |digest| {
+    if (perform(trial, operation, host, shared, failing.allocator())) |digest| {
         result.digest = digest;
     } else |err| result.failure = @errorName(err);
     result.allocations = failing.allocations;
@@ -650,7 +677,10 @@ test "a root export the shared checks cannot keep leaves every result as without
     var trial: Trial = undefined;
     try trial.init();
     defer trial.deinit();
-    for ([_]Operation{ .ancestry, .derivation, .descendant }) |op| {
+    const building = [_]Operation{
+        .ancestry, .derivation, .descendant, .root_source, .descendant_source,
+    };
+    for (building) |op| {
         const expected = try swept(&trial, op, null, std.math.maxInt(usize));
         var index: usize = 1;
         while (true) : (index += 1) {
@@ -676,6 +706,7 @@ const Sharer = struct {
     start: *std.atomic.Value(bool),
     derived: [32]u8 = @splat(0),
     descendant: [32]u8 = @splat(0),
+    source: [32]u8 = @splat(0),
     failure: ?anyerror = null,
 
     fn run(self: *Sharer) void {
@@ -688,9 +719,10 @@ const Sharer = struct {
         while (!self.start.load(.acquire)) std.atomic.spinLoopHint(); // tiger: event-loop
         const host = try hostOf(.first, self.shared);
         defer destroyHost(host);
-        self.derived = try perform(self.trial, .derivation, host, a);
-        _ = try perform(self.trial, .ancestry, host, a);
-        self.descendant = try perform(self.trial, .descendant, host, a);
+        self.source = try perform(self.trial, .descendant_source, host, self.shared, a);
+        self.derived = try perform(self.trial, .derivation, host, self.shared, a);
+        _ = try perform(self.trial, .ancestry, host, self.shared, a);
+        self.descendant = try perform(self.trial, .descendant, host, self.shared, a);
         try expectOutcome(.{}, try prepared(host, self.trial.fixtures.candidate, .{}));
     }
 };
@@ -701,8 +733,9 @@ test "Hosts on several threads share one checks object and agree with a private 
     defer trial.deinit();
     const isolated = try hostOf(.first, null);
     defer destroyHost(isolated);
-    const derived = try perform(&trial, .derivation, isolated, a);
-    const descendant = try perform(&trial, .descendant, isolated, a);
+    const derived = try perform(&trial, .derivation, isolated, null, a);
+    const descendant = try perform(&trial, .descendant, isolated, null, a);
+    const source_digest = try perform(&trial, .descendant_source, isolated, null, a);
     const shared = try checks.Checks.create();
     defer shared.release();
     var start: std.atomic.Value(bool) = .init(false);
@@ -724,10 +757,31 @@ test "Hosts on several threads share one checks object and agree with a private 
         if (sharer.failure) |err| return err;
         try std.testing.expectEqualSlices(u8, &derived, &sharer.derived);
         try std.testing.expectEqualSlices(u8, &descendant, &sharer.descendant);
+        try std.testing.expectEqualSlices(u8, &source_digest, &sharer.source);
     }
     const observed = checks.statistics(shared).exports.?;
     try std.testing.expect(observed.hits > 0);
     try std.testing.expect(observed.retained_bytes > 0);
+}
+
+test "a source export served from shared checks matches the private export byte for byte" {
+    var trial: Trial = undefined;
+    try trial.init();
+    defer trial.deinit();
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    const host = try hostOf(.first, null);
+    defer destroyHost(host);
+    for ([_]Operation{ .root_source, .descendant_source }) |operation| {
+        const expected = try perform(&trial, operation, host, null, a);
+        for (0..2) |_| {
+            const actual = try perform(&trial, operation, host, shared, a);
+            try std.testing.expectEqualSlices(u8, &expected, &actual);
+        }
+    }
+    const observed = checks.statistics(shared).exports.?;
+    try std.testing.expectEqual(1, observed.misses);
+    try std.testing.expectEqual(3, observed.hits);
 }
 
 test "a rewrite of a rewrite reuses the retained root once its carried bytes match" {
@@ -738,15 +792,15 @@ test "a rewrite of a rewrite reuses the retained root once its carried bytes mat
     defer shared.release();
     const host = try hostOf(.first, shared);
     defer destroyHost(host);
-    const derived = try perform(&trial, .derivation, host, a);
+    const derived = try perform(&trial, .derivation, host, shared, a);
     try std.testing.expectEqualSlices(u8, &artifact.digest(trial.fixtures.candidate), &derived);
     const before = checks.statistics(shared).exports.?;
     const isolated = try hostOf(.first, null);
     defer destroyHost(isolated);
-    const expected = try perform(&trial, .descendant, isolated, a);
-    const actual = try perform(&trial, .descendant, host, a);
+    const expected = try perform(&trial, .descendant, isolated, null, a);
+    const actual = try perform(&trial, .descendant, host, shared, a);
     try std.testing.expectEqualSlices(u8, &expected, &actual);
-    _ = try perform(&trial, .ancestry, host, a);
+    _ = try perform(&trial, .ancestry, host, shared, a);
     const after = checks.statistics(shared).exports.?;
     try std.testing.expectEqual(before.misses, after.misses);
     try std.testing.expectEqual(before.hits + 3, after.hits);

@@ -266,3 +266,17 @@ pub fn retain(policy: Policy, identity: Digest, exported: *const compiler.Export
     const exports = policy.exports orelse return;
     exports.keep(key(exports.checker, identity, policy), exported.checked());
 }
+
+pub fn copied(
+    a: Allocator,
+    root: *const artifact.Admitted,
+    policy: Policy,
+) Allocator.Error!?compiler.SourceBundle {
+    const exports = policy.exports orelse return null;
+    const wanted = key(exports.checker, root.identity, policy);
+    const entry = exports.find(wanted, .deciding) orelse return null;
+    defer entry.release();
+    return try compact.owning(a, entry.root.value);
+}
+
+pub const copy = compact.owning;

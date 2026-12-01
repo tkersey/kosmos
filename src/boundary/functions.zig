@@ -262,6 +262,21 @@ pub fn compilerCall(comptime backend: type, comptime op: []const u8, args: anyty
     return errors.stable(result);
 }
 
+fn sourceOf(
+    comptime backend: type,
+    arena: Allocator,
+    runtime: []const u8,
+    identity: Digest,
+    policy: legacy.ValidationPolicy,
+) errors.Error!exported.ExportedSource {
+    var admitted = try errors.stable(trusted.Artifact.init(arena, runtime, identity));
+    defer admitted.deinit();
+    return .{
+        .approved_root = try errors.stable(admitted.approvedRoot()),
+        .source = try compilerCall(backend, "source", .{ arena, &admitted, policy }),
+    };
+}
+
 pub fn Compiler(comptime backend: type) type {
     return struct {
         pub const checker_identity = legacy.checker_identity;
@@ -331,14 +346,17 @@ pub fn Compiler(comptime backend: type) type {
             identity: Digest,
             policy: functions.ValidationPolicy,
         ) errors.Error!ExportedSource {
-            var admitted = try errors.stable(trusted.Artifact.init(arena, runtime, identity));
-            defer admitted.deinit();
-            return .{
-                .approved_root = try errors.stable(admitted.approvedRoot()),
-                .source = try compilerCall(backend, "source", .{
-                    arena, &admitted, validation(policy),
-                }),
-            };
+            return sourceOf(backend, arena, runtime, identity, validation(policy));
+        }
+        pub fn exportSourceWithChecks(
+            arena: Allocator,
+            runtime: []const u8,
+            identity: Digest,
+            policy: functions.ValidationPolicy,
+            shared_checks: *Checks,
+        ) errors.Error!ExportedSource {
+            const selected = shared(policy, checks.ledger(shared_checks));
+            return sourceOf(backend, arena, runtime, identity, selected);
         }
     };
 }

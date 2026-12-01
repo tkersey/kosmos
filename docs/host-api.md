@@ -191,6 +191,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Compiler.sourceReferences` | fn | `fn (Allocator, source.ast.Module) Error!Compiler.SourceReferences` |
 | `kosmos.Compiler.compileRoot` | fn | `fn (Allocator, Compiler.RootSource, Instrumentation.Hooks) Error![]u8` |
 | `kosmos.Compiler.exportSource` | fn | `fn (Allocator, []const u8, Digest, Compiler.ValidationPolicy) Error!Compiler.ExportedSource` |
+| `kosmos.Compiler.exportSourceWithChecks` | fn | `fn (Allocator, []const u8, Digest, Compiler.ValidationPolicy, *Checks) Error!Compiler.ExportedSource` |
 
 ## kosmos.Diagnostics: unstable
 

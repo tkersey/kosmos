@@ -227,6 +227,18 @@ pub fn exportRoot(
     return exported;
 }
 
+pub fn sourceBundle(
+    a: std.mem.Allocator,
+    admitted: *const artifact.Admitted,
+    policy: ValidationPolicy,
+) !SourceBundle {
+    try policy.checkCompiler(admitted.content.value.manifest);
+    if (admitted.content.value.lineage != null)
+        return construction.exportedSource(a, admitted, policy);
+    if (try root_exports.copied(a, admitted, policy)) |value| return value;
+    return (try exportRoot(a, admitted, policy)).value;
+}
+
 pub fn exportBuiltinSource(
     a: std.mem.Allocator,
     admitted: *const artifact.Admitted,

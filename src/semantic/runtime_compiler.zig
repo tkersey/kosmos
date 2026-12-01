@@ -137,7 +137,8 @@ pub fn source(
     admitted: *const trusted.Artifact,
     policy: ValidationPolicy,
 ) !Source {
-    return .{ .lowering = (try exportSourceWithPolicy(arena, admitted, policy)).value };
+    const executed = (try trusted.view(admitted)).borrow();
+    return .{ .lowering = try legacy.sourceBundle(arena, &executed, policy) };
 }
 
 pub fn exportBuiltinSource(

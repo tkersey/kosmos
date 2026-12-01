@@ -188,3 +188,10 @@ pub fn copy(work: Allocator, value: Bundle, block: Block) Allocator.Error!Bundle
     restore(&output, shares);
     return output;
 }
+
+pub fn owning(a: Allocator, value: Bundle) Allocator.Error!Bundle {
+    const size = try measure(a, value);
+    const block = try a.alignedAlloc(u8, alignment, size);
+    errdefer a.free(block);
+    return copy(a, value, block);
+}

@@ -894,6 +894,25 @@ pub fn exportSource(
     return exportCandidate(a, scratch, candidate, decoded, policy);
 }
 
+pub fn exportedSource(
+    a: std.mem.Allocator,
+    candidate: *const artifact.Admitted,
+    policy: ValidationPolicy,
+) !compiler.SourceBundle {
+    var temporary = std.heap.ArenaAllocator.init(a);
+    defer temporary.deinit();
+    const scratch = temporary.allocator();
+    const decoded = try decodeEvidenceWithPolicy(scratch, candidate.content.value.evidence, policy);
+    const lineage = candidate.content.value.lineage orelse return error.InvalidRealization;
+    var leased = root_exports.carried(policy, lineage.root, decoded.root, .deciding) orelse
+        return (try exportCandidate(a, scratch, candidate, decoded, policy)).value;
+    defer leased.release();
+    var root = leased.root().*;
+    root.value = try root_exports.copy(a, root.value);
+    const retained = try artifact.Admitted.init(a, try candidate.encode(a), candidate.identity);
+    return (try describe(a, scratch, &root, &retained, policy)).value;
+}
+
 fn exportCandidate(
     a: std.mem.Allocator,
     scratch: std.mem.Allocator,
