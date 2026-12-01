@@ -420,6 +420,59 @@ fn storedReplied(fixture: *Fixture) !?compiled.Session {
     return null;
 }
 
+fn storedParked(fixture: *Fixture) !?compiled.Session {
+    var session = try starved(fixture);
+    errdefer session.deinit();
+    const effect = (try session.run(null)).requested.effect;
+    const reply = try fixture.reply(effect);
+    defer a.free(reply);
+    var transaction = try session.begin();
+    try session.replyBridge(session.program_identity, effect, reply);
+    _ = try session.run(1);
+    transaction.rollback();
+    if (session.phase == .stored and !session.phase.stored.replied) return session;
+    session.deinit();
+    return null;
+}
+
+fn storedOutputKept(
+    session: *compiled.Session,
+    output: std.mem.Allocator,
+    expected: []const u8,
+) !bool {
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    var digest: [32]u8 = undefined;
+    Sha256.hash(expected, &digest, .{});
+    var hasher = Sha256.init(.{});
+    const serialized = try session.serializeCheckpoint(.{ .allocate_if_granted = output }, &hasher);
+    defer if (serialized.bytes) |bytes| output.free(bytes);
+    try std.testing.expectEqual(expected.len, serialized.length);
+    try std.testing.expectEqual(digest, hasher.finalResult());
+    if (serialized.bytes) |bytes| try std.testing.expectEqualSlices(u8, expected, bytes);
+    try std.testing.expect(session.phase == .stored);
+    return serialized.bytes != null;
+}
+
+test "a stored parked head keeps its checkpoint bytes only when the output allocator grants them" {
+    for (0..256) |seed| {
+        var fixture = try Fixture.init(seed) orelse continue;
+        defer fixture.deinit();
+        var session = try storedParked(&fixture) orelse continue;
+        defer session.deinit();
+        const expected = try session.checkpoint(a);
+        defer a.free(expected);
+        var refused: std.testing.FailingAllocator = .init(a, .{ .fail_index = 0 });
+        try std.testing.expect(!try storedOutputKept(&session, refused.allocator(), expected));
+        try std.testing.expect(refused.has_induced_failure and refused.allocations == 0);
+        var granted: std.testing.FailingAllocator = .init(a, .{});
+        try std.testing.expect(try storedOutputKept(&session, granted.allocator(), expected));
+        try std.testing.expectEqual(1, granted.allocations);
+        try std.testing.expectEqual(expected.len, granted.allocated_bytes);
+        return;
+    }
+    return error.NoFixture;
+}
+
 const Faulted = struct {
     fixture: Fixture,
     shared: core.Prepared,

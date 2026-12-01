@@ -106,24 +106,39 @@ fn flipEnd(record: []const u8) ![]u8 {
 
 const CaptureFailure = struct { allocation: usize, exhaust: bool = false, optional: bool = false };
 const CaptureResult = struct { bytes: []u8, output_index: usize };
+const Meter = @import("fuzz.zig").Meter;
+
+const CaptureResident = struct {
+    host: *Host,
+    prepared: boundary.Prepared,
+    resident: boundary.Resident,
+
+    fn init(allocator: std.mem.Allocator) !CaptureResident {
+        const host = try Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 0 });
+        errdefer host.destroy() catch @panic("capture Host");
+        try Certification.attach(host, issuer);
+        const prepared = try host.prepare(a, w6.image, .core);
+        errdefer host.releasePrepared(prepared) catch @panic("capture preparation");
+        const root = boundary.packaged_root;
+        const resident = try host.restore(prepared, allocator, w6.state, root, null).result;
+        errdefer host.discardResident(resident) catch @panic("capture resident");
+        try Diagnostics.observeStatistics(host, resident);
+        return .{ .host = host, .prepared = prepared, .resident = resident };
+    }
+
+    fn deinit(self: CaptureResident) void {
+        self.host.discardResident(self.resident) catch @panic("capture resident");
+        self.host.releasePrepared(self.prepared) catch @panic("capture preparation");
+        self.host.destroy() catch @panic("capture Host");
+    }
+};
 
 fn endCapturePublication(failure: ?CaptureFailure) !CaptureResult {
-    const host = try Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 0 });
-    defer host.destroy() catch @panic("capture Host");
-    try Certification.attach(host, issuer);
-    const prepared = try host.prepare(a, w6.image, .core);
-    defer host.releasePrepared(prepared) catch @panic("capture preparation");
-    const Meter = @import("fuzz.zig").Meter;
     var meter: Meter = .{ .parent = a };
-    const resident = try host.restore(
-        prepared,
-        meter.allocator(),
-        w6.state,
-        boundary.packaged_root,
-        null,
-    ).result;
-    defer host.discardResident(resident) catch @panic("capture resident");
-    try Diagnostics.observeStatistics(host, resident);
+    const capture = try CaptureResident.init(meter.allocator());
+    defer capture.deinit();
+    const host = capture.host;
+    const resident = capture.resident;
     var driven: Driven = .{};
     defer driven.deinit();
     const start = meter.requests;
@@ -142,7 +157,7 @@ fn endCapturePublication(failure: ?CaptureFailure) !CaptureResult {
     defer record.deinit();
     try std.testing.expect(record.value.start != null and record.value.steps.len == 1);
     try std.testing.expect(record.value.steps[0].result == .published and !record.value.open);
-    const verdict = try verdictOf(host, prepared, bytes);
+    const verdict = try verdictOf(host, capture.prepared, bytes);
     const length = try retained(host, resident);
     if (failure) |injection| {
         try expect(meter.failures > 0);
@@ -152,7 +167,7 @@ fn endCapturePublication(failure: ?CaptureFailure) !CaptureResult {
             const second: Certification.Key = .{ .issuer = issuer, .sequence = 2 };
             const next = try publishArmed(host, resident, &driven, second);
             defer a.free(next);
-            try expect((try verdictOf(host, prepared, next)) == .agreement);
+            try expect((try verdictOf(host, capture.prepared, next)) == .agreement);
             const counts = try Diagnostics.statistics(host, resident);
             try equal(2, counts.fresh_start_captures);
             try equal(0, counts.reused_start_captures);
@@ -192,6 +207,38 @@ test "failed boundary storage preserves agreement and failed digest capture cann
         });
         a.free(incomplete.bytes);
     }
+}
+
+fn firstVerdict(failure: CaptureFailure, reuse: bool) !Certification.Verdict {
+    var meter: Meter = .{ .parent = a };
+    const capture = try CaptureResident.init(meter.allocator());
+    defer capture.deinit();
+    if (!reuse) {
+        const held = try table(capture.host).lease(boundary.Running, capture.resident);
+        defer held.leave();
+        simulation.disableBoundaryReuse(&held.object.resident);
+    }
+    var driven: Driven = .{};
+    defer driven.deinit();
+    meter.fail_at = meter.requests + failure.allocation;
+    meter.exhaust = failure.exhaust;
+    const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
+    const bytes = try publishArmed(capture.host, capture.resident, &driven, key);
+    defer a.free(bytes);
+    meter.fail_at = null;
+    if (reuse) try expect(meter.failures > 0);
+    try equal(0, try retained(capture.host, capture.resident));
+    return verdictOf(capture.host, capture.prepared, bytes);
+}
+
+test "sustained exhaustion from the retained copy keeps the digest-only verdict" {
+    const baseline = try endCapturePublication(null);
+    defer a.free(baseline.bytes);
+    const failure: CaptureFailure = .{ .allocation = baseline.output_index, .exhaust = true };
+    const digest_only = try firstVerdict(failure, false);
+    const reused = try firstVerdict(failure, true);
+    try expect(digest_only == .agreement);
+    try equal(digest_only, reused);
 }
 
 test "rewritten execution waits for an attached publication owner" {
