@@ -383,7 +383,7 @@ test "rewrites and checks agree byte for byte with and without a shared root exp
     defer actual.deinit();
     try std.testing.expectEqualSlices(u8, expected.first, actual.first);
     try std.testing.expectEqualSlices(u8, expected.second, actual.second);
-    try std.testing.expectEqual(1, checks.statistics(shared).exports.?.misses);
+    try std.testing.expectEqual(2, checks.statistics(shared).exports.?.misses);
     const pairs = [_][2][]const u8{
         .{ expected.first, fixtures.root },  .{ expected.second, expected.first },
         .{ expected.second, fixtures.root }, .{ fixtures.helper, fixtures.root },
@@ -482,4 +482,226 @@ test "a shared root export that cannot be stored leaves every result as without 
     const observed = checks.statistics(shared).exports.?;
     try std.testing.expectEqual(0, observed.hits);
     try std.testing.expect(observed.misses >= 4);
+}
+
+const Trial = struct {
+    fixtures: Fixtures,
+    arena: std.heap.ArenaAllocator,
+    proposal: compiler.RecordProposal,
+    next: compiler.RecordProposal,
+
+    fn init(self: *Trial) !void {
+        self.fixtures = try Fixtures.init();
+        errdefer self.fixtures.deinit();
+        self.arena = .init(a);
+        errdefer self.arena.deinit();
+        const storage = self.arena.allocator();
+        const bytes = self.fixtures.root;
+        var root = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
+        defer root.deinit();
+        self.proposal = try proposalFor(storage, &root);
+        const first = self.fixtures.candidate;
+        var parent = try trusted.Artifact.init(a, first, artifact.digest(first));
+        defer parent.deinit();
+        self.next = try proposalFor(storage, &parent);
+    }
+
+    fn deinit(self: *Trial) void {
+        self.arena.deinit();
+        self.fixtures.deinit();
+        self.* = undefined;
+    }
+};
+
+const Operation = enum {
+    root,
+    ancestry,
+    derivation,
+    descendant,
+};
+
+const Swept = struct {
+    failure: []const u8 = "",
+    allocations: usize = 0,
+    allocated_bytes: usize = 0,
+    digest: [32]u8 = @splat(0),
+
+    fn expectEqual(expected: Swept, actual: Swept) !void {
+        try std.testing.expectEqualStrings(expected.failure, actual.failure);
+        try std.testing.expectEqual(expected.allocations, actual.allocations);
+        try std.testing.expectEqual(expected.allocated_bytes, actual.allocated_bytes);
+        try std.testing.expectEqualSlices(u8, &expected.digest, &actual.digest);
+    }
+};
+
+fn admittedBy(host: anytype, bytes: []const u8) !boundary.RuntimeArtifact {
+    return host.admitRuntime(a, bytes, artifact.digest(bytes));
+}
+
+fn derivedDigest(
+    host: anytype,
+    scratch: std.mem.Allocator,
+    parent: []const u8,
+    proposal: compiler.RecordProposal,
+) ![32]u8 {
+    const ancestor = try admittedBy(host, parent);
+    defer host.releaseRuntime(ancestor) catch @panic("lost swept ancestor");
+    const bytes = try host.deriveRecord(ancestor, scratch, w6.image, proposal, .{});
+    defer scratch.free(bytes);
+    return artifact.digest(bytes);
+}
+
+fn perform(
+    trial: *const Trial,
+    operation: Operation,
+    host: anytype,
+    scratch: std.mem.Allocator,
+) ![32]u8 {
+    const fixtures = &trial.fixtures;
+    switch (operation) {
+        .root, .ancestry => {
+            const root = try admittedBy(host, fixtures.root);
+            defer host.releaseRuntime(root) catch @panic("lost swept root");
+            if (operation == .root) {
+                try host.validateRuntime(root, scratch, .{});
+            } else {
+                const candidate = try admittedBy(host, fixtures.candidate);
+                defer host.releaseRuntime(candidate) catch @panic("lost swept candidate");
+                try host.validateRuntimeAgainst(candidate, root, scratch, .{});
+            }
+            return @splat(0);
+        },
+        .derivation => return derivedDigest(host, scratch, fixtures.root, trial.proposal),
+        .descendant => return derivedDigest(host, scratch, fixtures.candidate, trial.next),
+    }
+}
+
+const rigid: std.mem.Allocator = .{
+    .ptr = undefined,
+    .vtable = &.{
+        .alloc = rigidAlloc,
+        .resize = std.mem.Allocator.noResize,
+        .remap = std.mem.Allocator.noRemap,
+        .free = rigidFree,
+    },
+};
+
+fn rigidAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, at: usize) ?[*]u8 {
+    return a.rawAlloc(len, alignment, at);
+}
+
+fn rigidFree(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, at: usize) void {
+    a.rawFree(memory, alignment, at);
+}
+
+fn swept(
+    trial: *const Trial,
+    operation: Operation,
+    shared: ?*checks.Checks,
+    fail_index: usize,
+) !Swept {
+    const host = try hostOf(.first, shared);
+    defer destroyHost(host);
+    var failing = std.testing.FailingAllocator.init(rigid, .{ .fail_index = fail_index });
+    var result: Swept = .{};
+    if (perform(trial, operation, host, failing.allocator())) |digest| {
+        result.digest = digest;
+    } else |err| result.failure = @errorName(err);
+    result.allocations = failing.allocations;
+    result.allocated_bytes = failing.allocated_bytes;
+    return result;
+}
+
+const sweep_strides = 16;
+
+fn following(index: usize, total: usize) usize {
+    if (index < 3 or index + 3 >= total) return index + 1;
+    return @min(index + @max(total / sweep_strides, 1), total - 3);
+}
+
+fn expectColdEqualsPrivate(trial: *const Trial, operation: Operation) !void {
+    const complete = try swept(trial, operation, null, std.math.maxInt(usize));
+    try std.testing.expectEqualStrings("", complete.failure);
+    var index: usize = 0;
+    while (index <= complete.allocations) : (index = following(index, complete.allocations)) {
+        const private = try swept(trial, operation, null, index);
+        const shared = try checks.Checks.create(a);
+        defer shared.release();
+        const cold = try swept(trial, operation, shared, index);
+        errdefer std.debug.print("{t} at {d}: {any} {any}\n", .{ operation, index, private, cold });
+        try private.expectEqual(cold);
+    }
+    const shared = try checks.Checks.create(a);
+    defer shared.release();
+    try complete.expectEqual(try swept(trial, operation, shared, std.math.maxInt(usize)));
+    const warm = try swept(trial, operation, shared, std.math.maxInt(usize));
+    try std.testing.expectEqualStrings("", warm.failure);
+    try std.testing.expectEqualSlices(u8, &complete.digest, &warm.digest);
+}
+
+test "a cold shared check fails at the same caller allocation as a private check" {
+    var trial: Trial = undefined;
+    try trial.init();
+    defer trial.deinit();
+    for (std.enums.values(Operation)) |operation| try expectColdEqualsPrivate(&trial, operation);
+}
+
+test "a root export the shared checks cannot keep leaves every result as without sharing" {
+    var trial: Trial = undefined;
+    try trial.init();
+    defer trial.deinit();
+    for ([_]Operation{ .ancestry, .derivation, .descendant }) |op| {
+        const expected = try swept(&trial, op, null, std.math.maxInt(usize));
+        var index: usize = 1;
+        while (true) : (index += 1) {
+            var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
+            const shared = try checks.Checks.create(exhausted.allocator());
+            defer shared.release();
+            const actual = try swept(&trial, op, shared, std.math.maxInt(usize));
+            try std.testing.expectEqualStrings(expected.failure, actual.failure);
+            try std.testing.expectEqualSlices(u8, &expected.digest, &actual.digest);
+            const kept = checks.statistics(shared).exports.?.retained_bytes;
+            if (!exhausted.has_induced_failure) {
+                try std.testing.expect(kept > 0);
+                break;
+            }
+            try std.testing.expectEqual(0, kept);
+        }
+    }
+}
+
+test "a retained root export holds one compact block and frees it on eviction" {
+    var exports = root_exports.Exports.init(a);
+    defer exports.deinit();
+    var root = try facade.builtin(a);
+    defer root.deinit();
+    const admitted = (try trusted.view(&root)).borrow();
+    const policy: compiler.ValidationPolicy = .{ .exports = &exports };
+    var exported = try @import("../semantic/compiler.zig").exportRoot(a, &admitted, .{});
+    defer exported.deinit();
+    var leased = try root_exports.lease(a, &admitted, policy);
+    leased.release();
+    const kept = exports.statistics().retained_bytes;
+    const compact = @import("../semantic/compact_source.zig");
+    try std.testing.expectEqual(try compact.measure(a, exported.value), kept);
+    try std.testing.expect(kept * 4 < exported.arena.queryCapacity());
+    leased = try root_exports.lease(a, &admitted, policy);
+    try std.testing.expect(leased.shared());
+    try std.testing.expect(try data.record.equalAlloc(
+        compiler.SourceBundle,
+        a,
+        exported.value,
+        leased.root().value,
+    ));
+    const capacity = root_exports.Exports.capacity;
+    for (0..capacity) |index| {
+        var changed = policy;
+        changed.work += index + 1;
+        var other = try root_exports.lease(a, &admitted, changed);
+        other.release();
+    }
+    try std.testing.expectEqual(1, exports.statistics().evictions);
+    try std.testing.expectEqual(kept * (capacity + 1), exports.statistics().retained_bytes);
+    leased.release();
+    try std.testing.expectEqual(kept * capacity, exports.statistics().retained_bytes);
 }

@@ -14,6 +14,7 @@ const Id = data.program.Id;
 
 const construction = @import("construction.zig");
 const authored = @import("authored_root.zig");
+const root_exports = @import("root_exports.zig");
 pub const checker_identity = artifact.derived_policy;
 pub const Proposal = construction.Proposal;
 pub const RecordProposal = construction.RecordProposal;
@@ -156,6 +157,15 @@ pub const SourceBundle = struct {
     construction: ?construction.Evidence = null,
     lineage: ?artifact.Lineage = null,
 };
+pub const CheckedRoot = struct {
+    identity: artifact.Digest,
+    value: SourceBundle,
+    schemas: InterfaceSchemas,
+    hooks: service.instrumentation.Hooks,
+    guest: ?artifact.Digest,
+    specialization: ?artifact.Digest,
+    program_argument: bool,
+};
 pub const ExportedSource = struct {
     arena: *std.heap.ArenaAllocator,
     value: SourceBundle,
@@ -163,6 +173,19 @@ pub const ExportedSource = struct {
     derived: ?artifact.Admitted = null,
     definition: ?SourceDefinition,
     schemas: InterfaceSchemas,
+
+    pub fn checked(self: *const ExportedSource) CheckedRoot {
+        const bundle = self.retained.content.value;
+        return .{
+            .identity = self.retained.identity,
+            .value = self.value,
+            .schemas = self.schemas,
+            .hooks = bundle.hooks,
+            .guest = bundle.guest,
+            .specialization = bundle.specialization,
+            .program_argument = artifact.hasProgramArgument(bundle),
+        };
+    }
 
     pub fn deinit(self: *ExportedSource) void {
         if (self.derived) |*derived| derived.deinit();
@@ -196,8 +219,12 @@ pub fn exportRoot(
     policy: ValidationPolicy,
 ) !ExportedSource {
     try policy.checkCompiler(root.content.value.manifest);
-    if (authored.declares(root.content.value)) return authored.exportSource(a, root, policy);
-    return exportBuiltinSource(a, root);
+    const exported = if (authored.declares(root.content.value))
+        try authored.exportSource(a, root, policy)
+    else
+        try exportBuiltinSource(a, root);
+    root_exports.retain(policy, root.identity, &exported);
+    return exported;
 }
 
 pub fn exportBuiltinSource(
@@ -747,7 +774,7 @@ pub fn validateWithPolicy(
     const bundle = admitted.content.value;
     try policy.checkCompiler(bundle.manifest);
     if (bundle.lineage != null) return construction.validate(a, admitted, policy);
-    if (try @import("root_exports.zig").checked(admitted, policy)) return;
+    if (root_exports.holds(admitted, policy)) return;
     if (authored.declares(bundle)) return authored.validate(a, admitted, policy);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();

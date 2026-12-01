@@ -74,7 +74,7 @@ const Mapping = struct {
     specialization: ?artifact.Digest,
 };
 
-fn initialMapping(exported: *const compiler.ExportedSource) Mapping {
+fn initialMapping(exported: *const compiler.CheckedRoot) Mapping {
     var helpers: [4]Id = undefined;
     for (exported.value.helpers, 0..) |helper, i| helpers[i] = helper.source.module.entry;
     return .{
@@ -83,14 +83,14 @@ fn initialMapping(exported: *const compiler.ExportedSource) Mapping {
             .entries = exported.value.selected_entries,
             .helpers = helpers,
             .layout = .{},
-            .input = if (artifact.hasProgramArgument(exported.retained.content.value))
+            .input = if (exported.program_argument)
                 .program_and_initial
             else
                 .initial,
         },
         .private_schemas = exported.schemas.private,
         .fixed_schemas = exported.schemas.fixed,
-        .specialization = exported.retained.content.value.specialization,
+        .specialization = exported.specialization,
     };
 }
 
@@ -240,13 +240,13 @@ fn protectedFunctions(a: std.mem.Allocator, interfaces: Interfaces) ![]const Id 
 
 fn staticScopes(
     a: std.mem.Allocator,
-    root: *const compiler.ExportedSource,
+    root: *const compiler.CheckedRoot,
     initial: Mapping,
     guest: *const data.program_image.Admitted,
     steps: []const relation.Step,
 ) ![]const relation.StaticScope {
     const original = root.value.selected.module;
-    const hooks = root.retained.content.value.hooks;
+    const hooks = root.hooks;
     var result: std.ArrayList(relation.StaticScope) = .empty;
     var before = original;
     var program = initial.fixed_schemas[0];
@@ -471,7 +471,7 @@ pub fn finalFunctions(
 
 fn derivedManifest(
     a: std.mem.Allocator,
-    root: *const compiler.ExportedSource,
+    root: *const compiler.CheckedRoot,
     image: *const data.program_image.Admitted,
     options: Options,
 ) !artifact.Manifest {
@@ -489,7 +489,7 @@ fn derivedManifest(
             .zig = @import("builtin").zig_version_string,
             .policy = artifact.derived_policy,
         },
-        .requirements = root.retained.content.value.manifest.requirements,
+        .requirements = root.value.requirements,
         .bridge = try source.own(data.program.Effect, a, effects[0]),
         .inventory = try artifact.inventory(a, try profile.check(image, .{ .effects = effects })),
     };
@@ -497,7 +497,7 @@ fn derivedManifest(
 
 fn buildBundle(
     a: std.mem.Allocator,
-    root: *const compiler.ExportedSource,
+    root: *const compiler.CheckedRoot,
     parent: artifact.Digest,
     selected: source.ast.Module,
     evidence: Evidence,
@@ -514,11 +514,17 @@ fn buildBundle(
     defer guest.deinit();
     var carried = evidence;
     carried.recovery = compiled.recovery_evidence.?;
-    var bundle = root.retained.content.value;
-    bundle.manifest = try derivedManifest(a, root, image, options);
-    bundle.image = bytes;
-    bundle.guest = guest.identity();
-    bundle.specialization = specialization;
+    var bundle: artifact.Bundle = .{
+        .manifest = try derivedManifest(a, root, image, options),
+        .image = bytes,
+        .guest = guest.identity(),
+        .specialization = specialization,
+        .hooks = root.hooks,
+        .recovery = undefined,
+        .branch_returns = undefined,
+        .template_entries = undefined,
+        .evidence = undefined,
+    };
     bundle.recovery = .{
         .projector = helpers[0],
         .storage = helpers[1],
@@ -544,7 +550,7 @@ fn buildBundle(
     );
     bundle.evidence = try encodeEvidence(a, carried, root.value.selected.module);
     bundle.lineage = .{
-        .root = root.retained.identity,
+        .root = root.identity,
         .parent = parent,
         .generic_source = root.value.generic.digest,
         .selected_source = (try compiler.sourceModule(selected)).digest,
@@ -595,7 +601,7 @@ pub fn derive(
     defer root.deinit();
     var leased = try root_exports.lease(storage, &root, policy);
     defer leased.release();
-    const exported = leased.exported();
+    const exported = leased.root();
     if (prior) |evidence| _ = try validateExported(storage, ancestor, exported, evidence, policy);
     try validateGuestScope(ancestor.content.value.guest, guest.identity());
     const prefix = if (prior) |evidence| evidence.steps else &.{};
@@ -671,7 +677,7 @@ fn validateGuestScope(ancestor: ?artifact.Digest, successor: ?artifact.Digest) !
 
 fn validateIdentity(
     candidate: *const artifact.Admitted,
-    root: *const compiler.ExportedSource,
+    root: *const compiler.CheckedRoot,
     evidence: Evidence,
     selected: source.ast.Module,
     guest: *const data.program_image.Admitted,
@@ -679,17 +685,17 @@ fn validateIdentity(
     const bundle = candidate.content.value;
     const lineage = bundle.lineage orelse return error.InvalidRealization;
     if (!std.mem.eql(u8, bundle.manifest.contract, artifact.derived_identity) or
-        !std.mem.eql(u8, &lineage.root, &root.retained.identity) or
+        !std.mem.eql(u8, &lineage.root, &root.identity) or
         !std.mem.eql(u8, &lineage.generic_source, &root.value.generic.digest) or
         !std.mem.eql(u8, &lineage.selected_source, &(try compiler.sourceModule(selected)).digest) or
         !std.mem.eql(u8, &bundle.manifest.source, &root.value.emitter) or
-        !std.meta.eql(bundle.hooks, root.retained.content.value.hooks) or
+        !std.meta.eql(bundle.hooks, root.hooks) or
         evidence.prefix > evidence.steps.len or
         std.mem.eql(u8, &lineage.parent, &candidate.identity))
         return error.InvalidAncestor;
     if (bundle.guest == null or !std.mem.eql(u8, &bundle.guest.?, &guest.identity()))
         return error.GuestIdentityMismatch;
-    try validateGuestScope(root.retained.content.value.guest, guest.identity());
+    try validateGuestScope(root.guest, guest.identity());
 }
 
 fn validateHelpers(
@@ -753,7 +759,7 @@ pub fn validateCorrespondence(
 fn validateExported(
     a: std.mem.Allocator,
     candidate: *const artifact.Admitted,
-    root: *const compiler.ExportedSource,
+    root: *const compiler.CheckedRoot,
     evidence: Evidence,
     policy: ValidationPolicy,
 ) !Validated {
@@ -795,7 +801,7 @@ pub fn validate(
     defer root.deinit();
     var leased = try root_exports.lease(scratch, &root, policy);
     defer leased.release();
-    _ = try validateExported(scratch, candidate, leased.exported(), evidence, policy);
+    _ = try validateExported(scratch, candidate, leased.root(), evidence, policy);
 }
 
 pub fn approvedRootIdentity(candidate: *const artifact.Admitted) artifact.Digest {
@@ -875,6 +881,16 @@ pub fn exportSource(
     defer temporary.deinit();
     const scratch = temporary.allocator();
     const decoded = try decodeEvidenceWithPolicy(scratch, candidate.content.value.evidence, policy);
+    return exportCandidate(a, scratch, candidate, decoded, policy);
+}
+
+fn exportCandidate(
+    a: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    candidate: *const artifact.Admitted,
+    decoded: Evidence,
+    policy: ValidationPolicy,
+) !compiler.ExportedSource {
     var root = try rootArtifact(scratch, candidate, decoded);
     defer root.deinit();
     var exported = try compiler.exportRoot(a, &root, policy);
@@ -885,34 +901,48 @@ pub fn exportSource(
         try candidate.encode(storage),
         candidate.identity,
     );
-    const retained = &exported.derived.?;
-    const evidence = try decodeEvidenceWithPolicy(storage, retained.content.value.evidence, policy);
-    const validated = try validateExported(scratch, retained, &exported, evidence, policy);
-    const selected = selectedModule(evidence, exported.value.selected.module);
-    const mapping = try transport(
-        storage,
-        initialMapping(&exported),
-        exported.value.selected.module,
-        evidence.steps,
-    );
-    const bundle = retained.content.value;
-    exported.value.realization = retained.identity;
-    exported.value.image = bundle.manifest.image;
-    exported.value.guest = bundle.guest;
-    exported.value.bridge = bundle.manifest.bridge;
-    exported.value.selected = try compiler.sourceModule(selected);
-    exported.value.helpers = try exportHelpers(selected, mapping.interfaces.helpers, retained);
-    exported.value.selected_entries = mapping.interfaces.entries;
-    exported.value.selected_roles = mapping.interfaces.roles;
-    exported.value.parameters = try storage.dupe(source.RecoveryBinding, validated.parameters);
-    exported.schemas = .{
-        .private = validated.mapping.private_schemas,
-        .fixed = validated.mapping.fixed_schemas,
-    };
-    exported.value.anchors = bundle.recovery.anchors;
-    exported.value.branch_returns = bundle.branch_returns;
-    exported.value.template_entries = bundle.template_entries;
-    exported.value.construction = evidence;
-    exported.value.lineage = bundle.lineage;
+    const checked = exported.checked();
+    const described = try describe(storage, scratch, &checked, &exported.derived.?, policy);
+    exported.value = described.value;
+    exported.schemas = described.schemas;
     return exported;
+}
+
+const Described = struct { value: compiler.SourceBundle, schemas: compiler.InterfaceSchemas };
+
+fn describe(
+    storage: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    root: *const compiler.CheckedRoot,
+    retained: *const artifact.Admitted,
+    policy: ValidationPolicy,
+) !Described {
+    const evidence = try decodeEvidenceWithPolicy(storage, retained.content.value.evidence, policy);
+    const validated = try validateExported(scratch, retained, root, evidence, policy);
+    const original = root.value.selected.module;
+    const selected = selectedModule(evidence, original);
+    const mapping = try transport(storage, initialMapping(root), original, evidence.steps);
+    const bundle = retained.content.value;
+    var value = root.value;
+    value.realization = retained.identity;
+    value.image = bundle.manifest.image;
+    value.guest = bundle.guest;
+    value.bridge = bundle.manifest.bridge;
+    value.selected = try compiler.sourceModule(selected);
+    value.helpers = try exportHelpers(selected, mapping.interfaces.helpers, retained);
+    value.selected_entries = mapping.interfaces.entries;
+    value.selected_roles = mapping.interfaces.roles;
+    value.parameters = try storage.dupe(source.RecoveryBinding, validated.parameters);
+    value.anchors = bundle.recovery.anchors;
+    value.branch_returns = bundle.branch_returns;
+    value.template_entries = bundle.template_entries;
+    value.construction = evidence;
+    value.lineage = bundle.lineage;
+    return .{
+        .value = value,
+        .schemas = .{
+            .private = validated.mapping.private_schemas,
+            .fixed = validated.mapping.fixed_schemas,
+        },
+    };
 }
