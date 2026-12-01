@@ -747,11 +747,7 @@ pub fn validateWithPolicy(
     const bundle = admitted.content.value;
     try policy.checkCompiler(bundle.manifest);
     if (bundle.lineage != null) return construction.validate(a, admitted, policy);
-    if (policy.exports != null) {
-        var leased = try @import("root_exports.zig").lease(a, admitted, policy);
-        leased.release();
-        return;
-    }
+    if (try @import("root_exports.zig").checked(admitted, policy)) return;
     if (authored.declares(bundle)) return authored.validate(a, admitted, policy);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();

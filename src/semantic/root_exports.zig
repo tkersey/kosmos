@@ -97,7 +97,7 @@ pub const Lease = struct {
 
 pub const Exports = struct {
     allocator: Allocator,
-    checker: ?Digest = null,
+    checker: Digest,
     lock: std.atomic.Mutex = .unlocked,
     entries: [capacity]?*Entry = @splat(null),
     next: usize = 0,
@@ -109,7 +109,7 @@ pub const Exports = struct {
     pub const capacity = 4;
 
     pub fn init(allocator: Allocator) Exports {
-        return .{ .allocator = allocator };
+        return .{ .allocator = allocator, .checker = checker() };
     }
 
     pub fn deinit(self: *Exports) void {
@@ -130,13 +130,6 @@ pub const Exports = struct {
         };
     }
 
-    fn checkedBy(self: *Exports) Digest {
-        if (!self.lock.tryLock()) return checker();
-        defer self.lock.unlock();
-        if (self.checker == null) self.checker = checker();
-        return self.checker.?;
-    }
-
     fn find(self: *Exports, wanted: Digest) ?*Entry {
         if (!self.lock.tryLock()) {
             _ = self.contended.fetchAdd(1, .monotonic);
@@ -154,42 +147,50 @@ pub const Exports = struct {
         return null;
     }
 
-    fn insert(self: *Exports, entry: *Entry) void {
+    fn insert(self: *Exports, entry: *Entry) ?*Entry {
         if (!self.lock.tryLock()) {
             _ = self.contended.fetchAdd(1, .monotonic);
-            return;
+            return null;
         }
         defer self.lock.unlock();
         for (self.entries) |slot| {
             const known = slot orelse continue;
-            if (std.mem.eql(u8, &known.key, &entry.key)) return;
+            if (std.mem.eql(u8, &known.key, &entry.key)) return null;
         }
         entry.retain();
         const evicted = self.entries[self.next];
         self.entries[self.next] = entry;
         self.next = (self.next + 1) % capacity;
-        const prior = evicted orelse return;
-        _ = self.evictions.fetchAdd(1, .monotonic);
-        prior.release();
+        if (evicted != null) _ = self.evictions.fetchAdd(1, .monotonic);
+        return evicted;
     }
 
-    fn leaseShared(self: *Exports, root: *const artifact.Admitted, policy: Policy) !Lease {
-        const wanted = key(self.checkedBy(), root.identity, policy);
+    fn leaseShared(self: *Exports, root: *const artifact.Admitted, policy: Policy) !?Lease {
+        const wanted = key(self.checker, root.identity, policy);
         if (self.find(wanted)) |entry| return .{ .entry = entry, .owned = undefined };
-        const entry = try self.allocator.create(Entry);
+        const entry = self.allocator.create(Entry) catch return null;
         errdefer self.allocator.destroy(entry);
-        entry.* = .{
-            .allocator = self.allocator,
-            .key = wanted,
-            .exported = try compiler.exportRoot(self.allocator, root, policy),
+        const exported = compiler.exportRoot(self.allocator, root, policy) catch |err| {
+            if (err == error.OutOfMemory) {
+                self.allocator.destroy(entry);
+                return null;
+            }
+            return err;
         };
-        self.insert(entry);
+        entry.* = .{ .allocator = self.allocator, .key = wanted, .exported = exported };
+        if (self.insert(entry)) |evicted| evicted.release();
         return .{ .entry = entry, .owned = undefined };
     }
 };
 
 pub fn lease(a: Allocator, root: *const artifact.Admitted, policy: Policy) !Lease {
-    const exports = policy.exports orelse
-        return .{ .entry = null, .owned = try compiler.exportRoot(a, root, policy) };
-    return exports.leaseShared(root, policy);
+    if (policy.exports) |exports| if (try exports.leaseShared(root, policy)) |shared| return shared;
+    return .{ .entry = null, .owned = try compiler.exportRoot(a, root, policy) };
+}
+
+pub fn checked(root: *const artifact.Admitted, policy: Policy) !bool {
+    const exports = policy.exports orelse return false;
+    var shared = try exports.leaseShared(root, policy) orelse return false;
+    shared.release();
+    return true;
 }

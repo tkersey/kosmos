@@ -11,16 +11,16 @@ pub const Statistics = struct {
     misses: u64,
     records: u64,
     contended: u64,
-    exports: root_exports.Statistics,
+    exports: ?root_exports.Statistics,
 };
 
 pub const Checks = opaque {
     pub fn create(allocator: Allocator) Allocator.Error!*Checks {
-        return @ptrCast(try Ledger.create(allocator));
+        return @ptrCast(try Ledger.create(allocator, .init(allocator)));
     }
 
-    pub fn retain(self: *Checks) *Checks {
-        ledger(self).retain();
+    pub fn retain(self: *Checks) error{Capacity}!*Checks {
+        try ledger(self).retain();
         return self;
     }
 
@@ -39,7 +39,7 @@ pub fn statistics(checks: *Checks) Statistics {
 
 pub const Ledger = struct {
     allocator: Allocator,
-    exports: root_exports.Exports,
+    exports: ?root_exports.Exports,
     references: std.atomic.Value(usize) = .init(1),
     lock: std.atomic.Mutex = .unlocked,
     bindings: [capacity]Digest = undefined,
@@ -50,24 +50,37 @@ pub const Ledger = struct {
     records: Counter = .init(0),
     contended: Counter = .init(0),
 
-    pub const capacity = 256;
+    pub const capacity = 64;
 
-    pub fn create(allocator: Allocator) Allocator.Error!*Ledger {
+    pub fn create(allocator: Allocator, exports: ?root_exports.Exports) Allocator.Error!*Ledger {
         const self = try allocator.create(Ledger);
-        self.* = .{ .allocator = allocator, .exports = .init(allocator) };
+        self.* = .{ .allocator = allocator, .exports = exports };
         return self;
     }
 
-    pub fn retain(self: *Ledger) void {
-        const prior = self.references.fetchAdd(1, .monotonic);
-        assert(prior != 0 and prior != std.math.maxInt(usize));
+    pub fn retain(self: *Ledger) error{Capacity}!void {
+        var current = self.references.load(.monotonic);
+        while (true) { // tiger: event-loop
+            assert(current != 0);
+            const following = std.math.add(usize, current, 1) catch return error.Capacity;
+            current = self.references.cmpxchgWeak(
+                current,
+                following,
+                .monotonic,
+                .monotonic,
+            ) orelse return;
+        }
+    }
+
+    pub fn shared(self: *Ledger) ?*root_exports.Exports {
+        return if (self.exports) |*exports| exports else null;
     }
 
     pub fn release(self: *Ledger) void {
         const prior = self.references.fetchSub(1, .acq_rel);
         assert(prior != 0);
         if (prior != 1) return;
-        self.exports.deinit();
+        if (self.exports) |*exports| exports.deinit();
         self.allocator.destroy(self);
     }
 
@@ -109,7 +122,7 @@ pub const Ledger = struct {
             .misses = self.misses.load(.monotonic),
             .records = self.records.load(.monotonic),
             .contended = self.contended.load(.monotonic),
-            .exports = self.exports.statistics(),
+            .exports = if (self.exports) |*exports| exports.statistics() else null,
         };
     }
 };

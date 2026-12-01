@@ -28,6 +28,7 @@ pub const Crossing = struct { path: []const u8, pointee: []const u8, reason: Rea
 
 pub const Policy = struct {
     host: type,
+    shared: []const type = &.{},
     lent: []const type,
     decoded: []const type = &.{},
     named: []const type = &.{},
@@ -38,6 +39,7 @@ pub const Policy = struct {
 pub fn contract(comptime Root: type) Policy {
     return .{
         .host = Root.Host,
+        .shared = &.{Root.Checks},
         .static_text = Root.Diagnostics.refusal,
         .lent = &.{
             Root.Capsule.Verifier,
@@ -275,6 +277,8 @@ fn step(comptime current: Pending, comptime policy: Policy) Found {
             next(info.child, current.path ++ "[]", inner(position))
         else if (position == .decoded and info.size == .one and info.child == policy.host)
             .{}
+        else if (info.size == .one and handed(position) and contains(policy.shared, info.child))
+            .{}
         else
             crossing(current, info.child, if (info.size == .slice) .slice else .pointer),
         .optional => |info| next(info.child, current.path ++ ".?", position),
@@ -282,7 +286,7 @@ fn step(comptime current: Pending, comptime policy: Policy) Found {
         .vector => |info| next(info.child, current.path ++ "[]", inner(position)),
         .error_union => |info| next(info.payload, current.path, position),
         .@"fn" => crossing(current, T, .function),
-        .@"opaque" => if (T == policy.host)
+        .@"opaque" => if (T == policy.host or contains(policy.shared, T))
             declarations(T, current.path, policy)
         else
             crossing(current, T, .state),
@@ -292,6 +296,13 @@ fn step(comptime current: Pending, comptime policy: Policy) Found {
         else
             .{},
         else => .{},
+    };
+}
+
+fn handed(comptime position: Position) bool {
+    return switch (position) {
+        .borrowed, .lent, .decoded => true,
+        .declared, .callback, .owned, .tree => false,
     };
 }
 
@@ -336,6 +347,7 @@ pub fn walk(comptime Contract: type, comptime declared: Policy) Walk {
     @setEvalBranchQuota(quota);
     const policy: Policy = .{
         .host = declared.host,
+        .shared = declared.shared,
         .omitted = declared.omitted,
         .lent = declared.lent,
         .decoded = declared.decoded,

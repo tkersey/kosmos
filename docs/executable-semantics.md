@@ -59,14 +59,18 @@ unchanged. `validateRuntime` reuses and records the same acceptance, and a
 successful `validateRuntimeAgainst` records the candidate's. It records no refusal,
 so a refused runtime is validated again on every request.
 
-Acceptances live in the Host's `Checks`. `Host.create` gives a Host private checks;
-`Host.createWithChecks` shares one `kosmos.Checks` between Hosts, so a worker Host
-that validates a candidate spares the execution Host that prepares it a second
-validation. The checks also hold the checked source export of up to four roots,
-keyed by the root identity, the checker's source identity and every policy field;
-derivation and validation through the sharing Hosts export each root once. A Host
-retains its checks until it is destroyed. Hosts on different threads may share
-checks whose allocator is thread-safe; a contended lookup proceeds as a miss.
+Acceptances live in the Host's checks. `Host.create` gives a Host private checks
+that hold up to 64 acceptances. `Host.createWithChecks` shares one `kosmos.Checks`
+between Hosts, so a worker Host that validates a candidate spares the execution Host
+that prepares it a second validation. Shared checks also hold the checked source
+export of up to four roots, keyed by the root identity, the checker's source identity
+and every policy field, so derivation and validation through the sharing Hosts reuse
+a resident export instead of rebuilding it. An export that the checks' allocator
+cannot hold is built for the call alone, exactly as without sharing. A Host retains
+its checks until it is destroyed, and `Checks.retain` refuses with `Capacity` rather
+than overflow its count. Hosts on different threads may share checks whose allocator
+is thread-safe; a contended lookup proceeds as a miss, so two Hosts may each build
+an export the other is building.
 
 ## Host algebra
 

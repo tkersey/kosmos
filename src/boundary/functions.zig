@@ -162,7 +162,7 @@ pub fn validation(policy: ValidationPolicy) legacy.ValidationPolicy {
 
 pub fn shared(policy: ValidationPolicy, ledger: *Ledger) legacy.ValidationPolicy {
     var selected = validation(policy);
-    selected.exports = &ledger.exports;
+    selected.exports = ledger.shared();
     return selected;
 }
 

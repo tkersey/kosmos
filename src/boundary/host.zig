@@ -412,16 +412,41 @@ pub fn createHost(
     builtin_allocator: std.mem.Allocator,
     capacities: Capacities,
     replay_capacity: u16,
-    shared: ?*functions.Checks,
+) std.mem.Allocator.Error!*Host {
+    const ledger = try functions.Ledger.create(registry_allocator, null);
+    errdefer ledger.release();
+    return hostWith(
+        Host,
+        registry_allocator,
+        builtin_allocator,
+        capacities,
+        replay_capacity,
+        ledger,
+    );
+}
+
+pub fn createSharing(
+    comptime Host: type,
+    allocator: std.mem.Allocator,
+    capacities: Capacities,
+    checks: *functions.Checks,
+) error{ OutOfMemory, Capacity }!*Host {
+    const ledger = @import("checks.zig").ledger(checks);
+    try ledger.retain();
+    errdefer ledger.release();
+    return hostWith(Host, allocator, allocator, capacities, 0, ledger);
+}
+
+fn hostWith(
+    comptime Host: type,
+    registry_allocator: std.mem.Allocator,
+    builtin_allocator: std.mem.Allocator,
+    capacities: Capacities,
+    replay_capacity: u16,
+    ledger: *functions.Ledger,
 ) std.mem.Allocator.Error!*Host {
     const owner = try registry_allocator.create(State);
     errdefer registry_allocator.destroy(owner);
-    const ledger = if (shared) |checks| retained: {
-        const held = @import("checks.zig").ledger(checks);
-        held.retain();
-        break :retained held;
-    } else try functions.Ledger.create(registry_allocator);
-    errdefer ledger.release();
     owner.* = .{
         .plans_max = capacities.prepared,
         .registry_allocator = registry_allocator,
@@ -456,15 +481,15 @@ pub fn HostOf(comptime compiler: type) type {
             allocator: std.mem.Allocator,
             capacities: boundary.Capacities,
         ) std.mem.Allocator.Error!*Self {
-            return createHost(Self, allocator, allocator, capacities, 0, null) catch |err|
+            return createHost(Self, allocator, allocator, capacities, 0) catch |err|
                 return errors.record(err);
         }
         pub fn createWithChecks(
             allocator: std.mem.Allocator,
             capacities: boundary.Capacities,
             checks: *functions.Checks,
-        ) std.mem.Allocator.Error!*Self {
-            return createHost(Self, allocator, allocator, capacities, 0, checks) catch |err|
+        ) error{ OutOfMemory, Capacity }!*Self {
+            return createSharing(Self, allocator, capacities, checks) catch |err|
                 return errors.record(err);
         }
         pub fn destroy(self: *Self) error{Busy}!void {
@@ -569,7 +594,7 @@ pub fn HostOf(comptime compiler: type) type {
                 .horos_package = functions.Compiler(compiler).horos_package,
                 .approved_roots = policy.approved_roots,
                 .work = policy.work,
-                .exports = &self.ownerState().ledger.exports,
+                .exports = self.ownerState().ledger.shared(),
             };
             const result = compiler.deriveRecord(output, held.object, admitted, proposal, selected);
             return held.run(result);
@@ -1328,14 +1353,7 @@ pub fn Certification(comptime Host: type) type {
             capacities: Host.Capacities,
             replay_capacity: u16,
         ) std.mem.Allocator.Error!*Host {
-            return boundary.createHost(
-                Host,
-                allocator,
-                allocator,
-                capacities,
-                replay_capacity,
-                null,
-            );
+            return boundary.createHost(Host, allocator, allocator, capacities, replay_capacity);
         }
 
         pub fn openReplay(

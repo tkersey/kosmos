@@ -272,7 +272,7 @@ test "the shared ledger evicts its oldest verdict at capacity and counts every l
 
 test "Hosts keep shared checks alive after the embedder releases its reference" {
     const shared = try checks.Checks.create(a);
-    const first = try hostOf(.first, shared.retain());
+    const first = try hostOf(.first, try shared.retain());
     shared.release();
     const second = try hostOf(.first, shared);
     shared.release();
@@ -328,7 +328,7 @@ test "one rewrite through Hosts sharing checks builds and checks the root once" 
     const bytes = try derivedBy(deriver, fixtures.root, proposal);
     defer a.free(bytes);
     try std.testing.expectEqualSlices(u8, fixtures.candidate, bytes);
-    try std.testing.expectEqual(1, checks.statistics(shared).exports.misses);
+    try std.testing.expectEqual(1, checks.statistics(shared).exports.?.misses);
     const worker = try hostOf(.first, shared);
     defer destroyHost(worker);
     try expectOutcome(.{}, try ancestry(worker, bytes, fixtures.root));
@@ -337,7 +337,7 @@ test "one rewrite through Hosts sharing checks builds and checks the root once" 
     First.validations = 0;
     try expectOutcome(.{}, try prepared(execution, bytes, .{}));
     try std.testing.expectEqual(0, First.validations);
-    const observed = checks.statistics(shared).exports;
+    const observed = checks.statistics(shared).exports.?;
     try std.testing.expectEqual(1, observed.misses);
     try std.testing.expectEqual(2, observed.hits);
     try std.testing.expectEqual(0, observed.contended);
@@ -383,7 +383,7 @@ test "rewrites and checks agree byte for byte with and without a shared root exp
     defer actual.deinit();
     try std.testing.expectEqualSlices(u8, expected.first, actual.first);
     try std.testing.expectEqualSlices(u8, expected.second, actual.second);
-    try std.testing.expectEqual(1, checks.statistics(shared).exports.misses);
+    try std.testing.expectEqual(1, checks.statistics(shared).exports.?.misses);
     const pairs = [_][2][]const u8{
         .{ expected.first, fixtures.root },  .{ expected.second, expected.first },
         .{ expected.second, fixtures.root }, .{ fixtures.helper, fixtures.root },
@@ -443,7 +443,7 @@ test "a shared root export serves only its own root, policy and checker" {
         try expectOutcome(.{}, try leaseOutcome(&exports, &root, changed));
         try std.testing.expectEqual(misses, exports.statistics().misses);
     }
-    var foreign = exports.checker.?;
+    var foreign = exports.checker;
     foreign[0] ^= 1;
     exports.checker = foreign;
     try expectOutcome(.{}, try leaseOutcome(&exports, &root, policy));
@@ -455,4 +455,31 @@ test "a shared root export serves only its own root, policy and checker" {
         try std.testing.expect(outcome.failure.len != 0);
         try std.testing.expectEqual(misses, exports.statistics().misses);
     }
+}
+
+test "a shared root export that cannot be stored leaves every result as without sharing" {
+    var fixtures = try Fixtures.init();
+    defer fixtures.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var root = try trusted.Artifact.init(a, fixtures.root, artifact.digest(fixtures.root));
+    defer root.deinit();
+    const proposal = try proposalFor(arena.allocator(), &root);
+    var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+    const shared = try checks.Checks.create(exhausted.allocator());
+    defer shared.release();
+    const host = try boundary.HostOf(First).createWithChecks(a, capacities, shared);
+    defer destroyHost(host);
+    const bytes = try derivedBy(host, fixtures.root, proposal);
+    defer a.free(bytes);
+    try std.testing.expectEqualSlices(u8, fixtures.candidate, bytes);
+    for (fixtures.all()) |candidate| {
+        const reference = try hostOf(.first, null);
+        defer destroyHost(reference);
+        const expected = try ancestry(reference, candidate, fixtures.root);
+        try expectOutcome(expected, try ancestry(host, candidate, fixtures.root));
+    }
+    const observed = checks.statistics(shared).exports.?;
+    try std.testing.expectEqual(0, observed.hits);
+    try std.testing.expect(observed.misses >= 4);
 }
