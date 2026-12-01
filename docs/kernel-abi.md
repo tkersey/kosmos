@@ -6,6 +6,10 @@ and no start function. Programs are BPI3 data; adding an application does not
 recompile the kernel. Production construction imports Horos's pure data module
 only. Fixture compilation is an explicit, separate test build.
 
+LLD links the kernel with `--compress-relocations` to remove padding from
+relocated instruction operands. Installation, npm packaging and family digest
+generation all use that same linked module.
+
 ## Exports and buffers
 
 The only non-function export is memory. All pointers/statuses below use wasm i32

@@ -63,7 +63,7 @@ pub fn build(b: *std.Build) void {
     );
     const kernel = configureKernel(b, options, wasm_modules);
     configureCompiled(b, options, dependencies, publication, runtime_modules, wasm_modules);
-    const runtime_profile = configureRuntimeProfile(b, options, wasm_modules, kernel);
+    const runtime_profile = configureRuntimeProfile(b, options, wasm_modules);
     const artifact = artifact_images.selected_artifact;
     const packages = configurePackages(b, kernel, runtime_profile, artifact);
     const fixtures = configureFixtures(b, options, host_modules, publication);
@@ -1626,6 +1626,7 @@ fn configureWasmModules(
             .{ .name = "packaged_runtime", .module = wasm_runtime },
         },
     });
+    current_module.export_symbol_names = &kernel_abi.export_names;
     const linked = realization orelse @tagName(default_realization);
     current_module.addOptions("compiler_options", if (std.mem.eql(u8, linked, "core"))
         dependencies.compiler.kernel_core
@@ -1645,25 +1646,39 @@ fn configureWasmModules(
 }
 
 const Kernel = struct {
-    current_kernel: *std.Build.Step.Compile,
+    bin: std.Build.LazyPath,
 };
 
 fn configureKernel(b: *std.Build, options: Options, wasm_modules: WasmModules) Kernel {
-    const current_kernel = b.addExecutable(.{
+    const archive = b.addLibrary(.{
         .name = "kosmos-kernel",
         .root_module = wasm_modules.current_module,
+        .use_llvm = options.profile.wasmBackend == .llvm,
+        .use_lld = options.profile.wasmLinker == .lld,
     });
-    current_kernel.entry = .disabled;
-    current_kernel.use_llvm = options.profile.wasmBackend == .llvm;
-    current_kernel.use_lld = options.profile.wasmLinker == .lld;
-    // Retain exactly the ABI functions; -rdynamic additionally exports
-    // linker internals such as __stack_pointer in Zig 0.17.
-    wasm_modules.current_module.export_symbol_names = &kernel_abi.export_names;
-    current_kernel.export_memory = true;
-    current_kernel.stack_size = options.profile.stackBytes;
-    current_kernel.max_memory = options.maximum_memory;
+    archive.bundle_compiler_rt = true;
 
-    return .{ .current_kernel = current_kernel };
+    const link = b.addRunFile(.zig_exe);
+    link.addArgs(&.{
+        "wasm-ld",
+        "--error-limit=0",
+        "--no-entry",
+        "--export-memory",
+        "--stack-first",
+        "--build-id=none",
+        "--gc-sections",
+        "--strip-all",
+        "--compress-relocations",
+    });
+    link.addArgs(&.{ "-z", b.fmt("stack-size={d}", .{options.profile.stackBytes}) });
+    link.addArg(b.fmt("--max-memory={d}", .{options.maximum_memory}));
+    for (wasm_modules.current_module.export_symbol_names) |name| {
+        link.addArg(b.fmt("--export={s}", .{name}));
+    }
+    link.addArg("--whole-archive");
+    link.addFileArg2(archive.getEmittedBin(), .{});
+    link.addArg("-o");
+    return .{ .bin = link.addOutputFileArg2("kosmos-kernel.wasm", .{}) };
 }
 
 fn configureIdentityChecks(
@@ -1695,7 +1710,7 @@ fn configureIdentityChecks(
             const node = b.addSystemCommand(&.{"node"});
             node.addFileArg2(b.path("test/current/compiler_identity.mjs"), .{});
             node.addFileArg2(exe.getEmittedBin(), .{});
-            node.addFileArg2(kernel.current_kernel.getEmittedBin(), .{});
+            node.addFileArg2(kernel.bin, .{});
             for (deps.compiler.source_paths) |path| node.addFileArg2(b.path(path), .{});
             break :run node;
         } else b.addRunArtifact(exe);
@@ -1713,7 +1728,6 @@ fn configureRuntimeProfile(
     b: *std.Build,
     options: Options,
     wasm_modules: WasmModules,
-    kernel: Kernel,
 ) RuntimeProfile {
     var features: std.ArrayList([]const u8) = .empty;
     for (wasm_modules.wasm_target.result.cpu.arch.allFeaturesList(), 0..) |feature, index| {
@@ -1739,8 +1753,8 @@ fn configureRuntimeProfile(
                 .linker = options.profile.wasmLinker,
                 .cpu = wasm_modules.wasm_target.result.cpu.model.name,
                 .features = features.items,
-                .stackBytes = kernel.current_kernel.stack_size.?,
-                .maximumMemoryBytes = kernel.current_kernel.max_memory.?,
+                .stackBytes = options.profile.stackBytes,
+                .maximumMemoryBytes = options.maximum_memory,
             },
             .{},
         ) catch @panic("out of memory"),
@@ -1763,7 +1777,7 @@ fn configurePackages(
     family.addFileArg2(b.path("src/node/emit-packaged-family.mjs"), .{});
     family.addFileInput(b.path("src/embedding/wire.mjs"));
     family.addFileInput(b.path("src/embedding/errors.mjs"));
-    family.addFileArg2(kernel.current_kernel.getEmittedBin(), .{});
+    family.addFileArg2(kernel.bin, .{});
     family.addFileArg2(artifact, .{});
     const packaged_family = family.captureStdOut(.{});
     const installed_profile = b.addInstallFileWithDir(
@@ -1773,7 +1787,7 @@ fn configurePackages(
     );
     b.step("build-kernel", "Build the generic ABI 6 kernel")
         .dependOn(&b.addInstallFileWithDir(
-        kernel.current_kernel.getEmittedBin(),
+        kernel.bin,
         .prefix,
         "kosmos-kernel.wasm",
     ).step);
@@ -1792,7 +1806,7 @@ fn configurePackages(
     ) catch @panic("invalid package file list");
     for (npm_package.files) |path| {
         const file = if (std.mem.eql(u8, path, "kosmos-kernel.wasm"))
-            kernel.current_kernel.getEmittedBin()
+            kernel.bin
         else if (std.mem.eql(u8, path, "src/node/packaged-family.json"))
             packaged_family
         else
@@ -1928,7 +1942,7 @@ fn configureForeignChecks(
         .dependOn(&current_package_check.step);
     const current_check = b.addSystemCommand(&.{"node"});
     current_check.addFileArg2(b.path("test/current/kernel.mjs"), .{});
-    current_check.addFileArg2(kernel.current_kernel.getEmittedBin(), .{});
+    current_check.addFileArg2(kernel.bin, .{});
     current_check.addFileArg2(fixtures.fixture.getEmittedBin(), .{ .make_absolute = true });
     current_check.step.dependOn(&fixtures.current_fixtures.step);
     current_check.has_side_effects = true;
@@ -1971,7 +1985,7 @@ fn configureSourceChecks(
     );
     const source_agreement = b.addSystemCommand(&.{"node"});
     source_agreement.addFileArg2(b.path("test/current/source_agreement.mjs"), .{});
-    source_agreement.addFileArg2(kernel.current_kernel.getEmittedBin(), .{});
+    source_agreement.addFileArg2(kernel.bin, .{});
     source_agreement.addFileArg2(fixtures.fixture.getEmittedBin(), .{ .make_absolute = true });
     source_agreement.addDirectoryArg2(
         b.graph.path(.install_prefix, "source"),
@@ -2029,7 +2043,7 @@ fn configureLockstep(b: *std.Build, inputs: LockstepInputs) void {
     fixture.root_module.addOptions("fixture_options", fixture_options);
     const source = b.addSystemCommand(&.{"node"});
     source.addFileArg2(b.path("test/current/source_agreement.mjs"), .{});
-    source.addFileArg2(kernel.current_kernel.getEmittedBin(), .{});
+    source.addFileArg2(kernel.bin, .{});
     source.addFileArg2(fixture.getEmittedBin(), .{ .make_absolute = true });
     source.addDirectoryArg2(b.graph.path(.install_prefix, "source"), .{ .make_absolute = true });
     source.addFileArg2(
@@ -2041,7 +2055,7 @@ fn configureLockstep(b: *std.Build, inputs: LockstepInputs) void {
     source.has_side_effects = true;
     const agreement = b.addSystemCommand(&.{"node"});
     agreement.addFileArg2(b.path("test/current/kernel.mjs"), .{});
-    agreement.addFileArg2(kernel.current_kernel.getEmittedBin(), .{});
+    agreement.addFileArg2(kernel.bin, .{});
     agreement.addFileArg2(fixture.getEmittedBin(), .{ .make_absolute = true });
     agreement.has_side_effects = true;
     agreement.expectStdOutMatch("ABI 6 native/Node canonical agreement");
@@ -2069,13 +2083,13 @@ fn configureOneShotCheck(b: *std.Build, inputs: LockstepInputs) *std.Build.Step 
         "lockstep",
     );
     modules.current_module.root_source_file = b.path("src/kernel_qualification.zig");
-    const kernel = configureKernel(b, inputs.options, modules).current_kernel;
     modules.current_module.export_symbol_names = &(kernel_abi.export_names ++ .{
         "probe_select", "probe_comparisons", "probe_realization",
     });
+    const kernel = configureKernel(b, inputs.options, modules);
     const run = b.addSystemCommand(&.{"node"});
     run.addFileArg2(b.path("test/current/one_shot.mjs"), .{});
-    run.addFileArg2(kernel.getEmittedBin(), .{});
+    run.addFileArg2(kernel.bin, .{});
     run.addFileArg2(b.path("test/direct/release-9.3.0/loop.bpi3"), .{});
     run.has_side_effects = true;
     const check = b.step("check-one-shot", "Exercise packaged selection and lockstep divergence");
@@ -2110,7 +2124,7 @@ fn configureDirectBenchmark(b: *std.Build, inputs: LockstepInputs) void {
             realization,
         );
         const kernel = configureKernel(b, inputs.options, modules);
-        bench.addFileArg2(kernel.current_kernel.getEmittedBin(), .{});
+        bench.addFileArg2(kernel.bin, .{});
     }
     bench.addDirectoryArg2(directory, .{});
     bench.addPassthruArgs();
@@ -2128,7 +2142,7 @@ const PortableChecks = struct {
 fn configurePortableChecks(b: *std.Build, kernel: Kernel, fixtures: Fixtures) PortableChecks {
     const capacity = b.addSystemCommand(&.{"node"});
     capacity.addFileArg2(b.path("test/current/capacity.mjs"), .{});
-    capacity.addFileArg2(kernel.current_kernel.getEmittedBin(), .{});
+    capacity.addFileArg2(kernel.bin, .{});
     capacity.addFileArg2(fixtures.fixture.getEmittedBin(), .{ .make_absolute = true });
     capacity.step.dependOn(&fixtures.current_fixtures.step);
     capacity.has_side_effects = true;
@@ -2139,7 +2153,7 @@ fn configurePortableChecks(b: *std.Build, kernel: Kernel, fixtures: Fixtures) Po
         .dependOn(&capacity.step);
     const current_browser = b.addSystemCommand(&.{"node"});
     current_browser.addFileArg2(b.path("test/current/browser.mjs"), .{});
-    current_browser.addFileArg2(kernel.current_kernel.getEmittedBin(), .{});
+    current_browser.addFileArg2(kernel.bin, .{});
     current_browser.addFileArg2(fixtures.fixture.getEmittedBin(), .{ .make_absolute = true });
     current_browser.step.dependOn(&fixtures.current_fixtures.step);
     current_browser.has_side_effects = true;
