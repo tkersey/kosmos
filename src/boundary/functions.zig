@@ -160,6 +160,12 @@ pub fn validation(policy: ValidationPolicy) legacy.ValidationPolicy {
     };
 }
 
+pub fn shared(policy: ValidationPolicy, ledger: *Ledger) legacy.ValidationPolicy {
+    var selected = validation(policy);
+    selected.exports = &ledger.exports;
+    return selected;
+}
+
 pub const pinned: Digest = pinned: {
     var decoded: Digest = undefined;
     _ = std.fmt.hexToBytes(&decoded, packaged.artifact_sha256) catch |err|
@@ -189,7 +195,7 @@ pub fn check(
     policy: ValidationPolicy,
     ledger: *Ledger,
 ) errors.Error!void {
-    const checked = validation(policy);
+    const checked = shared(policy, ledger);
     const binding = authorization(backend, try errors.stable(runtime.identity()), checked);
     if (ledger.holds(binding)) return;
     try compilerCall(backend, "validateWithPolicy", .{ scratch, runtime, checked });
@@ -204,7 +210,7 @@ pub fn checkAgainst(
     policy: ValidationPolicy,
     ledger: *Ledger,
 ) errors.Error!void {
-    const checked = validation(policy);
+    const checked = shared(policy, ledger);
     const arguments = .{ scratch, candidate, ancestor, checked };
     try compilerCall(backend, "validateAgainstWithPolicy", arguments);
     ledger.record(authorization(backend, try errors.stable(candidate.identity()), checked));
@@ -218,26 +224,8 @@ fn authorization(
     var hash = Sha256.init(.{});
     field(&hash, @typeName(backend));
     hash.update(&identity);
-    inline for (@typeInfo(legacy.ValidationPolicy).@"struct".field_names) |name| {
-        field(&hash, name);
-        bind(&hash, @field(policy, name));
-    }
+    @import("../semantic/root_exports.zig").bindPolicy(&hash, policy);
     return hash.finalResult();
-}
-
-fn bind(hash: *Sha256, value: anytype) void {
-    switch (@TypeOf(value)) {
-        u64 => word(hash, value),
-        []const Digest => {
-            word(hash, value.len);
-            for (value) |digest| hash.update(&digest);
-        },
-        ?[]const u8 => if (value) |bytes| {
-            hash.update(&.{1});
-            field(hash, bytes);
-        } else hash.update(&.{0}),
-        else => @compileError("unbound validation policy type " ++ @typeName(@TypeOf(value))),
-    }
 }
 
 fn word(hash: *Sha256, value: u64) void {

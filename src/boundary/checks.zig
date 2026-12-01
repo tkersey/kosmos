@@ -4,8 +4,15 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Digest = [32]u8;
 const Counter = std.atomic.Value(u64);
+const root_exports = @import("../semantic/root_exports.zig");
 
-pub const Statistics = struct { hits: u64, misses: u64, records: u64, contended: u64 };
+pub const Statistics = struct {
+    hits: u64,
+    misses: u64,
+    records: u64,
+    contended: u64,
+    exports: root_exports.Statistics,
+};
 
 pub const Checks = opaque {
     pub fn create(allocator: Allocator) Allocator.Error!*Checks {
@@ -32,6 +39,7 @@ pub fn statistics(checks: *Checks) Statistics {
 
 pub const Ledger = struct {
     allocator: Allocator,
+    exports: root_exports.Exports,
     references: std.atomic.Value(usize) = .init(1),
     lock: std.atomic.Mutex = .unlocked,
     bindings: [capacity]Digest = undefined,
@@ -46,7 +54,7 @@ pub const Ledger = struct {
 
     pub fn create(allocator: Allocator) Allocator.Error!*Ledger {
         const self = try allocator.create(Ledger);
-        self.* = .{ .allocator = allocator };
+        self.* = .{ .allocator = allocator, .exports = .init(allocator) };
         return self;
     }
 
@@ -59,6 +67,7 @@ pub const Ledger = struct {
         const prior = self.references.fetchSub(1, .acq_rel);
         assert(prior != 0);
         if (prior != 1) return;
+        self.exports.deinit();
         self.allocator.destroy(self);
     }
 
@@ -100,6 +109,7 @@ pub const Ledger = struct {
             .misses = self.misses.load(.monotonic),
             .records = self.records.load(.monotonic),
             .contended = self.contended.load(.monotonic),
+            .exports = self.exports.statistics(),
         };
     }
 };

@@ -6,6 +6,7 @@ const compiler = @import("compiler.zig");
 const artifact = @import("artifact.zig");
 const projection = @import("projection.zig");
 const profile = @import("../base/profile.zig");
+const root_exports = @import("root_exports.zig");
 const Id = data.program.Id;
 const Input = @FieldType(artifact.Lineage, "input");
 const RecoveryEvidence = @FieldType(compiler.Evidence, "recovery");
@@ -31,6 +32,7 @@ pub const ValidationPolicy = struct {
     work: u64 = 64_000_000,
     approved_roots: []const artifact.Digest = &.{},
     horos_package: ?[]const u8 = null,
+    exports: ?*root_exports.Exports = null,
 
     pub fn checkCompiler(self: ValidationPolicy, manifest: artifact.Manifest) !void {
         const expected = self.horos_package orelse return;
@@ -43,6 +45,7 @@ pub const Options = struct {
     horos_package: []const u8,
     approved_roots: []const artifact.Digest = &.{},
     work: u64 = (ValidationPolicy{}).work,
+    exports: ?*root_exports.Exports = null,
 };
 pub const Evidence = struct {
     root: []const u8,
@@ -578,6 +581,7 @@ pub fn derive(
         .approved_roots = options.approved_roots,
         .work = options.work,
         .horos_package = options.horos_package,
+        .exports = options.exports,
     };
     try policy.checkCompiler(ancestor.content.value.manifest);
     const prior = if (ancestor.content.value.lineage != null)
@@ -589,15 +593,16 @@ pub fn derive(
     else
         try ancestor.clone();
     defer root.deinit();
-    var exported = try compiler.exportRoot(storage, &root, policy);
-    defer exported.deinit();
-    if (prior) |evidence| _ = try validateExported(storage, ancestor, &exported, evidence, policy);
+    var leased = try root_exports.lease(storage, &root, policy);
+    defer leased.release();
+    const exported = leased.exported();
+    if (prior) |evidence| _ = try validateExported(storage, ancestor, exported, evidence, policy);
     try validateGuestScope(ancestor.content.value.guest, guest.identity());
     const prefix = if (prior) |evidence| evidence.steps else &.{};
     const steps = try std.mem.concat(storage, relation.Step, &.{ prefix, proposal.steps });
     const mapping = try transport(
         storage,
-        initialMapping(&exported),
+        initialMapping(exported),
         exported.value.selected.module,
         steps,
     );
@@ -619,7 +624,7 @@ pub fn derive(
     };
     const bundle = try buildBundle(
         storage,
-        &exported,
+        exported,
         ancestor.identity,
         proposal.selected,
         evidence,
@@ -788,9 +793,9 @@ pub fn validate(
     );
     var root = try rootArtifact(scratch, candidate, evidence);
     defer root.deinit();
-    var exported = try compiler.exportRoot(scratch, &root, policy);
-    defer exported.deinit();
-    _ = try validateExported(scratch, candidate, &exported, evidence, policy);
+    var leased = try root_exports.lease(scratch, &root, policy);
+    defer leased.release();
+    _ = try validateExported(scratch, candidate, leased.exported(), evidence, policy);
 }
 
 pub fn approvedRootIdentity(candidate: *const artifact.Admitted) artifact.Digest {

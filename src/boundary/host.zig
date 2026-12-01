@@ -569,6 +569,7 @@ pub fn HostOf(comptime compiler: type) type {
                 .horos_package = functions.Compiler(compiler).horos_package,
                 .approved_roots = policy.approved_roots,
                 .work = policy.work,
+                .exports = &self.ownerState().ledger.exports,
             };
             const result = compiler.deriveRecord(output, held.object, admitted, proposal, selected);
             return held.run(result);

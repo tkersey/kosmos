@@ -10,6 +10,12 @@ const boundary = @import("../boundary/host.zig");
 const functions = @import("../boundary/functions.zig");
 const checks = @import("../boundary/checks.zig");
 const errors = @import("../boundary/errors.zig");
+const projection = @import("../semantic/projection.zig");
+const transformation = @import("../semantic/transformation.zig");
+const root_exports = @import("../semantic/root_exports.zig");
+const packaged = @import("../semantic_packaged.zig");
+const base = @import("../base/session.zig");
+const source = @import("horos").source;
 const ValidationPolicy = functions.ValidationPolicy;
 const a = std.testing.allocator;
 
@@ -20,6 +26,8 @@ fn Counting(comptime checker: Checker) type {
         threadlocal var validations: usize = 0;
         threadlocal var ancestries: usize = 0;
         pub const name = @tagName(checker);
+        pub const DeriveOptions = compiler.DeriveOptions;
+        pub const deriveRecord = compiler.deriveRecord;
 
         pub fn validateWithPolicy(
             allocator: std.mem.Allocator,
@@ -276,4 +284,175 @@ test "Hosts keep shared checks alive after the embedder releases its reference" 
     binding[0] = 8;
     try std.testing.expect(!ledger.holds(binding));
     destroyHost(second);
+}
+
+fn proposalFor(arena: std.mem.Allocator, parent: *const trusted.Artifact) !compiler.RecordProposal {
+    var exported = try compiler.exportSource(arena, parent);
+    defer exported.deinit();
+    var builder = source.Builder.init(arena);
+    defer builder.deinit();
+    var lowered = try source.lower(arena, try transformation.scalar(&builder));
+    defer lowered.deinit();
+    var prepared_program = try base.Prepared.init(arena, try lowered.encode(arena));
+    defer prepared_program.deinit();
+    const input = try projection.encode(transformation.Input, arena, .{
+        .module = exported.value.selected.module,
+        .edits_max = 1,
+    });
+    var session = try base.Session.start(a, &prepared_program, input, .{});
+    defer session.deinit();
+    const outcome = try session.run(null);
+    if (outcome != .completed) return error.MissingWitness;
+    const bytes = try session.bytes(&outcome.completed);
+    return (try projection.decode(compiler.RecordProposal, arena, bytes)).value;
+}
+
+fn derivedBy(host: anytype, parent: []const u8, proposal: compiler.RecordProposal) ![]u8 {
+    const ancestor = try host.admitRuntime(a, parent, artifact.digest(parent));
+    defer host.releaseRuntime(ancestor) catch @panic("lost derivation ancestor");
+    return host.deriveRecord(ancestor, a, w6.image, proposal, .{});
+}
+
+test "one rewrite through Hosts sharing checks builds and checks the root once" {
+    var fixtures = try Fixtures.init();
+    defer fixtures.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var root = try facade.builtin(a);
+    defer root.deinit();
+    const proposal = try proposalFor(arena.allocator(), &root);
+    const shared = try checks.Checks.create(a);
+    defer shared.release();
+    const deriver = try hostOf(.first, shared);
+    defer destroyHost(deriver);
+    const bytes = try derivedBy(deriver, fixtures.root, proposal);
+    defer a.free(bytes);
+    try std.testing.expectEqualSlices(u8, fixtures.candidate, bytes);
+    try std.testing.expectEqual(1, checks.statistics(shared).exports.misses);
+    const worker = try hostOf(.first, shared);
+    defer destroyHost(worker);
+    try expectOutcome(.{}, try ancestry(worker, bytes, fixtures.root));
+    const execution = try hostOf(.first, shared);
+    defer destroyHost(execution);
+    First.validations = 0;
+    try expectOutcome(.{}, try prepared(execution, bytes, .{}));
+    try std.testing.expectEqual(0, First.validations);
+    const observed = checks.statistics(shared).exports;
+    try std.testing.expectEqual(1, observed.misses);
+    try std.testing.expectEqual(2, observed.hits);
+    try std.testing.expectEqual(0, observed.contended);
+}
+
+const Chain = struct {
+    first: []u8,
+    second: []u8,
+
+    fn init(fixtures: *const Fixtures, host: anytype) !Chain {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var root = try trusted.Artifact.init(a, fixtures.root, artifact.digest(fixtures.root));
+        defer root.deinit();
+        const first = try derivedBy(host, fixtures.root, try proposalFor(arena.allocator(), &root));
+        errdefer a.free(first);
+        var parent = try trusted.Artifact.init(a, first, artifact.digest(first));
+        defer parent.deinit();
+        const next = try proposalFor(arena.allocator(), &parent);
+        return .{ .first = first, .second = try derivedBy(host, first, next) };
+    }
+
+    fn deinit(self: *Chain) void {
+        a.free(self.first);
+        a.free(self.second);
+        self.* = undefined;
+    }
+};
+
+test "rewrites and checks agree byte for byte with and without a shared root export" {
+    var fixtures = try Fixtures.init();
+    defer fixtures.deinit();
+    const isolated = try hostOf(.first, null);
+    defer destroyHost(isolated);
+    var expected = try Chain.init(&fixtures, isolated);
+    defer expected.deinit();
+    const shared = try checks.Checks.create(a);
+    defer shared.release();
+    const warm = try hostOf(.first, shared);
+    defer destroyHost(warm);
+    try expectOutcome(.{}, try ancestry(warm, fixtures.candidate, fixtures.root));
+    var actual = try Chain.init(&fixtures, warm);
+    defer actual.deinit();
+    try std.testing.expectEqualSlices(u8, expected.first, actual.first);
+    try std.testing.expectEqualSlices(u8, expected.second, actual.second);
+    try std.testing.expectEqual(1, checks.statistics(shared).exports.misses);
+    const pairs = [_][2][]const u8{
+        .{ expected.first, fixtures.root },  .{ expected.second, expected.first },
+        .{ expected.second, fixtures.root }, .{ fixtures.helper, fixtures.root },
+        .{ fixtures.rooted, fixtures.root }, .{ expected.first, expected.second },
+    };
+    for (pairs) |pair| {
+        const reference = try hostOf(.first, null);
+        defer destroyHost(reference);
+        const outcome = try ancestry(reference, pair[0], pair[1]);
+        try expectOutcome(outcome, try ancestry(warm, pair[0], pair[1]));
+        for ([_]ValidationPolicy{ .{}, .{ .work = 1 } }) |policy| {
+            const fresh = try hostOf(.first, null);
+            defer destroyHost(fresh);
+            const execution = try hostOf(.first, shared);
+            defer destroyHost(execution);
+            const verdict = try prepared(fresh, pair[0], policy);
+            try expectOutcome(verdict, try prepared(execution, pair[0], policy));
+        }
+    }
+}
+
+fn leaseOutcome(
+    exports: *root_exports.Exports,
+    root: *const trusted.Artifact,
+    policy: compiler.ValidationPolicy,
+) !Outcome {
+    var selected = policy;
+    selected.exports = exports;
+    const admitted = (try trusted.view(root)).borrow();
+    var leased = root_exports.lease(a, &admitted, selected) catch |err|
+        return .{ .failure = @errorName(err) };
+    leased.release();
+    return .{};
+}
+
+fn changedHelpers(root: *const trusted.Artifact) !trusted.Artifact {
+    const bytes = try swappedHelpers(root);
+    defer a.free(bytes);
+    return trusted.Artifact.init(a, bytes, artifact.digest(bytes));
+}
+
+test "a shared root export serves only its own root, policy and checker" {
+    var exports = root_exports.Exports.init(a);
+    defer exports.deinit();
+    var root = try facade.builtin(a);
+    defer root.deinit();
+    const policy: compiler.ValidationPolicy = .{ .horos_package = packaged.horos_package };
+    for (0..2) |_| try expectOutcome(.{}, try leaseOutcome(&exports, &root, policy));
+    try std.testing.expectEqual(1, exports.statistics().misses);
+    try std.testing.expectEqual(1, exports.statistics().hits);
+    const identity = [_]artifact.Digest{try root.identity()};
+    for ([_]compiler.ValidationPolicy{
+        .{ .horos_package = packaged.horos_package, .work = policy.work + 1 },
+        .{ .horos_package = packaged.horos_package, .approved_roots = &identity },
+        .{},
+    }, 2..) |changed, misses| {
+        try expectOutcome(.{}, try leaseOutcome(&exports, &root, changed));
+        try std.testing.expectEqual(misses, exports.statistics().misses);
+    }
+    var foreign = exports.checker.?;
+    foreign[0] ^= 1;
+    exports.checker = foreign;
+    try expectOutcome(.{}, try leaseOutcome(&exports, &root, policy));
+    try std.testing.expectEqual(5, exports.statistics().misses);
+    var helper = try changedHelpers(&root);
+    defer helper.deinit();
+    for (6..8) |misses| {
+        const outcome = try leaseOutcome(&exports, &helper, policy);
+        try std.testing.expect(outcome.failure.len != 0);
+        try std.testing.expectEqual(misses, exports.statistics().misses);
+    }
 }
