@@ -1045,6 +1045,7 @@ fn projectionCost(prepared: *base.Prepared, slots: []const u64) !ProjectionCost 
 const parent_projections = [_]struct { slots: []const u64, transitions: u64 }{
     .{ .slots = &.{ 0, 1, 2 }, .transitions = 159 },
     .{ .slots = &.{ 0, 240, 478 }, .transitions = 159 },
+    .{ .slots = &.{478}, .transitions = 52 },
     .{ .slots = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 }, .transitions = 917 },
 };
 

@@ -806,7 +806,7 @@ const Scan = struct {
             held[0],
             held[1],
             held[2],
-            try c.fewer(try c.length(held[2])),
+            try c.length(held[2]),
             e.zero,
             try e.required(held[2], e.zero),
             acc,
@@ -849,6 +849,8 @@ fn Visit(comptime Visitor: type) type {
         offset: Id,
         word: Id,
         mask: Id,
+        zero: Id,
+        one: Id,
 
         const Self = @This();
 
@@ -866,30 +868,29 @@ fn Visit(comptime Visitor: type) type {
                 self.word, self.block, self.mask, acc,
             });
             const exhausted = try e.when(
-                try e.binary(.equal, self.word, e.zero),
-                try advance(c, s, self.visitor, acc),
+                try e.binary(.equal, self.word, self.zero),
+                try advance(c, s, self.visitor, acc, self.one),
                 words,
             );
-            return e.when(try e.binary(.equal, self.mask, e.zero), exhausted, masks);
+            return e.when(try e.binary(.equal, self.mask, self.zero), exhausted, masks);
         }
     };
 }
 
-fn advance(c: Context, cursor: Cursor, visitor: anytype, acc: Id) Error!Id {
+fn advance(c: Context, cursor: Cursor, visitor: anytype, acc: Id, one: Id) Error!Id {
     const e = c.e;
-    const next = try c.position(cursor.summary, cursor.remaining);
-    return e.when(try c.done(cursor.remaining), try visitor.finish(c, acc), try e.call(
-        cursor.scan.words,
-        &.{
-            cursor.blocks,
-            cursor.masks,
-            cursor.summary,
-            try c.fewer(cursor.remaining),
-            try e.binary(.integer_mul, next, c.summary_width),
-            try e.required(cursor.summary, next),
-            acc,
-        },
-    ));
+    const later = try e.binary(.integer_sub, cursor.remaining, one);
+    const next = try c.position(cursor.summary, later);
+    const last = try e.binary(.equal, cursor.remaining, one);
+    return e.when(last, try visitor.finish(c, acc), try e.call(cursor.scan.words, &.{
+        cursor.blocks,
+        cursor.masks,
+        cursor.summary,
+        later,
+        try e.binary(.integer_mul, next, c.summary_width),
+        try e.required(cursor.summary, next),
+        acc,
+    }));
 }
 
 fn visitLowest(
@@ -904,6 +905,8 @@ fn visitLowest(
     const b = e.b;
     const below = try b.variable(e.integer);
     const at = try b.variable(e.integer);
+    const zero = try b.variable(e.integer);
+    const one = try b.variable(e.integer);
     const offset = try b.reference(at);
     const visited = try visitor.visit(c, Visit(@TypeOf(visitor)){
         .cursor = cursor,
@@ -914,12 +917,18 @@ fn visitLowest(
         .offset = offset,
         .word = word,
         .mask = try e.binary(.integer_bit_and, mask, try b.reference(below)),
+        .zero = try b.reference(zero),
+        .one = try b.reference(one),
     });
-    return b.bind(below, try b.pure(try e.binary(.integer_sub, mask, e.one)), try b.bind(
-        at,
-        try b.pure(try c.ordinal(try e.binary(.integer_bit_xor, mask, try b.reference(below)))),
-        visited,
-    ));
+    return b.bind(one, try b.pure(e.one), try b.bind(zero, try b.pure(e.zero), try b.bind(
+        below,
+        try b.pure(try e.binary(.integer_sub, mask, try b.reference(one))),
+        try b.bind(at, try b.pure(try c.ordinal(try e.binary(
+            .integer_bit_xor,
+            mask,
+            try b.reference(below),
+        ))), visited),
+    )));
 }
 
 fn emitTake(c: Context, words: Cursor, visitor: anytype) Error!Id {
@@ -956,7 +965,7 @@ fn emitScan(c: Context, scan: Scan, visitor: anytype) Error!void {
     const words = try Cursor.of(c, scan, scan.words, 0);
     try b.define(scan.words, try e.when(
         try e.binary(.equal, words.word, e.zero),
-        try advance(c, words, visitor, words.acc),
+        try advance(c, words, visitor, words.acc, e.one),
         try emitTake(c, words, visitor),
     ));
     try b.define(scan.taken, try emitTake(c, try Cursor.of(c, scan, scan.taken, 0), visitor));
