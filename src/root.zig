@@ -46,6 +46,7 @@ pub const ExperimentStatus = boundary.ExperimentStatus;
 pub const Digest = boundary.Digest;
 pub const Error = @import("boundary/errors.zig").Error;
 pub const Capsule = functions.Capsule;
+pub const Checks = functions.Checks;
 pub const Views = functions.Views;
 pub const Analysis = functions.Analysis;
 pub const Instrumentation = functions.Instrumentation;

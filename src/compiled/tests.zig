@@ -13,6 +13,7 @@ test {
     _ = @import("w6_setup.zig");
     _ = @import("identity_tests.zig");
     _ = @import("plan_tests.zig");
+    _ = @import("checks_tests.zig");
     _ = @import("source_tests.zig");
     _ = @import("role_contract_tests.zig");
     _ = @import("certification_tests.zig");

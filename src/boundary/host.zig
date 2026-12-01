@@ -258,7 +258,7 @@ const State = struct {
     plans_max: usize,
     next_plan: usize = 0,
     certifier: ?u64 = null,
-    authorized: functions.Authorizations = .{},
+    ledger: *functions.Ledger,
     fences: [fence_capacity]residents.Pair = undefined,
     fence_count: usize = 0,
     saturated: bool = false,
@@ -412,13 +412,21 @@ pub fn createHost(
     builtin_allocator: std.mem.Allocator,
     capacities: Capacities,
     replay_capacity: u16,
+    shared: ?*functions.Checks,
 ) std.mem.Allocator.Error!*Host {
     const owner = try registry_allocator.create(State);
     errdefer registry_allocator.destroy(owner);
+    const ledger = if (shared) |checks| retained: {
+        const held = @import("checks.zig").ledger(checks);
+        held.retain();
+        break :retained held;
+    } else try functions.Ledger.create(registry_allocator);
+    errdefer ledger.release();
     owner.* = .{
         .plans_max = capacities.prepared,
         .registry_allocator = registry_allocator,
         .builtin_allocator = builtin_allocator,
+        .ledger = ledger,
         .objects = try .init(registry_allocator, .{
             capacities.prepared,
             capacities.resident,
@@ -448,7 +456,15 @@ pub fn HostOf(comptime compiler: type) type {
             allocator: std.mem.Allocator,
             capacities: boundary.Capacities,
         ) std.mem.Allocator.Error!*Self {
-            return createHost(Self, allocator, allocator, capacities, 0) catch |err|
+            return createHost(Self, allocator, allocator, capacities, 0, null) catch |err|
+                return errors.record(err);
+        }
+        pub fn createWithChecks(
+            allocator: std.mem.Allocator,
+            capacities: boundary.Capacities,
+            checks: *functions.Checks,
+        ) std.mem.Allocator.Error!*Self {
+            return createHost(Self, allocator, allocator, capacities, 0, checks) catch |err|
                 return errors.record(err);
         }
         pub fn destroy(self: *Self) error{Busy}!void {
@@ -458,6 +474,7 @@ pub fn HostOf(comptime compiler: type) type {
             for (owner.plans.items) |entry| entry.plan.release();
             owner.plans.deinit(allocator);
             if (owner.builtin) |*runtime| runtime.deinit();
+            owner.ledger.release();
             allocator.destroy(owner);
         }
         pub fn admitRuntime(
@@ -518,8 +535,8 @@ pub fn HostOf(comptime compiler: type) type {
         ) errors.Error!void {
             const held = try self.objects().lease(trusted.Artifact, runtime);
             defer held.leave();
-            const args = .{ scratch, held.object, functions.validation(policy) };
-            return functions.compilerCall(compiler, "validateWithPolicy", args);
+            const ledger = self.ownerState().ledger;
+            return functions.check(compiler, scratch, held.object, policy, ledger);
         }
         pub fn validateRuntimeAgainst(
             self: *Self,
@@ -532,8 +549,8 @@ pub fn HostOf(comptime compiler: type) type {
             const held = try table.lease(trusted.Artifact, candidate);
             defer held.leave();
             const parent = try table.resolve(trusted.Artifact, ancestor);
-            const args = .{ scratch, held.object, parent, functions.validation(policy) };
-            return functions.compilerCall(compiler, "validateAgainstWithPolicy", args);
+            const ledger = self.ownerState().ledger;
+            return functions.checkAgainst(compiler, scratch, held.object, parent, policy, ledger);
         }
         pub fn deriveRecord(
             self: *Self,
@@ -590,7 +607,7 @@ pub fn HostOf(comptime compiler: type) type {
         ) errors.Error!void {
             const owner = self.ownerState();
             assert(owner.objects.busy);
-            return functions.authorize(compiler, scratch, runtime, policy, &owner.authorized);
+            return functions.authorize(compiler, scratch, runtime, policy, owner.ledger);
         }
         pub fn derive(
             self: *Self,
@@ -1310,7 +1327,14 @@ pub fn Certification(comptime Host: type) type {
             capacities: Host.Capacities,
             replay_capacity: u16,
         ) std.mem.Allocator.Error!*Host {
-            return boundary.createHost(Host, allocator, allocator, capacities, replay_capacity);
+            return boundary.createHost(
+                Host,
+                allocator,
+                allocator,
+                capacities,
+                replay_capacity,
+                null,
+            );
         }
 
         pub fn openReplay(

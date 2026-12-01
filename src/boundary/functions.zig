@@ -16,6 +16,7 @@ const trusted = @import("../semantic/trusted.zig");
 const packaged = @import("../semantic_packaged.zig");
 const preparation = @import("../interpreter_v2/prepared.zig");
 const exported = @import("../semantic/exported_source.zig");
+const checks = @import("checks.zig");
 const functions = @This();
 
 const errors = @import("errors.zig");
@@ -166,43 +167,47 @@ pub const pinned: Digest = pinned: {
     break :pinned decoded;
 };
 
-pub const Authorizations = struct {
-    bindings: [capacity]Digest = undefined,
-    count: usize = 0,
-    next: usize = 0,
-
-    pub const capacity = 64;
-
-    fn holds(self: *const Authorizations, binding: Digest) bool {
-        assert(self.count <= capacity and self.next < capacity);
-        for (self.bindings[0..self.count]) |known| {
-            if (std.mem.eql(u8, &known, &binding)) return true;
-        }
-        return false;
-    }
-
-    fn record(self: *Authorizations, binding: Digest) void {
-        assert(!self.holds(binding));
-        self.bindings[self.next] = binding;
-        self.next = (self.next + 1) % capacity;
-        self.count = @min(self.count + 1, capacity);
-    }
-};
+pub const Checks = checks.Checks;
+pub const Ledger = checks.Ledger;
 
 pub fn authorize(
     comptime backend: type,
     scratch: Allocator,
     runtime: *const trusted.Artifact,
     policy: ValidationPolicy,
-    authorized: *Authorizations,
+    ledger: *Ledger,
 ) errors.Error!void {
     const identity = try errors.stable(runtime.identity());
     if (std.mem.eql(u8, &identity, &pinned)) return;
+    return check(backend, scratch, runtime, policy, ledger);
+}
+
+pub fn check(
+    comptime backend: type,
+    scratch: Allocator,
+    runtime: *const trusted.Artifact,
+    policy: ValidationPolicy,
+    ledger: *Ledger,
+) errors.Error!void {
     const checked = validation(policy);
-    const binding = authorization(backend, identity, checked);
-    if (authorized.holds(binding)) return;
+    const binding = authorization(backend, try errors.stable(runtime.identity()), checked);
+    if (ledger.holds(binding)) return;
     try compilerCall(backend, "validateWithPolicy", .{ scratch, runtime, checked });
-    authorized.record(binding);
+    ledger.record(binding);
+}
+
+pub fn checkAgainst(
+    comptime backend: type,
+    scratch: Allocator,
+    candidate: *const trusted.Artifact,
+    ancestor: *const trusted.Artifact,
+    policy: ValidationPolicy,
+    ledger: *Ledger,
+) errors.Error!void {
+    const checked = validation(policy);
+    const arguments = .{ scratch, candidate, ancestor, checked };
+    try compilerCall(backend, "validateAgainstWithPolicy", arguments);
+    ledger.record(authorization(backend, try errors.stable(candidate.identity()), checked));
 }
 
 fn authorization(
@@ -213,11 +218,26 @@ fn authorization(
     var hash = Sha256.init(.{});
     field(&hash, @typeName(backend));
     hash.update(&identity);
-    word(&hash, policy.work);
-    word(&hash, policy.approved_roots.len);
-    for (policy.approved_roots) |root| hash.update(&root);
-    field(&hash, policy.horos_package.?);
+    inline for (@typeInfo(legacy.ValidationPolicy).@"struct".field_names) |name| {
+        field(&hash, name);
+        bind(&hash, @field(policy, name));
+    }
     return hash.finalResult();
+}
+
+fn bind(hash: *Sha256, value: anytype) void {
+    switch (@TypeOf(value)) {
+        u64 => word(hash, value),
+        []const Digest => {
+            word(hash, value.len);
+            for (value) |digest| hash.update(&digest);
+        },
+        ?[]const u8 => if (value) |bytes| {
+            hash.update(&.{1});
+            field(hash, bytes);
+        } else hash.update(&.{0}),
+        else => @compileError("unbound validation policy type " ++ @typeName(@TypeOf(value))),
+    }
 }
 
 fn word(hash: *Sha256, value: u64) void {

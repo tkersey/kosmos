@@ -55,8 +55,15 @@ do not affect live objects made from them.
 runtime other than the packaged one with the Host's compiler under the caller's
 `ValidationPolicy`. The Host records each acceptance as a digest of the compiler,
 the artifact identity and every policy field, and reuses it while all three are
-unchanged. It records no refusal, so a refused runtime is validated again on
-every request.
+unchanged. `validateRuntime` reuses and records the same acceptance, and a
+successful `validateRuntimeAgainst` records the candidate's. It records no refusal,
+so a refused runtime is validated again on every request.
+
+Acceptances live in the Host's `Checks`. `Host.create` gives a Host private checks;
+`Host.createWithChecks` shares one `kosmos.Checks` between Hosts, so a worker Host
+that validates a candidate spares the execution Host that prepares it a second
+validation. A Host retains its checks until it is destroyed. Hosts on different threads may share
+checks whose allocator is thread-safe; a contended lookup proceeds as a miss.
 
 ## Host algebra
 

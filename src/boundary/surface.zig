@@ -6,6 +6,7 @@ const functions = @import("functions.zig");
 const runtime_types = @import("../interpreter_v2/runtime_types.zig");
 const session = @import("../semantic/session.zig");
 const trusted = @import("../semantic/trusted.zig");
+const checks = @import("checks.zig");
 
 pub fn Surface(comptime compiler: type) type {
     return struct {
@@ -51,6 +52,8 @@ fn DiagnosticsOf(comptime Host: type) type {
             return table.call(session.Prepared, prepared, session.Prepared.selection, .{});
         }
         pub const Certification = boundary.Certification(Host);
+        pub const CheckStatistics = checks.Statistics;
+        pub const checkStatistics = checks.statistics;
         pub const Physical = session.Resident.Physical;
         pub fn physical(host: *Host, resident: boundary.Resident) errors.Error!Physical {
             const held = try boundary.Access(Host).objects(host).lease(boundary.Running, resident);

@@ -16,6 +16,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Host` | opaque |  |
 | `kosmos.Host.Capacities` | struct | `{ prepared: u16, resident: u16, runtime: u16, experiment: u16 = 0 }` |
 | `kosmos.Host.create` | fn | `fn (Allocator, Host.Capacities) error{OutOfMemory}!*Host` |
+| `kosmos.Host.createWithChecks` | fn | `fn (Allocator, Host.Capacities, *Checks) error{OutOfMemory}!*Host` |
 | `kosmos.Host.destroy` | fn | `fn (*Host) error{Busy}!void` |
 | `kosmos.Host.admitRuntime` | fn | `fn (*Host, Allocator, []const u8, Digest) Error!RuntimeArtifact` |
 | `kosmos.Host.copyRuntime` | fn | `fn (*Host, RuntimeArtifact) Error!RuntimeArtifact` |
@@ -122,6 +123,10 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Capsule.producingRoot` | fn | `fn (Capsule.Record) Error!?Capsule.Reference` |
 | `kosmos.Capsule.readCommand` | fn | `fn (Allocator, []const u8) Error!Capsule.Command` |
 | `kosmos.Capsule.outerViewSchema` | fn | `fn (Allocator) Error![]u8` |
+| `kosmos.Checks` | opaque |  |
+| `kosmos.Checks.create` | fn | `fn (Allocator) error{OutOfMemory}!*Checks` |
+| `kosmos.Checks.retain` | fn | `fn (*Checks) *Checks` |
+| `kosmos.Checks.release` | fn | `fn (*Checks) void` |
 | `kosmos.Views` | namespace |  |
 | `kosmos.Views.Disclosure` | struct | `{ nodes: ?[]const bool = null, values: Views.ValueAccess = .none, blobs: []const Views.BlobRange = &.{}, snapshot: bool = false }` |
 | `kosmos.Views.ValueAccess` | union | `(enum(u2)) { none: void = 0, nodes: []const bool = 1, fields: []const Views.FieldSelection = 2 }` |
@@ -236,6 +241,8 @@ the last refusal reason, and the lockstep realization.
 | `kosmos.Diagnostics.Certification.fence` | fn | `fn (*Host, Diagnostics.Certification.Verdict) Error!void` |
 | `kosmos.Diagnostics.Certification.importFence` | fn | `fn (*Host, Diagnostics.Certification.Pair) Error!void` |
 | `kosmos.Diagnostics.Certification.fenced` | fn | `fn (*Host, Diagnostics.Certification.Pair) Error!bool` |
+| `kosmos.Diagnostics.CheckStatistics` | struct | `{ hits: u64, misses: u64, records: u64, contended: u64 }` |
+| `kosmos.Diagnostics.checkStatistics` | fn | `fn (*Checks) Diagnostics.CheckStatistics` |
 | `kosmos.Diagnostics.Physical` | struct | `{ executor: enum (u2) { base = 0, compiled = 1, direct = 2 }, segments: u64 = 0, projections: u64 = 0, discarded_transitions: u64 = 0, conversion_bytes: u64 = 0, deopts: compiled.session.Deopts = .{ .fuel = 0, .depth = 0, .allocation = 0, .reopts = 0, .blocked = 0, .retired = 0 } }` |
 | `kosmos.Diagnostics.physical` | fn | `fn (*Host, Resident) Error!Diagnostics.Physical` |
 | `kosmos.Diagnostics.observeStatistics` | fn | `fn (*Host, Resident) error{Busy, Capacity, Failure, GuestCutUnavailable, InvalidDisclosure, InvalidHandle, InvalidInput, InvalidState, Limit, OutOfMemory, PublicationUncertain, RegistryFull, UnauthorizedCapsule, Unsupported}!void` |
