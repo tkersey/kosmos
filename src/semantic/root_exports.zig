@@ -135,10 +135,24 @@ pub const Lease = struct {
     }
 };
 
+pub const Lock = struct {
+    state: std.atomic.Mutex = .unlocked,
+
+    pub fn acquire(self: *Lock, contended: *Counter) void {
+        if (self.state.tryLock()) return;
+        _ = contended.fetchAdd(1, .monotonic);
+        while (!self.state.tryLock()) std.atomic.spinLoopHint(); // tiger: event-loop
+    }
+
+    pub fn release(self: *Lock) void {
+        self.state.unlock();
+    }
+};
+
 pub const Exports = struct {
     allocator: Allocator,
     checker: Digest,
-    lock: std.atomic.Mutex = .unlocked,
+    lock: Lock = .{},
     entries: [capacity]?*Entry = @splat(null),
     next: usize = 0,
     hits: Counter = .init(0),
@@ -181,11 +195,8 @@ pub const Exports = struct {
     }
 
     fn find(self: *Exports, wanted: Digest) ?*Entry {
-        if (!self.lock.tryLock()) {
-            _ = self.contended.fetchAdd(1, .monotonic);
-            return null;
-        }
-        defer self.lock.unlock();
+        self.lock.acquire(&self.contended);
+        defer self.lock.release();
         const index = self.slot(wanted) orelse {
             _ = self.misses.fetchAdd(1, .monotonic);
             return null;
@@ -197,20 +208,14 @@ pub const Exports = struct {
     }
 
     fn holds(self: *Exports, wanted: Digest) bool {
-        if (!self.lock.tryLock()) {
-            _ = self.contended.fetchAdd(1, .monotonic);
-            return false;
-        }
-        defer self.lock.unlock();
+        self.lock.acquire(&self.contended);
+        defer self.lock.release();
         return self.slot(wanted) != null;
     }
 
     fn insert(self: *Exports, entry: *Entry) ?*Entry {
-        if (!self.lock.tryLock()) {
-            _ = self.contended.fetchAdd(1, .monotonic);
-            return entry;
-        }
-        defer self.lock.unlock();
+        self.lock.acquire(&self.contended);
+        defer self.lock.release();
         if (self.slot(entry.key) != null) return entry;
         const evicted = self.entries[self.next];
         self.entries[self.next] = entry;

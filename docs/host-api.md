@@ -124,7 +124,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Capsule.readCommand` | fn | `fn (Allocator, []const u8) Error!Capsule.Command` |
 | `kosmos.Capsule.outerViewSchema` | fn | `fn (Allocator) Error![]u8` |
 | `kosmos.Checks` | opaque |  |
-| `kosmos.Checks.create` | fn | `fn (Allocator) error{OutOfMemory}!*Checks` |
+| `kosmos.Checks.create` | fn | `fn () error{OutOfMemory}!*Checks` |
 | `kosmos.Checks.retain` | fn | `fn (*Checks) error{Capacity}!*Checks` |
 | `kosmos.Checks.release` | fn | `fn (*Checks) void` |
 | `kosmos.Views` | namespace |  |

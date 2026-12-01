@@ -413,7 +413,7 @@ pub fn createHost(
     capacities: Capacities,
     replay_capacity: u16,
 ) std.mem.Allocator.Error!*Host {
-    const ledger = try functions.Ledger.create(registry_allocator, null);
+    const ledger = try functions.Ledger.create(registry_allocator, false);
     errdefer ledger.release();
     return hostWith(
         Host,

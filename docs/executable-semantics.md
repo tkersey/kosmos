@@ -72,10 +72,13 @@ instead of rebuilding it. Plain validation of a root uses a kept export but neve
 builds one. A copy that the checks cannot allocate is not kept, and the call's result
 is unchanged.
 
-A Host retains its checks until it is destroyed, and `Checks.retain` refuses with
-`Capacity` rather than overflow its count. Hosts on different threads may share checks
-whose allocator is thread-safe; a contended lookup proceeds as a miss, so two Hosts may
-each build an export the other is building.
+`Checks.create` takes its memory from the operating system's page allocator, which any
+thread may use, so no Host allocator is ever reached from another Host's thread. The
+checks serialize their own lookups and insertions, release a kept export when its last
+reader finishes, and may be shared by Hosts on different threads. Two Hosts that miss
+the same root together each build it once on their own scratch; the first copy kept
+serves both afterwards. A Host retains its checks until it is destroyed, and
+`Checks.retain` refuses with `Capacity` rather than overflow its count.
 
 ## Host algebra
 

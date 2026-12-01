@@ -152,7 +152,7 @@ fn expectOutcome(expected: Outcome, actual: Outcome) !void {
 test "a Host sharing checks prepares a candidate another Host checked without checking again" {
     var fixtures = try Fixtures.init();
     defer fixtures.deinit();
-    const shared = try checks.Checks.create(a);
+    const shared = try checks.Checks.create();
     defer shared.release();
     const worker = try hostOf(.first, shared);
     defer destroyHost(worker);
@@ -176,7 +176,7 @@ test "a Host sharing checks prepares a candidate another Host checked without ch
 test "a shared verdict serves only its own policy, checker and artifact identity" {
     var fixtures = try Fixtures.init();
     defer fixtures.deinit();
-    const shared = try checks.Checks.create(a);
+    const shared = try checks.Checks.create();
     defer shared.release();
     const worker = try hostOf(.first, shared);
     defer destroyHost(worker);
@@ -210,7 +210,7 @@ test "a shared verdict serves only its own policy, checker and artifact identity
 test "a failed ancestry check records no verdict for another Host" {
     var fixtures = try Fixtures.init();
     defer fixtures.deinit();
-    const shared = try checks.Checks.create(a);
+    const shared = try checks.Checks.create();
     defer shared.release();
     const worker = try hostOf(.first, shared);
     defer destroyHost(worker);
@@ -239,7 +239,7 @@ test "every fixture prepares identically with and without a shared earlier check
         const isolated = try hostOf(.first, null);
         defer destroyHost(isolated);
         const expected = try prepared(isolated, bytes, policy);
-        const shared = try checks.Checks.create(a);
+        const shared = try checks.Checks.create();
         defer shared.release();
         const worker = try hostOf(.first, shared);
         defer destroyHost(worker);
@@ -252,7 +252,7 @@ test "every fixture prepares identically with and without a shared earlier check
 }
 
 test "the shared ledger evicts its oldest verdict at capacity and counts every lookup" {
-    const shared = try checks.Checks.create(a);
+    const shared = try checks.Checks.create();
     defer shared.release();
     const ledger = checks.ledger(shared);
     var bindings: [checks.Ledger.capacity + 1][32]u8 = undefined;
@@ -271,7 +271,7 @@ test "the shared ledger evicts its oldest verdict at capacity and counts every l
 }
 
 test "Hosts keep shared checks alive after the embedder releases its reference" {
-    const shared = try checks.Checks.create(a);
+    const shared = try checks.Checks.create();
     const first = try hostOf(.first, try shared.retain());
     shared.release();
     const second = try hostOf(.first, shared);
@@ -321,7 +321,7 @@ test "one rewrite through Hosts sharing checks builds and checks the root once" 
     var root = try facade.builtin(a);
     defer root.deinit();
     const proposal = try proposalFor(arena.allocator(), &root);
-    const shared = try checks.Checks.create(a);
+    const shared = try checks.Checks.create();
     defer shared.release();
     const deriver = try hostOf(.first, shared);
     defer destroyHost(deriver);
@@ -374,7 +374,7 @@ test "rewrites and checks agree byte for byte with and without a shared root exp
     defer destroyHost(isolated);
     var expected = try Chain.init(&fixtures, isolated);
     defer expected.deinit();
-    const shared = try checks.Checks.create(a);
+    const shared = try checks.Checks.create();
     defer shared.release();
     const warm = try hostOf(.first, shared);
     defer destroyHost(warm);
@@ -466,7 +466,7 @@ test "a shared root export that cannot be stored leaves every result as without 
     defer root.deinit();
     const proposal = try proposalFor(arena.allocator(), &root);
     var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
-    const shared = try checks.Checks.create(exhausted.allocator());
+    const shared = checks.handle(try checks.Ledger.create(exhausted.allocator(), true));
     defer shared.release();
     const host = try boundary.HostOf(First).createWithChecks(a, capacities, shared);
     defer destroyHost(host);
@@ -625,13 +625,13 @@ fn expectColdEqualsPrivate(trial: *const Trial, operation: Operation) !void {
     var index: usize = 0;
     while (index <= complete.allocations) : (index = following(index, complete.allocations)) {
         const private = try swept(trial, operation, null, index);
-        const shared = try checks.Checks.create(a);
+        const shared = try checks.Checks.create();
         defer shared.release();
         const cold = try swept(trial, operation, shared, index);
         errdefer std.debug.print("{t} at {d}: {any} {any}\n", .{ operation, index, private, cold });
         try private.expectEqual(cold);
     }
-    const shared = try checks.Checks.create(a);
+    const shared = try checks.Checks.create();
     defer shared.release();
     try complete.expectEqual(try swept(trial, operation, shared, std.math.maxInt(usize)));
     const warm = try swept(trial, operation, shared, std.math.maxInt(usize));
@@ -655,7 +655,7 @@ test "a root export the shared checks cannot keep leaves every result as without
         var index: usize = 1;
         while (true) : (index += 1) {
             var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
-            const shared = try checks.Checks.create(exhausted.allocator());
+            const shared = checks.handle(try checks.Ledger.create(exhausted.allocator(), true));
             defer shared.release();
             const actual = try swept(&trial, op, shared, std.math.maxInt(usize));
             try std.testing.expectEqualStrings(expected.failure, actual.failure);
@@ -668,6 +668,66 @@ test "a root export the shared checks cannot keep leaves every result as without
             try std.testing.expectEqual(0, kept);
         }
     }
+}
+
+const Sharer = struct {
+    trial: *const Trial,
+    shared: *checks.Checks,
+    start: *std.atomic.Value(bool),
+    derived: [32]u8 = @splat(0),
+    descendant: [32]u8 = @splat(0),
+    failure: ?anyerror = null,
+
+    fn run(self: *Sharer) void {
+        self.share() catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn share(self: *Sharer) !void {
+        while (!self.start.load(.acquire)) std.atomic.spinLoopHint(); // tiger: event-loop
+        const host = try hostOf(.first, self.shared);
+        defer destroyHost(host);
+        self.derived = try perform(self.trial, .derivation, host, a);
+        _ = try perform(self.trial, .ancestry, host, a);
+        self.descendant = try perform(self.trial, .descendant, host, a);
+        try expectOutcome(.{}, try prepared(host, self.trial.fixtures.candidate, .{}));
+    }
+};
+
+test "Hosts on several threads share one checks object and agree with a private Host" {
+    var trial: Trial = undefined;
+    try trial.init();
+    defer trial.deinit();
+    const isolated = try hostOf(.first, null);
+    defer destroyHost(isolated);
+    const derived = try perform(&trial, .derivation, isolated, a);
+    const descendant = try perform(&trial, .descendant, isolated, a);
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    var start: std.atomic.Value(bool) = .init(false);
+    var sharers: [4]Sharer = @splat(.{ .trial = &trial, .shared = shared, .start = &start });
+    var threads: [sharers.len]std.Thread = undefined;
+    var active: usize = 0;
+    defer {
+        start.store(true, .release);
+        for (threads[0..active]) |thread| thread.join();
+    }
+    for (&sharers, &threads) |*sharer, *thread| {
+        thread.* = try std.Thread.spawn(.{}, Sharer.run, .{sharer});
+        active += 1;
+    }
+    start.store(true, .release);
+    for (threads) |thread| thread.join();
+    active = 0;
+    for (sharers) |sharer| {
+        if (sharer.failure) |err| return err;
+        try std.testing.expectEqualSlices(u8, &derived, &sharer.derived);
+        try std.testing.expectEqualSlices(u8, &descendant, &sharer.descendant);
+    }
+    const observed = checks.statistics(shared).exports.?;
+    try std.testing.expect(observed.hits > 0);
+    try std.testing.expect(observed.retained_bytes > 0);
 }
 
 test "a retained root export holds one compact block and frees it on eviction" {

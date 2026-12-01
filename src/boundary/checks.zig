@@ -15,8 +15,8 @@ pub const Statistics = struct {
 };
 
 pub const Checks = opaque {
-    pub fn create(allocator: Allocator) Allocator.Error!*Checks {
-        return @ptrCast(try Ledger.create(allocator, .init(allocator)));
+    pub fn create() Allocator.Error!*Checks {
+        return handle(try Ledger.create(std.heap.page_allocator, true));
     }
 
     pub fn retain(self: *Checks) error{Capacity}!*Checks {
@@ -33,6 +33,10 @@ pub fn ledger(checks: *Checks) *Ledger {
     return @ptrCast(@alignCast(checks));
 }
 
+pub fn handle(owner: *Ledger) *Checks {
+    return @ptrCast(owner);
+}
+
 pub fn statistics(checks: *Checks) Statistics {
     return ledger(checks).observe();
 }
@@ -41,7 +45,7 @@ pub const Ledger = struct {
     allocator: Allocator,
     exports: ?root_exports.Exports,
     references: std.atomic.Value(usize) = .init(1),
-    lock: std.atomic.Mutex = .unlocked,
+    lock: root_exports.Lock = .{},
     bindings: [capacity]Digest = undefined,
     count: usize = 0,
     next: usize = 0,
@@ -52,9 +56,12 @@ pub const Ledger = struct {
 
     pub const capacity = 64;
 
-    pub fn create(allocator: Allocator, exports: ?root_exports.Exports) Allocator.Error!*Ledger {
+    pub fn create(allocator: Allocator, sharing: bool) Allocator.Error!*Ledger {
         const self = try allocator.create(Ledger);
-        self.* = .{ .allocator = allocator, .exports = exports };
+        self.* = .{
+            .allocator = allocator,
+            .exports = if (sharing) .init(allocator) else null,
+        };
         return self;
     }
 
@@ -85,22 +92,16 @@ pub const Ledger = struct {
     }
 
     pub fn holds(self: *Ledger, binding: Digest) bool {
-        if (!self.lock.tryLock()) {
-            _ = self.contended.fetchAdd(1, .monotonic);
-            return false;
-        }
-        defer self.lock.unlock();
+        self.lock.acquire(&self.contended);
+        defer self.lock.release();
         const found = self.find(binding);
         _ = (if (found) &self.hits else &self.misses).fetchAdd(1, .monotonic);
         return found;
     }
 
     pub fn record(self: *Ledger, binding: Digest) void {
-        if (!self.lock.tryLock()) {
-            _ = self.contended.fetchAdd(1, .monotonic);
-            return;
-        }
-        defer self.lock.unlock();
+        self.lock.acquire(&self.contended);
+        defer self.lock.release();
         if (self.find(binding)) return;
         self.bindings[self.next] = binding;
         self.next = (self.next + 1) % capacity;
