@@ -442,6 +442,14 @@ fn expectUnderstatedPump(
     const event = try expectSlices(host, prepared, simultaneous);
     try std.testing.expectEqual(1, event.mismatch.step);
     try std.testing.expectEqual(attempts.Field.event, event.mismatch.field);
+    @memcpy(steps, value.steps);
+    try std.testing.expect(steps[2].input == .pump and steps[2].work > 8);
+    steps[2].work = 1;
+    const long = try projection.encode(attempts.Record, a, wrong);
+    defer a.free(long);
+    const late = try expectSlices(host, prepared, long);
+    try std.testing.expectEqual(2, late.mismatch.step);
+    try std.testing.expectEqual(attempts.Field.work, late.mismatch.field);
 }
 
 fn expectFailedReplay(host: *Host, prepared: boundary.Prepared, record: []const u8) !void {
