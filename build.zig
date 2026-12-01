@@ -500,7 +500,7 @@ fn authenticatedSource(
 
 const fetch_environment = [_][]const u8{
     "PATH",        "http_proxy", "HTTP_PROXY", "https_proxy",
-    "HTTPS_PROXY", "all_proxy",  "ALL_PROXY",
+    "HTTPS_PROXY", "all_proxy",  "ALL_PROXY",  "ZIG_DEBUG_CMD",
 };
 
 fn declareEnvironment(b: *std.Build, run: *std.Build.Step.Run, names: []const []const u8) void {
