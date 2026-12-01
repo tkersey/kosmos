@@ -333,10 +333,14 @@ const Dependencies = struct {
 
 fn configureRecoveryPrefetch(b: *std.Build, options: Options, deps: Dependencies) void {
     const prefetch = b.step("prefetch-recovery", "Install both pinned Horos sources for --system");
-    inline for (.{
-        .{ deps.source, options.package.dependencies.horos.hash },
-        .{ deps.recovery_source, options.package.horos_recovery.hash },
-    }) |package| {
+    const ordinary = .{ deps.source, options.package.dependencies.horos.hash };
+    const recovery = .{ deps.recovery_source, options.package.horos_recovery.hash };
+    const packages = if (comptime std.mem.eql(
+        u8,
+        options.package.horos_recovery.hash,
+        options.package.dependencies.horos.hash,
+    )) .{ordinary} else .{ ordinary, recovery };
+    inline for (packages) |package| {
         const install = b.addInstallDirectory(.{
             .source_dir = package[0],
             .install_dir = .prefix,
