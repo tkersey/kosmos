@@ -109,6 +109,7 @@ pub const Session = struct {
     discarded_transitions: u64 = 0,
     conversion_bytes: u64 = 0,
     retired: bool = false,
+    ahead: bool = true,
 
     storage_statistics: @FieldType(@FieldType(base.Session, "store"), "statistics") = null,
     entry_counter: ?base.Counter = null,
@@ -327,6 +328,7 @@ pub const Session = struct {
             &executor.heap,
             self.limits.main,
         );
+        executor.main.ahead = if (self.ahead) self.code.ahead[0] else null;
         executor.projector = null;
         if (self.code.roleImage(.projector)) |helper| {
             executor.projector = engine.Engine.dormant(
@@ -335,6 +337,7 @@ pub const Session = struct {
                 &executor.heap,
                 self.limits.projector,
             );
+            executor.projector.?.ahead = if (self.ahead) self.code.ahead[1] else null;
         }
         self.executor = executor;
         return executor;

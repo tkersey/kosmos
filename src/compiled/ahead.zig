@@ -1,0 +1,437 @@
+// Copyright (c) 2026 World contributors. MIT license.
+const std = @import("std");
+const kci = @import("kci.zig");
+const repr = @import("repr.zig");
+const lower = @import("lower.zig");
+const tables = @import("tables.zig");
+const plan = @import("ahead_plan.zig");
+const engine = @import("engine.zig");
+const Engine = engine.Engine;
+const Error = engine.Error;
+const Outcome = engine.Outcome;
+const Word = repr.Word;
+
+pub const generate = @import("ahead_generate.zig");
+const registry = @import("ahead_registry");
+pub const entries: []const tables.Entry = &registry.load(tables.Entry);
+
+pub const run_bit: u32 = 1 << 31;
+pub const trap_word: Word = 0xdead_beef_dead_beef;
+
+pub const Mode = enum { plain, trapped };
+
+pub const Exit = union(enum) {
+    frame,
+    done: Error!Outcome,
+
+    pub inline fn stop(self: *Exit, result: Error!Outcome) void {
+        self.* = .{ .done = result };
+    }
+};
+
+pub const Departure = enum {
+    fuel,
+    fault,
+    call,
+    tail,
+    local_tail,
+    returned,
+    completed,
+    perform,
+    fail,
+    yield,
+};
+
+pub const Coverage = struct {
+    codes: std.EnumSet(kci.Code) = .empty,
+    exits: std.EnumSet(Departure) = .empty,
+};
+
+pub var coverage: Coverage = .{};
+pub const Role = enum { main, projector };
+
+pub const mode: Mode = if (registry.trap) .trapped else .plain;
+
+const Shape = struct {
+    entered: []const bool,
+    members: []const []const u32,
+    continuations: []const u32,
+};
+
+fn shapeOf(comptime K: *const tables.Tables) Shape {
+    comptime {
+        @setEvalBranchQuota(1 << 26);
+        var entered: [K.blocks.len]bool = @splat(false);
+        for (K.functions) |function| {
+            if (K.reachable[function.entry]) entered[function.entry] = true;
+        }
+        var seen: [K.edges.len]bool = @splat(false);
+        var continuations: [K.edges.len]u32 = undefined;
+        var count: usize = 0;
+        for (K.blocks, 0..) |block, bid| {
+            if (!K.reachable[bid]) continue;
+            const op = K.ops[block.terminator()];
+            const edge = switch (op.code) {
+                .call, .perform => op.alternate,
+                .yield_value => op.target,
+                else => continue,
+            };
+            entered[K.edges[edge].block] = true;
+            if (op.code != .call or seen[edge]) continue;
+            seen[edge] = true;
+            continuations[count] = edge;
+            count += 1;
+        }
+        const frozen_entered = entered;
+        const frozen_continuations: [count]u32 = continuations[0..count].*;
+        return .{
+            .entered = &frozen_entered,
+            .members = membersOf(K),
+            .continuations = &frozen_continuations,
+        };
+    }
+}
+
+fn membersOf(comptime K: *const tables.Tables) []const []const u32 {
+    comptime {
+        @setEvalBranchQuota(1 << 26);
+        var counts: [K.functions.len]usize = @splat(0);
+        for (K.homes, K.reachable) |home, reachable| {
+            if (reachable) counts[home] += 1;
+        }
+        var starts: [K.functions.len + 1]usize = undefined;
+        starts[0] = 0;
+        for (counts, 0..) |count, f| starts[f + 1] = starts[f] + count;
+        var order: [starts[K.functions.len]]u32 = undefined;
+        var cursor = starts;
+        for (K.homes, K.reachable, 0..) |home, reachable, bid| {
+            if (!reachable) continue;
+            order[cursor[home]] = bid;
+            cursor[home] += 1;
+        }
+        const frozen = order;
+        var members: [K.functions.len][]const u32 = undefined;
+        for (&members, 0..) |*member, f| member.* = frozen[starts[f]..starts[f + 1]];
+        const result = members;
+        return &result;
+    }
+}
+
+fn Tags(comptime values: []const u32) type {
+    comptime {
+        @setEvalBranchQuota(1 << 26);
+        var names: [values.len][]const u8 = undefined;
+        for (values, &names) |value, *name| name.* = std.fmt.comptimePrint("{d}", .{value});
+        const frozen = values[0..values.len].*;
+        return @Enum(u32, .nonexhaustive, &names, &frozen);
+    }
+}
+
+pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
+    return struct {
+        const s: tables.Fixed(K) = .{};
+        const shape = shapeOf(K);
+        const Continuations = Tags(shape.continuations);
+        const Local = *const fn (*Engine, *Exit) void;
+        const locals: [K.functions.len]?Local = table: {
+            @setEvalBranchQuota(1 << 26);
+            var result: [K.functions.len]?Local = @splat(null);
+            for (K.functions, &result, 0..) |function, *entry, f| {
+                if (K.reachable[function.entry]) entry.* = &Function(f).run;
+            }
+            break :table result;
+        };
+
+        fn Function(comptime f: u32) type {
+            return struct {
+                fn run(e: *Engine, exit: *Exit) void {
+                    @call(.always_inline, local, .{ f, e, exit });
+                }
+            };
+        }
+
+        pub fn run(e: *Engine) Error!Outcome {
+            while (true) { // tiger: event-loop
+                const function = e.frames[e.depth].function;
+                if (function >= locals.len) return error.InvalidState;
+                const entry = locals[function] orelse return error.InvalidState;
+                var exit: Exit = .frame;
+                entry(e, &exit);
+                switch (exit) {
+                    .frame => {},
+                    .done => |result| return result,
+                }
+            }
+        }
+
+        fn Labels(comptime f: u32) type {
+            comptime {
+                @setEvalBranchQuota(1 << 26);
+                const members = shape.members[f];
+                var values: [members.len * 2]u32 = undefined;
+                var count: usize = 0;
+                for (members) |bid| {
+                    if (shape.entered[bid]) {
+                        values[count] = bid;
+                        count += 1;
+                    }
+                    values[count] = bid | run_bit;
+                    count += 1;
+                }
+                return Tags(values[0..count]);
+            }
+        }
+
+        fn width(comptime f: u32) usize {
+            return @max(K.functions[f].slots, 1);
+        }
+
+        fn local(comptime f: u32, e: *Engine, exit: *Exit) void {
+            @setEvalBranchQuota(1 << 26);
+            const L = Labels(f);
+            var words: [width(f)]Word = undefined;
+            if (form == .trapped) @memset(&words, trap_word);
+            const frame: Engine.Locals = .{ .words = &words };
+            b: switch (@as(L, @fromBackingInt(@intCast(e.entering)))) {
+                inline else => |tag| {
+                    const value = @backingInt(tag);
+                    if (comptime value & run_bit == 0) {
+                        load(e, &words, K.live[value]);
+                        continue :b @as(L, @fromBackingInt(@intCast(value | run_bit)));
+                    }
+                    const bid = comptime value & ~run_bit;
+                    const stopped = body(f, e, &words, bid) catch |err| return exit.stop(err);
+                    if (stopped) |outcome| return exit.stop(outcome);
+                    const ip = comptime K.blocks[bid].terminator();
+                    const op = comptime K.ops[ip];
+                    switch (comptime op.code) {
+                        .jump => continue :b jump(L, e, &words, op.target),
+                        .branch => if (e.truth(op, &words))
+                            continue :b jump(L, e, &words, op.target)
+                        else
+                            continue :b jump(L, e, &words, op.alternate),
+                        .unpack_product => {
+                            _ = e.unpack(s, op, &words);
+                            continue :b label(L, K.edges[op.target].block);
+                        },
+                        .switch_variant => {
+                            const cases = comptime s.list(u32, op.list);
+                            const case = e.variantCase(s, op, &words) catch |err|
+                                return exit.stop(err);
+                            switch (case) {
+                                inline 0...cases.len - 1 => |t| {
+                                    _ = e.variantEdge(s, op, t, &words);
+                                    continue :b label(L, K.edges[cases[t]].block);
+                                },
+                                else => return exit.stop(error.InvalidState),
+                            }
+                        },
+                        .tail_call => if (comptime op.target == f) {
+                            var buffer: [op.operands.len]Word = undefined;
+                            _ = e.replace(s, op, frame, frame, &buffer) catch |err|
+                                return exit.stop(err);
+                            mark(.local_tail);
+                            continue :b label(L, K.functions[f].entry);
+                        } else {
+                            leave(f, e, &words, bid, op) catch |err| return exit.stop(err);
+                            return @call(.always_tail, comptime locals[op.target].?, .{ e, exit });
+                        },
+                        .call => {
+                            leave(f, e, &words, bid, op) catch |err| return exit.stop(err);
+                            return @call(.always_tail, comptime locals[op.target].?, .{ e, exit });
+                        },
+                        else => {
+                            const result = stop(f, e, &words, bid, op) catch |err|
+                                return exit.stop(err);
+                            if (result) |outcome| exit.stop(outcome);
+                            return;
+                        },
+                    }
+                },
+                _ => return exit.stop(error.InvalidState),
+            }
+        }
+
+        inline fn label(comptime L: type, comptime bid: u32) L {
+            return @fromBackingInt(@intCast(bid | run_bit));
+        }
+
+        inline fn jump(comptime L: type, e: *Engine, words: [*]Word, comptime edge: u32) L {
+            _ = e.transfer(s, words, edge, 0, null);
+            return label(L, K.edges[edge].block);
+        }
+
+        inline fn body(
+            comptime f: u32,
+            e: *Engine,
+            words: *[width(f)]Word,
+            comptime bid: u32,
+        ) Error!?Outcome {
+            const block = comptime K.blocks[bid];
+            if (form == .trapped) coverage.codes.setUnion(comptime codes(bid));
+            _ = e.charge(s, bid) catch |err| {
+                store(f, e, words, K.live[bid]);
+                mark(.fuel);
+                return err;
+            };
+            inline for (block.ip..comptime block.terminator()) |ip| {
+                const op = comptime K.ops[ip];
+                const view: Engine.Locals = .{ .words = words };
+                const arguments = .{ e, s, op.code, @as(comptime_int, ip), view };
+                const outcome = try @call(.always_inline, Engine.evaluate, arguments);
+                if (outcome) |failure| {
+                    if (comptime K.faults[ip]) store(f, e, words, K.stops[ip]);
+                    mark(.fault);
+                    return e.failAt(ip, failure);
+                }
+            }
+            return null;
+        }
+
+        inline fn leave(
+            comptime f: u32,
+            e: *Engine,
+            words: *[width(f)]Word,
+            comptime bid: u32,
+            comptime op: kci.Op,
+        ) Error!void {
+            const frame: Engine.Locals = .{ .words = words };
+            switch (op.code) {
+                .call => {
+                    store(f, e, words, K.spills[bid]);
+                    mark(.call);
+                    _ = try e.invoke(s, op, frame);
+                },
+                .tail_call => {
+                    mark(.tail);
+                    _ = try e.replace(s, op, frame, Engine.Window{}, e.wordScratch().ptr);
+                },
+                else => comptime unreachable,
+            }
+            e.entering = K.functions[op.target].entry;
+        }
+
+        inline fn stop(
+            comptime f: u32,
+            e: *Engine,
+            words: *[width(f)]Word,
+            comptime bid: u32,
+            comptime op: kci.Op,
+        ) Error!?Outcome {
+            const ip = comptime K.blocks[bid].terminator();
+            switch (op.code) {
+                .return_value => {
+                    const back = e.finish(s, op, words) orelse {
+                        mark(.completed);
+                        return .{ .completed = .{ .word = words[op.slot], .schema = op.schema } };
+                    };
+                    mark(.returned);
+                    e.entering = try resumeEdge(e, back.continuation, back.returned);
+                    return null;
+                },
+                .perform => {
+                    store(f, e, words, K.spills[bid]);
+                    mark(.perform);
+                    return e.request(s, op, words);
+                },
+                .fail => {
+                    store(f, e, words, K.stops[ip]);
+                    mark(.fail);
+                    return e.failing(s, ip, op, words);
+                },
+                .yield_value => {
+                    const destination = comptime K.edges[op.target].block;
+                    _ = e.transfer(s, words, op.target, 0, null);
+                    store(f, e, words, K.live[destination]);
+                    e.entering = destination;
+                    mark(.yield);
+                    return .yielded;
+                },
+                else => comptime unreachable,
+            }
+        }
+
+        inline fn mark(comptime kind: Departure) void {
+            if (form == .trapped) coverage.exits.insert(kind);
+        }
+
+        fn codes(comptime bid: u32) std.EnumSet(kci.Code) {
+            var result: std.EnumSet(kci.Code) = .empty;
+            const block = K.blocks[bid];
+            for (block.ip..block.terminator() + 1) |ip| result.insert(K.ops[ip].code);
+            return result;
+        }
+
+        fn resumeEdge(e: *Engine, continuation: u32, returned: Word) Error!u32 {
+            if (comptime shape.continuations.len == 0) return error.InvalidState;
+            return switch (@as(Continuations, @fromBackingInt(@intCast(continuation)))) {
+                inline else => |edge| e.transfer(s, e.window(), @backingInt(edge), returned, null),
+                _ => error.InvalidState,
+            };
+        }
+
+        inline fn load(e: *Engine, words: [*]Word, comptime row: kci.Range) void {
+            const window = e.window();
+            inline for (comptime row.of(u32, K.rows)) |slot| words[slot] = window[slot];
+        }
+
+        inline fn store(
+            comptime f: u32,
+            e: *Engine,
+            words: *[width(f)]Word,
+            comptime row: kci.Range,
+        ) void {
+            const window = e.window();
+            const slots = comptime row.of(u32, K.rows);
+            inline for (slots) |slot| window[slot] = words[slot];
+            if (form != .trapped) return;
+            inline for (0..K.functions[f].slots) |slot| {
+                if (comptime std.mem.indexOfScalar(u32, slots, slot) == null)
+                    window[slot] = trap_word;
+            }
+        }
+    };
+}
+
+pub fn bind(
+    allocator: std.mem.Allocator,
+    artifact: [32]u8,
+    code_plan: [32]u8,
+    role: Role,
+    compiled: *const lower.Compiled,
+) !?Engine.Ahead {
+    inline for (entries) |*entry| {
+        if (std.mem.eql(u8, &entry.artifact, &artifact) and
+            std.mem.eql(u8, &entry.plan, &code_plan))
+        {
+            const K = switch (role) {
+                .main => &entry.main,
+                .projector => &entry.projector,
+            };
+            if (!try matches(allocator, K, compiled)) return null;
+            return switch (role) {
+                .main => bound(&entry.main),
+                .projector => bound(&entry.projector),
+            };
+        }
+    }
+    return null;
+}
+
+fn bound(comptime K: *const tables.Tables) Engine.Ahead {
+    return Skeleton(K, mode).run;
+}
+
+pub fn matches(
+    allocator: std.mem.Allocator,
+    compiled_in: *const tables.Tables,
+    compiled: *const lower.Compiled,
+) !bool {
+    var derived = try plan.Derived.of(allocator, compiled);
+    defer derived.deinit(allocator);
+    const layouts = try plan.layouts(allocator, compiled);
+    defer allocator.free(layouts.kinds);
+    defer allocator.free(layouts.children);
+    const local = plan.tablesOf(compiled, layouts, &derived);
+    return plan.same(compiled_in, &local);
+}

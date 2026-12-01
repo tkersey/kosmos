@@ -178,6 +178,7 @@ pub const Prepared = struct {
     plan: ?*Plan = null,
     binding: ?*Binding = null,
     force_base: bool = true,
+    ahead: bool = true,
     pub fn init(a: std.mem.Allocator, image: []const u8) Error!Prepared {
         return initRealization(a, image, runtime_types.default_realization);
     }
@@ -255,6 +256,7 @@ pub const Prepared = struct {
             .realization = self.realization,
             .plan = if (self.plan) |plan| plan.retain() else null,
             .force_base = self.force_base,
+            .ahead = self.ahead,
             .binding = if (self.binding) |owned| owned.retain() else null,
         };
     }
@@ -309,6 +311,7 @@ pub const Prepared = struct {
             .code = try self.code(),
             .binding = self.binding,
             .literals = if (self.plan) |plan| plan.baseLiterals() else null,
+            .ahead = self.ahead,
         };
     }
     pub fn baseReference(self: *const Prepared) Prepared {

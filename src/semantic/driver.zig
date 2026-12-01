@@ -39,6 +39,7 @@ pub const Preparation = struct {
     code: ?*CompiledCode = null,
     binding: ?*Binding = null,
     literals: ?LiteralLease = null,
+    ahead: bool = true,
 };
 const Compiled = if (compiled_code.supported) compiled.Session else noreturn;
 const CompiledTransaction = if (compiled_code.supported) compiled.Session.Transaction else noreturn;
@@ -330,6 +331,9 @@ pub const Driver = struct {
         const program = try bind(a, &lease, executed, plan.binding);
         errdefer if (program) |owned| owned.release();
         var outer = try startExecutor(a, executed, input, plan.code, program);
+        if (compiled_code.supported) if (outer == .compiled) {
+            outer.compiled.ahead = plan.ahead;
+        };
         attachBaseLiterals(&outer, executed, plan.literals);
         return .{
             .allocator = a,

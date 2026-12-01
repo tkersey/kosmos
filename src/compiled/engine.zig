@@ -74,6 +74,8 @@ fn Scratch(comptime T: type, comptime capacity: usize) type {
 }
 
 pub const Engine = struct {
+    pub const Ahead = *const fn (*Engine) Error!Outcome;
+
     allocator: std.mem.Allocator,
     compiled: *const lower.Compiled,
     image: *const kci.Image,
@@ -98,6 +100,7 @@ pub const Engine = struct {
     fuel: u64 = 0,
     hard_limit: bool = false,
     state: State = .idle,
+    ahead: ?Ahead = null,
     scratch_ready: bool = false,
     operand_scratch: Scratch(Native, kci.operands_max) = .{ .common = undefined },
     word_scratch: Scratch(Word, kci.operands_max) = .{ .common = undefined },
@@ -354,7 +357,7 @@ pub const Engine = struct {
         self.hard_limit = hard_limit;
         self.fuel = fuel;
         errdefer self.state = .poisoned;
-        const outcome = try self.dispatch();
+        const outcome = if (self.ahead) |ahead| try ahead(self) else try self.dispatch();
         self.state = switch (outcome) {
             .requested => .parked,
             .yielded => .yielded,

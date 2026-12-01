@@ -6,6 +6,7 @@ const source_identity = @import("../semantic/source_identity.zig");
 
 pub const contract = "kosmos.base-compiler/2";
 pub const tier = "T";
+pub const ahead_tier = "A";
 pub const target = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag) ++ "-" ++
     @tagName(builtin.abi);
 
@@ -44,6 +45,20 @@ pub fn over(
     }
     frame(&hash, tier);
     frame(&hash, arch_os_abi);
+    return hash.finalResult();
+}
+
+pub fn ahead(tier_digest: [32]u8) [32]u8 {
+    return aheadOf(tier_digest, builtin.zig_version_string, @tagName(builtin.mode));
+}
+
+pub fn aheadOf(tier_digest: [32]u8, zig_version: []const u8, mode: []const u8) [32]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    frame(&hash, contract);
+    frame(&hash, &tier_digest);
+    frame(&hash, ahead_tier);
+    frame(&hash, zig_version);
+    frame(&hash, mode);
     return hash.finalResult();
 }
 

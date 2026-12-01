@@ -369,6 +369,7 @@ const Dependencies = struct {
     recovery_kosmos: *std.Build.Module,
     selection: *std.Build.Step.Options,
     compiler: CompilerOptions,
+    ahead_empty: *std.Build.Module,
 };
 
 fn configureRecoveryPrefetch(b: *std.Build, options: Options, deps: Dependencies) void {
@@ -446,6 +447,8 @@ fn configureDependencies(b: *std.Build, options: Options) ?Dependencies {
         .imports = &.{.{ .name = "horos_data", .module = data }},
     });
     recovery_kosmos.addOptions("kosmos_selection", compilerSelection(b, true, reverse));
+    const ahead_empty = aheadRegistry(b, null, &.{}, false);
+    recovery_kosmos.addImport("ahead_registry", ahead_empty);
 
     return .{
         .source = source,
@@ -459,6 +462,7 @@ fn configureDependencies(b: *std.Build, options: Options) ?Dependencies {
         .recovery_kosmos = recovery_kosmos,
         .selection = selection,
         .compiler = compilerOptions(b, options),
+        .ahead_empty = ahead_empty,
     };
 }
 
@@ -610,6 +614,7 @@ const HostModules = struct {
     runtime_bindings: []const u8,
     compiler_options: *std.Build.Step.Options,
     diagnostic_fixture: *std.Build.Module,
+    ahead: *std.Build.Module,
 
     fn bindRecovery(self: HostModules, module: *std.Build.Module) void {
         module.addImport("horos_recovery", self.recovery);
@@ -618,6 +623,7 @@ const HostModules = struct {
 
     fn bindCompiler(self: HostModules, module: *std.Build.Module) void {
         module.addOptions("compiler_options", self.compiler_options);
+        module.addImport("ahead_registry", self.ahead);
     }
 };
 
@@ -687,6 +693,7 @@ fn configureHostModules(b: *std.Build, options: Options, dependencies: Dependenc
         .runtime_bindings = runtimeBindings(b, options, sources) catch |err|
             std.debug.panic("runtime bindings: {t}", .{err}),
         .compiler_options = dependencies.compiler.host,
+        .ahead = dependencies.ahead_empty,
         .diagnostic_fixture = diagnostic_fixture,
     };
 }
@@ -852,6 +859,7 @@ const Publication = struct {
     packaged_runtime: *std.Build.Module,
     selection: *std.Build.Step.Options,
     compiler: *std.Build.Step.Options,
+    ahead: *std.Build.Module,
 
     fn sources(self: Publication, b: *std.Build, root: []const u8) *std.Build.Module {
         const module = b.createModule(.{
@@ -866,6 +874,7 @@ const Publication = struct {
         });
         module.addOptions("kosmos_selection", self.selection);
         module.addOptions("compiler_options", self.compiler);
+        module.addImport("ahead_registry", self.ahead);
         return module;
     }
 };
@@ -903,6 +912,7 @@ fn configurePublication(
         .packaged_runtime = runtime_modules.packaged_runtime,
         .selection = dependencies.selection,
         .compiler = dependencies.compiler.host,
+        .ahead = dependencies.ahead_empty,
     };
     const publication_bench = b.addExecutable(.{
         .name = "publication-bench",
@@ -1413,6 +1423,7 @@ fn configureCompiled(
     wasm_modules: WasmModules,
 ) void {
     configureCompiledBenchmark(b, options, dependencies, runtime_modules);
+    configureAhead(b, options, dependencies, publication, runtime_modules);
     const tests = b.addTest(.{ .root_module = sweptTests(b, publication, false) });
     const run = b.addRunArtifact(tests);
     run.has_side_effects = true;
@@ -1477,6 +1488,7 @@ fn meteredPublicationWasm(
     ));
     module.addImport("packaged_runtime", wasm.packaged_runtime);
     module.addOptions("compiler_options", deps.compiler.kernel);
+    module.addImport("ahead_registry", deps.ahead_empty);
     module.addOptions("kosmos_selection", deps.selection);
     module.export_symbol_names = &.{ "metered_publication", "handoff_buffer", "receive_handoff" };
     const exe = b.addExecutable(.{ .name = "metered-publication", .root_module = module });
@@ -1526,6 +1538,7 @@ fn configureCompiledBenchmark(
         },
     }) });
     exe.root_module.addOptions("compiler_options", dependencies.compiler.ordinary);
+    exe.root_module.addImport("ahead_registry", dependencies.ahead_empty);
     exe.root_module.addOptions("kosmos_selection", dependencies.selection);
     const install = b.addInstallArtifact(exe, .{});
     b.step("compiled-bench", "Install the compiled W6 replay and benchmark executable")
@@ -1543,6 +1556,7 @@ fn configureCompiledBenchmark(
         dependencies.compiler.strict
     else
         dependencies.compiler.ordinary);
+    fuzzer.root_module.addImport("ahead_registry", dependencies.ahead_empty);
     const install_fuzzer = b.addInstallArtifact(fuzzer, .{});
     b.step("compiled-fuzz", "Install the compiled differential fuzzer (seed range)")
         .dependOn(&install_fuzzer.step);
@@ -1661,6 +1675,7 @@ fn configureRegistry(
         });
         kosmos.addOptions("kosmos_selection", publication.selection);
         kosmos.addOptions("compiler_options", publication.compiler);
+        kosmos.addImport("ahead_registry", publication.ahead);
         const host_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("test/v2/native_publication.zig"),
             .target = host,
@@ -1737,6 +1752,7 @@ fn configureWasmModules(
         dependencies.compiler.kernel_direct
     else
         dependencies.compiler.kernel);
+    current_module.addImport("ahead_registry", dependencies.ahead_empty);
     current_module.addOptions("kernel_options", current_options);
     current_module.addOptions("kosmos_selection", dependencies.selection);
 
@@ -1832,6 +1848,7 @@ fn configureIdentityChecks(
         });
         const compiler = if (wasm) deps.compiler.kernel else deps.compiler.host;
         module.addOptions("compiler_options", compiler);
+        module.addImport("ahead_registry", deps.ahead_empty);
         module.addImport("horos_data", if (wasm) modules.wasm_data else deps.host_data);
         module.addAnonymousImport("width_fixture", .{
             .root_source_file = b.path("test/direct/release-9.3.0/loop.bpi3"),
@@ -2670,6 +2687,7 @@ const closure_modules = [_][]const u8{
     "horos",
     "horos_data",
     "compiler_options",
+    "ahead_registry",
 };
 
 const CompilerOptions = struct {
@@ -2887,4 +2905,117 @@ fn relativeTo(
 
 fn earlierPath(_: void, left: []const u8, right: []const u8) bool {
     return std.mem.lessThan(u8, left, right);
+}
+
+const AheadRoot = struct { path: std.Build.LazyPath, name: []const u8 };
+
+fn aheadRegistry(
+    b: *std.Build,
+    generator: ?*std.Build.Step.Compile,
+    roots: []const AheadRoot,
+    trap: bool,
+) *std.Build.Module {
+    var text: std.ArrayList(u8) = .empty;
+    text.print(b.allocator, "pub const trap = {};\npub const trace = {};\n", .{ trap, trap }) catch
+        @panic("OOM");
+    text.print(b.allocator, "pub fn load(comptime Entry: type) [{d}]Entry {{\n", .{roots.len}) catch
+        @panic("OOM");
+    text.appendSlice(b.allocator, "    return .{") catch @panic("OOM");
+    for (0..roots.len) |index|
+        text.print(b.allocator, " @import(\"ahead_{d}\"),", .{index}) catch @panic("OOM");
+    text.appendSlice(b.allocator, " };\n}\n") catch @panic("OOM");
+    const files = b.addWriteFiles();
+    const module = b.createModule(.{
+        .root_source_file = files.add("ahead_registry.zig", text.items),
+    });
+    for (roots, 0..) |root, index| {
+        const run = b.addRunArtifact(generator.?);
+        run.addFileArg(root.path);
+        run.addArg(root.name);
+        const tables = run.addOutputFileArg(b.fmt("ahead_{d}.zon", .{index}));
+        module.addAnonymousImport(b.fmt("ahead_{d}", .{index}), .{ .root_source_file = tables });
+    }
+    return module;
+}
+
+fn aheadRoots(b: *std.Build, directory: []const u8) []const AheadRoot {
+    if (!std.Io.Dir.path.isAbsolute(directory)) @panic("ahead directory must be absolute");
+    const io = b.graph.io;
+    var dir = std.Io.Dir.cwd().openDir(io, directory, .{ .iterate = true }) catch |err|
+        std.debug.panic("ahead directory: {t}", .{err});
+    defer dir.close(io);
+    var roots: std.ArrayList(AheadRoot) = .empty;
+    var entries = dir.iterate();
+    while (entries.next(io) catch |err| std.debug.panic("ahead directory: {t}", .{err})) |entry| {
+        const name = aheadName(entry.name) orelse
+            std.debug.panic("ahead directory entry is not <sha256>.kar: {s}", .{entry.name});
+        const path = b.pathJoin(&.{ directory, entry.name });
+        roots.append(b.allocator, .{
+            .path = .{ .cwd_relative = path },
+            .name = b.dupe(name),
+        }) catch @panic("OOM");
+    }
+    std.mem.sortUnstable(AheadRoot, roots.items, {}, earlierRoot);
+    return roots.items;
+}
+
+fn earlierRoot(_: void, left: AheadRoot, right: AheadRoot) bool {
+    return std.mem.lessThan(u8, left.name, right.name);
+}
+
+fn aheadName(file: []const u8) ?[]const u8 {
+    const suffix = ".kar";
+    if (file.len != 64 + suffix.len or !std.mem.endsWith(u8, file, suffix)) return null;
+    const name = file[0..64];
+    for (name) |byte| switch (byte) {
+        '0'...'9', 'a'...'f' => {},
+        else => return null,
+    };
+    return name;
+}
+
+fn configureAhead(
+    b: *std.Build,
+    options: Options,
+    dependencies: Dependencies,
+    publication: Publication,
+    runtime_modules: RuntimeModules,
+) void {
+    const generator = b.addExecutable(.{
+        .name = "ahead-generate",
+        .root_module = publication.sources(b, "ahead_generate.zig"),
+    });
+    const directory = b.option(
+        []const u8,
+        "ahead",
+        "Absolute directory of <sha256>.kar roots compiled ahead of time into the product",
+    );
+    dependencies.public_kosmos.addImport("ahead_registry", if (directory) |path|
+        aheadRegistry(b, generator, aheadRoots(b, path), false)
+    else
+        dependencies.ahead_empty);
+    const packaged: []const AheadRoot = &.{.{
+        .path = runtime_modules.runtime_source.dirname().path(b, "semantic-core.kar"),
+        .name = "-",
+    }};
+    const bench = b.addExecutable(.{ .name = "ahead-bench", .root_module = b.createModule(.{
+        .root_source_file = b.path("bench_ahead.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+        .link_libc = !options.target.result.cpu.arch.isWasm(),
+        .imports = &.{
+            .{ .name = "horos_data", .module = dependencies.data },
+            .{ .name = "horos", .module = b.modules.get("horos").? },
+            .{ .name = "packaged_runtime", .module = b.createModule(.{
+                .root_source_file = runtime_modules.runtime_source,
+                .target = options.target,
+                .optimize = options.optimize,
+            }) },
+            .{ .name = "ahead_registry", .module = aheadRegistry(b, generator, packaged, false) },
+        },
+    }) });
+    bench.root_module.addOptions("compiler_options", dependencies.compiler.ordinary);
+    bench.root_module.addOptions("kosmos_selection", dependencies.selection);
+    b.step("ahead-bench", "Install the packaged root's ahead-of-time replay and benchmark")
+        .dependOn(&b.addInstallArtifact(bench, .{}).step);
 }
