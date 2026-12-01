@@ -7,6 +7,7 @@ const ops = @import("../base/ops.zig");
 const kci = @import("kci.zig");
 const repr = @import("repr.zig");
 const lower = @import("lower.zig");
+const tables = @import("tables.zig");
 const Word = repr.Word;
 const Native = repr.Native;
 
@@ -89,6 +90,7 @@ pub const Engine = struct {
     pending: u32 = 0,
     site: u32 = 0,
     effect: u32 = 0,
+    failed_at: u32 = 0,
     payload: Native = .{ .word = 0, .schema = 0 },
     transitions: u64 = 0,
     entries: Counter = .{},
@@ -160,7 +162,7 @@ pub const Engine = struct {
         return self.move_scratch.get(self.image.moves_max);
     }
 
-    fn wordScratch(self: *Engine) []Word {
+    pub fn wordScratch(self: *Engine) []Word {
         return self.word_scratch.get(self.image.operands_max);
     }
 
@@ -334,7 +336,8 @@ pub const Engine = struct {
         self.frames[0] = .{ .function = function, .base = 0, .continuation = 0, .site = 0 };
         self.depth = 0;
         self.focus();
-        self.entering = self.enterFunction(function, 0, words[0..arguments.len]);
+        const registers = self.registers.ptr;
+        self.entering = self.arriveImage(function, registers, words[0..arguments.len]);
         self.state = .ready;
     }
 
@@ -375,23 +378,48 @@ pub const Engine = struct {
         self.state = .ready;
     }
 
-    fn window(self: *const Engine) [*]Word {
+    pub fn window(self: *const Engine) [*]Word {
         return self.registers.ptr + self.base;
     }
 
-    fn focus(self: *Engine) void {
+    pub fn focus(self: *Engine) void {
         self.base = self.frames[self.depth].base;
     }
 
-    fn enter(self: *Engine, block: u32) Error!u32 {
-        const lowered = self.image.blocks[block];
-        if ((lowered.guard or self.hard_limit) and lowered.charge > self.fuel) return outOfFuel();
+    pub const Window = struct {
+        pub inline fn at(_: Window, engine: *const Engine) [*]Word {
+            return engine.window();
+        }
+    };
+
+    pub const Locals = struct {
+        words: [*]Word,
+
+        pub inline fn at(self: Locals, _: *const Engine) [*]Word {
+            return self.words;
+        }
+    };
+
+    fn source(self: *const Engine) tables.Image {
+        return .{ .image = self.image, .catalog = self.catalog };
+    }
+
+    pub inline fn charge(self: *Engine, s: anytype, block: anytype) Error!u32 {
+        const lowered = s.block(block);
+        if ((lowered.guard or self.hard_limit) and lowered.charge > self.fuel) {
+            self.entering = block;
+            return outOfFuel();
+        }
         self.fuel -|= lowered.charge;
         self.transitions +%= lowered.charge;
         return lowered.ip;
     }
 
-    fn outOfFuel() error{FuelExhausted} {
+    fn enter(self: *Engine, block: u32) Error!u32 {
+        return self.charge(self.source(), block);
+    }
+
+    pub fn outOfFuel() error{FuelExhausted} {
         return repr.exhaust(.fuel);
     }
 
@@ -453,7 +481,12 @@ pub const Engine = struct {
         return repr.exhaust(.depth);
     }
 
-    fn dropList(self: *Engine, registers: [*]Word, drops: kci.Range) void {
+    pub inline fn dropList(self: *Engine, s: anytype, registers: [*]Word, drops: kci.Range) void {
+        if (comptime !@TypeOf(s).fixed) return self.dropRange(registers, drops);
+        s.each(s.list(kci.Drop, drops), Dropping{ .engine = self, .registers = registers }, {});
+    }
+
+    fn dropRange(self: *Engine, registers: [*]Word, drops: kci.Range) void {
         for (drops.of(kci.Drop, self.image.drops)) |item| self.dropOne(registers, item);
     }
 
@@ -461,20 +494,57 @@ pub const Engine = struct {
         self.heap.dropCounted(self.catalog, item.schema, registers[item.slot]);
     }
 
-    fn enterFunction(self: *Engine, function: u32, base: u32, arguments: ?[]const Word) u32 {
+    const Dropping = struct {
+        engine: *Engine,
+        registers: [*]Word,
+
+        pub inline fn visit(self: Dropping, _: usize, item: kci.Drop, _: void) void {
+            self.engine.dropOne(self.registers, item);
+        }
+    };
+
+    fn arriveImage(self: *Engine, function: u32, registers: [*]Word, arguments: ?[]const Word) u32 {
+        return self.arrive(self.source(), function, registers, arguments);
+    }
+
+    pub inline fn arrive(
+        self: *Engine,
+        s: anytype,
+        function: anytype,
+        registers: [*]Word,
+        arguments: ?[]const Word,
+    ) u32 {
         self.entries.observe(function);
-        const callee = self.image.functions[function];
-        const registers = self.registers.ptr + base;
-        const inputs = callee.inputs.of(u32, self.image.indices);
-        if (arguments) |words| for (inputs, words) |slot, word| {
-            registers[slot] = word;
-        };
-        for (callee.input_drops.of(kci.Drop, self.image.drops)) |item|
-            self.heap.drop(self.catalog, item.schema, registers[inputs[item.slot]]);
+        const callee = s.function(function);
+        const inputs = s.list(u32, callee.inputs);
+        if (arguments) |words| {
+            s.each(inputs, Placing{ .registers = registers, .words = words }, {});
+        }
+        const releasing: Releasing = .{ .engine = self, .registers = registers };
+        s.each(s.list(kci.Drop, callee.input_drops), releasing, inputs);
         return callee.entry;
     }
 
-    const Scrutinee = struct { value: Native, moved: bool };
+    const Placing = struct {
+        registers: [*]Word,
+        words: []const Word,
+
+        pub inline fn visit(self: Placing, k: usize, slot: u32, _: void) void {
+            self.registers[slot] = self.words[k];
+        }
+    };
+
+    const Releasing = struct {
+        engine: *Engine,
+        registers: [*]Word,
+
+        pub inline fn visit(self: Releasing, _: usize, item: kci.Drop, inputs: anytype) void {
+            const word = self.registers[inputs[item.slot]];
+            self.engine.heap.drop(self.engine.catalog, item.schema, word);
+        }
+    };
+
+    pub const Scrutinee = struct { value: Native, moved: bool };
 
     fn Transfer(comptime straight: bool) type {
         return struct {
@@ -485,9 +555,8 @@ pub const Engine = struct {
             scrutinee: ?Scrutinee,
 
             const Self = @This();
-            pub const Failure = error{};
 
-            pub inline fn consume(self: *Self) Failure!void {
+            pub inline fn consume(self: *Self) void {
                 const scrutinee = self.scrutinee.?;
                 const value = scrutinee.value;
                 if (scrutinee.moved) {
@@ -495,7 +564,7 @@ pub const Engine = struct {
                 } else self.engine.values.release(value);
             }
 
-            pub inline fn read(self: *Self, k: usize, move: kci.Move) Failure!void {
+            pub inline fn read(self: *Self, k: usize, move: kci.Move) void {
                 const word = if (move.source == kci.returned)
                     self.returned
                 else
@@ -506,18 +575,64 @@ pub const Engine = struct {
                 } else self.scratch[k] = word;
             }
 
-            pub inline fn release(self: *Self, schema: u32) Failure!void {
+            pub inline fn release(self: *Self, schema: u32) void {
                 self.engine.heap.drop(self.engine.catalog, schema, self.returned);
             }
 
-            pub inline fn drop(self: *Self, item: kci.Drop) Failure!void {
+            pub inline fn drop(self: *Self, item: kci.Drop) void {
                 self.engine.dropOne(self.registers, item);
             }
 
-            pub inline fn write(self: *Self, k: usize, move: kci.Move) Failure!void {
+            pub inline fn write(self: *Self, k: usize, move: kci.Move) void {
                 if (!straight) self.registers[move.destination] = self.scratch[k];
             }
         };
+    }
+
+    pub inline fn transfer(
+        self: *Engine,
+        s: anytype,
+        registers: [*]Word,
+        index: anytype,
+        returned: Word,
+        scrutinee: ?Scrutinee,
+    ) u32 {
+        if (comptime !@TypeOf(s).fixed)
+            return self.transferEdge(registers, index, returned, scrutinee);
+        return self.traverse(s, registers, index, returned, scrutinee);
+    }
+
+    inline fn traverse(
+        self: *Engine,
+        s: anytype,
+        registers: [*]Word,
+        index: anytype,
+        returned: Word,
+        scrutinee: ?Scrutinee,
+    ) u32 {
+        const edge = s.edge(index);
+        const moves = s.list(kci.Move, edge.moves);
+        const scratch: []Word = if (comptime @TypeOf(s).fixed and edge.straight)
+            &.{}
+        else
+            self.moveWords();
+        const unused = comptime @TypeOf(s).fixed and edge.straight;
+        std.debug.assert(unused or moves.len <= scratch.len);
+        const drops = s.list(kci.Drop, edge.drops);
+        switch (edge.straight) {
+            inline else => |straight| {
+                var machine: Transfer(straight) = .{
+                    .engine = self,
+                    .registers = registers,
+                    .returned = returned,
+                    .scratch = scratch,
+                    .scrutinee = scrutinee,
+                };
+                const fixed = comptime @TypeOf(s).fixed;
+                if (fixed) return kci.transferFixed(s, edge, moves, drops, &machine);
+                return kci.transfer(s, edge, moves, drops, &machine);
+            },
+        }
     }
 
     fn applyEdge(self: *Engine, registers: [*]Word, index: u32, returned: Word) u32 {
@@ -531,23 +646,11 @@ pub const Engine = struct {
         returned: Word,
         scrutinee: ?Scrutinee,
     ) u32 {
-        const edge = self.image.edges[index];
-        const moves = edge.moves.of(kci.Move, self.image.moves);
-        const scratch = self.moveWords();
-        std.debug.assert(moves.len <= scratch.len);
-        const drops = edge.drops.of(kci.Drop, self.image.drops);
-        switch (edge.straight) {
-            inline else => |straight| {
-                var machine: Transfer(straight) = .{
-                    .engine = self,
-                    .registers = registers,
-                    .returned = returned,
-                    .scratch = scratch,
-                    .scrutinee = scrutinee,
-                };
-                return kci.transfer(edge, moves, drops, &machine) catch |err| switch (err) {};
-            },
-        }
+        return self.traverse(self.source(), registers, index, returned, scrutinee);
+    }
+
+    pub fn resumeEdge(self: *Engine, registers: [*]Word, index: u32, returned: Word) u32 {
+        return self.applyEdge(registers, index, returned);
     }
 
     fn dispatch(self: *Engine) Error!Outcome {
@@ -588,15 +691,11 @@ pub const Engine = struct {
                 return .yielded;
             },
             .perform => return self.perform(code[ip]),
-            .fail => {
-                const op = code[ip];
-                self.dropList(self.window(), op.drops);
-                return .{ .failed = self.result(op) };
-            },
+            .fail => return self.failing(self.source(), ip, code[ip], self.window()),
             inline else => |instruction| {
                 const op = &code[ip];
-                if (try self.execute(instruction, op)) |failure|
-                    return .{ .failed = failure };
+                const outcome = try self.evaluate(self.source(), instruction, op, Window{});
+                if (outcome) |failure| return self.failAt(ip, failure);
                 ip += 1;
                 continue :dispatch code[ip].code;
             },
@@ -607,23 +706,43 @@ pub const Engine = struct {
         return .{ .word = self.window()[op.slot], .schema = op.schema };
     }
 
-    fn execute(self: *Engine, comptime code: kci.Code, op: *const kci.Op) Error!?Native {
+    pub fn evaluate(
+        self: *Engine,
+        s: anytype,
+        comptime code: kci.Code,
+        handle: anytype,
+        view: anytype,
+    ) Error!?Native {
+        const op = s.op(handle);
         errdefer self.transitions -%= @as(u64, op.refund) + 1;
+        const fixed = comptime @TypeOf(s).fixed;
         switch (op.class) {
-            inline else => |class| if (try self.special(code, class, op)) return null,
+            inline else => |class| {
+                const arguments = .{ self, s, code, class, handle, view };
+                const handled = if (fixed)
+                    try @call(.always_inline, Engine.special, arguments)
+                else
+                    try self.special(s, code, class, handle, view);
+                if (handled) return null;
+            },
         }
-        return self.generic(kci.opcode(code), op);
+        const opcode = comptime kci.opcode(code);
+        if (fixed) return @call(.always_inline, Engine.generic, .{ self, s, opcode, handle, view });
+        return self.generic(s, opcode, handle, view);
     }
 
     fn special(
         self: *Engine,
+        s: anytype,
         comptime code: kci.Code,
         comptime class: kci.Class,
-        op: *const kci.Op,
+        handle: anytype,
+        view: anytype,
     ) Error!bool {
         if (comptime !handles(code, class)) return false;
-        const registers = self.window();
-        const operands = op.operands.of(kci.Operand, self.image.operands);
+        const op = s.op(handle);
+        const registers = view.at(self);
+        const operands = s.list(kci.Operand, op.operands);
         const word: Word = switch (code) {
             .constant => self.values.literal(@intCast(op.immediate)),
             .enum_tag => ops.enumTag(registers[operands[0].slot]),
@@ -634,17 +753,17 @@ pub const Engine = struct {
             ),
             .variant_tag => repr.discriminant(registers[operands[0].slot], comptime kind(class)),
             .variant_payload => payload: {
-                const source = registers[operands[0].slot];
-                const tag = repr.discriminant(source, comptime kind(class));
+                const source_word = registers[operands[0].slot];
+                const tag = repr.discriminant(source_word, comptime kind(class));
                 if (!ops.selects(op.immediate, tag)) return false;
-                break :payload repr.carried(source, comptime kind(class), class == .counted);
+                break :payload repr.carried(source_word, comptime kind(class), class == .counted);
             },
             .product => if (class == .plain) repr.empty else try self.values.product(
-                self.marshal(registers, operands),
+                self.marshal(s, registers, operands),
             ),
             .variant => if (class == .tag) repr.tagged(op.immediate) else try self.values.sum(
                 @intCast(op.immediate),
-                self.marshal(registers, operands)[0],
+                self.marshal(s, registers, operands)[0],
             ),
             else => switch (ops.scalarBinary(
                 kci.opcode(code),
@@ -656,7 +775,7 @@ pub const Engine = struct {
                 .value => |bits| bits,
             },
         };
-        self.settle(registers, op, word);
+        self.settle(s, registers, op, word);
         return true;
     }
 
@@ -695,7 +814,23 @@ pub const Engine = struct {
         return self.operand_scratch.get(self.image.operands_max);
     }
 
-    fn marshal(self: *Engine, registers: [*]Word, operands: []const kci.Operand) []const Native {
+    inline fn marshal(
+        self: *Engine,
+        s: anytype,
+        registers: [*]Word,
+        operands: anytype,
+    ) []const Native {
+        if (comptime !@TypeOf(s).fixed) return self.marshalRange(registers, operands);
+        const values = self.operand_scratch.get(self.image.operands_max);
+        s.each(operands, Marshalling{ .values = values, .registers = registers }, {});
+        return values[0..operands.len];
+    }
+
+    fn marshalRange(
+        self: *Engine,
+        registers: [*]Word,
+        operands: []const kci.Operand,
+    ) []const Native {
         const values = self.operand_scratch.get(self.image.operands_max);
         for (operands, 0..) |operand, k| values[k] = .{
             .word = registers[operand.slot],
@@ -705,16 +840,36 @@ pub const Engine = struct {
         return values[0..operands.len];
     }
 
-    inline fn settle(self: *Engine, registers: [*]Word, op: *const kci.Op, word: Word) void {
-        self.dropList(registers, op.drops);
+    const Marshalling = struct {
+        values: []Native,
+        registers: [*]Word,
+
+        pub inline fn visit(self: Marshalling, k: usize, operand: kci.Operand, _: void) void {
+            self.values[k] = .{
+                .word = self.registers[operand.slot],
+                .schema = operand.schema,
+                .owned = operand.owned,
+            };
+        }
+    };
+
+    inline fn settle(self: *Engine, s: anytype, registers: [*]Word, op: anytype, word: Word) void {
+        self.dropList(s, registers, op.drops);
         if (op.dead) {
             self.heap.drop(self.catalog, op.schema, word);
         } else registers[op.slot] = word;
     }
 
-    fn generic(self: *Engine, comptime opcode: p.Opcode, op: *const kci.Op) Error!?Native {
-        const registers = self.window();
-        const operands = op.operands.of(kci.Operand, self.image.operands);
+    fn generic(
+        self: *Engine,
+        s: anytype,
+        comptime opcode: p.Opcode,
+        handle: anytype,
+        view: anytype,
+    ) Error!?Native {
+        const op = s.op(handle);
+        const registers = view.at(self);
+        const operands = s.list(kci.Operand, op.operands);
         const positions: []const p.Id = if (operands.len <= kci.operands_max)
             &lower.positions
         else blk: {
@@ -733,84 +888,147 @@ pub const Engine = struct {
             &self.values,
             instruction,
             op.schema,
-            self.marshal(registers, operands),
+            self.marshal(s, registers, operands),
         );
         switch (outcome) {
             .fault => |fault| {
-                const source = self.image.sources[op.instruction].*;
-                const id = ops.failure(source, fault) orelse return error.InvalidProgram;
+                const origin = self.image.sources[op.instruction].*;
+                const id = ops.failure(origin, fault) orelse return error.InvalidProgram;
                 const failure = try self.values.constant(id);
                 self.transitions -%= op.refund;
                 return failure;
             },
             .value => |value| {
-                self.settle(registers, op, self.values.adopt(value));
+                self.settle(s, registers, op, self.values.adopt(value));
                 return null;
             },
         }
     }
 
+    pub inline fn truth(self: *Engine, op: anytype, registers: [*]Word) bool {
+        const value: Native = .{ .word = registers[op.slot], .schema = op.schema };
+        return ops.truth(self.values.bits(value));
+    }
+
     fn branch(self: *Engine, op: kci.Op) Error!u32 {
         const registers = self.window();
-        const condition = self.values.bits(.{ .word = registers[op.slot], .schema = op.schema });
-        const edge = if (ops.truth(condition)) op.target else op.alternate;
+        const edge = if (self.truth(op, registers)) op.target else op.alternate;
         return self.enter(self.applyEdge(registers, edge, 0));
     }
 
-    fn switchVariant(self: *Engine, op: kci.Op) Error!u32 {
-        const registers = self.window();
+    pub inline fn variantCase(
+        self: *Engine,
+        s: anytype,
+        op: anytype,
+        registers: [*]Word,
+    ) Error!u64 {
         const value: Native = .{ .word = registers[op.slot], .schema = op.schema };
-        const tag = try self.values.variantTag(value);
-        const cases = op.list.of(u32, self.image.indices);
-        if (tag >= cases.len) return error.InvalidState;
-        const edge = cases[@intCast(tag)];
-        const form = self.catalog.kind(op.schema);
-        if (form != .sum) return self.enter(
-            self.applyEdge(registers, edge, repr.carried(value.word, form, false)),
-        );
-        const child = self.catalog.layouts[op.schema].children[@intCast(tag)];
-        const moved = self.image.edges[edge].consume and repr.unique(value.word);
-        const payload = repr.carried(value.word, form, !moved and self.catalog.counted(child));
-        const scrutinee: Scrutinee = .{ .value = value, .moved = moved };
-        return self.enter(self.transferEdge(registers, edge, payload, scrutinee));
+        const tag: u64 = if (comptime @TypeOf(s).fixed) switch (s.kind(op.schema)) {
+            .tag, .sum => |form| repr.discriminant(value.word, form),
+            else => return error.InvalidState,
+        } else try self.values.variantTag(value);
+        if (tag >= op.list.len) return error.InvalidState;
+        return tag;
     }
+
+    pub inline fn variantEdge(
+        self: *Engine,
+        s: anytype,
+        op: anytype,
+        tag: anytype,
+        registers: [*]Word,
+    ) u32 {
+        const value: Native = .{ .word = registers[op.slot], .schema = op.schema };
+        const edge = s.list(u32, op.list)[@intCast(tag)];
+        const form = s.kind(op.schema);
+        if (form != .sum) {
+            const carried = repr.carried(value.word, form, false);
+            return self.transfer(s, registers, edge, carried, null);
+        }
+        const child = s.child(op.schema, tag);
+        const moved = s.edge(edge).consume and repr.unique(value.word);
+        const payload = repr.carried(value.word, form, !moved and s.counted(child));
+        return self.transfer(s, registers, edge, payload, .{ .value = value, .moved = moved });
+    }
+
+    fn switchVariant(self: *Engine, op: kci.Op) Error!u32 {
+        const s = self.source();
+        const registers = self.window();
+        const tag = try self.variantCase(s, op, registers);
+        return self.enter(self.variantEdge(s, op, tag, registers));
+    }
+
+    pub inline fn unpack(self: *Engine, s: anytype, op: anytype, registers: [*]Word) u32 {
+        if (s.kind(op.schema) != .product) return self.transfer(s, registers, op.target, 0, null);
+        const value: Native = .{ .word = registers[op.slot], .schema = op.schema };
+        const moved = s.edge(op.target).consume and repr.unique(value.word);
+        const unpacking: Unpacking = .{
+            .registers = registers,
+            .word = value.word,
+            .moved = moved,
+        };
+        s.eachPair(s.list(u32, op.list), s.children(op.schema), unpacking, s);
+        return self.transfer(s, registers, op.target, 0, .{ .value = value, .moved = moved });
+    }
+
+    const Unpacking = struct {
+        registers: [*]Word,
+        word: Word,
+        moved: bool,
+
+        pub inline fn visit(
+            self: Unpacking,
+            k: usize,
+            destination: u32,
+            child: p.Id,
+            s: anytype,
+        ) void {
+            const counted = !self.moved and s.counted(child);
+            self.registers[destination] = repr.member(self.word, k, counted);
+        }
+    };
 
     fn unpackProduct(self: *Engine, op: kci.Op) Error!u32 {
-        const registers = self.window();
-        const value: Native = .{ .word = registers[op.slot], .schema = op.schema };
-        const destinations = op.list.of(u32, self.image.indices);
-        if (self.catalog.kind(op.schema) != .product)
-            return self.enter(self.applyEdge(registers, op.target, 0));
-        const children = self.catalog.layouts[op.schema].children;
-        const moved = self.image.edges[op.target].consume and repr.unique(value.word);
-        for (destinations, children, 0..) |destination, child, k| registers[destination] =
-            repr.member(value.word, k, !moved and self.catalog.counted(child));
-        const scrutinee: Scrutinee = .{ .value = value, .moved = moved };
-        return self.enter(self.transferEdge(registers, op.target, 0, scrutinee));
+        return self.enter(self.unpack(self.source(), op, self.window()));
     }
 
-    fn gather(self: *Engine, op: kci.Op, into: [*]Word, places: ?[]const u32) void {
-        const registers = self.window();
-        for (op.operands.of(kci.Operand, self.image.operands), 0..) |operand, k| {
-            into[if (places) |map| map[k] else k] = self.values.adopt(.{
-                .word = registers[operand.slot],
+    inline fn gather(
+        self: *Engine,
+        s: anytype,
+        op: anytype,
+        registers: [*]Word,
+        into: [*]Word,
+        places: anytype,
+    ) void {
+        const gathering: Gathering = .{ .engine = self, .registers = registers, .into = into };
+        s.each(s.list(kci.Operand, op.operands), gathering, places);
+    }
+
+    const Gathering = struct {
+        engine: *Engine,
+        registers: [*]Word,
+        into: [*]Word,
+
+        pub inline fn visit(self: Gathering, k: usize, operand: kci.Operand, places: anytype) void {
+            self.into[if (places) |map| map[k] else k] = self.engine.values.adopt(.{
+                .word = self.registers[operand.slot],
                 .schema = operand.schema,
                 .owned = operand.owned,
             });
         }
-    }
+    };
 
-    fn call(self: *Engine, op: kci.Op) Error!u32 {
+    pub inline fn invoke(self: *Engine, s: anytype, op: anytype, view: anytype) Error!u32 {
         const frame = self.frames[self.depth];
         const base = self.end(frame);
-        const callee = self.image.functions[op.target];
+        const callee = s.function(op.target);
         if (op.guard) {
             errdefer self.transitions -%= 1;
             try self.reach(@as(u64, self.depth) + 2, @as(u64, base) + callee.slots);
         }
-        const inputs = callee.inputs.of(u32, self.image.indices);
-        @call(.always_inline, gather, .{ self, op, self.registers.ptr + base, inputs });
-        self.dropList(self.window(), op.drops);
+        const inputs: ?[]const u32 = s.list(u32, callee.inputs);
+        self.gather(s, op, view.at(self), self.registers.ptr + base, inputs);
+        self.dropList(s, view.at(self), op.drops);
         self.depth += 1;
         self.frames[self.depth] = .{
             .function = op.target,
@@ -819,41 +1037,68 @@ pub const Engine = struct {
             .site = op.block,
         };
         self.focus();
-        return self.enter(@call(.always_inline, enterFunction, .{ self, op.target, base, null }));
+        const callee_registers = self.registers.ptr + base;
+        return self.arrive(s, op.target, callee_registers, null);
     }
 
-    fn tailCall(self: *Engine, op: kci.Op) Error!u32 {
+    fn call(self: *Engine, op: kci.Op) Error!u32 {
+        return self.enter(try self.invoke(self.source(), op, Window{}));
+    }
+
+    pub inline fn replace(
+        self: *Engine,
+        s: anytype,
+        op: anytype,
+        view: anytype,
+        into: anytype,
+        buffer: [*]Word,
+    ) Error!u32 {
         const base = self.frames[self.depth].base;
-        const callee = self.image.functions[op.target];
+        const callee = s.function(op.target);
         if (op.guard) {
             errdefer self.transitions -%= 1;
             try self.reach(@as(u64, self.depth) + 1, @as(u64, base) + callee.slots);
         }
-        const arguments = self.wordScratch()[0..op.operands.len];
-        @call(.always_inline, gather, .{ self, op, arguments.ptr, null });
-        self.dropList(self.window(), op.drops);
+        const arguments = buffer[0..op.operands.len];
+        self.gather(s, op, view.at(self), arguments.ptr, @as(?[]const u32, null));
+        self.dropList(s, view.at(self), op.drops);
         self.frames[self.depth].function = op.target;
-        return self.enter(self.enterFunction(op.target, base, arguments));
+        if (comptime @TypeOf(s).fixed) return self.arrive(s, op.target, into.at(self), arguments);
+        return self.arriveImage(op.target, into.at(self), arguments);
     }
 
-    fn returnValue(self: *Engine, op: kci.Op) Error!?u32 {
+    fn tailCall(self: *Engine, op: kci.Op) Error!u32 {
+        const buffer = self.wordScratch().ptr;
+        return self.enter(try self.replace(self.source(), op, Window{}, Window{}, buffer));
+    }
+
+    pub const Return = struct { continuation: u32, returned: Word };
+
+    pub inline fn finish(self: *Engine, s: anytype, op: anytype, registers: [*]Word) ?Return {
         self.returns.observe(self.frames[self.depth].function);
-        const registers = self.window();
-        self.dropList(registers, op.drops);
+        self.dropList(s, registers, op.drops);
         if (self.depth == 0) return null;
         const returned = registers[op.slot];
         const continuation = self.frames[self.depth].continuation;
         self.depth -= 1;
         self.focus();
-        return try self.enter(self.applyEdge(self.window(), continuation, returned));
+        return .{ .continuation = continuation, .returned = returned };
     }
 
-    fn perform(self: *Engine, op: kci.Op) Error!Outcome {
-        const registers = self.window();
+    fn returnValue(self: *Engine, op: kci.Op) Error!?u32 {
+        const back = self.finish(self.source(), op, self.window()) orelse return null;
+        return try self.enter(self.applyEdge(self.window(), back.continuation, back.returned));
+    }
+
+    fn perform(self: *Engine, op: kci.Op) Outcome {
+        return self.request(self.source(), op, self.window());
+    }
+
+    pub inline fn request(self: *Engine, s: anytype, op: anytype, registers: [*]Word) Outcome {
         const payload: Native = .{ .word = registers[op.slot], .schema = op.schema };
-        if (self.catalog.counted(op.schema)) repr.dup(payload.word);
+        if (s.counted(op.schema)) repr.dup(payload.word);
         self.payload = payload;
-        self.dropList(registers, op.drops);
+        self.dropList(s, registers, op.drops);
         self.pending = op.alternate;
         self.site = op.block;
         self.effect = op.target;
@@ -861,5 +1106,21 @@ pub const Engine = struct {
             .effect = op.target,
             .payload = .{ .word = payload.word, .schema = payload.schema, .owned = false },
         } };
+    }
+
+    pub inline fn failAt(self: *Engine, ip: anytype, failure: Native) Outcome {
+        self.failed_at = ip;
+        return .{ .failed = failure };
+    }
+
+    pub inline fn failing(
+        self: *Engine,
+        s: anytype,
+        ip: anytype,
+        op: anytype,
+        registers: [*]Word,
+    ) Outcome {
+        self.dropList(s, registers, op.drops);
+        return self.failAt(ip, .{ .word = registers[op.slot], .schema = op.schema });
     }
 };
