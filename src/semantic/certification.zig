@@ -74,7 +74,7 @@ pub const Field = enum { result, work, outcome, checkpoint, trace, guest_work, e
 pub const Reason = enum { open, start, capture, restore, origin };
 pub const Verdict = union(enum) {
     agreement: struct { key: Key, pair: ?Pair, steps: u64, compiled: u64 },
-    mismatch: struct { key: Key, pair: Pair, step: u64, field: Field },
+    mismatch: struct { key: Key, pair: ?Pair, step: u64, field: Field },
     incomplete: struct { key: Key, reason: Reason },
 };
 
@@ -511,8 +511,12 @@ pub const Job = struct {
 
     fn mismatch(self: *const Job, step: usize, field: Field) Verdict {
         const record = &self.record.value;
-        const pair = record.pair orelse return self.incomplete(.origin);
-        return .{ .mismatch = .{ .key = record.key, .pair = pair, .step = step, .field = field } };
+        return .{ .mismatch = .{
+            .key = record.key,
+            .pair = record.pair,
+            .step = step,
+            .field = field,
+        } };
     }
 
     fn open(self: *Job, start: []const u8) !residents.Resident {

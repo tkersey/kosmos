@@ -43,6 +43,8 @@ async function sha256(bytes) {
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
 }
 
+const origin = 4;
+
 function pairText(pair) {
   return pair === null ? null : pair.artifact + pair.compiler + pair.code;
 }
@@ -132,8 +134,8 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     }
     const held = holds.get(attempt);
     if (!held) return "settled";
-    if (verdict.verdict === "suspended" || verdict.verdict === "incomplete") return "held";
-    if ((verdict.pair && hex(verdict.pair)) !== held.pair) {
+    if (verdict.verdict === "suspended" || (verdict.verdict === "incomplete" && verdict.detail === origin)) return "held";
+    if (verdict.verdict !== "incomplete" && (verdict.pair && hex(verdict.pair)) !== held.pair) {
       throw kosmosError("WORLD_SETTLEMENT_INVALID", "Verdict names another executing pair");
     }
     holds.delete(attempt);
@@ -144,7 +146,9 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     if (verdict.pair) kernel.fence(verdict.pair);
     kernel.discard(held.entry.token);
     handles.delete(held.session);
-    held.gate.reject(kosmosError("WORLD_CERTIFICATION_MISMATCH", "Replay disagreed; restore from a retained checkpoint"));
+    held.gate.reject(verdict.verdict === "mismatch"
+      ? kosmosError("WORLD_CERTIFICATION_MISMATCH", "Replay disagreed; restore from a retained checkpoint")
+      : kosmosError("WORLD_CERTIFICATION_INCOMPLETE", "Replay cannot verify this turn; restore from a retained checkpoint"));
     return "discarded";
   }
 

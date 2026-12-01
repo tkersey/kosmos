@@ -13,6 +13,8 @@ const owner = 37n;
 const contract = "kosmos.certification/";
 const invalidSettlement = { code: "WORLD_SETTLEMENT_INVALID" };
 const mismatch = { code: "WORLD_CERTIFICATION_MISMATCH" };
+const unverified = { code: "WORLD_CERTIFICATION_INCOMPLETE" };
+const noPair = "0".repeat(192);
 
 export function replayFiles(tool, kernel) {
   const scratch = mkdtempSync(join(tmpdir(), "kosmos-replay-"));
@@ -72,7 +74,7 @@ function agreement(kosmos, event, bytes) {
   assert.equal(verdict.readBigUInt64LE(1), event.key.issuer);
   assert.equal(verdict.readBigUInt64LE(9), event.key.sequence);
   assert.ok(verdict.readBigUInt64LE(18) > 0n);
-  assert.equal(verdict.subarray(34).toString("hex"), event.pair.artifact + event.pair.compiler + event.pair.code);
+  assert.equal(verdict.subarray(34).toString("hex"), event.pair === null ? noPair : event.pair.artifact + event.pair.compiler + event.pair.code);
   return verdict.readBigUInt64LE(26);
 }
 
@@ -107,9 +109,9 @@ async function prepareHost(kosmos, kernel, fields, state) {
     ? await host.handle({ op: "restore", prepared, state })
     : await host.handle({ op: "start", prepared });
   assert.equal((await host.handle({ op: "runtimeInfo", handle: session })).executor, "compiled");
-  function next(options, receive) {
+  function next(options, receive, target = session) {
     delivery = Promise.withResolvers();
-    const result = host.handle({ op: "drive", session, allowance, checkpoint: true, ...options }).then(receive);
+    const result = host.handle({ op: "drive", session: target, allowance, checkpoint: true, ...options }).then(receive);
     return { result, event: delivery.promise };
   }
   return { host, prepared, session, next };
@@ -208,10 +210,48 @@ async function checkMutation(kosmos, kernel, fields, files, peer, replay, prepar
   assert.deepEqual([info.executor, info.fenced], ["base", true]);
   const restored = await host.handle({ op: "restore", prepared: later, state: recovery.state });
   assert.equal((await host.handle({ op: "runtimeInfo", handle: restored })).executor, "base");
-  const retry = kosmos.decodeOutcome(await host.handle({ op: "drive", session: restored, allowance, ...recovery.options }));
-  assert.equal(retry.kind, "requested");
-  assert.equal((await kosmos.decodeRequest(retry.request)).semanticIdentity, "example/resource-use");
-  await host.handle({ op: "discard", session: restored });
+  const base = next(recovery.options, () => executions++, restored);
+  const baseEvent = await base.event;
+  assert.equal(baseEvent.pair, null);
+  const baseWasm = replay.replayBytes(prepared, baseEvent.record);
+  assert.equal(agreement(kosmos, baseEvent, baseWasm), 0n);
+  const { path: basePath } = peer.compare("base-before-" + mutation, baseEvent, baseWasm);
+  const baseRecord = files.mutate(mutation, basePath);
+  const baseAltered = replay.replayBytes(prepared, baseRecord);
+  const { native: baseNative } = peer.compare("base-" + mutation, { ...baseEvent, record: baseRecord }, baseAltered);
+  assert.deepEqual([baseNative[0], baseNative[17]], [1, native[17]], mutation + " base mismatch field");
+  assert.equal(baseNative.subarray(34).toString("hex"), noPair);
+  await held(host, restored, () => executions, 0);
+  const baseRejected = assert.rejects(base.result, mismatch);
+  assert.equal(host.settle(baseEvent.key, baseNative), "discarded");
+  await baseRejected;
+  assert.equal(executions, 0);
+  await assert.rejects(host.handle({ op: "runtimeInfo", handle: restored }), { code: "WORLD_HANDLE_INVALID" });
+  assert.equal((await host.handle({ op: "runtimeInfo", handle: later })).fenced, true);
+  for (const prepared of [live, later]) await host.handle({ op: "release", prepared });
+}
+
+async function checkLost(kosmos, kernel, fields, files, peer, replay, prepared, recovery) {
+  const { host, session, prepared: live, next } = await prepareHost(kosmos, kernel, fields, recovery.state);
+  let executions = 0;
+  const driving = next(recovery.options, () => executions++);
+  const event = await driving.event;
+  const wasm = replay.replayBytes(prepared, event.record);
+  agreement(kosmos, event, wasm);
+  const { path } = peer.compare("before-lost", event, wasm);
+  const record = files.mutate("lost", path);
+  const { native } = peer.compare("lost", { ...event, record }, replay.replayBytes(prepared, record));
+  assert.deepEqual([native[0], native[17]], [2, 2]);
+  await held(host, session, () => executions, 0);
+  const rejected = assert.rejects(driving.result, unverified);
+  assert.equal(host.settle(event.key, native), "discarded");
+  await rejected;
+  assert.equal(host.settle(event.key, native), "settled");
+  assert.equal(executions, 0);
+  await assert.rejects(host.handle({ op: "runtimeInfo", handle: session }), { code: "WORLD_HANDLE_INVALID" });
+  const later = await host.handle({ op: "prepare", ...fields });
+  const info = await host.handle({ op: "runtimeInfo", handle: later });
+  assert.deepEqual([info.executor, info.fenced], ["compiled", false]);
   for (const prepared of [live, later]) await host.handle({ op: "release", prepared });
 }
 
@@ -260,6 +300,7 @@ export async function checkResourceReplay(kosmos, kernel, fields, files, runtime
   const packaged = join(files.scratch, "packaged.kar");
   writeFileSync(packaged, runtime);
   const recovery = await exerciseRequests(kosmos, kernel, fields, files, peer, replay, prepared, packaged, leaf);
+  await checkLost(kosmos, kernel, fields, files, peer, replay, prepared, recovery);
   for (const field of ["end", "outcome", "reply"])
     await checkMutation(kosmos, kernel, fields, files, peer, replay, prepared, recovery, field);
   await checkSlices(kosmos, fields, files, peer, replay, prepared);

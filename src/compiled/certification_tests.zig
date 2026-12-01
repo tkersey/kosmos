@@ -548,7 +548,7 @@ test "a matched-start difference fences the pair without intercepting a committe
     const verdict = try verdictOf(host, prepared, altered);
     try std.testing.expectEqual(attempts.Field.outcome, verdict.mismatch.field);
     try std.testing.expectEqual(0, verdict.mismatch.step);
-    try std.testing.expect(std.meta.eql(pair, verdict.mismatch.pair));
+    try std.testing.expect(std.meta.eql(pair, verdict.mismatch.pair.?));
     try std.testing.expect(!try Certification.fenced(host, pair));
     var foreign = verdict;
     foreign.mismatch.key.issuer = issuer + 1;
@@ -566,6 +566,20 @@ test "a matched-start difference fences the pair without intercepting a committe
     const later = try restore(host, prepared);
     defer host.discardResident(later) catch @panic("fenced resident");
     try std.testing.expectEqual(.base, (try Diagnostics.physical(host, later)).executor);
+    var unpaired: Driven = .{};
+    defer unpaired.deinit();
+    const base_record = try publishArmed(host, later, &unpaired, .{
+        .issuer = issuer,
+        .sequence = sequence + 1,
+    });
+    defer a.free(base_record);
+    const base_altered = try mutated(base_record, flipOutcome);
+    defer a.free(base_altered);
+    const disagreement = try verdictOf(host, prepared, base_altered);
+    try std.testing.expect(disagreement == .mismatch);
+    try std.testing.expectEqual(attempts.Field.outcome, disagreement.mismatch.field);
+    try std.testing.expectEqual(null, disagreement.mismatch.pair);
+    try std.testing.expectError(error.InvalidState, Certification.fence(host, disagreement));
 }
 
 test "a two-phase turn certifies as one attempt and an open turn yields no verdict" {

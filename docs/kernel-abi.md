@@ -188,7 +188,8 @@ is retained. `world_adopt` resumes an open turn record on a receiving resident.
 `world_replay` replays a record on base from its captured start within `budget`
 base transitions and returns a 130-byte verdict: kind (0 agreement, 1 mismatch,
 2 incomplete, 3 budget exhausted), issuer, sequence, the mismatch field or
-incomplete reason, the step, the T segments it covered and the pair. An
+incomplete reason (0 open, 1 start, 2 capture, 3 restore, 4 origin), the step,
+the T segments it covered and the pair, zero when the record names none. An
 exhausted budget restarts from the record. `world_fence` imports an
 owner-authenticated 96-byte pair. A fenced pair stops rewritten selection for
 later preparations and moves each live resident of that pair to base at its next
@@ -297,11 +298,16 @@ record, guest, KAR and replayer verdict in the embedder.
 With `holdRequests`, an armed drive that publishes an external request keeps its
 output private until the sink accepts the record and the embedder calls
 `host.settle(key, verdictBytes)` with a matching agreement. Supply the 130 bytes
-from native replay or a `replay` request. An exhausted or incomplete verdict
-returns `"held"`. Agreement requires the issuer, sequence and full producing
-pair and returns `"released"`. A mismatch naming the same pair fences it when
-present, discards the session and returns `"discarded"`; the waiting drive
-rejects with `WORLD_CERTIFICATION_MISMATCH`, and the requester restores from a
+from replaying the record under the event's guest and runtime, natively or with
+a `replay` request. An exhausted verdict, or an incomplete verdict for origin
+(the replay ran an interpreter other than the record's pair), returns `"held"`.
+Agreement requires the issuer, sequence and full producing pair and returns
+`"released"`. A mismatch naming the same pair, or naming none for a turn that
+ran on base, fences a named pair, discards the session and returns
+`"discarded"`; the waiting drive rejects with `WORLD_CERTIFICATION_MISMATCH`.
+Every other incomplete verdict means the record can never agree: the session is
+discarded without a fence, `"discarded"` is returned and the drive rejects with
+`WORLD_CERTIFICATION_INCOMPLETE`. Either way the requester restores from a
 checkpoint it retained. Settling an issued key that is no longer held returns
 `"settled"` and changes nothing, so a retried delivery cannot publish twice.
 Only the embedder has the settlement method. Unarmed requests return directly.

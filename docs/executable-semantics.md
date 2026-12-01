@@ -584,9 +584,12 @@ open the original record again.
 The wasm kernel emits `kosmos.certification/3`. Its record can cross to a native
 host that admits the same guest and KAR and replays on that interpreter's base
 executor. Agreement retains the producing compiler and code digests and its
-compiled segment count. Both hosts encode the same 130-byte verdict. The older
-`kosmos.certification/2` layout used an optional digest for the end. Route by the
-record's leading contract string before selecting a reader.
+compiled segment count. A disagreement on a turn that ran on base is a
+mismatch naming no pair, which cannot fence. An incomplete verdict for origin
+means the replaying interpreter is not the record's pair artifact. Both hosts
+encode the same 130-byte verdict. The older `kosmos.certification/2` layout used
+an optional digest for the end. Route by the record's leading contract string
+before selecting a reader.
 
 Build the native peer with `zig build build-rewrite-tool`. Run
 `rewrite-tool replay GUEST KAR RECORD` for a binary verdict on stdout. Add

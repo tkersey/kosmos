@@ -208,7 +208,7 @@ the last refusal reason, and the lockstep realization.
 | `kosmos.Diagnostics.Certification` | namespace |  |
 | `kosmos.Diagnostics.Certification.Key` | struct | `{ issuer: u64, sequence: u64 }` |
 | `kosmos.Diagnostics.Certification.Pair` | struct | `{ artifact: Digest, compiler: Digest, code: Digest }` |
-| `kosmos.Diagnostics.Certification.Verdict` | union | `(enum(u2)) { agreement: struct { key: Diagnostics.Certification.Key, pair: ?Diagnostics.Certification.Pair, steps: u64, compiled: u64 } = 0, mismatch: struct { key: Diagnostics.Certification.Key, pair: Diagnostics.Certification.Pair, step: u64, field: semantic.certification.Field } = 1, incomplete: struct { key: Diagnostics.Certification.Key, reason: semantic.certification.Reason } = 2 }` |
+| `kosmos.Diagnostics.Certification.Verdict` | union | `(enum(u2)) { agreement: struct { key: Diagnostics.Certification.Key, pair: ?Diagnostics.Certification.Pair, steps: u64, compiled: u64 } = 0, mismatch: struct { key: Diagnostics.Certification.Key, pair: ?Diagnostics.Certification.Pair, step: u64, field: semantic.certification.Field } = 1, incomplete: struct { key: Diagnostics.Certification.Key, reason: semantic.certification.Reason } = 2 }` |
 | `kosmos.Diagnostics.Certification.Replayed` | struct | `{ verdict: ?Diagnostics.Certification.Verdict, work: u64 }` |
 | `kosmos.Diagnostics.Certification.Advanced` | struct | `{ verdict: ?Diagnostics.Certification.Verdict, work: u64, slice_work: u64 }` |
 | `kosmos.Diagnostics.Certification.Replay` | handle | `(u64) { _ }` |

@@ -227,7 +227,7 @@ fn replay(a: Allocator, io: std.Io, args: Args) ![]u8 {
     return encodeVerdict(a, slice.verdict);
 }
 
-const Mutation = enum { end, outcome, reply, v2 };
+const Mutation = enum { end, outcome, reply, lost, v2 };
 const RecordV2 = struct {
     contract: []const u8,
     key: certification.Key,
@@ -289,6 +289,7 @@ fn mutate(a: Allocator, io: std.Io, args: Args) ![]u8 {
     var record = decoded.value;
     switch (mutation) {
         .v2 => return encodeV2(a, record),
+        .lost => record.lost = true,
         .end => switch (record.end orelse return error.NoEnd) {
             .checkpoint => record.end.?.checkpoint[0] ^= 1,
             .terminal => record.end.?.terminal.result[0] ^= 1,

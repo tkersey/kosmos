@@ -1449,7 +1449,8 @@ pub fn Certification(comptime Host: type) type {
             };
             const owner = state(host);
             if (owner.certifier != mismatch.key.issuer) return errors.checked(error.InvalidState);
-            return importFence(host, mismatch.pair);
+            const pair = mismatch.pair orelse return errors.checked(error.InvalidState);
+            return importFence(host, pair);
         }
 
         pub fn importFence(host: *Host, pair: Pair) errors.Error!void {
