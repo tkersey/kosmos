@@ -1,0 +1,881 @@
+// Copyright (c) 2026 World contributors. MIT license.
+const std = @import("std");
+const data = @import("horos_data");
+const source = @import("horos").source;
+const facade = @import("../semantic/session.zig");
+const compiler = @import("../semantic/runtime_compiler.zig");
+const construction = @import("../semantic/construction.zig");
+const trusted = @import("../semantic/trusted.zig");
+const artifact = @import("../semantic/artifact.zig");
+const projection = @import("../semantic/projection.zig");
+const transformation = @import("../semantic/transformation.zig");
+const support = @import("../semantic/test_support.zig");
+const boundary = @import("../boundary/host.zig");
+const functions = @import("../boundary/functions.zig");
+const checks = @import("../boundary/checks.zig");
+const errors = @import("../boundary/errors.zig");
+const base = @import("../base/session.zig");
+const relation = source.relation;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const ValidationPolicy = functions.ValidationPolicy;
+const a = std.testing.allocator;
+const lasting = std.heap.page_allocator;
+
+const Backend = struct {
+    pub const name = "lineage";
+    pub const DeriveOptions = compiler.DeriveOptions;
+    pub const deriveRecord = compiler.deriveRecord;
+    pub const validateWithPolicy = compiler.validateWithPolicy;
+    pub const validateAgainstWithPolicy = compiler.validateAgainstWithPolicy;
+};
+const Host = boundary.HostOf(Backend);
+const capacities: boundary.Capacities = .{ .prepared = 1, .resident = 1, .runtime = 3 };
+
+pub const Kind = enum { specialization, relocation, inline_call, scalar };
+pub const kinds = [_]Kind{ .relocation, .inline_call, .scalar, .specialization };
+const specialized_kinds = [_]Kind{ .specialization, .relocation };
+
+pub const Link = struct { child: []const u8, parent: []const u8, grandparent: ?[]const u8 };
+
+pub const Fixture = struct {
+    guest: []const u8,
+    root: []const u8,
+    chain: [kinds.len][]const u8,
+    specialized: [specialized_kinds.len][]const u8,
+
+    pub fn parent(self: *const Fixture, index: usize) []const u8 {
+        return if (index == 0) self.root else self.chain[index - 1];
+    }
+
+    pub fn link(self: *const Fixture, index: usize) Link {
+        return .{
+            .child = self.chain[index],
+            .parent = self.parent(index),
+            .grandparent = if (index == 0) null else self.parent(index - 1),
+        };
+    }
+
+    pub fn afterSpecialization(self: *const Fixture) Link {
+        return .{
+            .child = self.specialized[1],
+            .parent = self.specialized[0],
+            .grandparent = self.root,
+        };
+    }
+};
+
+var cached: ?Fixture = null;
+
+pub fn fixture() !*const Fixture {
+    if (cached == null) cached = try buildFixture();
+    return &cached.?;
+}
+
+fn buildFixture() !Fixture {
+    var root = try facade.builtin(lasting);
+    defer root.deinit();
+    const image = try support.guestImage();
+    defer a.free(image);
+    const guest_bytes = try lasting.dupe(u8, image);
+    const guest = try data.program_image.Admitted.decode(lasting, guest_bytes);
+    defer guest.deinit();
+    const encoded = try root.encode(lasting);
+    return .{
+        .guest = guest_bytes,
+        .root = encoded,
+        .chain = try chainOf(kinds.len, kinds, encoded, guest_bytes, guest),
+        .specialized = try chainOf(
+            specialized_kinds.len,
+            specialized_kinds,
+            encoded,
+            guest_bytes,
+            guest,
+        ),
+    };
+}
+
+fn chainOf(
+    comptime length: usize,
+    order: [length]Kind,
+    root: []const u8,
+    guest_bytes: []const u8,
+    guest: *const data.program_image.Admitted,
+) ![length][]const u8 {
+    var chain: [length][]const u8 = undefined;
+    for (order, &chain, 0..) |kind, *link, index| {
+        var arena = std.heap.ArenaAllocator.init(lasting);
+        defer arena.deinit();
+        const bytes = if (index == 0) root else chain[index - 1];
+        var held = try trusted.Artifact.init(lasting, bytes, artifact.digest(bytes));
+        defer held.deinit();
+        const proposal = try proposalOf(arena.allocator(), kind, &held, guest);
+        link.* = try deriveRecord(lasting, bytes, guest_bytes, proposal, null);
+    }
+    return chain;
+}
+
+pub fn hostOf(shared: ?*checks.Checks) !*Host {
+    const selected = shared orelse return Host.create(a, capacities);
+    return Host.createWithChecks(a, capacities, selected);
+}
+
+pub fn destroyHost(host: *Host) void {
+    host.destroy() catch @panic("busy lineage Host");
+}
+
+pub fn deriveRecord(
+    output: std.mem.Allocator,
+    parent: []const u8,
+    guest: []const u8,
+    proposal: compiler.RecordProposal,
+    shared: ?*checks.Checks,
+) ![]u8 {
+    const host = try hostOf(shared);
+    defer destroyHost(host);
+    const ancestor = try host.admitRuntime(a, parent, artifact.digest(parent));
+    defer host.releaseRuntime(ancestor) catch @panic("lost lineage ancestor");
+    return host.deriveRecord(ancestor, output, guest, proposal, .{});
+}
+
+fn proposalOf(
+    arena: std.mem.Allocator,
+    kind: Kind,
+    parent: *const trusted.Artifact,
+    guest: *const data.program_image.Admitted,
+) !compiler.RecordProposal {
+    var exported = try compiler.exportSource(lasting, parent);
+    defer exported.deinit();
+    const module = try source.own(source.ast.Module, arena, exported.value.selected.module);
+    const step: relation.Step = switch (kind) {
+        .specialization => try specialized(arena, &exported, parent, guest),
+        .relocation => try relocated(arena, module),
+        .inline_call => try inlined(arena, module, try protectedOf(arena, &exported)),
+        .scalar => return generated(arena, module),
+    };
+    const records = try arena.alloc(relation.RecordStep, 1);
+    records[0] = try relation.encodeRecordStep(arena, step);
+    return .{ .selected = step.successor, .steps = records };
+}
+
+fn specialized(
+    arena: std.mem.Allocator,
+    exported: *const compiler.ExportedSource,
+    parent: *const trusted.Artifact,
+    guest: *const data.program_image.Admitted,
+) !relation.Step {
+    const module = exported.value.selected.module;
+    const Argument = std.meta.Elem(@FieldType(source.specialize.Request, "arguments"));
+    const arguments = try arena.dupe(Argument, &.{ .{ .known = .{
+        .schema = exported.definition.?.machine.program,
+        .bytes = try projection.plannedBytes(arena, guest),
+    } }, .dynamic });
+    const request: source.specialize.Request = .{
+        .function = module.entry,
+        .arguments = arguments,
+        .context = compiler.contextWithHooks(guest.identity(), (try parent.bundle()).hooks),
+        .policy = .{ .work = 8_000_000, .keys_per_function = 1, .depth = 1024 },
+    };
+    const output = try arena.create(source.specialize.Output);
+    output.* = try source.specialize.specialize(arena, module, request);
+    return .{ .successor = output.module(), .rule = .{ .specialization = .{
+        .request = request,
+        .entry = output.entry,
+        .functions = output.functions.items,
+        .values = output.value_proofs.items,
+        .terms = output.term_proofs.items,
+    } } };
+}
+
+fn identityMap(arena: std.mem.Allocator, count: usize) ![]?u64 {
+    const map = try arena.alloc(?u64, count);
+    for (map, 0..) |*entry, index| entry.* = index;
+    return map;
+}
+
+fn relocated(arena: std.mem.Allocator, module: source.ast.Module) !relation.Step {
+    const functions_map = try identityMap(arena, module.functions.len);
+    std.mem.swap(?u64, &functions_map[module.functions.len - 1], &functions_map[0]);
+    const maps: relation.Relocation.Maps = .{
+        .schemas = try identityMap(arena, module.schemas.len),
+        .constants = try identityMap(arena, module.constants.len),
+        .effects = try identityMap(arena, module.effects.len),
+        .handlers = try identityMap(arena, module.handlers.len),
+        .resources = try identityMap(arena, module.resources.len),
+        .variables = try identityMap(arena, module.variables.len),
+        .values = try identityMap(arena, module.values.len),
+        .terms = try identityMap(arena, module.terms.len),
+        .functions = functions_map,
+        .region_count = module.region_count,
+    };
+    const successor = try relation.Relocation.relocate(arena, module, maps);
+    return .{ .successor = successor, .rule = .{ .relocation = maps } };
+}
+
+fn protectedOf(arena: std.mem.Allocator, exported: *const compiler.ExportedSource) ![]u64 {
+    const value = exported.value;
+    var list: std.ArrayList(u64) = .empty;
+    try list.append(arena, value.selected_entries.service);
+    for (value.helpers) |helper| try list.append(arena, helper.source.module.entry);
+    try list.appendSlice(arena, value.selected_entries.branch_returns);
+    try list.appendSlice(arena, value.selected_entries.templates);
+    for (value.selected_roles) |role| try list.append(arena, role.function);
+    return list.toOwnedSlice(arena);
+}
+
+fn leafCall(module: source.ast.Module, term: source.ast.Term) bool {
+    if (term != .call or term.call.function == module.entry) return false;
+    const callee = module.functions[@intCast(term.call.function)];
+    const body = callee.body orelse return false;
+    return callee.effects.len == 0 and callee.regions.len == 0 and
+        module.terms[@intCast(body)] == .value;
+}
+
+fn inlined(
+    arena: std.mem.Allocator,
+    module: source.ast.Module,
+    protected: []const u64,
+) !relation.Step {
+    for (module.terms, 0..) |term, id| {
+        if (!leafCall(module, term)) continue;
+        var left: u64 = 64_000_000;
+        const policy: relation.Policy = .{ .protected_functions = protected };
+        return relation.inlined(arena, module, id, policy, &left) catch continue;
+    }
+    return error.MissingWitness;
+}
+
+fn generated(arena: std.mem.Allocator, module: source.ast.Module) !compiler.RecordProposal {
+    var builder = source.Builder.init(arena);
+    defer builder.deinit();
+    var lowered = try source.lower(arena, try transformation.scalar(&builder));
+    defer lowered.deinit();
+    var prepared = try base.Prepared.init(arena, try lowered.encode(arena));
+    defer prepared.deinit();
+    const input = try projection.encode(transformation.Input, arena, .{
+        .module = module,
+        .edits_max = 1,
+    });
+    var session = try base.Session.start(a, &prepared, input, .{});
+    defer session.deinit();
+    const outcome = try session.run(null);
+    if (outcome != .completed) return error.MissingWitness;
+    const bytes = try session.bytes(&outcome.completed);
+    return (try projection.decode(compiler.RecordProposal, arena, bytes)).value;
+}
+
+pub const Outcome = struct { failure: []const u8 = "", reason: []const u8 = "" };
+
+fn outcomeOf(result: anytype) Outcome {
+    if (result) |_| return .{} else |err| return .{
+        .failure = @errorName(err),
+        .reason = errors.refusal(),
+    };
+}
+
+pub fn expectOutcome(expected: Outcome, actual: Outcome) !void {
+    try std.testing.expectEqualStrings(expected.failure, actual.failure);
+    try std.testing.expectEqualStrings(expected.reason, actual.reason);
+}
+
+pub fn ancestry(
+    host: *Host,
+    bytes: []const u8,
+    parent: []const u8,
+    policy: ValidationPolicy,
+) !Outcome {
+    const admitted = host.admitRuntime(a, bytes, artifact.digest(bytes));
+    const candidate = admitted catch return outcomeOf(admitted);
+    defer host.releaseRuntime(candidate) catch @panic("lost lineage candidate");
+    const ancestor = try host.admitRuntime(a, parent, artifact.digest(parent));
+    defer host.releaseRuntime(ancestor) catch @panic("lost lineage parent");
+    return outcomeOf(host.validateRuntimeAgainst(candidate, ancestor, a, policy));
+}
+
+pub fn standalone(host: *Host, bytes: []const u8, policy: ValidationPolicy) !Outcome {
+    const admitted = host.admitRuntime(a, bytes, artifact.digest(bytes));
+    const runtime = admitted catch return outcomeOf(admitted);
+    defer host.releaseRuntime(runtime) catch @panic("lost lineage runtime");
+    return outcomeOf(host.validateRuntime(runtime, a, policy));
+}
+
+fn privately(check: anytype, arguments: anytype) !Outcome {
+    const host = try hostOf(null);
+    defer destroyHost(host);
+    return @call(.auto, check, .{host} ++ arguments);
+}
+
+fn statistics(shared: *checks.Checks) @import("../semantic/lineage_checks.zig").Statistics {
+    return checks.statistics(shared).lineages.?;
+}
+
+fn retainParent(
+    shared: *checks.Checks,
+    fx: *const Fixture,
+    index: usize,
+    policy: ValidationPolicy,
+) !void {
+    if (index == 0) return;
+    try retain(shared, fx.chain[index - 1], fx.parent(index - 1), policy);
+}
+
+fn retain(
+    shared: *checks.Checks,
+    bytes: []const u8,
+    parent: []const u8,
+    policy: ValidationPolicy,
+) !void {
+    const host = try hostOf(shared);
+    defer destroyHost(host);
+    _ = try ancestry(host, bytes, parent, policy);
+}
+
+fn expectResumedChecks(link: Link) !void {
+    const expected = try privately(ancestry, .{ link.child, link.parent, ValidationPolicy{} });
+    try expectOutcome(.{}, expected);
+    const served: u64 = @intFromBool(link.grandparent != null);
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    if (link.grandparent) |known| try retain(shared, link.parent, known, .{});
+    const before = statistics(shared);
+    const host = try hostOf(shared);
+    defer destroyHost(host);
+    try expectOutcome(expected, try ancestry(host, link.child, link.parent, .{}));
+    const after = statistics(shared);
+    try std.testing.expectEqual(before.hits + served, after.hits);
+    try std.testing.expectEqual(before.resumes + served, after.resumes);
+    try std.testing.expectEqual(before.declines, after.declines);
+    const lone = try checks.Checks.create();
+    defer lone.release();
+    if (link.grandparent) |known| try retain(lone, link.parent, known, .{});
+    const other = try hostOf(lone);
+    defer destroyHost(other);
+    const alone = try privately(standalone, .{ link.child, ValidationPolicy{} });
+    const prior = statistics(lone);
+    try expectOutcome(alone, try standalone(other, link.child, .{}));
+    try std.testing.expectEqual(prior.resumes + served, statistics(lone).resumes);
+}
+
+test "every rewrite kind checks from its retained parent exactly as from the root" {
+    const fx = try fixture();
+    for (0..kinds.len) |index| try expectResumedChecks(fx.link(index));
+    try expectResumedChecks(fx.afterSpecialization());
+}
+
+fn expectDerivation(kind: Kind, link: Link, guest_bytes: []const u8) !void {
+    const guest = try data.program_image.Admitted.decode(a, guest_bytes);
+    defer guest.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var held = try trusted.Artifact.init(a, link.parent, artifact.digest(link.parent));
+    defer held.deinit();
+    const proposal = try proposalOf(arena.allocator(), kind, &held, guest);
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    const cold = try deriveRecord(a, link.parent, guest_bytes, proposal, shared);
+    defer a.free(cold);
+    try std.testing.expectEqualSlices(u8, link.child, cold);
+    if (link.grandparent) |known| try retain(shared, link.parent, known, .{});
+    const warm = try deriveRecord(a, link.parent, guest_bytes, proposal, shared);
+    defer a.free(warm);
+    try std.testing.expectEqualSlices(u8, link.child, warm);
+}
+
+test "derivation from a retained parent writes the bytes a full check derives" {
+    const fx = try fixture();
+    for (kinds, 0..) |kind, index| try expectDerivation(kind, fx.link(index), fx.guest);
+    try expectDerivation(specialized_kinds[1], fx.afterSpecialization(), fx.guest);
+}
+
+const Public = functions.Compiler(compiler);
+
+fn exportedDigest(bytes: []const u8, shared: ?*checks.Checks) ![32]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const storage = arena.allocator();
+    const identity = artifact.digest(bytes);
+    const value = if (shared) |selected|
+        try Public.exportSourceWithChecks(storage, bytes, identity, .{}, selected)
+    else
+        try Public.exportSource(storage, bytes, identity, .{});
+    var hash = Sha256.init(.{});
+    hash.update(&value.approved_root);
+    var writer: data.wire.Writer = .{ .hasher = &hash };
+    try data.record.writeAlloc(compiler.SourceBundle, a, value.source.lowering, &writer);
+    return hash.finalResult();
+}
+
+test "a source export of a retained runtime matches the private export byte for byte" {
+    const fx = try fixture();
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    for (fx.chain, 0..) |child, index| {
+        const expected = try exportedDigest(child, null);
+        try std.testing.expectEqualSlices(u8, &expected, &try exportedDigest(child, shared));
+        try retainParent(shared, fx, index + 1, .{});
+        const hits = statistics(shared).hits;
+        try std.testing.expectEqualSlices(u8, &expected, &try exportedDigest(child, shared));
+        try std.testing.expect(statistics(shared).hits > hits);
+    }
+}
+
+fn admittedOf(held: *const trusted.Artifact) !artifact.Admitted {
+    return (try trusted.view(held)).borrow();
+}
+
+fn retainedLeft(fx: *const Fixture, index: usize) !u64 {
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    try retainParent(shared, fx, index + 1, .{});
+    const table = checks.ledger(shared).retained().?;
+    const policy = functions.shared(.{}, checks.ledger(shared));
+    var lease = table.find(artifact.digest(fx.chain[index]), policy) orelse
+        return error.MissingWitness;
+    defer lease.release();
+    return lease.state().fold.left;
+}
+
+const Limits = struct { points: [9]u64, resumed_rejections: usize = 0, resumed: usize = 0 };
+
+fn limitsOf(fx: *const Fixture, index: usize) !Limits {
+    const child = fx.chain[index];
+    var held = try trusted.Artifact.init(a, child, artifact.digest(child));
+    defer held.deinit();
+    const admitted = try admittedOf(&held);
+    const decode: u64 = try construction.evidenceCharge(a, &admitted, functions.validation(.{}));
+    const relation_work = (ValidationPolicy{}).work - try retainedLeft(fx, index);
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    try retainParent(shared, fx, index + 1, .{});
+    const table = checks.ledger(shared).retained().?;
+    const policy = functions.shared(.{}, checks.ledger(shared));
+    var lease = table.find(artifact.digest(fx.chain[index - 1]), policy) orelse
+        return error.MissingWitness;
+    defer lease.release();
+    const first = lease.state().charges[0];
+    const replayed = decode - first.rule;
+    return .{ .points = .{
+        decode - 1,    decode,                    relation_work - 1,
+        relation_work, relation_work + 1,         replayed - 1,
+        replayed,      replayed - first.read - 1, replayed - first.read,
+    } };
+}
+
+test "work limits decide the same way from a retained parent as from the root" {
+    const fx = try fixture();
+    for ([_]usize{ 1, kinds.len - 1 }) |index| {
+        var limits = try limitsOf(fx, index);
+        for (limits.points) |work| {
+            const policy: ValidationPolicy = .{ .work = work };
+            const child = fx.chain[index];
+            const parent = fx.parent(index);
+            const expected = try privately(ancestry, .{ child, parent, policy });
+            const shared = try checks.Checks.create();
+            defer shared.release();
+            try retainParent(shared, fx, index, policy);
+            const host = try hostOf(shared);
+            defer destroyHost(host);
+            const hits = statistics(shared).hits;
+            const actual = try ancestry(host, child, parent, policy);
+            errdefer std.debug.print("work {d}: {any} {any}\n", .{ work, expected, actual });
+            try expectOutcome(expected, actual);
+            const reused = statistics(shared).hits != hits;
+            limits.resumed += @intFromBool(reused);
+            if (reused and actual.failure.len != 0) limits.resumed_rejections += 1;
+        }
+        try std.testing.expect(limits.resumed_rejections != 0);
+    }
+}
+
+const Forgery = enum { root, helpers, guest, sibling, prefix, rule, delta, terminal };
+
+fn reencoded(bytes: []const u8, forgery: Forgery, fx: *const Fixture) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const storage = arena.allocator();
+    var held = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
+    defer held.deinit();
+    var bundle = try held.bundle();
+    var reader: data.wire.Reader = .{ .input = bundle.evidence };
+    var stored = try data.record.read(construction.StoredEvidence, &reader, storage);
+    switch (forgery) {
+        .helpers => {
+            const recovery = &bundle.recovery;
+            std.mem.swap(artifact.Helper, &recovery.projector, &recovery.storage);
+        },
+        .guest => {
+            stored.guest = try @import("../semantic_workloads.zig").image(storage, .scalar);
+            const admitted = try data.program_image.Admitted.decode(storage, stored.guest);
+            defer admitted.deinit();
+            bundle.guest = admitted.identity();
+        },
+        .sibling => {
+            var lineage = bundle.lineage.?;
+            lineage.parent = artifact.digest(fx.chain[0]);
+            bundle.lineage = lineage;
+        },
+        .prefix => stored.prefix = 0,
+        .rule => {
+            const steps = try storage.dupe(construction.StoredStep, stored.steps);
+            steps[1].rule = .identity;
+            stored.steps = steps;
+        },
+        .delta, .terminal => stored.steps = try alteredDelta(
+            storage,
+            stored.steps,
+            if (forgery == .delta) 0 else stored.steps.len - 2,
+        ),
+        .root => unreachable,
+    }
+    var size: data.wire.Writer = .{};
+    try data.record.write(construction.StoredEvidence, stored, &size);
+    const evidence = try storage.alloc(u8, size.position);
+    var writer: data.wire.Writer = .{ .output = evidence };
+    try data.record.write(construction.StoredEvidence, stored, &writer);
+    bundle.evidence = evidence;
+    return artifact.encode(a, bundle);
+}
+
+fn alteredDelta(
+    storage: std.mem.Allocator,
+    original: []const construction.StoredStep,
+    index: usize,
+) ![]construction.StoredStep {
+    const steps = try storage.dupe(construction.StoredStep, original);
+    const delta = &steps[index].successor;
+    const inserted = try storage.dupe(u8, delta.inserted);
+    if (inserted.len == 0) return error.MissingWitness;
+    inserted[inserted.len / 2] +%= 1;
+    delta.inserted = inserted;
+    return steps;
+}
+
+fn forged(fx: *const Fixture, index: usize, forgery: Forgery) ![]u8 {
+    const bytes = fx.chain[index];
+    if (forgery != .root) return reencoded(bytes, forgery, fx);
+    const start = std.mem.indexOf(u8, bytes, fx.root) orelse return error.MissingWitness;
+    const changed = try a.dupe(u8, bytes);
+    changed[start + fx.root.len / 2] ^= 1;
+    return changed;
+}
+
+fn expectForgery(fx: *const Fixture, index: usize, forgery: Forgery) !void {
+    const bytes = try forged(fx, index, forgery);
+    defer a.free(bytes);
+    const parent = if (forgery == .sibling) fx.chain[0] else fx.parent(index);
+    const expected = try privately(ancestry, .{ bytes, parent, ValidationPolicy{} });
+    const alone = try privately(standalone, .{ bytes, ValidationPolicy{} });
+    errdefer std.debug.print("{t}: {any} {any}\n", .{ forgery, expected, alone });
+    try std.testing.expect(expected.failure.len != 0);
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    try retainParent(shared, fx, index, .{});
+    for (0..2) |_| {
+        const host = try hostOf(shared);
+        defer destroyHost(host);
+        try expectOutcome(expected, try ancestry(host, bytes, parent, .{}));
+        try expectOutcome(alone, try standalone(host, bytes, .{}));
+    }
+}
+
+test "altered evidence is refused from a retained parent exactly as from the root" {
+    const fx = try fixture();
+    for (std.enums.values(Forgery)) |forgery| try expectForgery(fx, 2, forgery);
+    try expectForgery(fx, 1, .guest);
+}
+
+test "a retained parent serves only its own policy" {
+    const fx = try fixture();
+    const index = kinds.len - 1;
+    const child = fx.chain[index];
+    const parent = fx.parent(index);
+    const approved = [_]artifact.Digest{artifact.digest(fx.root)};
+    const work = (ValidationPolicy{}).work - try retainedLeft(fx, index) - 1;
+    for ([_]ValidationPolicy{ .{ .work = work }, .{ .approved_roots = &approved } }) |policy| {
+        const expected = try privately(ancestry, .{ child, parent, policy });
+        const shared = try checks.Checks.create();
+        defer shared.release();
+        try retainParent(shared, fx, index, .{});
+        const host = try hostOf(shared);
+        defer destroyHost(host);
+        const hits = statistics(shared).hits;
+        try expectOutcome(expected, try ancestry(host, child, parent, policy));
+        try std.testing.expectEqual(hits, statistics(shared).hits);
+        const fresh = try checks.Checks.create();
+        defer fresh.release();
+        try retainParent(fresh, fx, index, .{});
+        const other = try hostOf(fresh);
+        defer destroyHost(other);
+        const prior = statistics(fresh).hits;
+        const alone = try privately(standalone, .{ child, policy });
+        try expectOutcome(alone, try standalone(other, child, policy));
+        try std.testing.expectEqual(prior, statistics(fresh).hits);
+    }
+}
+
+test "a lineage keyed by another checker is not served" {
+    const fx = try fixture();
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    try retainParent(shared, fx, 2, .{});
+    checks.ledger(shared).retained().?.checker[0] ^= 1;
+    const host = try hostOf(shared);
+    defer destroyHost(host);
+    const hits = statistics(shared).hits;
+    try expectOutcome(.{}, try ancestry(host, fx.chain[1], fx.chain[0], .{}));
+    try std.testing.expectEqual(hits, statistics(shared).hits);
+}
+
+fn checkChain(shared: *checks.Checks, fx: *const Fixture) !void {
+    for (fx.chain, 0..) |child, index| {
+        const expected = try privately(ancestry, .{ child, fx.parent(index), ValidationPolicy{} });
+        const host = try hostOf(shared);
+        defer destroyHost(host);
+        try expectOutcome(expected, try ancestry(host, child, fx.parent(index), .{}));
+    }
+}
+
+fn largestEntry(fx: *const Fixture) !usize {
+    var largest: usize = 0;
+    for (fx.chain) |child| {
+        const shared = try checks.Checks.create();
+        defer shared.release();
+        const host = try hostOf(shared);
+        defer destroyHost(host);
+        try expectOutcome(.{}, try standalone(host, child, .{}));
+        largest = @max(largest, statistics(shared).retained_bytes);
+    }
+    return largest;
+}
+
+test "a bounded table evicts least recently used lineages and never frees a leased one" {
+    const fx = try fixture();
+    const bound = try largestEntry(fx);
+    const shared = checks.handle(try checks.Ledger.sharingBounded(a, bound));
+    defer shared.release();
+    try retainParent(shared, fx, 2, .{});
+    const table = checks.ledger(shared).retained().?;
+    const policy = functions.shared(.{}, checks.ledger(shared));
+    var leased: ?@import("../semantic/lineage_checks.zig").Lease =
+        table.find(artifact.digest(fx.chain[1]), policy) orelse return error.MissingWitness;
+    defer if (leased) |*held| held.release();
+    const terminal = try a.dupe(u8, leased.?.state().terminal);
+    defer a.free(terminal);
+    try checkChain(shared, fx);
+    const observed = statistics(shared);
+    errdefer std.debug.print("bound {d} held {d}: {any}\n", .{ bound, table.held_bytes, observed });
+    try std.testing.expect(observed.evictions >= fx.chain.len - 1);
+    try std.testing.expect(table.held_bytes <= bound);
+    try std.testing.expectEqualSlices(u8, terminal, leased.?.state().terminal);
+    try std.testing.expect(observed.retained_bytes > table.held_bytes);
+    leased.?.release();
+    leased = null;
+    try std.testing.expectEqual(table.held_bytes, statistics(shared).retained_bytes);
+    try checkChain(shared, fx);
+}
+
+test "restarted Hosts keep retained lineages and released checks rebuild them" {
+    const fx = try fixture();
+    const shared = try checks.Checks.create();
+    try checkChain(shared, fx);
+    const records = statistics(shared).records;
+    try std.testing.expectEqual(fx.chain.len, records);
+    for (0..2) |_| {
+        const misses = statistics(shared).misses;
+        try checkChain(shared, fx);
+        try std.testing.expectEqual(misses, statistics(shared).misses);
+        try std.testing.expectEqual(records, statistics(shared).records);
+    }
+    shared.release();
+    const restarted = try checks.Checks.create();
+    defer restarted.release();
+    try checkChain(restarted, fx);
+    try std.testing.expectEqual(records, statistics(restarted).records);
+}
+
+test "a cold lookup refuses evidence longer than the work limit before decoding it" {
+    const fx = try fixture();
+    const child = fx.chain[2];
+    var held = try trusted.Artifact.init(a, child, artifact.digest(child));
+    defer held.deinit();
+    const length = (try held.bundle()).evidence.len;
+    const policy: ValidationPolicy = .{ .work = length - 1 };
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    const host = try hostOf(shared);
+    defer destroyHost(host);
+    const runtime = try host.admitRuntime(a, child, artifact.digest(child));
+    defer host.releaseRuntime(runtime) catch @panic("lost limited runtime");
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.Limit,
+        host.validateRuntime(runtime, failing.allocator(), policy),
+    );
+    try std.testing.expectEqualStrings("RelationLimit", errors.refusal());
+    try std.testing.expectEqual(0, failing.allocations);
+    try expectAncestorLimited(fx, host);
+}
+
+fn expectAncestorLimited(fx: *const Fixture, host: *Host) !void {
+    const parent = fx.chain[1];
+    var held = try trusted.Artifact.init(a, parent, artifact.digest(parent));
+    defer held.deinit();
+    const policy: ValidationPolicy = .{ .work = (try held.bundle()).evidence.len - 1 };
+    const ancestor = try host.admitRuntime(a, parent, artifact.digest(parent));
+    defer host.releaseRuntime(ancestor) catch @panic("lost limited parent");
+    const child = try host.admitRuntime(a, fx.chain[2], artifact.digest(fx.chain[2]));
+    defer host.releaseRuntime(child) catch @panic("lost limited child");
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.Limit,
+        host.validateRuntimeAgainst(child, ancestor, failing.allocator(), policy),
+    );
+    try std.testing.expectEqualStrings("RelationLimit", errors.refusal());
+    try std.testing.expectEqual(0, failing.allocations);
+}
+
+const publications_max = 16;
+
+fn transcript(host: *Host, bytes: []const u8, guest: []const u8, input: []const u8) ![32]u8 {
+    const runtime = try host.admitRuntime(a, bytes, artifact.digest(bytes));
+    defer host.releaseRuntime(runtime) catch @panic("lost driven runtime");
+    const prepared = try host.prepareWithRuntime(a, guest, runtime, .{});
+    defer host.releasePrepared(prepared) catch @panic("lost driven preparation");
+    var hash = Sha256.init(.{});
+    const started = host.start(prepared, a, input, null);
+    hash.update(std.mem.asBytes(&started.work));
+    const resident = started.result catch |err| {
+        hash.update(@errorName(err));
+        return hash.finalResult();
+    };
+    defer host.discardResident(resident) catch @panic("lost driven resident");
+    for (0..publications_max) |_| {
+        const published = host.publish(resident, .{ .encoded = a }, .none, .{
+            .quantum = 1,
+            .checkpoint = .receipt,
+        });
+        hash.update(std.mem.asBytes(&published.work));
+        const publication = published.result catch |err| {
+            hash.update(@errorName(err));
+            break;
+        };
+        defer a.free(publication.outcome.encoded);
+        hash.update(publication.outcome.encoded);
+        hash.update(std.mem.asBytes(&publication.guest_work));
+        const receipt = publication.checkpoint orelse continue;
+        defer a.free(receipt.state);
+        hash.update(receipt.state);
+    }
+    return hash.finalResult();
+}
+
+test "children checked fully and from a retained parent drive through identical cuts" {
+    const fx = try fixture();
+    const inputs = [_][8]u8{
+        std.mem.toBytes(@as(u64, 37)),
+        std.mem.toBytes(@as(u64, std.math.maxInt(u64) - 3)),
+    };
+    for (fx.chain, 0..) |child, index| {
+        const reference = try hostOf(null);
+        defer destroyHost(reference);
+        try expectOutcome(.{}, try ancestry(reference, child, fx.parent(index), .{}));
+        const shared = try checks.Checks.create();
+        defer shared.release();
+        try retainParent(shared, fx, index, .{});
+        const worker = try hostOf(shared);
+        defer destroyHost(worker);
+        try expectOutcome(.{}, try ancestry(worker, child, fx.parent(index), .{}));
+        const execution = try hostOf(shared);
+        defer destroyHost(execution);
+        for (inputs) |input| {
+            const expected = try transcript(reference, child, fx.guest, &input);
+            const actual = try transcript(execution, child, fx.guest, &input);
+            try std.testing.expectEqualSlices(u8, &expected, &actual);
+        }
+    }
+}
+
+fn ancestryWith(
+    shared: *checks.Checks,
+    bytes: []const u8,
+    parent: []const u8,
+    scratch: std.mem.Allocator,
+) !Outcome {
+    const host = try hostOf(shared);
+    defer destroyHost(host);
+    const candidate = try host.admitRuntime(a, bytes, artifact.digest(bytes));
+    defer host.releaseRuntime(candidate) catch @panic("lost swept candidate");
+    const ancestor = try host.admitRuntime(a, parent, artifact.digest(parent));
+    defer host.releaseRuntime(ancestor) catch @panic("lost swept parent");
+    return outcomeOf(host.validateRuntimeAgainst(candidate, ancestor, scratch, .{}));
+}
+
+const sweep_strides = 16;
+
+fn following(index: usize, total: usize) usize {
+    if (index < 3 or index + 3 >= total) return index + 1;
+    return @min(index + @max(total / sweep_strides, 1), total - 3);
+}
+
+test "allocation failures in a resumed check retain nothing and decide like a full check" {
+    const fx = try fixture();
+    const index = 2;
+    const child = fx.chain[index];
+    const parent = fx.parent(index);
+    const counted = try checks.Checks.create();
+    defer counted.release();
+    try retainParent(counted, fx, index, .{});
+    var counting = std.testing.FailingAllocator.init(a, .{});
+    try expectOutcome(.{}, try ancestryWith(counted, child, parent, counting.allocator()));
+    const total = counting.allocations;
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    try retainParent(shared, fx, index, .{});
+    const records = statistics(shared).records;
+    var fail_index: usize = 0;
+    while (fail_index < total) : (fail_index = following(fail_index, total)) {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        const outcome = try ancestryWith(shared, child, parent, failing.allocator());
+        errdefer std.debug.print("allocation {d}: {any}\n", .{ fail_index, outcome });
+        try std.testing.expectEqualStrings("OutOfMemory", outcome.failure);
+        try std.testing.expectEqual(records, statistics(shared).records);
+    }
+    try expectOutcome(.{}, try ancestryWith(shared, child, parent, a));
+    try std.testing.expectEqual(records + 1, statistics(shared).records);
+    try std.testing.expect(statistics(shared).hits != 0);
+}
+
+const Retention = struct { allocations: usize, induced: bool };
+
+fn retainedWith(
+    fx: *const Fixture,
+    index: usize,
+    fail_index: usize,
+    expected: [2]Outcome,
+) !Retention {
+    const child = fx.chain[index];
+    var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+    const shared = checks.handle(try checks.Ledger.sharing(exhausted.allocator()));
+    defer shared.release();
+    try retainParent(shared, fx, index, .{});
+    const host = try hostOf(shared);
+    defer destroyHost(host);
+    try expectOutcome(expected[0], try ancestry(host, child, fx.parent(index), .{}));
+    try expectOutcome(expected[1], try standalone(host, child, .{}));
+    const table = checks.ledger(shared).retained().?;
+    try std.testing.expectEqual(table.held_bytes, statistics(shared).retained_bytes);
+    return .{ .allocations = exhausted.allocations, .induced = exhausted.has_induced_failure };
+}
+
+test "a lineage the shared checks cannot keep leaves every result as without sharing" {
+    const fx = try fixture();
+    const index = 2;
+    const expected = [2]Outcome{
+        try privately(ancestry, .{ fx.chain[index], fx.parent(index), ValidationPolicy{} }),
+        try privately(standalone, .{ fx.chain[index], ValidationPolicy{} }),
+    };
+    const total = (try retainedWith(fx, index, std.math.maxInt(usize), expected)).allocations;
+    var fail_index: usize = 1;
+    while (fail_index < total) : (fail_index = following(fail_index, total)) {
+        try std.testing.expect((try retainedWith(fx, index, fail_index, expected)).induced);
+    }
+}

@@ -74,6 +74,19 @@ admitting those bytes again. Plain validation of a root uses a kept export but n
 builds one. A copy that the checks cannot allocate is not kept, and the call's result
 is unchanged.
 
+Shared checks also keep checked lineages. A derived runtime is checked as its root's
+evidence followed by one fold over its relation steps; after it passes, the fold's
+state, interface mapping, guest scope, per-step decode charges and step records are
+kept as one compact block keyed by the runtime identity, the checker's source identity
+and every policy field. Checking, deriving from or exporting a runtime whose parent is
+kept resumes that fold over the steps the parent does not hold and replays the parent's
+decode charges in their original order; a kept runtime is not checked again. A
+candidate whose root bytes, guest, step records or terminal module differ from its kept
+parent is checked from its root. Kept lineages are bounded by
+`Lineages.held_bytes_default` bytes and evicted least recently used first, and a block
+is freed only when its last reader finishes. Every check applies the policy's work
+limit to the evidence length before decoding it.
+
 `Checks.create` takes its memory from the operating system's page allocator, which any
 thread may use, so no Host allocator is ever reached from another Host's thread. The
 checks serialize their own lookups and insertions, release a kept export when its last

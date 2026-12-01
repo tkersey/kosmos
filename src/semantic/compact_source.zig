@@ -213,3 +213,22 @@ pub fn owning(a: Allocator, value: Bundle) Allocator.Error!Bundle {
     errdefer a.free(block);
     return copy(a, value, block);
 }
+
+pub fn measureValue(comptime T: type, work: Allocator, value: T) Allocator.Error!usize {
+    var shallow = value;
+    var walker: Walker = .{ .work = work, .block = null };
+    defer walker.deinit();
+    try walker.enqueue(T, &shallow);
+    try walker.run();
+    return walker.used;
+}
+
+pub fn copyValue(comptime T: type, work: Allocator, value: T, block: Block) Allocator.Error!T {
+    var output = value;
+    var walker: Walker = .{ .work = work, .block = block };
+    defer walker.deinit();
+    try walker.enqueue(T, &output);
+    try walker.run();
+    assert(walker.used == block.len);
+    return output;
+}

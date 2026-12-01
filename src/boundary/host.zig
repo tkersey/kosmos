@@ -595,6 +595,7 @@ pub fn HostOf(comptime compiler: type) type {
                 .approved_roots = policy.approved_roots,
                 .work = policy.work,
                 .exports = self.ownerState().ledger.shared(),
+                .lineages = self.ownerState().ledger.retained(),
             };
             const result = compiler.deriveRecord(output, held.object, admitted, proposal, selected);
             return held.run(result);

@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const Digest = [32]u8;
 const Counter = std.atomic.Value(u64);
 const root_exports = @import("../semantic/root_exports.zig");
+const lineage_checks = @import("../semantic/lineage_checks.zig");
 
 pub const Statistics = struct {
     hits: u64,
@@ -12,6 +13,7 @@ pub const Statistics = struct {
     records: u64,
     contended: u64,
     exports: ?root_exports.Statistics,
+    lineages: ?lineage_checks.Statistics,
 };
 
 pub const Checks = opaque {
@@ -43,10 +45,13 @@ pub fn statistics(checks: *Checks) Statistics {
 
 const Exports = root_exports.Exports;
 const Kept = struct { table: Exports, drop: *const fn (*Exports) void };
+const Lineages = lineage_checks.Lineages;
+const Retained = struct { table: Lineages, drop: *const fn (*Lineages) void };
 
 pub const Ledger = struct {
     allocator: Allocator,
     exports: ?Kept,
+    lineages: ?Retained,
     references: std.atomic.Value(usize) = .init(1),
     lock: root_exports.Lock = .{},
     bindings: [capacity]Digest = undefined,
@@ -61,15 +66,23 @@ pub const Ledger = struct {
 
     pub fn create(allocator: Allocator) Allocator.Error!*Ledger {
         const self = try allocator.create(Ledger);
-        self.* = .{ .allocator = allocator, .exports = null };
+        self.* = .{ .allocator = allocator, .exports = null, .lineages = null };
         return self;
     }
 
     pub fn sharing(allocator: Allocator) Allocator.Error!*Ledger {
+        return sharingBounded(allocator, Lineages.held_bytes_default);
+    }
+
+    pub fn sharingBounded(allocator: Allocator, held_bytes_max: usize) Allocator.Error!*Ledger {
         const self = try allocator.create(Ledger);
         self.* = .{
             .allocator = allocator,
             .exports = .{ .table = .init(allocator), .drop = Exports.deinit },
+            .lineages = .{
+                .table = .init(allocator, held_bytes_max),
+                .drop = Lineages.deinit,
+            },
         };
         return self;
     }
@@ -92,10 +105,15 @@ pub const Ledger = struct {
         return if (self.exports) |*exports| &exports.table else null;
     }
 
+    pub fn retained(self: *Ledger) ?*Lineages {
+        return if (self.lineages) |*lineages| &lineages.table else null;
+    }
+
     pub fn release(self: *Ledger) void {
         const prior = self.references.fetchSub(1, .acq_rel);
         assert(prior != 0);
         if (prior != 1) return;
+        if (self.lineages) |*lineages| lineages.drop(&lineages.table);
         if (self.exports) |*exports| exports.drop(&exports.table);
         self.allocator.destroy(self);
     }
@@ -133,6 +151,7 @@ pub const Ledger = struct {
             .records = self.records.load(.monotonic),
             .contended = self.contended.load(.monotonic),
             .exports = if (self.exports) |*exports| exports.table.statistics() else null,
+            .lineages = if (self.lineages) |*lineages| lineages.table.statistics() else null,
         };
     }
 };

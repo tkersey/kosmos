@@ -673,7 +673,30 @@ test "a cold shared check fails at the same caller allocation as a private check
     for (std.enums.values(Operation)) |operation| try expectColdEqualsPrivate(&trial, operation);
 }
 
-const retention_allocations_max = 64;
+const retention_allocations_max = 192;
+
+const Kept = struct {
+    swept: Swept,
+    exports: u64,
+    lineages: u64,
+    induced: bool,
+    allocations: usize,
+};
+
+fn keptBytes(trial: *const Trial, op: Operation, index: usize) !Kept {
+    var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
+    const shared = checks.handle(try checks.Ledger.sharing(exhausted.allocator()));
+    defer shared.release();
+    const actual = try swept(trial, op, shared, std.math.maxInt(usize));
+    const observed = checks.statistics(shared);
+    return .{
+        .swept = actual,
+        .exports = observed.exports.?.retained_bytes,
+        .lineages = observed.lineages.?.retained_bytes,
+        .induced = exhausted.has_induced_failure,
+        .allocations = exhausted.allocations,
+    };
+}
 
 test "a root export the shared checks cannot keep leaves every result as without sharing" {
     var trial: Trial = undefined;
@@ -684,20 +707,18 @@ test "a root export the shared checks cannot keep leaves every result as without
     };
     for (building) |op| {
         const expected = try swept(&trial, op, null, std.math.maxInt(usize));
-        for (1..retention_allocations_max) |index| {
-            var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
-            const shared = checks.handle(try checks.Ledger.sharing(exhausted.allocator()));
-            defer shared.release();
-            const actual = try swept(&trial, op, shared, std.math.maxInt(usize));
-            try std.testing.expectEqualStrings(expected.failure, actual.failure);
-            try std.testing.expectEqualSlices(u8, &expected.digest, &actual.digest);
-            const kept = checks.statistics(shared).exports.?.retained_bytes;
-            if (!exhausted.has_induced_failure) {
-                try std.testing.expect(kept > 0);
-                break;
-            }
-            try std.testing.expectEqual(0, kept);
-        } else return error.RetentionUnbounded;
+        const complete = try keptBytes(&trial, op, std.math.maxInt(usize));
+        try std.testing.expect(complete.exports > 0);
+        try std.testing.expect(complete.allocations < retention_allocations_max);
+        var index: usize = 1;
+        while (index < complete.allocations) : (index = following(index, complete.allocations)) {
+            const kept = try keptBytes(&trial, op, index);
+            try std.testing.expectEqualStrings(expected.failure, kept.swept.failure);
+            try std.testing.expectEqualSlices(u8, &expected.digest, &kept.swept.digest);
+            try std.testing.expect(kept.induced);
+            try std.testing.expect(kept.exports == 0 or kept.exports == complete.exports);
+            try std.testing.expect(kept.lineages == 0 or kept.lineages == complete.lineages);
+        }
     }
 }
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const data = @import("horos_data");
 const source = @import("horos").source;
 const relation = source.relation;
@@ -7,6 +8,7 @@ const artifact = @import("artifact.zig");
 const projection = @import("projection.zig");
 const profile = @import("../base/profile.zig");
 const root_exports = @import("root_exports.zig");
+const lineage_checks = @import("lineage_checks.zig");
 const Id = data.program.Id;
 const Input = @FieldType(artifact.Lineage, "input");
 const RecoveryEvidence = @FieldType(compiler.Evidence, "recovery");
@@ -33,6 +35,7 @@ pub const ValidationPolicy = struct {
     approved_roots: []const artifact.Digest = &.{},
     horos_package: ?[]const u8 = null,
     exports: ?*root_exports.Exports = null,
+    lineages: ?*lineage_checks.Lineages = null,
 
     pub fn checkCompiler(self: ValidationPolicy, manifest: artifact.Manifest) !void {
         const expected = self.horos_package orelse return;
@@ -46,6 +49,7 @@ pub const Options = struct {
     approved_roots: []const artifact.Digest = &.{},
     work: u64 = (ValidationPolicy{}).work,
     exports: ?*root_exports.Exports = null,
+    lineages: ?*lineage_checks.Lineages = null,
 };
 pub const Evidence = struct {
     root: []const u8,
@@ -56,9 +60,9 @@ pub const Evidence = struct {
     interfaces: Interfaces,
     recovery: RecoveryEvidence,
 };
-const Delta = struct { prefix: u64, suffix: u64, inserted: []const u8 };
-const StoredStep = struct { successor: Delta, rule: relation.RecordRule };
-const StoredEvidence = struct {
+pub const Delta = struct { prefix: u64, suffix: u64, inserted: []const u8 };
+pub const StoredStep = struct { successor: Delta, rule: relation.RecordRule };
+pub const StoredEvidence = struct {
     root: []const u8,
     guest: []const u8,
     prefix: u64,
@@ -72,6 +76,21 @@ const Mapping = struct {
     private_schemas: [3]Id,
     fixed_schemas: [4]Id,
     specialization: ?artifact.Digest,
+};
+const Scope = struct { program: Id, input: Input };
+pub const Charge = struct { restore: usize, read: usize, rule: usize };
+pub const Lineage = struct {
+    root_identity: artifact.Digest,
+    root: []const u8,
+    guest: ?artifact.Digest,
+    prefix: u64,
+    steps: []const StoredStep,
+    charges: []const Charge,
+    terminal: []const u8,
+    fold: relation.Fold,
+    mapping: Mapping,
+    scope: Scope,
+    parameters: []const source.RecoveryBinding,
 };
 
 fn initialMapping(exported: *const compiler.CheckedRoot) Mapping {
@@ -243,40 +262,51 @@ fn staticScopes(
     root: *const compiler.CheckedRoot,
     initial: Mapping,
     guest: *const data.program_image.Admitted,
+    base: source.ast.Module,
+    scope: *Scope,
     steps: []const relation.Step,
 ) ![]const relation.StaticScope {
     const original = root.value.selected.module;
-    const hooks = root.hooks;
     var result: std.ArrayList(relation.StaticScope) = .empty;
-    var before = original;
-    var program = initial.fixed_schemas[0];
-    var input = initial.interfaces.input;
+    var before = base;
+    const program = initial.fixed_schemas[0];
     const bytes = try projection.bytesForSchema(a, guest, original.schemas, program);
+    const context = compiler.rootContext(root.value.emitter, guest.identity(), root.hooks);
     for (steps) |step| {
-        if (step.rule == .relocation) program = try mapId(step.rule.relocation.schemas, program);
+        if (step.rule == .relocation)
+            scope.program = try mapId(step.rule.relocation.schemas, scope.program);
         if (step.rule == .specialization) {
             const request = step.rule.specialization.request;
-            var known = false;
-            for (request.arguments) |argument| known = known or argument != .dynamic;
-            if (known) {
-                if (input != .program_and_initial or request.arguments.len != 2 or
-                    request.arguments[0] != .known or request.arguments[1] != .dynamic)
-                    return error.InvalidRealization;
-                const value = request.arguments[0].known;
-                const context = compiler.rootContext(root.value.emitter, guest.identity(), hooks);
-                if (value.schema != program or !std.mem.eql(u8, value.bytes, bytes) or
-                    !data.record.equal(source.specialize.Context, request.context, context))
-                    return error.InvalidRealization;
+            if (try staticRequest(scope.*, request, bytes, context)) {
                 try result.append(a, .{
                     .predecessor = try relation.identity(before),
                     .request = request,
                 });
-                input = .initial;
+                scope.input = .initial;
             }
         }
         before = step.successor;
     }
     return result.toOwnedSlice(a);
+}
+
+fn staticRequest(
+    scope: Scope,
+    request: source.specialize.Request,
+    bytes: []const u8,
+    context: source.specialize.Context,
+) !bool {
+    var known = false;
+    for (request.arguments) |argument| known = known or argument != .dynamic;
+    if (!known) return false;
+    if (scope.input != .program_and_initial or request.arguments.len != 2 or
+        request.arguments[0] != .known or request.arguments[1] != .dynamic)
+        return error.InvalidRealization;
+    const value = request.arguments[0].known;
+    if (value.schema != scope.program or !std.mem.eql(u8, value.bytes, bytes) or
+        !data.record.equal(source.specialize.Context, request.context, context))
+        return error.InvalidRealization;
+    return true;
 }
 
 fn selectedModule(evidence: Evidence, original: source.ast.Module) source.ast.Module {
@@ -402,19 +432,31 @@ fn encodeEvidence(
     a: std.mem.Allocator,
     evidence: Evidence,
     original: source.ast.Module,
+    start: ?*const Lineage,
 ) ![]u8 {
     const selected = selectedModule(evidence, original);
-    const steps = try a.alloc(StoredStep, evidence.steps.len);
+    const shared = if (start) |known| known.steps.len else 0;
+    const steps = try a.alloc(StoredStep, shared + evidence.steps.len);
     var successor = try moduleBytes(a, selected);
-    var index = steps.len;
+    var index = evidence.steps.len;
     while (index != 0) {
         index -= 1;
         const step = evidence.steps[index];
         const previous = try moduleBytes(a, step.successor);
         const record = try relation.encodeRecordStep(a, step);
-        steps[index] = .{ .successor = sourceDelta(successor, previous), .rule = record.rule };
+        steps[shared + index] = .{
+            .successor = sourceDelta(successor, previous),
+            .rule = record.rule,
+        };
         successor = previous;
     }
+    if (start) |known| if (shared != 0) {
+        @memcpy(steps[0 .. shared - 1], known.steps[0 .. shared - 1]);
+        steps[shared - 1] = .{
+            .successor = sourceDelta(successor, known.terminal),
+            .rule = known.steps[shared - 1].rule,
+        };
+    };
     const stored: StoredEvidence = .{
         .root = evidence.root,
         .guest = evidence.guest,
@@ -495,13 +537,19 @@ fn derivedManifest(
     };
 }
 
+const Derivation = struct {
+    parent: artifact.Digest,
+    start: ?*const Lineage,
+    base: source.ast.Module,
+    specialization: ?artifact.Digest,
+};
+
 fn buildBundle(
     a: std.mem.Allocator,
     root: *const compiler.CheckedRoot,
-    parent: artifact.Digest,
+    derivation: Derivation,
     selected: source.ast.Module,
     evidence: Evidence,
-    specialization: ?artifact.Digest,
     options: Options,
 ) !artifact.Bundle {
     var compiled = try source.lowerObserved(a, selected, .{ .recovery = true });
@@ -518,7 +566,7 @@ fn buildBundle(
         .manifest = try derivedManifest(a, root, image, options),
         .image = bytes,
         .guest = guest.identity(),
-        .specialization = specialization,
+        .specialization = derivation.specialization,
         .hooks = root.hooks,
         .recovery = undefined,
         .branch_returns = undefined,
@@ -548,10 +596,10 @@ fn buildBundle(
         evidence.interfaces.entries.templates,
         compiled.parameters,
     );
-    bundle.evidence = try encodeEvidence(a, carried, root.value.selected.module);
+    bundle.evidence = try encodeEvidence(a, carried, derivation.base, derivation.start);
     bundle.lineage = .{
         .root = root.identity,
-        .parent = parent,
+        .parent = derivation.parent,
         .generic_source = root.value.generic.digest,
         .selected_source = (try compiler.sourceModule(selected)).digest,
         .checker = artifact.derived_policy,
@@ -563,13 +611,12 @@ fn buildBundle(
 fn rootOf(
     scratch: std.mem.Allocator,
     carrier: *const artifact.Admitted,
-    evidence: Evidence,
+    bytes: []const u8,
     policy: ValidationPolicy,
 ) !root_exports.Lease {
     const lineage = carrier.content.value.lineage orelse return error.InvalidRealization;
-    if (root_exports.carried(policy, lineage.root, evidence.root, .probing)) |shared|
-        return shared;
-    var root = try rootArtifact(scratch, carrier, evidence);
+    if (root_exports.carried(policy, lineage.root, bytes, .probing)) |shared| return shared;
+    var root = try rootArtifact(scratch, carrier, bytes);
     defer root.deinit();
     return root_exports.lease(scratch, &root, policy);
 }
@@ -577,14 +624,24 @@ fn rootOf(
 fn rootArtifact(
     a: std.mem.Allocator,
     candidate: *const artifact.Admitted,
-    evidence: Evidence,
+    bytes: []const u8,
 ) !artifact.Admitted {
     const lineage = candidate.content.value.lineage orelse return error.InvalidRealization;
-    var root = try artifact.Admitted.init(a, evidence.root, lineage.root);
+    var root = try artifact.Admitted.init(a, bytes, lineage.root);
     errdefer root.deinit();
     if (!std.mem.eql(u8, root.content.value.manifest.contract, artifact.identity))
         return error.InvalidAncestor;
     return root;
+}
+
+fn optionsPolicy(options: Options) ValidationPolicy {
+    return .{
+        .approved_roots = options.approved_roots,
+        .work = options.work,
+        .horos_package = options.horos_package,
+        .exports = options.exports,
+        .lineages = options.lineages,
+    };
 }
 
 pub fn derive(
@@ -597,42 +654,33 @@ pub fn derive(
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const storage = arena.allocator();
-    const policy: ValidationPolicy = .{
-        .approved_roots = options.approved_roots,
-        .work = options.work,
-        .horos_package = options.horos_package,
-        .exports = options.exports,
-    };
+    const policy = optionsPolicy(options);
     try policy.checkCompiler(ancestor.content.value.manifest);
-    const prior = if (ancestor.content.value.lineage != null)
-        try decodeEvidenceWithPolicy(storage, ancestor.content.value.evidence, policy)
+    var parent = if (ancestor.content.value.lineage != null)
+        try lineageOf(storage, ancestor, policy, null)
     else
         null;
-    var leased = if (prior) |evidence|
-        try rootOf(storage, ancestor, evidence, policy)
+    defer if (parent) |*held| held.release();
+    var leased = if (parent) |*held|
+        try held.rootLease(storage, ancestor, policy)
     else
         try root_exports.lease(storage, ancestor, policy);
     defer leased.release();
     const exported = leased.root();
-    if (prior) |evidence| _ = try validateExported(storage, ancestor, exported, evidence, policy);
     try validateGuestScope(ancestor.content.value.guest, guest.identity());
-    const prefix = if (prior) |evidence| evidence.steps else &.{};
-    const steps = try std.mem.concat(storage, relation.Step, &.{ prefix, proposal.steps });
-    const mapping = try transport(
-        storage,
-        initialMapping(exported),
-        exported.value.selected.module,
-        steps,
-    );
-    const terminal = if (steps.len == 0)
-        exported.value.selected.module
+    const start: ?*const Lineage = if (parent) |*held| &held.state else null;
+    const base = if (start) |known| known.fold.before else exported.value.selected.module;
+    const initial = if (start) |known| known.mapping else initialMapping(exported);
+    const mapping = try transport(storage, initial, base, proposal.steps);
+    const terminal = if (proposal.steps.len == 0)
+        base
     else
-        steps[steps.len - 1].successor;
+        proposal.steps[proposal.steps.len - 1].successor;
     const evidence: Evidence = .{
-        .root = if (prior) |carried| carried.root else try ancestor.encode(storage),
+        .root = if (start) |known| known.root else try ancestor.encode(storage),
         .guest = try data.program_image.encodeAlloc(storage, guest.image()),
-        .prefix = prefix.len,
-        .steps = steps,
+        .prefix = if (start) |known| known.steps.len else 0,
+        .steps = proposal.steps,
         .selected = if (data.record.equal(source.ast.Module, terminal, proposal.selected))
             null
         else
@@ -640,15 +688,12 @@ pub fn derive(
         .interfaces = proposal.interfaces orelse mapping.interfaces,
         .recovery = undefined,
     };
-    const bundle = try buildBundle(
-        storage,
-        exported,
-        ancestor.identity,
-        proposal.selected,
-        evidence,
-        mapping.specialization,
-        options,
-    );
+    const bundle = try buildBundle(storage, exported, .{
+        .parent = ancestor.identity,
+        .start = start,
+        .base = base,
+        .specialization = mapping.specialization,
+    }, proposal.selected, evidence, options);
     const bytes = try artifact.encode(a, bundle);
     errdefer a.free(bytes);
     var admitted = try artifact.Admitted.init(storage, bytes, artifact.digest(bytes));
@@ -678,8 +723,6 @@ pub fn deriveRecord(
     }, options);
 }
 
-const Validated = struct { mapping: Mapping, parameters: []const source.RecoveryBinding };
-
 fn validateGuestScope(ancestor: ?artifact.Digest, successor: ?artifact.Digest) !void {
     if (ancestor) |expected| {
         const actual = successor orelse return error.GuestIdentityMismatch;
@@ -690,10 +733,10 @@ fn validateGuestScope(ancestor: ?artifact.Digest, successor: ?artifact.Digest) !
 fn validateIdentity(
     candidate: *const artifact.Admitted,
     root: *const compiler.CheckedRoot,
-    evidence: Evidence,
-    selected: source.ast.Module,
+    stored: StoredEvidence,
     guest: *const data.program_image.Admitted,
 ) !void {
+    const selected = stored.selected;
     const bundle = candidate.content.value;
     const lineage = bundle.lineage orelse return error.InvalidRealization;
     if (!std.mem.eql(u8, bundle.manifest.contract, artifact.derived_identity) or
@@ -702,7 +745,7 @@ fn validateIdentity(
         !std.mem.eql(u8, &lineage.selected_source, &(try compiler.sourceModule(selected)).digest) or
         !std.mem.eql(u8, &bundle.manifest.source, &root.value.emitter) or
         !std.meta.eql(bundle.hooks, root.hooks) or
-        evidence.prefix > evidence.steps.len or
+        stored.prefix > stored.steps.len or
         std.mem.eql(u8, &lineage.parent, &candidate.identity))
         return error.InvalidAncestor;
     if (bundle.guest == null or !std.mem.eql(u8, &bundle.guest.?, &guest.identity()))
@@ -729,18 +772,23 @@ fn validateHelpers(
 fn validateMaps(
     a: std.mem.Allocator,
     candidate: *const artifact.Admitted,
-    selected: source.ast.Module,
-    evidence: Evidence,
+    stored: StoredEvidence,
     mapping: Mapping,
 ) ![]const source.RecoveryBinding {
     const bundle = candidate.content.value;
     const lineage = bundle.lineage orelse return error.InvalidRealization;
-    if (!data.record.equal(Interfaces, mapping.interfaces, evidence.interfaces) or
+    if (!data.record.equal(Interfaces, mapping.interfaces, stored.interfaces) or
         !std.meta.eql(bundle.recovery.layout, mapping.interfaces.layout) or
         lineage.input != mapping.interfaces.input or
         !data.record.equal(?artifact.Digest, bundle.specialization, mapping.specialization))
         return error.InvalidRecovery;
-    return validateCorrespondence(a, candidate, selected, evidence.recovery, mapping.interfaces);
+    return validateCorrespondence(
+        a,
+        candidate,
+        stored.selected,
+        stored.recovery,
+        mapping.interfaces,
+    );
 }
 
 pub fn validateCorrespondence(
@@ -768,31 +816,270 @@ pub fn validateCorrespondence(
     return parameters;
 }
 
-fn validateExported(
+const Decoded = struct {
+    stored: StoredEvidence,
+    fresh: []const relation.Step,
+    charges: []const Charge,
+    terminal: []const u8,
+};
+
+fn decodeLineage(
     a: std.mem.Allocator,
     candidate: *const artifact.Admitted,
-    root: *const compiler.CheckedRoot,
-    evidence: Evidence,
+    parent: ?*const Lineage,
     policy: ValidationPolicy,
-) !Validated {
-    const original = root.value.selected.module;
-    const selected = selectedModule(evidence, original);
-    const guest = try data.program_image.Admitted.decode(a, evidence.guest);
-    defer guest.deinit();
-    try validateIdentity(candidate, root, evidence, selected, guest);
-    const initial = initialMapping(root);
-    try relation.validate(a, original, selected, evidence.steps, .{
-        .work = policy.work,
-        .static_scopes = try staticScopes(a, root, initial, guest, evidence.steps),
-        .private_schemas = &initial.private_schemas,
-        .fixed_schemas = &initial.fixed_schemas,
-        .protected_functions = try protectedFunctions(a, initial.interfaces),
-    });
-    const mapping = try transport(a, initial, original, evidence.steps);
+) !?Decoded {
+    const bundle = candidate.content.value;
+    var remaining = std.math.cast(usize, policy.work) orelse std.math.maxInt(usize);
+    if (bundle.evidence.len > remaining) return error.RelationLimit;
+    var reader: data.wire.Reader = .{ .input = bundle.evidence };
+    const stored = try data.record.readBounded(StoredEvidence, &reader, a, &remaining);
+    try reader.finish();
+    if (parent) |known| if (!extends(bundle, stored, known)) return null;
+    const shared = if (parent) |known| known.steps.len else 0;
+    const charges = try a.alloc(Charge, stored.steps.len);
+    const fresh = try a.alloc(relation.Step, stored.steps.len - shared);
+    const terminal = try moduleBytes(a, stored.selected);
+    var successor: []const u8 = terminal;
+    var index = stored.steps.len;
+    while (index > shared) {
+        index -= 1;
+        const step = try decodeStep(a, successor, stored.steps[index], &remaining, &charges[index]);
+        fresh[index - shared] = step.decoded;
+        successor = step.bytes;
+    }
+    if (parent) |known| {
+        if (!try replayPrefix(a, successor, stored.steps, known, charges, &remaining)) return null;
+    }
+    return .{ .stored = stored, .fresh = fresh, .charges = charges, .terminal = terminal };
+}
+
+fn extends(bundle: artifact.Bundle, stored: StoredEvidence, parent: *const Lineage) bool {
+    const lineage = bundle.lineage orelse return false;
+    const shared = parent.steps.len;
+    if (stored.steps.len < shared or
+        !std.mem.eql(u8, &lineage.root, &parent.root_identity) or
+        !std.mem.eql(u8, stored.root, parent.root)) return false;
+    if (parent.guest) |known| {
+        const guest = bundle.guest orelse return false;
+        if (!std.mem.eql(u8, &known, &guest)) return false;
+    }
+    for (stored.steps[0..shared], parent.steps, 0..) |mine, theirs, index| {
+        if (!data.record.equal(relation.RecordRule, mine.rule, theirs.rule)) return false;
+        if (index + 1 < shared and !data.record.equal(Delta, mine.successor, theirs.successor))
+            return false;
+    }
+    return true;
+}
+
+const Restored = struct { bytes: []const u8, decoded: relation.Step };
+
+fn decodeStep(
+    a: std.mem.Allocator,
+    successor: []const u8,
+    record: StoredStep,
+    remaining: *usize,
+    charge: *Charge,
+) !Restored {
+    var left = remaining.*;
+    const restored = try restoreDelta(a, successor, record.successor, remaining);
+    charge.restore = left - remaining.*;
+    left = remaining.*;
+    var reader: data.wire.Reader = .{ .input = restored };
+    const module = try data.record.readBounded(source.ast.Module, &reader, a, remaining);
+    try reader.finish();
+    charge.read = left - remaining.*;
+    left = remaining.*;
+    const step = try retainDecodedStep(a, module, record.rule, remaining);
+    charge.rule = left - remaining.*;
+    return .{ .bytes = restored, .decoded = step };
+}
+
+fn replayPrefix(
+    a: std.mem.Allocator,
+    successor: []const u8,
+    steps: []const StoredStep,
+    parent: *const Lineage,
+    charges: []Charge,
+    remaining: *usize,
+) !bool {
+    const shared = parent.steps.len;
+    if (shared == 0) return true;
+    const last = shared - 1;
+    const restored = try restoreDelta(a, successor, steps[last].successor, remaining);
+    if (!std.mem.eql(u8, restored, parent.terminal)) return false;
+    assert(restored.len == parent.charges[last].restore);
+    try spendDecoded(parent.charges[last].read, remaining);
+    try spendDecoded(parent.charges[last].rule, remaining);
+    charges[last] = parent.charges[last];
+    var index = last;
+    while (index != 0) {
+        index -= 1;
+        const charge = parent.charges[index];
+        if (charge.restore > remaining.*) return error.RelationLimit;
+        remaining.* -= charge.restore;
+        try spendDecoded(charge.read, remaining);
+        try spendDecoded(charge.rule, remaining);
+        charges[index] = charge;
+    }
+    return true;
+}
+
+fn spendDecoded(bytes: usize, remaining: *usize) !void {
+    if (bytes > remaining.*) return error.Capacity;
+    remaining.* -= bytes;
+}
+
+const Checked = struct { state: Lineage, root: ?root_exports.Lease };
+
+fn checkLineage(
+    scratch: std.mem.Allocator,
+    candidate: *const artifact.Admitted,
+    policy: ValidationPolicy,
+    parent: ?*const Lineage,
+    given: ?*const compiler.CheckedRoot,
+) !?Checked {
+    const decoded = try decodeLineage(scratch, candidate, parent, policy) orelse return null;
+    var leased = if (given == null)
+        try rootOf(scratch, candidate, decoded.stored.root, policy)
+    else
+        null;
+    errdefer if (leased) |*held| held.release();
+    const root = given orelse leased.?.root();
+    const state = try checkDecoded(scratch, candidate, root, decoded, parent, policy);
+    return .{ .state = state, .root = leased };
+}
+
+fn rootPolicy(a: std.mem.Allocator, initial: Mapping, policy: ValidationPolicy) !relation.Policy {
     return .{
-        .mapping = mapping,
-        .parameters = try validateMaps(a, candidate, selected, evidence, mapping),
+        .work = policy.work,
+        .private_schemas = try a.dupe(Id, &initial.private_schemas),
+        .fixed_schemas = try a.dupe(Id, &initial.fixed_schemas),
+        .protected_functions = try protectedFunctions(a, initial.interfaces),
     };
+}
+
+fn checkDecoded(
+    scratch: std.mem.Allocator,
+    candidate: *const artifact.Admitted,
+    root: *const compiler.CheckedRoot,
+    decoded: Decoded,
+    parent: ?*const Lineage,
+    policy: ValidationPolicy,
+) !Lineage {
+    const stored = decoded.stored;
+    const guest = try data.program_image.Admitted.decode(scratch, stored.guest);
+    defer guest.deinit();
+    try validateIdentity(candidate, root, stored, guest);
+    const initial = initialMapping(root);
+    var scope: Scope = if (parent) |known| known.scope else .{
+        .program = initial.fixed_schemas[0],
+        .input = initial.interfaces.input,
+    };
+    const original = root.value.selected.module;
+    const base = if (parent) |known| known.fold.before else original;
+    const scopes = try staticScopes(scratch, root, initial, guest, base, &scope, decoded.fresh);
+    var fold = if (parent) |known| known.fold else try relation.Fold.begin(
+        scratch,
+        scratch,
+        original,
+        try rootPolicy(scratch, initial, policy),
+    );
+    fold.policy.static_scopes = try std.mem.concat(scratch, relation.StaticScope, &.{
+        fold.policy.static_scopes,
+        scopes,
+    });
+    for (decoded.fresh) |step| try fold.advance(scratch, scratch, step);
+    try fold.finish(stored.selected);
+    const start = if (parent) |known| known.mapping else initial;
+    const mapping = try transport(scratch, start, base, decoded.fresh);
+    return .{
+        .root_identity = candidate.content.value.lineage.?.root,
+        .root = stored.root,
+        .guest = candidate.content.value.guest,
+        .prefix = stored.prefix,
+        .steps = stored.steps,
+        .charges = decoded.charges,
+        .terminal = decoded.terminal,
+        .fold = fold,
+        .mapping = mapping,
+        .scope = scope,
+        .parameters = try validateMaps(scratch, candidate, stored, mapping),
+    };
+}
+
+pub const Held = struct {
+    lease: ?lineage_checks.Lease,
+    root: ?root_exports.Lease,
+    state: Lineage,
+
+    pub fn release(self: *Held) void {
+        if (self.root) |*root| root.release();
+        if (self.lease) |*lease| lease.release();
+        self.* = undefined;
+    }
+
+    fn rootLease(
+        self: *Held,
+        scratch: std.mem.Allocator,
+        carrier: *const artifact.Admitted,
+        policy: ValidationPolicy,
+    ) !root_exports.Lease {
+        if (self.root) |root| {
+            self.root = null;
+            return root;
+        }
+        return rootOf(scratch, carrier, self.state.root, policy);
+    }
+};
+
+fn lineageOf(
+    scratch: std.mem.Allocator,
+    candidate: *const artifact.Admitted,
+    policy: ValidationPolicy,
+    given: ?*const compiler.CheckedRoot,
+) !Held {
+    const lineage = candidate.content.value.lineage orelse return error.InvalidRealization;
+    if (policy.lineages) |table| {
+        if (table.find(candidate.identity, policy)) |held| {
+            return .{ .lease = held, .root = null, .state = held.state().* };
+        }
+    }
+    var parent = if (policy.lineages) |table| table.find(lineage.parent, policy) else null;
+    errdefer if (parent) |*held| held.release();
+    const resumed = if (parent) |*held|
+        try checkLineage(scratch, candidate, policy, held.state(), given)
+    else
+        null;
+    if (parent != null) noteResumption(policy, resumed != null);
+    if (resumed == null) if (parent) |*held| {
+        held.release();
+        parent = null;
+    };
+    const result = resumed orelse (try checkLineage(scratch, candidate, policy, null, given)).?;
+    if (policy.lineages) |table| table.keep(candidate.identity, policy, &result.state);
+    return .{ .lease = parent, .root = result.root, .state = result.state };
+}
+
+fn noteResumption(policy: ValidationPolicy, resumed: bool) void {
+    const table = policy.lineages orelse return;
+    table.note(resumed);
+}
+
+pub fn evidenceCharge(
+    a: std.mem.Allocator,
+    candidate: *const artifact.Admitted,
+    policy: ValidationPolicy,
+) !usize {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const decoded = (try decodeLineage(arena.allocator(), candidate, null, policy)).?;
+    var total: usize = 0;
+    for (decoded.charges) |charge| total += charge.restore + charge.read + charge.rule;
+    var reader: data.wire.Reader = .{ .input = candidate.content.value.evidence };
+    var remaining: usize = std.math.maxInt(usize);
+    _ = try data.record.readBounded(StoredEvidence, &reader, arena.allocator(), &remaining);
+    return total + (std.math.maxInt(usize) - remaining);
 }
 
 pub fn validate(
@@ -803,15 +1090,8 @@ pub fn validate(
     if (candidate.content.value.evidence.len > policy.work) return error.RelationLimit;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const scratch = arena.allocator();
-    const evidence = try decodeEvidenceWithPolicy(
-        scratch,
-        candidate.content.value.evidence,
-        policy,
-    );
-    var leased = try rootOf(scratch, candidate, evidence, policy);
-    defer leased.release();
-    _ = try validateExported(scratch, candidate, leased.root(), evidence, policy);
+    var held = try lineageOf(arena.allocator(), candidate, policy, null);
+    held.release();
 }
 
 pub fn approvedRootIdentity(candidate: *const artifact.Admitted) artifact.Digest {
@@ -840,28 +1120,43 @@ pub fn validateAgainstWithPolicy(
         !std.mem.eql(u8, &lineage.root, &approvedRootIdentity(ancestor)))
         return error.InvalidAncestor;
     try validateGuestScope(ancestor.content.value.guest, candidate.content.value.guest);
-    try compiler.validateWithPolicy(a, ancestor, policy);
-    try validate(a, candidate, policy);
+    if (ancestor.content.value.lineage == null) {
+        try compiler.validateWithPolicy(a, ancestor, policy);
+        return admitChild(a, candidate, null, policy);
+    }
+    try policy.checkCompiler(ancestor.content.value.manifest);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const evidence = try decodeEvidenceWithPolicy(
-        arena.allocator(),
-        candidate.content.value.evidence,
-        policy,
-    );
-    if (ancestor.content.value.lineage != null) {
-        const prior = try decodeEvidenceWithPolicy(
-            arena.allocator(),
-            ancestor.content.value.evidence,
-            policy,
-        );
-        if (evidence.prefix != prior.steps.len or !try data.record.equalAlloc(
-            []const relation.Step,
-            arena.allocator(),
-            evidence.steps[0..@intCast(evidence.prefix)],
-            prior.steps,
-        )) return error.InvalidAncestor;
-    } else if (evidence.prefix != 0) return error.InvalidAncestor;
+    var parent = try lineageOf(arena.allocator(), ancestor, policy, null);
+    defer parent.release();
+    return admitChild(a, candidate, &parent.state, policy);
+}
+
+fn admitChild(
+    a: std.mem.Allocator,
+    candidate: *const artifact.Admitted,
+    parent: ?*const Lineage,
+    policy: ValidationPolicy,
+) !void {
+    if (candidate.content.value.evidence.len > policy.work) return error.RelationLimit;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var resumed = if (parent) |known|
+        try checkLineage(scratch, candidate, policy, known, null)
+    else
+        null;
+    if (parent != null) noteResumption(policy, resumed != null);
+    if (resumed) |*result| if (result.root) |*root| root.release();
+    if (resumed == null) {
+        var full = (try checkLineage(scratch, candidate, policy, null, null)).?;
+        if (full.root) |*root| root.release();
+        if (parent != null or full.state.prefix != 0) return error.InvalidAncestor;
+        resumed = full;
+    }
+    const state = resumed.?.state;
+    if (state.prefix != if (parent) |known| known.steps.len else 0) return error.InvalidAncestor;
+    if (policy.lineages) |table| table.keep(candidate.identity, policy, &state);
 }
 
 pub fn exportHelpers(
@@ -920,7 +1215,7 @@ fn exportCandidate(
     decoded: Evidence,
     policy: ValidationPolicy,
 ) !compiler.ExportedSource {
-    var root = try rootArtifact(scratch, candidate, decoded);
+    var root = try rootArtifact(scratch, candidate, decoded.root);
     defer root.deinit();
     var exported = try compiler.exportRoot(a, &root, policy);
     errdefer exported.deinit();
@@ -947,7 +1242,8 @@ fn describe(
     policy: ValidationPolicy,
 ) !Described {
     const evidence = try decodeEvidenceWithPolicy(storage, retained.content.value.evidence, policy);
-    const validated = try validateExported(scratch, retained, root, evidence, policy);
+    var validated = try lineageOf(scratch, retained, policy, root);
+    defer validated.release();
     const original = root.value.selected.module;
     const selected = selectedModule(evidence, original);
     const mapping = try transport(storage, initialMapping(root), original, evidence.steps);
@@ -961,7 +1257,7 @@ fn describe(
     value.helpers = try exportHelpers(selected, mapping.interfaces.helpers, retained);
     value.selected_entries = mapping.interfaces.entries;
     value.selected_roles = mapping.interfaces.roles;
-    value.parameters = try storage.dupe(source.RecoveryBinding, validated.parameters);
+    value.parameters = try storage.dupe(source.RecoveryBinding, validated.state.parameters);
     value.anchors = bundle.recovery.anchors;
     value.branch_returns = bundle.branch_returns;
     value.template_entries = bundle.template_entries;
@@ -970,8 +1266,8 @@ fn describe(
     return .{
         .value = value,
         .schemas = .{
-            .private = validated.mapping.private_schemas,
-            .fixed = validated.mapping.fixed_schemas,
+            .private = validated.state.mapping.private_schemas,
+            .fixed = validated.state.mapping.fixed_schemas,
         },
     };
 }

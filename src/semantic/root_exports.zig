@@ -30,7 +30,8 @@ pub fn checker() Digest {
 
 pub fn bindPolicy(hash: *Sha256, policy: Policy) void {
     inline for (@typeInfo(Policy).@"struct".field_names) |name| {
-        if (comptime std.mem.eql(u8, name, "exports")) continue;
+        if (comptime std.mem.eql(u8, name, "exports") or std.mem.eql(u8, name, "lineages"))
+            continue;
         field(hash, name);
         bind(hash, @field(policy, name));
     }
@@ -61,8 +62,12 @@ fn field(hash: *Sha256, bytes: []const u8) void {
 }
 
 pub fn key(checked_by: Digest, identity: Digest, policy: Policy) Digest {
+    return keyed("kosmos.root-export/1", checked_by, identity, policy);
+}
+
+pub fn keyed(domain: []const u8, checked_by: Digest, identity: Digest, policy: Policy) Digest {
     var hash = Sha256.init(.{});
-    field(&hash, "kosmos.root-export/1");
+    field(&hash, domain);
     hash.update(&checked_by);
     hash.update(&identity);
     bindPolicy(&hash, policy);
