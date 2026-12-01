@@ -756,7 +756,7 @@ fn configureArtifactImages(
                 .root_module = b.createModule(
                     .{
                         .root_source_file = b.path("src/semantic_packaged.zig"),
-                        .target = b.graph.host,
+                        .target = options.host,
                         .optimize = host_modules.host_mode,
                     },
                 ),
