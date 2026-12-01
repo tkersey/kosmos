@@ -119,7 +119,7 @@ pub fn derived(
     errdefer candidate.deinit();
     try compiler.validateAgainst(a, &candidate, parent);
     const lineage = (try candidate.bundle()).lineage orelse return error.MissingWitness;
-    if (!std.mem.eql(u8, &lineage.root, &(try parent.identity())) or
+    if (!std.mem.eql(u8, &lineage.root, &(try parent.approvedRoot())) or
         !std.mem.eql(u8, &lineage.parent, &(try parent.identity())) or
         !std.mem.eql(u8, &(try candidate.guest()).?, &guest.identity())) return error.WrongOrigin;
     return candidate;

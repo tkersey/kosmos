@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { Kernel } from "../../src/embedding/index.mjs";
+import * as kosmos from "../../src/embedding/index.mjs";
 import { inspectKernelWasm, KERNEL_EXPORT_NAMES, wasmRange } from "../../src/embedding/wasm.mjs";
-import { encodeInput, decodeOutcome, decodeRequest, encodeResult } from "../../src/embedding/index.mjs";
+import { checkRewritten } from "./runtime_host.mjs";
+const { Kernel, encodeInput, decodeOutcome, decodeRequest, encodeResult } = kosmos;
 
-const [kernelPath, fixtureTool] = process.argv.slice(2);
+const [kernelPath, fixtureTool, rewrites] = process.argv.slice(2);
 const bytes = new Uint8Array(await readFile(kernelPath));
 const expectedSha256 = createHash("sha256").update(bytes).digest("hex");
 const inspection = inspectKernelWasm(bytes);
@@ -404,13 +405,16 @@ assert.equal(raw.world_set_limits(999n, 1n, 1n << 32n, 1n), 2);
   assert.ok(compiled > 0n);
   k.close(session);
   assert.equal(k.metered().remainder, 0n);
-  const bytes = text => Uint8Array.from(text.match(/../g), pair => parseInt(pair, 16));
-  k.fence(Uint8Array.from([...bytes(planned.pair.artifact), ...bytes(planned.pair.compiler), ...bytes(planned.pair.code)]));
-  assert.equal(k.runtimeInfo(prepared).fenced, true);
+  const pairBytes = Uint8Array.from(Buffer.from(planned.pair.artifact + planned.pair.compiler + planned.pair.code, "hex"));
+  k.fence(pairBytes);
+  assert.deepEqual([k.runtimeInfo(prepared).executor, k.runtimeInfo(prepared).fenced], ["base", true]);
   const later = k.start(prepared, integer(30));
   assert.equal(k.runtimeInfo(later).executor, "base");
   k.discard(later);
   k.releasePrepared(prepared);
+  if (rewrites) {
+    await checkRewritten(kosmos, { bytes, sha256: expectedSha256 }, rewrites, program, image("resource"), expected);
+  }
 }
 
 console.log(JSON.stringify({ check: "ABI 6 native/Node canonical agreement", kernelSha256: expectedSha256, boundaries, transfers, terminal, node: process.version }));

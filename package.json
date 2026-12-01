@@ -27,6 +27,7 @@
     "docs/semantic-economy.md",
     "src/embedding/index.mjs",
     "src/embedding/kernel.mjs",
+    "src/embedding/runtime-host.mjs",
     "src/embedding/abi.mjs",
     "src/embedding/codec.mjs",
     "src/embedding/values.mjs",

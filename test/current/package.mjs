@@ -5,9 +5,11 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { Worker } from "node:worker_threads";
 import { checkCompanion } from "./checkpoint_companion.mjs";
 
-const [runtime, fixtures] = process.argv.slice(2).map(value => resolve(value));
+const [runtime, fixtures, rewrites] = process.argv.slice(2).map(value => resolve(value));
 const scratch = await mkdtemp(join(tmpdir(), "kosmos-current-package-"));
 try {
   const [packed] = JSON.parse(execFileSync("npm", ["pack", "--offline", "--ignore-scripts", "--json", "--pack-destination", scratch], { cwd: runtime, encoding: "utf8" }));
@@ -31,7 +33,15 @@ try {
   const bytes = new Uint8Array(await readFile(kernelPath));
   const baselineKernelBytes = 1_634_189;
   assert.ok(4 * bytes.length <= 5 * baselineKernelBytes, "shipping kernel is " + bytes.length + " bytes");
-  const expectedSha256 = createHash("sha256").update(bytes).digest("hex");
+  const family = JSON.parse(await readFile(join(root, "src/node/packaged-family.json"), "utf8"));
+  const expectedSha256 = family.kernel;
+  assert.equal(createHash("sha256").update(bytes).digest("hex"), expectedSha256);
+  const worker = new Worker(new URL("./runtime_host.mjs", import.meta.url), { workerData: {
+    check: "extracted runtime host", entry: pathToFileURL(join(root, manifest.exports["."])).href,
+    kernel: { bytes, sha256: family.kernel }, guest: execFileSync(fixtures, ["image", "recursive"]),
+    artifact: await readFile(join(rewrites, "c1.kar")),
+  } });
+  assert.deepEqual(await once(worker, "exit"), [0]);
   const image = new Uint8Array(execFileSync(fixtures, ["image", "install"]));
   const input = kosmos.encodeInput({ image, initialArgs: new Uint8Array() });
   const expected = execFileSync(fixtures, ["invoke"], { input });

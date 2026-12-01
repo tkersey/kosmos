@@ -6,10 +6,15 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chromium, firefox } from "./browser-tools/node_modules/playwright-core/index.mjs";
 import { Kernel, encodeInput, decodeOutcome, decodeRequest, encodeResult } from "../../src/embedding/index.mjs";
-const [kernelPath, fixtureTool] = process.argv.slice(2);
+const [kernelPath, fixtureTool, rewrites] = process.argv.slice(2);
 const kernel = await readFile(kernelPath);
 const sha256 = createHash("sha256").update(kernel).digest("hex");
 const image = new Uint8Array(execFileSync(fixtureTool, ["image", "resource"]));
+const resourceRuntime = await readFile(join(rewrites, "resource.kar"));
+const runtimeFamily = {
+  kernel: sha256, guest: createHash("sha256").update(image).digest("hex"),
+  runtime: createHash("sha256").update(resourceRuntime).digest("hex"),
+};
 const meter = await Kernel.create({ bytes: kernel, expectedSha256: sha256 });
 meter.releasePrepared(meter.prepare(image));
 const idleWorking = String(meter.usage().workingLive);
@@ -20,7 +25,9 @@ const server = createServer(async (request, response) => {
     const path = new URL(request.url, "http://localhost").pathname;
     if (path === "/") { response.end("<!doctype html><title>Kosmos Worker conformance</title>"); return; }
     if (path === "/kernel.wasm") { response.setHeader("Content-Type", "application/wasm"); response.end(kernel); return; }
-    const file = path === "/worker.mjs" ? resolve(import.meta.dirname, "worker.mjs") :
+    if (path === "/resource.kar") { response.end(resourceRuntime); return; }
+    if (path === "/runtime-family.json") { response.end(JSON.stringify(runtimeFamily)); return; }
+    const file = ["/worker.mjs", "/runtime_worker.mjs"].includes(path) ? resolve(import.meta.dirname, path.slice(1)) :
       /^\/src\/embedding\/[a-z-]+\.mjs$/.test(path) ? resolve(root, path.slice(1)) : null;
     if (!file) { response.writeHead(404); response.end(); return; }
     response.setHeader("Content-Type", extname(file) === ".mjs" ? "text/javascript" : "application/octet-stream");
@@ -51,6 +58,25 @@ try {
         return { id, result: await window.workerCall(id, payload) };
       }, payload);
       const terminate = id => page.evaluate(id => { window.workers.get(id).terminate(); window.workers.delete(id); }, id);
+      const hosted = await page.evaluate(async image => {
+        const id = window.nextWorker++;
+        const worker = new Worker("/runtime_worker.mjs", { type: "module" });
+        window.workers.set(id, worker);
+        try {
+          const artifact = new Uint8Array(await (await fetch("/resource.kar")).arrayBuffer());
+          const prepared = await window.workerCall(id, { op: "prepare", guest: new Uint8Array(image), artifact });
+          if (prepared.error) return prepared;
+          const info = await window.workerCall(id, { op: "runtimeInfo", handle: prepared.value });
+          await window.workerCall(id, { op: "release", prepared: prepared.value });
+          return info;
+        } finally {
+          worker.terminate();
+          window.workers.delete(id);
+        }
+      }, Array.from(image));
+      assert.equal(hosted.error, undefined);
+      assert.equal(hosted.value.executor, "compiled");
+      assert.equal(hosted.value.artifact, runtimeFamily.runtime);
       const rejected = await start({ op: "start", sha256: "0".repeat(64), image: Array.from(image) });
       assert.equal(rejected.result.error, "WORLD_KERNEL_IDENTITY_INVALID");
       await terminate(rejected.id);
@@ -119,7 +145,7 @@ try {
       assert.deepEqual(new Uint8Array(continued.result.output), expectedReplay);
       assert.equal(continued.result.workingLive, idleWorking);
       await terminate(continued.id);
-      results.push({ engine, version: browser.version(), workersDestroyed: 9,
+      results.push({ engine, version: browser.version(), workersDestroyed: 10,
         retainedScopedComputations: 2, restoredDiagnosticReplays: 1 });
     } finally { await browser.close(); }
   }

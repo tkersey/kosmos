@@ -174,8 +174,9 @@ is used.
 resident (kind 1) handle: version 1, kind, executor (0 base, 1 compiled,
 2 direct, 3 pending), flags (bit 0 a compiled pair is present, bit 1 the pair is
 fenced, bit 2 an owner is attached), then the artifact digest and the pair's
-artifact, compiler and code digests. A prepared handle reports its planned
-executor and a resident its actual one. It runs no code.
+artifact, compiler and code digests. A prepared handle reports the executor its
+next start selects, so it reports base without an owner or after a fence of its
+pair; a resident reports its actual one. It runs no code.
 
 Rewritten execution requires an attached publication owner. Without one, every
 preparation runs on base. `world_attach_owner` installs the owner's nonzero
@@ -227,6 +228,65 @@ the asynchronous hash, statically verifies the export signatures/memory profile,
 then instantiates. It has no authentication bypass option.
 The expected digest must come from the embedding's trusted artifact metadata;
 computing it from an untrusted incoming kernel would not establish authenticity.
+
+A `Kernel` holder can approve arbitrary interpreter bytes and attach a publication
+owner. Give untrusted callers only the request boundary of a `RuntimeHost`. For a
+worker, keep the host in the worker and route message data to `host.handle(data)`.
+The embedder supplies the package pin, approval store and capture callbacks.
+
+```js
+const host = await RuntimeHost.create({
+  kernel: { bytes: kernelBytes, sha256: packagedFamily.kernel },
+  limits: { input: 2 << 20, working: 128 << 20, output: 2 << 20 },
+  approve: ({ runtimeSha256, guestSha256 }) => approvals.lookup(runtimeSha256, guestSha256),
+  owner: issuer,
+  capture: ({ runtimeSha256, guestSha256, drive }) => selectTurn(runtimeSha256, guestSha256, drive),
+  sink: evidence => storeEvidence(evidence),
+});
+```
+
+Use the extracted package's `src/node/packaged-family.json` for `packagedFamily`.
+The optional owner is a nonzero u64 issuer fixed at creation. Omitting it selects
+base. Omit both capture callbacks to drive without arming. The host hashes owned
+copies of the KAR and guest, awaits the approval policy, and requires its answer to
+equal the KAR's lowercase SHA-256. That answer becomes both `expectedSha256` and
+the sole `approvedRoots` entry. A failed lookup or miss rejects with `WORLD_RUNTIME_UNAPPROVED`.
+The kernel still checks admission and guest binding. A kernel admission error
+includes its diagnostic and refusal in `error.details`.
+
+`handle` returns a promise for the value shown below. Each request is a plain
+data record with an `op` field. Unknown operations, extra fields, or missing
+required fields reject with `WORLD_REQUEST_INVALID` before policy or kernel calls.
+Handle IDs are transferable strings scoped to the issuing host.
+
+| `op` | Required fields besides `op` | Optional fields | Result |
+|---|---|---|---|
+| `prepare` | guest, artifact | | prepared ID |
+| `start` | prepared | initialArgs, allowance | session ID |
+| `restore` | prepared, state | allowance | session ID |
+| `drive` | session | control, value, quantum, checkpoint, allowance | encoded outcome |
+| `checkpoint` | session | transfer, allowance | checkpoint bytes (transfer retires the session) |
+| `close`, `discard` | session | | void |
+| `release` | prepared | | void |
+| `runtimeInfo` | handle | | executor, artifact, pair, fenced, owner |
+
+Releasing a preparation preserves live sessions and their runtime and guest
+identities. The embedder can call `host.fence(pairBytes)` with an authenticated
+96-byte pair. `runtimeInfo` returns the kernel's record unchanged: a preparation
+whose next start cannot select T reports base, and a resident reports its
+physical executor and moves to base at its next drive after a fence.
+
+When capture selects a drive, the host arms the resident with its issuer and next
+sequence. The sink receives `{ record, key, runtimeSha256, guestSha256, pair }`.
+The pair identifies the executing code at the start of the turn, accounting for
+any imported fence. A base turn without an executing pair carries null. The drive resolves
+after the sink accepts the record. While capture is in progress or delivery is
+pending, further session mutations reject with `WORLD_CAPTURE_PENDING`.
+After an extraction or sink failure the embedder can call
+`host.retryCapture(session, limits?)` to finish the same delivery and obtain
+the original drive result. Updated limits allow retrying an output-capacity
+failure. Sequences start at one per host. A sink can deduplicate by attempt key
+within a host, or across hosts with distinct issuers.
 
 The wrapper's prepared/session tokens belong to the actual Kernel object through
 a private WeakMap; copied, released and cross-instance tokens reject.

@@ -1404,7 +1404,8 @@ pub fn Certification(comptime Host: type) type {
             defer held.leave();
             const object = held.object;
             const pair = preparedPair(object);
-            const selected: Executor = switch (object.selection()) {
+            const admitted = try result(state(host).admits(object));
+            const selected: Executor = if (!admitted) .base else switch (object.selection()) {
                 .compiled => .compiled,
                 .pending => .pending,
                 .base, .refused => .base,

@@ -1801,7 +1801,7 @@ fn configurePackages(
     const npm_package = std.json.parseFromSliceLeaky(
         struct { files: []const []const u8 },
         b.allocator,
-        @embedFile("package.json"),
+        readSource(b, "package.json") catch |err| std.debug.panic("package.json: {t}", .{err}),
         .{ .ignore_unknown_fields = true },
     ) catch @panic("invalid package file list");
     for (npm_package.files) |path| {
@@ -1824,6 +1824,7 @@ fn configurePackages(
 const Fixtures = struct {
     fixture: *std.Build.Step.Compile,
     current_fixtures: *std.Build.Step.InstallArtifact,
+    rewrites: std.Build.LazyPath,
 };
 
 fn configureFixtures(
@@ -1868,7 +1869,15 @@ fn configureFixtures(
         "native-consumer.bpi3",
     ).step);
 
-    return .{ .fixture = fixture, .current_fixtures = current_fixtures };
+    const rewrites = b.addRunArtifact(b.addExecutable(.{
+        .name = "rewrite-fixtures",
+        .root_module = publication.sources(b, "src/rewrite_fixtures.zig"),
+    }));
+    return .{
+        .fixture = fixture,
+        .current_fixtures = current_fixtures,
+        .rewrites = rewrites.addOutputDirectoryArg("rewrites"),
+    };
 }
 
 const ForeignChecks = struct {
@@ -1935,6 +1944,7 @@ fn configureForeignChecks(
         .{ .make_absolute = true },
     );
     current_package_check.addFileArg2(fixtures.fixture.getEmittedBin(), .{ .make_absolute = true });
+    current_package_check.addDirectoryArg2(fixtures.rewrites, .{ .make_absolute = true });
     current_package_check.step.dependOn(packages.runtime_package);
     current_package_check.step.dependOn(&fixtures.current_fixtures.step);
     current_package_check.has_side_effects = true;
@@ -1944,6 +1954,7 @@ fn configureForeignChecks(
     current_check.addFileArg2(b.path("test/current/kernel.mjs"), .{});
     current_check.addFileArg2(kernel.bin, .{});
     current_check.addFileArg2(fixtures.fixture.getEmittedBin(), .{ .make_absolute = true });
+    current_check.addDirectoryArg2(fixtures.rewrites, .{ .make_absolute = true });
     current_check.step.dependOn(&fixtures.current_fixtures.step);
     current_check.has_side_effects = true;
     current_check.expectStdOutMatch("ABI 6 native/Node canonical agreement");
@@ -2155,6 +2166,7 @@ fn configurePortableChecks(b: *std.Build, kernel: Kernel, fixtures: Fixtures) Po
     current_browser.addFileArg2(b.path("test/current/browser.mjs"), .{});
     current_browser.addFileArg2(kernel.bin, .{});
     current_browser.addFileArg2(fixtures.fixture.getEmittedBin(), .{ .make_absolute = true });
+    current_browser.addDirectoryArg2(fixtures.rewrites, .{ .make_absolute = true });
     current_browser.step.dependOn(&fixtures.current_fixtures.step);
     current_browser.has_side_effects = true;
     current_browser.expectStdOutMatch("real browser Worker/native/fresh Worker transfer");
