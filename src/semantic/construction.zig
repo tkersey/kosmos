@@ -560,6 +560,20 @@ fn buildBundle(
     return bundle;
 }
 
+fn rootOf(
+    scratch: std.mem.Allocator,
+    carrier: *const artifact.Admitted,
+    evidence: Evidence,
+    policy: ValidationPolicy,
+) !root_exports.Lease {
+    const lineage = carrier.content.value.lineage orelse return error.InvalidRealization;
+    if (root_exports.carried(policy, lineage.root, evidence.root, .probing)) |shared|
+        return shared;
+    var root = try rootArtifact(scratch, carrier, evidence);
+    defer root.deinit();
+    return root_exports.lease(scratch, &root, policy);
+}
+
 fn rootArtifact(
     a: std.mem.Allocator,
     candidate: *const artifact.Admitted,
@@ -594,12 +608,10 @@ pub fn derive(
         try decodeEvidenceWithPolicy(storage, ancestor.content.value.evidence, policy)
     else
         null;
-    var root = if (prior) |evidence|
-        try rootArtifact(storage, ancestor, evidence)
+    var leased = if (prior) |evidence|
+        try rootOf(storage, ancestor, evidence, policy)
     else
-        try ancestor.clone();
-    defer root.deinit();
-    var leased = try root_exports.lease(storage, &root, policy);
+        try root_exports.lease(storage, ancestor, policy);
     defer leased.release();
     const exported = leased.root();
     if (prior) |evidence| _ = try validateExported(storage, ancestor, exported, evidence, policy);
@@ -617,7 +629,7 @@ pub fn derive(
     else
         steps[steps.len - 1].successor;
     const evidence: Evidence = .{
-        .root = try root.encode(storage),
+        .root = if (prior) |carried| carried.root else try ancestor.encode(storage),
         .guest = try data.program_image.encodeAlloc(storage, guest.image()),
         .prefix = prefix.len,
         .steps = steps,
@@ -797,9 +809,7 @@ pub fn validate(
         candidate.content.value.evidence,
         policy,
     );
-    var root = try rootArtifact(scratch, candidate, evidence);
-    defer root.deinit();
-    var leased = try root_exports.lease(scratch, &root, policy);
+    var leased = try rootOf(scratch, candidate, evidence, policy);
     defer leased.release();
     _ = try validateExported(scratch, candidate, leased.root(), evidence, policy);
 }

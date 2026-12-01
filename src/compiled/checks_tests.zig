@@ -730,6 +730,31 @@ test "Hosts on several threads share one checks object and agree with a private 
     try std.testing.expect(observed.retained_bytes > 0);
 }
 
+test "a rewrite of a rewrite reuses the retained root once its carried bytes match" {
+    var trial: Trial = undefined;
+    try trial.init();
+    defer trial.deinit();
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    const host = try hostOf(.first, shared);
+    defer destroyHost(host);
+    const derived = try perform(&trial, .derivation, host, a);
+    try std.testing.expectEqualSlices(u8, &artifact.digest(trial.fixtures.candidate), &derived);
+    const before = checks.statistics(shared).exports.?;
+    const isolated = try hostOf(.first, null);
+    defer destroyHost(isolated);
+    const expected = try perform(&trial, .descendant, isolated, a);
+    const actual = try perform(&trial, .descendant, host, a);
+    try std.testing.expectEqualSlices(u8, &expected, &actual);
+    _ = try perform(&trial, .ancestry, host, a);
+    const after = checks.statistics(shared).exports.?;
+    try std.testing.expectEqual(before.misses, after.misses);
+    try std.testing.expectEqual(before.hits + 3, after.hits);
+    const forged = try ancestry(host, trial.fixtures.rooted, trial.fixtures.root);
+    try expectOutcome(try ancestry(isolated, trial.fixtures.rooted, trial.fixtures.root), forged);
+    try std.testing.expect(forged.failure.len != 0);
+}
+
 test "a retained root export holds one compact block and frees it on eviction" {
     var exports = root_exports.Exports.init(a);
     defer exports.deinit();

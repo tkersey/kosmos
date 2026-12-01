@@ -68,7 +68,8 @@ and every policy field. A lookup that misses builds the export on the caller's
 scratch exactly as without sharing, so it makes the same allocations and returns the
 same result or refusal; the checks then keep a compact copy of only the source bundle,
 schemas and root facts that reuse reads. Derivation and validation read a kept export
-instead of rebuilding it. Plain validation of a root uses a kept export but never
+instead of rebuilding it, and a candidate whose carried root bytes hash to its lineage
+root uses the kept root without admitting those bytes again. Plain validation of a root uses a kept export but never
 builds one. A copy that the checks cannot allocate is not kept, and the call's result
 is unchanged.
 

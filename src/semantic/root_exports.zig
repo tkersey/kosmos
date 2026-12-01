@@ -149,6 +149,8 @@ pub const Lock = struct {
     }
 };
 
+pub const Lookup = enum { deciding, probing };
+
 pub const Exports = struct {
     allocator: Allocator,
     checker: Digest,
@@ -194,11 +196,11 @@ pub const Exports = struct {
         return null;
     }
 
-    fn find(self: *Exports, wanted: Digest) ?*Entry {
+    fn find(self: *Exports, wanted: Digest, lookup: Lookup) ?*Entry {
         self.lock.acquire(&self.contended);
         defer self.lock.release();
         const index = self.slot(wanted) orelse {
-            _ = self.misses.fetchAdd(1, .monotonic);
+            if (lookup == .deciding) _ = self.misses.fetchAdd(1, .monotonic);
             return null;
         };
         const entry = self.entries[index].?;
@@ -237,16 +239,24 @@ fn borrowed(entry: *Entry) Lease {
 
 pub fn lease(scratch: Allocator, root: *const artifact.Admitted, policy: Policy) !Lease {
     if (policy.exports) |exports| {
-        if (exports.find(key(exports.checker, root.identity, policy))) |entry|
+        if (exports.find(key(exports.checker, root.identity, policy), .deciding)) |entry|
             return borrowed(entry);
     }
     const owned = try compiler.exportRoot(scratch, root, policy);
     return .{ .entry = null, .owned = owned, .view = owned.checked() };
 }
 
+pub fn carried(policy: Policy, identity: Digest, bytes: []const u8, lookup: Lookup) ?Lease {
+    const exports = policy.exports orelse return null;
+    if (!std.mem.eql(u8, &artifact.digest(bytes), &identity)) return null;
+    const entry = exports.find(key(exports.checker, identity, policy), lookup) orelse return null;
+    return borrowed(entry);
+}
+
 pub fn holds(root: *const artifact.Admitted, policy: Policy) bool {
     const exports = policy.exports orelse return false;
-    const entry = exports.find(key(exports.checker, root.identity, policy)) orelse return false;
+    const wanted = key(exports.checker, root.identity, policy);
+    const entry = exports.find(wanted, .deciding) orelse return false;
     entry.release();
     return true;
 }
