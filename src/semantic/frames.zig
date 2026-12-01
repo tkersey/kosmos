@@ -89,8 +89,6 @@ const Context = struct {
     bits: Id,
     holes: Id,
     ordinals: Id,
-    put: Id,
-    erase: Id,
     remove: Id,
     held: Id,
     mark: Id,
@@ -166,8 +164,6 @@ pub fn define(b: *source.Builder) Error!Definition {
     try emitGrow(c, c.grow_blocks, c.full_run);
     try emitGrow(c, c.grow_words, c.zero_run);
     try emitMarks(c);
-    try emitPut(c);
-    try emitErase(c);
     try emitRemove(c);
     const pack = try emitScalars(c, try @import("scalar.zig").define(b));
     try emitProjection(c, pack);
@@ -205,10 +201,6 @@ fn defineContext(e: Author, d: Definition, owners: Id) Error!Context {
         .bits = try e.literal([]const u64, &bit_table),
         .holes = try e.literal([]const u64, &hole_table),
         .ordinals = try e.literal([]const u64, &ordinal_table),
-        .put = try b.declare(&.{
-            d.blocks, d.words, d.words, e.integer, d.slot,
-        }, d.store, &.{}, &.{}),
-        .erase = try b.declare(&.{ d.blocks, d.words, d.words, e.integer }, d.store, &.{}, &.{}),
         .remove = try b.declare(&.{
             try projection.schema([]const Id, b), d.blocks, d.words, d.words,
         }, d.store, &.{}, &.{}),
@@ -311,14 +303,12 @@ fn emitMarks(c: Context) Error!void {
     }
 }
 
-fn emitPut(c: Context) Error!void {
+fn putting(c: Context, held: [3]Id, slot: Id, item: Id, next: anytype) Error!Id {
     const e = c.e;
     const b = e.b;
-    const blocks = try e.param(c.put, 0);
-    const masks = try e.param(c.put, 1);
-    const summary = try e.param(c.put, 2);
-    const slot = try e.param(c.put, 3);
-    const item = try e.param(c.put, 4);
+    const blocks = held[0];
+    const masks = held[1];
+    const summary = held[2];
     const at = try b.variable(e.integer);
     const off = try b.variable(e.integer);
     const selected = try b.variable(c.d.block);
@@ -330,39 +320,44 @@ fn emitPut(c: Context) Error!void {
     const index = try b.reference(at);
     const offset = try b.reference(off);
     const bit = try c.bit(offset);
-    const replaced = try c.store(
-        try c.set(try b.reference(hollowed), index, try c.set(
+    var replaced: Change = .{
+        .blocks = try c.set(try b.reference(hollowed), index, try c.set(
             try b.reference(selected),
             offset,
             item,
         )),
-        try c.set(masks, index, try e.binary(.integer_bit_or, try b.reference(old), bit)),
-        try b.reference(marked),
-    );
+        .masks = try c.set(masks, index, try e.binary(.integer_bit_or, try b.reference(old), bit)),
+        .summary = summary,
+    };
+    const kept = try next.build(c, replaced);
+    replaced.summary = try b.reference(marked);
     const replace = try b.bind(selected, try b.pure(try e.required(blocks, index)), try b.bind(
         hollowed,
         try b.pure(try c.set(blocks, index, c.hollow)),
-        try b.bind(old, try b.pure(try e.required(masks, index)), try b.bind(marked, try e.when(
+        try b.bind(old, try b.pure(try e.required(masks, index)), try e.when(
             try e.binary(.equal, try b.reference(old), e.zero),
-            try e.call(c.mark, &.{ summary, index }),
-            try b.pure(summary),
-        ), try b.pure(replaced))),
+            try b.bind(marked, try e.call(c.mark, &.{ summary, index }), try next.build(
+                c,
+                replaced,
+            )),
+            kept,
+        )),
     ));
     const placed: Placed = .{ .summary = summary, .index = index, .offset = offset, .item = item };
     const extend = try e.when(
         try e.binary(.equal, index, try c.length(blocks)),
-        try placed.append(c, blocks, masks),
+        try placed.append(c, blocks, masks, next),
         try b.bind(grown, try e.call(c.grow_blocks, &.{ blocks, index }), try b.bind(
             widened,
             try e.call(c.grow_words, &.{ masks, index }),
-            try placed.append(c, try b.reference(grown), try b.reference(widened)),
+            try placed.append(c, try b.reference(grown), try b.reference(widened), next),
         )),
     );
-    try b.define(c.put, try b.bind(at, try b.pure(try c.index(slot)), try b.bind(
+    return b.bind(at, try b.pure(try c.index(slot)), try b.bind(
         off,
         try b.pure(try c.offset(slot)),
         try e.when(try e.binary(.less, index, try c.length(blocks)), replace, extend),
-    )));
+    ));
 }
 
 const Placed = struct {
@@ -371,7 +366,7 @@ const Placed = struct {
     offset: Id,
     item: Id,
 
-    fn append(self: Placed, c: Context, blocks: Id, masks: Id) Error!Id {
+    fn append(self: Placed, c: Context, blocks: Id, masks: Id, next: anytype) Error!Id {
         const e = c.e;
         const b = e.b;
         const covered = try b.variable(c.d.words);
@@ -387,11 +382,11 @@ const Placed = struct {
             try b.pure(self.summary),
         ), try b.bind(marked, try e.call(c.mark, &.{
             try b.reference(covered), self.index,
-        }), try b.pure(try c.store(
-            try c.append(blocks, try c.set(c.full, self.offset, self.item)),
-            try c.append(masks, try c.bit(self.offset)),
-            try b.reference(marked),
-        ))));
+        }), try next.build(c, .{
+            .blocks = try c.append(blocks, try c.set(c.full, self.offset, self.item)),
+            .masks = try c.append(masks, try c.bit(self.offset)),
+            .summary = try b.reference(marked),
+        })));
     }
 };
 
@@ -413,15 +408,17 @@ fn erasing(c: Context, held: [3]Id, slot: Id, next: anytype) Error!Id {
         .masks = held[1],
         .summary = held[2],
     });
-    const cleared = try next.build(c, .{
+    var cleared: Change = .{
         .blocks = try c.set(try b.reference(hollowed), index, try c.set(
             try b.reference(selected),
             offset,
             c.absent,
         )),
         .masks = try c.set(held[1], index, try b.reference(rest)),
-        .summary = try b.reference(marked),
-    });
+        .summary = held[2],
+    };
+    const kept = try next.build(c, cleared);
+    cleared.summary = try b.reference(marked);
     const remove = try b.bind(selected, try b.pure(try e.required(held[0], index)), try b.bind(
         hollowed,
         try b.pure(try c.set(held[0], index, c.hollow)),
@@ -429,14 +426,13 @@ fn erasing(c: Context, held: [3]Id, slot: Id, next: anytype) Error!Id {
             .integer_bit_and,
             try e.required(held[1], index),
             try e.required(c.holes, offset),
-        )), try b.bind(
-            marked,
-            try e.when(
-                try e.binary(.equal, try b.reference(rest), e.zero),
-                try e.call(c.unmark, &.{ held[2], index }),
-                try b.pure(held[2]),
-            ),
-            cleared,
+        )), try e.when(
+            try e.binary(.equal, try b.reference(rest), e.zero),
+            try b.bind(marked, try e.call(c.unmark, &.{ held[2], index }), try next.build(
+                c,
+                cleared,
+            )),
+            kept,
         )),
     ));
     return b.bind(at, try b.pure(try c.index(slot)), try b.bind(
@@ -446,17 +442,14 @@ fn erasing(c: Context, held: [3]Id, slot: Id, next: anytype) Error!Id {
     ));
 }
 
-const Returned = struct {
-    fn build(_: Returned, c: Context, change: Change) Error!Id {
-        return c.e.b.pure(try c.store(change.blocks, change.masks, change.summary));
+const Removed = struct {
+    remove: Id,
+    rest: Id,
+
+    fn build(self: Removed, c: Context, change: Change) Error!Id {
+        return c.e.call(self.remove, &.{ self.rest, change.blocks, change.masks, change.summary });
     }
 };
-
-fn emitErase(c: Context) Error!void {
-    const e = c.e;
-    const held = [_]Id{ try e.param(c.erase, 0), try e.param(c.erase, 1), try e.param(c.erase, 2) };
-    try e.b.define(c.erase, try erasing(c, held, try e.param(c.erase, 3), Returned{}));
-}
 
 fn emitRemove(c: Context) Error!void {
     const e = c.e;
@@ -467,22 +460,15 @@ fn emitRemove(c: Context) Error!void {
     const nil = try b.variable(e.unit);
     const pair_var = try b.variable(parts);
     const pair = try b.reference(pair_var);
-    const erased = try b.variable(c.d.store);
-    const stored = try Stored.init(c);
-    const later = try stored.arguments(c);
     const held = [_]Id{
         try e.param(c.remove, 1), try e.param(c.remove, 2), try e.param(c.remove, 3),
     };
-    const next = try stored.unpack(c, try b.reference(erased), try e.call(c.remove, &.{
-        try e.field(pair, 1), later[0], later[1], later[2],
-    }));
+    const next: Removed = .{ .remove = c.remove, .rest = try e.field(pair, 1) };
     try b.define(c.remove, try b.term(.{ .match_sum = .{
         .value = try b.primitive(popped, .sequence_pop, &.{try e.param(c.remove, 0)}, 0),
         .cases = &.{
             .{ .variable = nil, .body = try b.pure(try c.store(held[0], held[1], held[2])) },
-            .{ .variable = pair_var, .body = try b.bind(erased, try e.call(c.erase, &.{
-                held[0], held[1], held[2], try e.field(pair, 0),
-            }), next) },
+            .{ .variable = pair_var, .body = try erasing(c, held, try e.field(pair, 0), next) },
         },
     } }));
 }
@@ -661,38 +647,12 @@ const Stored = struct {
     }
 };
 
-const Finished = struct {
+const Rebuilt = struct {
     parts: Unpacked,
-    slot: Id,
-    written: ?Id,
-    without: Id,
-    establish: Id,
+    owners: Id,
 
-    fn build(self: Finished, c: Context, change: Change) Error!Id {
-        const e = c.e;
-        const b = e.b;
-        const changed_owners = try b.variable(c.owners);
-        const established = try b.variable(c.owners);
-        var finish = try b.pure(try self.parts.rebuild(c, change, try b.reference(changed_owners)));
-        if (self.written) |written| {
-            finish = try e.when(try e.binary(
-                .equal,
-                try c.tag(try e.field(written, 1)),
-                try b.constant(u64, @backingInt(data.graph.ValueTag.owned)),
-            ), try b.bind(established, try e.call(self.establish, &.{
-                try b.reference(changed_owners), try b.reference(self.parts.scope), self.slot,
-            }), try b.pure(try self.parts.rebuild(
-                c,
-                change,
-                try b.reference(established),
-            ))), finish);
-        }
-        const prior = try b.reference(self.parts.owners);
-        return b.bind(changed_owners, try e.when(
-            try c.none(prior),
-            try b.pure(prior),
-            try e.call(self.without, &.{ prior, self.slot }),
-        ), finish);
+    fn build(self: Rebuilt, c: Context, change: Change) Error!Id {
+        return c.e.b.pure(try self.parts.rebuild(c, change, self.owners));
     }
 };
 
@@ -702,32 +662,57 @@ fn emitSlotUpdates(c: Context, without: Id, establish: Id) Error!void {
     inline for (.{ c.d.write, c.d.write_raw, c.d.clear }, 0..) |function, kind| {
         const slot = try e.param(function, 1);
         const parts = try Unpacked.init(c);
-        const changed = try b.variable(c.d.store);
-        const stored = try Stored.init(c);
-        const next: Finished = .{
-            .parts = parts,
-            .slot = slot,
-            .written = if (kind == 0) try e.param(function, 2) else null,
-            .without = without,
-            .establish = establish,
-        };
         const held = try parts.held().arguments(c);
-        const updated = if (kind == 2) try e.call(c.erase, &.{
-            held[0], held[1], held[2], slot,
-        }) else try e.call(c.put, &.{
-            held[0],
-            held[1],
-            held[2],
-            slot,
-            try e.variant(c.d.slot, kind + 1, try e.param(function, 2)),
-        });
-        try b.define(function, try parts.unpack(c, try e.param(function, 0), try b.bind(
-            changed,
-            updated,
-            try stored.unpack(c, try b.reference(changed), try next.build(c, try stored.change(c))),
-        )));
+        const prior = try b.reference(parts.owners);
+        const update: Update = .{
+            .parts = parts,
+            .held = held,
+            .slot = slot,
+            .item = if (kind == 2) null else try e.variant(c.d.slot, kind + 1, try e.param(
+                function,
+                2,
+            )),
+        };
+        const removed = try b.variable(c.owners);
+        const changed = try b.variable(c.owners);
+        const established = try b.variable(c.owners);
+        const unowned = try e.when(
+            try c.none(prior),
+            try update.build(c, prior),
+            try b.bind(removed, try e.call(without, &.{ prior, slot }), try update.build(
+                c,
+                try b.reference(removed),
+            )),
+        );
+        const body = if (kind == 0) try e.when(try e.binary(
+            .equal,
+            try c.tag(try e.field(try e.param(function, 2), 1)),
+            try b.constant(u64, @backingInt(data.graph.ValueTag.owned)),
+        ), try b.bind(changed, try e.when(
+            try c.none(prior),
+            try b.pure(prior),
+            try e.call(without, &.{ prior, slot }),
+        ), try b.bind(established, try e.call(establish, &.{
+            try b.reference(changed), try b.reference(parts.scope), slot,
+        }), try update.build(c, try b.reference(established)))), unowned) else unowned;
+        try b.define(function, try parts.unpack(c, try e.param(function, 0), body));
     }
 }
+
+const Update = struct {
+    parts: Unpacked,
+    held: [3]Id,
+    slot: Id,
+    item: ?Id,
+
+    fn build(self: Update, c: Context, owners: Id) Error!Id {
+        const next: Rebuilt = .{ .parts = self.parts, .owners = owners };
+        return if (self.item) |item|
+            putting(c, self.held, self.slot, item, next)
+        else
+            erasing(c, self.held, self.slot, next);
+    }
+};
 
 fn emitCommon(c: Context, rescope: Id) Error!void {
     const e = c.e;
