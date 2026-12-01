@@ -39,6 +39,8 @@ pub const Observation = union(enum) {
 pub const Statistics = struct {
     /// Counts include failed attempts and are never restored by rollback.
     state_projections: u64 = 0,
+    fresh_start_captures: u64 = 0,
+    reused_start_captures: u64 = 0,
     pending_bindings: u64 = 0,
     expected_binding_checks: u64 = 0,
     reused_expected_bindings: u64 = 0,

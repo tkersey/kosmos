@@ -1,6 +1,7 @@
 // Copyright (c) 2026 World contributors. MIT license.
 //! One mutable native resident owner. No mutation escapes a failed drive.
 const std = @import("std");
+const builtin = @import("builtin");
 const data = @import("horos_data");
 const protocol = data.invocation;
 const heap = @import("store.zig");
@@ -132,6 +133,17 @@ const State = struct {
     fence: ?Fence = null,
     attempt: ?*attempts.Attempt = null,
     evidence: ?*attempts.Attempt = null,
+    boundary: ?[]u8 = null,
+    reuse_disabled: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+
+    fn takeBoundary(state: *State) ?[]u8 {
+        const bytes = state.boundary;
+        state.boundary = null;
+        return bytes;
+    }
+    fn dropBoundary(state: *State) void {
+        if (state.takeBoundary()) |bytes| state.session.allocator.free(bytes);
+    }
 };
 pub const ReplayState = struct {
     outer: []const u8,
@@ -186,10 +198,16 @@ pub const Diagnostics = struct {
     transactions: @import("activation_frames.zig").Frames.Statistics,
 };
 
-pub const simulation = if (@import("builtin").is_test) struct {
+pub const simulation = if (builtin.is_test) struct {
     pub fn execution(resident: *Resident) *Execution {
+        return &resident.entryState(.ordinary).session;
+    }
+    pub fn disableBoundaryReuse(resident: *Resident) void {
+        resident.entryState(.ordinary).reuse_disabled = true;
+    }
+    pub fn boundaryLength(resident: *Resident) usize {
         std.debug.assert(resident.live);
-        return &resident.owner().session;
+        return if (resident.owner().boundary) |bytes| bytes.len else 0;
     }
 } else struct {};
 
@@ -308,9 +326,23 @@ pub const Resident = struct {
         const state: *State = @ptrCast(&self.storage);
         return state;
     }
-    fn enter(self: *Resident) Refusal!*State {
-        if (!self.live) return error.InvalidState;
+    const Entry = enum { ordinary, opening, arm, evidence, executing_pair, artifact, physical };
+
+    fn entryState(self: *Resident, comptime entry: Entry) *State {
+        std.debug.assert(self.live);
         const state = self.owner();
+        switch (entry) {
+            .ordinary => state.dropBoundary(),
+            .opening, .arm, .evidence, .executing_pair, .artifact, .physical => {},
+        }
+        return state;
+    }
+    fn enter(self: *Resident) Refusal!*State {
+        return self.enterFor(.ordinary);
+    }
+    fn enterFor(self: *Resident, comptime entry: Entry) Refusal!*State {
+        if (!self.live) return error.InvalidState;
+        const state = self.entryState(entry);
         if (state.fence) |fence| return fence.refusal();
         if (state.switching != null) return error.PublicationUncertain;
         return state;
@@ -343,9 +375,9 @@ pub const Resident = struct {
         options: Publish,
         fuel: *Fuel,
     ) !Publication {
-        const state = try self.enter();
+        const state = try self.opened();
         defer self.leave();
-        const attempt = try opened(state);
+        const attempt = state.attempt;
         const grant = fuel.remaining;
         const work = fuel.work;
         const segments = compiledSegments(state);
@@ -634,7 +666,7 @@ pub const Resident = struct {
     };
 
     pub fn physical(self: *Resident) Refusal!Physical {
-        const state = try self.enter();
+        const state = try self.enterFor(.physical);
         defer self.leave();
         const outer = switch (state.session.realized) {
             .core => |*core| &core.driver.outer,
@@ -790,8 +822,10 @@ pub const Resident = struct {
         publisher: capsules.SwitchOwner,
     ) error{InvalidState}!capsules.SwitchDecision {
         defer self.leave();
-        if (!self.live or self.owner().switching == null) return error.InvalidState;
-        return settleSwitch(self.owner(), publisher);
+        if (!self.live) return error.InvalidState;
+        const state = self.entryState(.ordinary);
+        if (state.switching == null) return error.InvalidState;
+        return settleSwitch(state, publisher);
     }
     fn settleSwitch(state: *State, publisher: capsules.SwitchOwner) capsules.SwitchDecision {
         const pending = state.switching.?;
@@ -840,9 +874,9 @@ pub const Resident = struct {
         guest_quantum: u64,
         fuel: *Fuel,
     ) !void {
-        const state = try self.enter();
+        const state = try self.opened();
         defer self.leave();
-        const attempt = try opened(state);
+        const attempt = state.attempt;
         const grant = fuel.remaining;
         const work = fuel.work;
         const segments = compiledSegments(state);
@@ -888,9 +922,9 @@ pub const Resident = struct {
         return self.pumpWithFuel(&fuel);
     }
     pub fn pumpWithFuel(self: *Resident, fuel: *Fuel) !runtime.Session.Pump {
-        const state = try self.enter();
+        const state = try self.opened();
         defer self.leave();
-        const attempt = try opened(state);
+        const attempt = state.attempt;
         const grant = fuel.remaining;
         const work = fuel.work;
         const segments = compiledSegments(state);
@@ -989,7 +1023,7 @@ pub const Resident = struct {
         self.retire();
     }
     pub fn arm(self: *Resident, key: Key) !void {
-        const state = try self.enter();
+        const state = try self.enterFor(.arm);
         defer self.leave();
         if (state.session.currentCore() == null) return error.RealizationUnsupported;
         if (state.attempt != null) return error.InvalidState;
@@ -1005,7 +1039,7 @@ pub const Resident = struct {
     }
 
     pub fn takeEvidence(self: *Resident, output: std.mem.Allocator, key: Key) !?[]u8 {
-        const state = try self.enter();
+        const state = try self.enterFor(.evidence);
         defer self.leave();
         if (state.evidence) |evidence| if (std.meta.eql(evidence.key, key)) {
             const bytes = try evidence.seal(output, false);
@@ -1046,7 +1080,7 @@ pub const Resident = struct {
         defer self.leave();
         const session = state.session.currentCore() orelse return error.InvalidState;
         return .{
-            .outer = try captureOuter(session.allocator, arena, session),
+            .outer = try captureOuter(session, arena, null),
             .closed = session.driver.closed,
             .transitions = session.transitions,
             .generation = state.generation,
@@ -1086,14 +1120,19 @@ pub const Resident = struct {
     pub fn certificationEnd(self: *Resident) !attempts.End {
         const state = try self.enter();
         defer self.leave();
-        return observeEnd(state);
+        return observeEnd(state, false);
     }
 
-    fn observeEnd(state: *State) !attempts.End {
+    fn observeEnd(state: *State, retain: bool) !attempts.End {
         const session = state.session.currentCore() orelse return error.InvalidState;
         const driver = &session.driver;
         const outer = &driver.outer;
-        if (!driver.closed) return .{ .checkpoint = try outer.checkpointDigest() };
+        if (!driver.closed) {
+            const end = try outer.checkpointEnd(if (retain) state.session.allocator else null);
+            std.debug.assert(state.boundary == null);
+            state.boundary = end.bytes;
+            return .{ .checkpoint = end.digest };
+        }
         const result = try outer.observe();
         if (result != .completed) return error.InvalidState;
         return .{ .terminal = .{
@@ -1103,14 +1142,14 @@ pub const Resident = struct {
     }
 
     pub fn executingPair(self: *Resident) Refusal!?Pair {
-        const state = try self.enter();
+        const state = try self.enterFor(.executing_pair);
         defer self.leave();
         const session = state.session.currentCore() orelse return null;
         return pairOf(&session.driver.outer);
     }
 
     pub fn artifactIdentity(self: *Resident) ![32]u8 {
-        const state = try self.enter();
+        const state = try self.enterFor(.artifact);
         defer self.leave();
         return (try state.session.runtime()).identity();
     }
@@ -1140,12 +1179,16 @@ pub const Resident = struct {
         };
     }
 
-    fn opened(state: *State) !?*attempts.Attempt {
-        const attempt = state.attempt orelse return null;
-        if (attempt.started) return attempt;
+    fn opened(self: *Resident) !*State {
+        const state = try self.enterFor(.opening);
+        errdefer self.leave();
+        const boundary = state.takeBoundary();
+        defer if (boundary) |bytes| state.session.allocator.free(bytes);
+        const attempt = state.attempt orelse return state;
+        if (attempt.started) return state;
         const session = state.session.currentCore() orelse return error.InvalidState;
         const keeper = attempt.startAllocator();
-        attempt.start = capture(state.session.allocator, keeper, session) catch |err| start: {
+        attempt.start = capture(session, keeper, boundary) catch |err| start: {
             if (attempts.physical(err)) return err;
             break :start null;
         };
@@ -1155,23 +1198,39 @@ pub const Resident = struct {
         attempt.view = session.view != null;
         attempt.pair = pairOf(&session.driver.outer);
         attempt.started = true;
-        return attempt;
+        return state;
     }
 
-    fn capture(scratch: std.mem.Allocator, a: std.mem.Allocator, session: *runtime.Session) ![]u8 {
+    fn capture(
+        session: *runtime.Session,
+        a: std.mem.Allocator,
+        boundary: ?[]const u8,
+    ) ![]u8 {
         if (session.driver.closed) return error.InvalidState;
-        return captureOuter(scratch, a, session);
+        const bytes = try captureOuter(session, a, boundary);
+        if (session.statistics) |stats| {
+            if (boundary != null) {
+                stats.reused_start_captures +|= 1;
+            } else stats.fresh_start_captures +|= 1;
+        }
+        return bytes;
     }
 
     fn captureOuter(
-        scratch: std.mem.Allocator,
-        a: std.mem.Allocator,
         session: *runtime.Session,
+        a: std.mem.Allocator,
+        boundary: ?[]const u8,
     ) ![]u8 {
         const driver = &session.driver;
+        const scratch = session.allocator;
         if (driver.transaction_active) return error.InvalidState;
-        const outer = try driver.outer.checkpoint(scratch);
-        defer scratch.free(outer);
+        const outer = boundary orelse try driver.outer.checkpoint(scratch);
+        defer if (boundary == null) scratch.free(outer);
+        if (builtin.is_test and boundary != null) {
+            const fresh = try driver.outer.checkpoint(scratch);
+            defer scratch.free(fresh);
+            if (!std.mem.eql(u8, outer, fresh)) @panic("stale certification boundary");
+        }
         return @import("../semantic/projection.zig").encode(capsules.Outer, a, .{
             .checkpoint = outer,
             .initial = driver.initial,
@@ -1206,7 +1265,8 @@ pub const Resident = struct {
 
     fn settle(state: *State, attempt: *attempts.Attempt) void {
         state.attempt = null;
-        attempt.end = observeEnd(state) catch missing: {
+        const retain = !builtin.is_test or !state.reuse_disabled;
+        attempt.end = observeEnd(state, retain) catch missing: {
             attempt.lost = true;
             break :missing null;
         };
@@ -1254,10 +1314,11 @@ pub const Resident = struct {
     }
 
     pub fn discard(self: *Resident) void {
-        if (self.live) if (self.owner().switching) |pending| {
-            self.owner().switching = null;
+        const state = self.entryState(.ordinary);
+        if (state.switching) |pending| {
+            state.switching = null;
             pending.deinit();
-        };
+        }
         self.retire();
     }
     fn retire(self: *Resident) void {
@@ -1266,6 +1327,7 @@ pub const Resident = struct {
         if (state.attempt) |attempt| attempt.destroy();
         state.attempt = null;
         dropEvidence(state);
+        state.dropBoundary();
         state.session.deinit();
         state.expected = null;
         self.live = false;

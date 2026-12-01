@@ -104,13 +104,17 @@ fn flipEnd(record: []const u8) ![]u8 {
     return projection.encode(attempts.Record, a, value);
 }
 
-fn endCapturePublication(capture_allocation: ?usize, exhaust: bool) !usize {
+const CaptureFailure = struct { allocation: usize, exhaust: bool = false, optional: bool = false };
+const CaptureResult = struct { bytes: []u8, output_index: usize };
+
+fn endCapturePublication(failure: ?CaptureFailure) !CaptureResult {
     const host = try Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 0 });
     defer host.destroy() catch @panic("capture Host");
     try Certification.attach(host, issuer);
     const prepared = try host.prepare(a, w6.image, .core);
     defer host.releasePrepared(prepared) catch @panic("capture preparation");
-    var meter: @import("fuzz.zig").Meter = .{ .parent = a, .exhaust = exhaust };
+    const Meter = @import("fuzz.zig").Meter;
+    var meter: Meter = .{ .parent = a };
     const resident = try host.restore(
         prepared,
         meter.allocator(),
@@ -119,36 +123,75 @@ fn endCapturePublication(capture_allocation: ?usize, exhaust: bool) !usize {
         null,
     ).result;
     defer host.discardResident(resident) catch @panic("capture resident");
+    try Diagnostics.observeStatistics(host, resident);
     var driven: Driven = .{};
     defer driven.deinit();
     const start = meter.requests;
-    if (capture_allocation) |offset| meter.fail_at = start + offset;
+    var trace: std.ArrayList(Meter.Entry) = .empty;
+    defer trace.deinit(a);
+    if (failure) |injection| {
+        meter.fail_at = start + injection.allocation;
+        meter.exhaust = injection.exhaust;
+    } else meter.trace = &trace;
+    defer meter.trace = null;
     const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
     const bytes = try publishArmed(host, resident, &driven, key);
-    defer a.free(bytes);
+    errdefer a.free(bytes);
+    meter.trace = null;
     var record = try attempts.read(a, bytes);
     defer record.deinit();
     try std.testing.expect(record.value.start != null and record.value.steps.len == 1);
     try std.testing.expect(record.value.steps[0].result == .published and !record.value.open);
     const verdict = try verdictOf(host, prepared, bytes);
-    if (capture_allocation != null) {
-        try std.testing.expectEqual(1, meter.failures);
-        try std.testing.expectEqual(null, record.value.end);
-        const tag = std.meta.activeTag(verdict);
-        try std.testing.expectEqual(std.meta.Tag(Certification.Verdict).incomplete, tag);
-        try std.testing.expectEqual(attempts.Reason.capture, verdict.incomplete.reason);
-        try std.testing.expectError(error.InvalidState, Certification.fence(host, verdict));
-    } else {
-        try std.testing.expect(record.value.end != null and verdict == .agreement);
+    const length = try retained(host, resident);
+    if (failure) |injection| {
+        try expect(meter.failures > 0);
+        try equal(0, length);
+        if (injection.optional) {
+            try expect(record.value.end != null and verdict == .agreement);
+            const second: Certification.Key = .{ .issuer = issuer, .sequence = 2 };
+            const next = try publishArmed(host, resident, &driven, second);
+            defer a.free(next);
+            try expect((try verdictOf(host, prepared, next)) == .agreement);
+            const counts = try Diagnostics.statistics(host, resident);
+            try equal(2, counts.fresh_start_captures);
+            try equal(0, counts.reused_start_captures);
+        } else {
+            try equal(null, record.value.end);
+            try equal(attempts.Reason.capture, verdict.incomplete.reason);
+            try std.testing.expectError(error.InvalidState, Certification.fence(host, verdict));
+        }
+        return .{ .bytes = bytes, .output_index = 0 };
     }
-    return meter.requests - start;
+    try expect(record.value.end != null and verdict == .agreement and length > 0);
+    try expect(!meter.lost);
+    var allocations: usize = 0;
+    var last: usize = 0;
+    for (trace.items) |entry| if (!entry.released) {
+        allocations += 1;
+        last = entry.length;
+    };
+    try equal(meter.requests - start, allocations);
+    try equal(length, last);
+    return .{ .bytes = bytes, .output_index = allocations - 1 };
 }
 
-test "an allocation failure capturing the publication end cannot earn agreement" {
-    const allocations = try endCapturePublication(null, false);
-    const capture_allocation = allocations - 3;
-    _ = try endCapturePublication(capture_allocation, false);
-    _ = try endCapturePublication(capture_allocation, true);
+test "failed boundary storage preserves agreement and failed digest capture cannot earn it" {
+    const baseline = try endCapturePublication(null);
+    defer a.free(baseline.bytes);
+    const fallback = try endCapturePublication(.{
+        .allocation = baseline.output_index,
+        .optional = true,
+    });
+    defer a.free(fallback.bytes);
+    try bytesEqual(u8, baseline.bytes, fallback.bytes);
+    for ([_]bool{ false, true }) |exhaust| {
+        const incomplete = try endCapturePublication(.{
+            .allocation = baseline.output_index - 1,
+            .exhaust = exhaust,
+        });
+        a.free(incomplete.bytes);
+    }
 }
 
 test "rewritten execution waits for an attached publication owner" {
@@ -207,36 +250,219 @@ test "a fenced pair prepares and restores on base without compiling" {
     try std.testing.expectEqual(decodes, guest.Test.decodes);
 }
 
-test "every W6 publication on T agrees with its own base replay from the live start" {
-    const host = try Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 0 });
-    defer host.destroy() catch @panic("agreement Host");
-    try Certification.attach(host, issuer);
-    const prepared = try host.prepare(a, w6.image, .core);
-    defer host.releasePrepared(prepared) catch @panic("agreement preparation");
-    const pair = (try Certification.planned(host, prepared)).?;
-    const resident = try restore(host, prepared);
-    defer host.discardResident(resident) catch @panic("agreement resident");
-    var driven: Driven = .{};
-    defer driven.deinit();
-    var compiled: u64 = 0;
-    var publications: u64 = 0;
-    while (!driven.finished) : (publications += 1) {
-        if (publications == w6.publications_max) return error.TooManyPublications;
-        const record = try publishArmed(host, resident, &driven, .{
-            .issuer = issuer,
-            .sequence = publications + 1,
-        });
-        defer a.free(record);
-        const verdict = try verdictOf(host, prepared, record);
-        try std.testing.expect(verdict == .agreement);
-        try std.testing.expect(std.meta.eql(pair, verdict.agreement.pair.?));
-        compiled += verdict.agreement.compiled;
+const simulation = @import("../interpreter_v2/resident.zig").simulation;
+const table = boundary.Access(Host).objects;
+const expect = std.testing.expect;
+const equal = std.testing.expectEqual;
+const bytesEqual = std.testing.expectEqualSlices;
+
+fn retained(host: *Host, resident: boundary.Resident) !usize {
+    const held = try table(host).lease(boundary.Running, resident);
+    defer held.leave();
+    return simulation.boundaryLength(&held.object.resident);
+}
+
+const Comparison = struct {
+    host: *Host,
+    prepared: boundary.Prepared,
+    residents: [2]boundary.Resident,
+    sequence: u64 = 0,
+    driven: Driven = .{},
+    compiled: u64 = 0,
+
+    fn init(state: []const u8) !Comparison {
+        const host = try Host.create(a, .{ .prepared = 1, .resident = 2, .runtime = 0 });
+        errdefer host.destroy() catch @panic("comparison Host");
+        try Certification.attach(host, issuer);
+        const prepared = try host.prepare(a, w6.image, .core);
+        errdefer host.releasePrepared(prepared) catch @panic("comparison preparation");
+        const root = boundary.packaged_root;
+        const candidate = try host.restore(prepared, a, state, root, null).result;
+        errdefer host.discardResident(candidate) catch @panic("comparison candidate");
+        const reference = try host.restore(prepared, a, state, root, null).result;
+        errdefer host.discardResident(reference) catch @panic("comparison reference");
+        const self: Comparison = .{
+            .host = host,
+            .prepared = prepared,
+            .residents = .{ candidate, reference },
+        };
+        for (self.residents) |resident| try Diagnostics.observeStatistics(host, resident);
+        const held = try table(host).lease(boundary.Running, reference);
+        defer held.leave();
+        simulation.disableBoundaryReuse(&held.object.resident);
+        return self;
     }
-    try std.testing.expectEqual(11, publications);
-    try std.testing.expect(compiled != 0);
-    try std.testing.expectEqual(3, driven.replied);
-    try std.testing.expect(!try Certification.fenced(host, pair));
-    try std.testing.expectEqual(.compiled, (try Diagnostics.physical(host, resident)).executor);
+
+    fn deinit(self: *Comparison) void {
+        self.driven.deinit();
+        for (self.residents) |r| self.host.discardResident(r) catch @panic("comparison resident");
+        self.host.releasePrepared(self.prepared) catch @panic("comparison preparation");
+        self.host.destroy() catch @panic("comparison Host");
+    }
+
+    fn arm(self: *Comparison) !Certification.Key {
+        self.sequence += 1;
+        const key: Certification.Key = .{ .issuer = issuer, .sequence = self.sequence };
+        for (self.residents) |resident| try Certification.arm(self.host, resident, key);
+        return key;
+    }
+
+    fn evidence(self: *Comparison, key: Certification.Key) ![]u8 {
+        const reference = (try Certification.evidence(self.host, self.residents[1], a, key)).?;
+        defer a.free(reference);
+        const candidate = (try Certification.evidence(self.host, self.residents[0], a, key)).?;
+        errdefer a.free(candidate);
+        try bytesEqual(u8, reference, candidate);
+        const expected = try verdictOf(self.host, self.prepared, reference);
+        const actual = try verdictOf(self.host, self.prepared, candidate);
+        try std.testing.expectEqualDeep(expected, actual);
+        try expect(actual == .agreement);
+        const pair = (try Certification.planned(self.host, self.prepared)).?;
+        try expect(std.meta.eql(pair, actual.agreement.pair.?));
+        self.compiled += actual.agreement.compiled;
+        return candidate;
+    }
+
+    fn counts(self: Comparison, fresh: u64, reused: u64) !void {
+        const candidate = try Diagnostics.statistics(self.host, self.residents[0]);
+        try equal(fresh, candidate.fresh_start_captures);
+        try equal(reused, candidate.reused_start_captures);
+        const reference = try Diagnostics.statistics(self.host, self.residents[1]);
+        try equal(fresh + reused, reference.fresh_start_captures);
+        try equal(0, reference.reused_start_captures);
+    }
+
+    fn publish(self: *Comparison, mode: enum { armed, unarmed, two_phase }) !void {
+        const key = if (mode == .unarmed) null else try self.arm();
+        const control = self.driven.control;
+        if (mode == .two_phase) {
+            var cuts: [2]boundary.Pump = undefined;
+            for (self.residents, &cuts) |resident, *cut| {
+                try self.host.beginAdvance(resident, control, w6.quantum, null).result;
+                cut.* = try self.host.pump(resident, std.math.maxInt(u64)).result;
+                try expect(cut.* == .cut);
+            }
+            try std.testing.expectEqualDeep(cuts[0], cuts[1]);
+        }
+        const input: protocol.Control = if (mode == .two_phase) .none else control;
+        const options: boundary.Publish = .{ .quantum = if (mode == .two_phase) 0 else w6.quantum };
+        const host = self.host;
+        const first = try host.publish(self.residents[0], .{ .encoded = a }, input, options).result;
+        defer a.free(first.outcome.encoded);
+        const next = try host.publish(self.residents[1], .{ .encoded = a }, input, options).result;
+        defer a.free(next.outcome.encoded);
+        try bytesEqual(u8, next.outcome.encoded, first.outcome.encoded);
+        if (key) |armed| a.free(try self.evidence(armed));
+        try self.driven.next(first.outcome.encoded);
+    }
+
+    fn checkpoint(self: Comparison) ![]u8 {
+        const first = try self.host.checkpoint(self.residents[0], a, null).result;
+        errdefer a.free(first.state);
+        const next = try self.host.checkpoint(self.residents[1], a, null).result;
+        defer a.free(next.state);
+        try bytesEqual(u8, next.state, first.state);
+        return first.state;
+    }
+
+    fn refuse(self: *Comparison, wrong: []const u8, expected_cached: bool) !void {
+        const key = try self.arm();
+        for (self.residents) |resident| {
+            const rejected = self.host.publish(resident, .{ .encoded = a }, .{ .reply = wrong }, .{
+                .quantum = w6.quantum,
+            });
+            try std.testing.expectError(error.InvalidInput, rejected.result);
+        }
+        const bytes = try self.evidence(key);
+        defer a.free(bytes);
+        var record = try attempts.read(a, bytes);
+        defer record.deinit();
+        try equal(expected_cached, record.value.expected != null);
+        try equal(1, record.value.steps.len);
+        try std.testing.expectEqualStrings("InvalidResult", record.value.steps[0].result.refused);
+    }
+};
+
+test "every W6 publication and held request agrees with digest-only capture and base replay" {
+    var compared = try Comparison.init(w6.state);
+    defer compared.deinit();
+    var lengths: [11]usize = undefined;
+    for (&lengths, 0..) |*length, i| {
+        try expect(!compared.driven.finished);
+        try compared.publish(.armed);
+        try compared.counts(1, i);
+        length.* = try retained(compared.host, compared.residents[0]);
+        try equal(0, try retained(compared.host, compared.residents[1]));
+    }
+    try expect(compared.driven.finished and compared.compiled != 0);
+    try equal(3, compared.driven.replied);
+    const pair = (try Certification.planned(compared.host, compared.prepared)).?;
+    try expect(!try Certification.fenced(compared.host, pair));
+    try equal(.compiled, (try Diagnostics.physical(compared.host, compared.residents[0])).executor);
+    std.debug.print("W6 retained checkpoint bytes per publication {any}\n", .{lengths});
+}
+
+test "unarmed publication checkpoint capsule and observation each require a fresh armed start" {
+    var compared = try Comparison.init(w6.state);
+    defer compared.deinit();
+    try compared.publish(.armed);
+    try compared.publish(.unarmed);
+    try compared.publish(.armed);
+    try compared.counts(2, 0);
+    a.free(try compared.checkpoint());
+    try compared.publish(.armed);
+    try compared.counts(3, 0);
+    const provenance: boundary.Capsule.Provenance = .{
+        .execution = @splat(1),
+        .custody = @splat(2),
+        .publication = null,
+    };
+    for (compared.residents) |resident| {
+        const receipt = try compared.host.publishCapsule(
+            resident,
+            a,
+            .outer_execution,
+            provenance,
+            null,
+        ).result;
+        a.free(receipt.capsule);
+    }
+    try compared.publish(.armed);
+    try compared.counts(4, 0);
+    for (compared.residents) |resident| {
+        const observed = try compared.host.runtimeObservation(resident, a, null).result;
+        a.free(observed.observation);
+    }
+    try compared.publish(.armed);
+    try compared.counts(5, 0);
+    try compared.publish(.two_phase);
+    try compared.publish(.armed);
+    try compared.counts(5, 2);
+}
+
+test "a restored parked head captures fresh and reuses the end of each refused reply" {
+    var source = try Comparison.init(w6.state);
+    defer source.deinit();
+    for (0..w6.publications_max) |_| {
+        try source.publish(.armed);
+        if (source.driven.requested) break;
+    } else return error.MissingRequest;
+    const checkpoint = try source.checkpoint();
+    defer a.free(checkpoint);
+    var restored = try Comparison.init(checkpoint);
+    defer restored.deinit();
+    const valid = source.driven.control.reply;
+    const wrong = try a.dupe(u8, valid);
+    defer a.free(wrong);
+    wrong[20] ^= 1;
+    try restored.refuse(wrong, false);
+    try restored.counts(1, 0);
+    try restored.refuse(wrong, true);
+    try restored.counts(1, 1);
+    restored.driven.control = .{ .reply = valid };
+    restored.driven.replied = source.driven.replied;
+    try restored.publish(.armed);
+    try restored.counts(1, 2);
 }
 
 test "a matched-start difference fences the pair without intercepting a committed request" {

@@ -101,10 +101,27 @@ pub const Outer = union(enum) {
             inline else => |*session| session.checkpoint(a),
         };
     }
-    pub fn checkpointDigest(self: *Outer) ![32]u8 {
-        return switch (self.*) {
-            inline else => |*session| session.checkpointDigest(),
+    const CheckpointEnd = struct { digest: [32]u8, bytes: ?[]u8 };
+
+    pub fn checkpointEnd(self: *Outer, retain: ?std.mem.Allocator) !CheckpointEnd {
+        if (retain) |a| {
+            const Budget = @import("../interpreter_v2/allocation_budget.zig").Budget;
+            var output: Budget = .{ .parent = a, .limit = std.math.maxInt(usize) };
+            return self.hashCheckpoint(.{ .allocate = output.allocator() }) catch |err| {
+                if (output.required == 0 or (err != error.OutOfMemory and err != error.Capacity))
+                    return err;
+                return self.hashCheckpoint(.none);
+            };
+        }
+        return self.hashCheckpoint(.none);
+    }
+
+    fn hashCheckpoint(self: *Outer, destination: data.state_image.Destination) !CheckpointEnd {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        const serialized = switch (self.*) {
+            inline else => |*session| try session.serializeCheckpoint(destination, &hasher),
         };
+        return .{ .digest = hasher.finalResult(), .bytes = serialized.bytes };
     }
     pub fn program(self: *const Outer) data.activation.Program {
         return switch (self.*) {

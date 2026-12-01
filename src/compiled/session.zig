@@ -898,26 +898,22 @@ pub const Session = struct {
     }
 
     fn bridgeBytes(self: *Session, allocator: std.mem.Allocator) Error![]u8 {
-        const serialized = self.exact().toBytes(
-            self.charged(),
-            self.machine(),
-            .{ .allocate = allocator },
-        ) catch |err| return internalBridge(err);
-        const encoded_state = serialized.bytes.?;
-        self.conversion_bytes +|= encoded_state.len;
-        return encoded_state;
+        return (try self.serializeBridge(.{ .allocate = allocator }, null)).bytes.?;
     }
 
-    fn bridgeDigest(self: *Session) Error![32]u8 {
-        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    fn serializeBridge(
+        self: *Session,
+        destination: data.state_image.Destination,
+        hasher: ?*std.crypto.hash.sha2.Sha256,
+    ) Error!data.state_image.Serialization {
         const serialized = self.exact().serialize(
             self.charged(),
             self.machine(),
-            .none,
-            &hasher,
+            destination,
+            hasher,
         ) catch |err| return internalBridge(err);
         self.conversion_bytes +|= serialized.length;
-        return hasher.finalResult();
+        return serialized;
     }
 
     fn internalBridge(err: Error) Error {
@@ -975,33 +971,43 @@ pub const Session = struct {
     }
 
     pub fn checkpoint(self: *Session, allocator: std.mem.Allocator) Error![]u8 {
-        if (self.poisoned) return error.InvalidState;
-        switch (self.phase) {
-            .fallback => |*fallback| return fallback.checkpoint(allocator),
-            .parked => return self.bridgeBytes(allocator),
-            .stored => |stored| if (!stored.replied) return allocator.dupe(u8, stored.state),
-            else => {},
-        }
-        var view = try self.baseView();
-        defer view.deinit();
-        return view.checkpoint(allocator);
+        return (try self.serializeCheckpoint(.{ .allocate = allocator }, null)).bytes.?;
     }
 
     pub fn checkpointDigest(self: *Session) Error![32]u8 {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        _ = try self.serializeCheckpoint(.none, &hasher);
+        return hasher.finalResult();
+    }
+
+    pub fn serializeCheckpoint(
+        self: *Session,
+        destination: data.state_image.Destination,
+        hasher: ?*std.crypto.hash.sha2.Sha256,
+    ) Error!data.state_image.Serialization {
         if (self.poisoned) return error.InvalidState;
         switch (self.phase) {
-            .fallback => |*fallback| return fallback.checkpointDigest(),
-            .parked => return self.bridgeDigest(),
+            .fallback => |*fallback| return fallback.serializeCheckpoint(destination, hasher),
+            .parked => return self.serializeBridge(destination, hasher),
             .stored => |stored| if (!stored.replied) {
-                var digest: [32]u8 = undefined;
-                std.crypto.hash.sha2.Sha256.hash(stored.state, &digest, .{});
-                return digest;
+                const state = stored.state;
+                const output = switch (destination) {
+                    .none => null,
+                    .allocate => |a| try a.dupe(u8, state),
+                    .buffer => |buffer| copy: {
+                        if (buffer.len < state.len) return error.Capacity;
+                        @memmove(buffer[0..state.len], state);
+                        break :copy buffer[0..state.len];
+                    },
+                };
+                if (hasher) |hash| hash.update(output orelse state);
+                return .{ .bytes = output, .length = state.len };
             },
             else => {},
         }
         var view = try self.baseView();
         defer view.deinit();
-        return view.checkpointDigest();
+        return view.serializeCheckpoint(destination, hasher);
     }
 
     pub fn begin(self: *Session) Error!Transaction {
