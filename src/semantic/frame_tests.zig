@@ -476,7 +476,7 @@ fn referenceConstruction(c: ReferenceDriver, tail: Id) !Id {
             try e.literal([]const []const frames.Slot, &.{}),
             try e.literal([]const data.process_state.Owner, &.{}),
             try e.literal([]const u64, &.{}),
-            try e.literal([]const u64, &.{0}),
+            try e.literal([]const u64, &.{}),
         }),
     }), body);
     body = try b.bind(c.mapping, try e.call(c.refs.map.from_sequence, &.{
@@ -947,6 +947,10 @@ test "block frames keep bindings across block boundaries, a single high slot and
     try expectBoundaries(&prepared, &.{ 0, 16 }, 0, 32, 33);
     try expectBoundaries(&prepared, &.{1023}, 1023, 1024, 1025);
     try expectBoundaries(&prepared, &.{0}, 5, 2000, 2001);
+    try expectBoundaries(&prepared, &.{ 600, 8000 }, 600, 5, 8001);
+    try expectBoundaries(&prepared, &.{ 0, 8000 }, 0, 600, 8001);
+    try expectBoundaries(&prepared, &.{ 5, 600, 8000 }, 600, 601, 8001);
+    try expectBoundaries(&prepared, &.{ 5, 511, 512, 8000 }, 511, 7, 8001);
 }
 
 fn prepareAliases() !base.Prepared {
@@ -1043,10 +1047,24 @@ fn projectionCost(prepared: *base.Prepared, slots: []const u64) !ProjectionCost 
 }
 
 const parent_projections = [_]struct { slots: []const u64, transitions: u64 }{
+    .{ .slots = &.{}, .transitions = 20 },
     .{ .slots = &.{ 0, 1, 2 }, .transitions = 159 },
     .{ .slots = &.{ 0, 240, 478 }, .transitions = 159 },
     .{ .slots = &.{478}, .transitions = 52 },
     .{ .slots = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 }, .transitions = 917 },
+    .{ .slots = &.{ 15, 16, 17, 255, 256 }, .transitions = 284 },
+    .{ .slots = &.{1024}, .transitions = 52 },
+    .{ .slots = &.{1502}, .transitions = 52 },
+    .{ .slots = &.{2047}, .transitions = 52 },
+    .{ .slots = &.{2048}, .transitions = 52 },
+    .{ .slots = &.{4095}, .transitions = 52 },
+    .{ .slots = &.{8191}, .transitions = 52 },
+    .{ .slots = &.{ 0, 5000 }, .transitions = 109 },
+    .{ .slots = &.{ 0, 1502 }, .transitions = 109 },
+    .{ .slots = &.{ 1502, 1503 }, .transitions = 109 },
+    .{ .slots = &.{ 0, 1024, 2048 }, .transitions = 159 },
+    .{ .slots = &.{ 600, 8000 }, .transitions = 109 },
+    .{ .slots = &.{ 0, 512, 1024, 1536, 2048, 2560, 3072, 3584 }, .transitions = 495 },
 };
 
 test "projection transitions follow bound slots, not the highest bound slot" {
@@ -1060,6 +1078,164 @@ test "projection transitions follow bound slots, not the highest bound slot" {
     const far = try projectionCost(&prepared, &.{ 0, 240, 478 });
     try std.testing.expectEqual(near.project, far.project);
     const low = try projectionCost(&prepared, &.{14});
-    const high = try projectionCost(&prepared, &.{1022});
-    try std.testing.expectEqual(low.project, high.project);
+    for ([_]u64{ 511, 512, 1022, 1024, 1502, 2047, 2048, 4095, 8191 }) |slot| {
+        const high = try projectionCost(&prepared, &.{slot});
+        try std.testing.expectEqual(low.project, high.project);
+    }
+    const split = try projectionCost(&prepared, &.{ 0, 1502 });
+    const distant = try projectionCost(&prepared, &.{ 0, 5000 });
+    try std.testing.expectEqual(split.project, distant.project);
+}
+
+const SummaryInput = struct { frame: Activation, summary: []const u64, width: u64 };
+const SummaryOutput = struct { canonical: bool, forged: bool };
+
+fn prepareSummaryValidity() !base.Prepared {
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const d = try frames.define(&b);
+    const output = try projection.schema(SummaryOutput, &b);
+    const entry = try b.declare(&.{try projection.schema(SummaryInput, &b)}, output, &.{}, &.{});
+    const input = try e.param(entry, 0);
+    const saved = try b.variable(d.schema);
+    const canonical = try b.variable(e.boolean);
+    const forged = try b.variable(e.boolean);
+    const width = try e.field(input, 2);
+    try b.define(entry, try b.bind(saved, try e.call(d.from_public, &.{
+        try e.field(input, 0),
+    }), try b.bind(canonical, try e.call(d.valid, &.{
+        try b.reference(saved), width,
+    }), try b.bind(forged, try e.call(d.valid, &.{ try e.replace(
+        try b.reference(saved),
+        @backingInt(frames.Field.summary),
+        try e.field(input, 1),
+    ), width }), try b.pure(try e.tuple(output, &.{
+        try b.reference(canonical), try b.reference(forged),
+    }))))));
+    return support.prepare(b.module(entry, e.unit));
+}
+
+fn summaryEntry(block: u64) u64 {
+    const group = block - block % frames.summary_blocks;
+    return (@as(u64, 1) << @intCast(32 + block % frames.summary_blocks)) | group;
+}
+
+test "frame validity accepts only the sorted summary of nonempty block groups" {
+    var prepared = try prepareSummaryValidity();
+    defer prepared.deinit();
+    var bindings: [3]data.process_state.Binding = undefined;
+    for ([_]u64{ 5, 600, 8000 }, 0..) |slot, i| bindings[i] = boundaryBinding(slot);
+    const frame: Activation = .{ .position = 0, .scope = 0, .bindings = &bindings, .owners = &.{} };
+    const low = summaryEntry(0);
+    const middle = summaryEntry(37);
+    const high = summaryEntry(500);
+    const cases = [_]struct { summary: []const u64, valid: bool }{
+        .{ .summary = &.{ low, middle, high }, .valid = true },
+        .{ .summary = &.{ low, high }, .valid = false },
+        .{ .summary = &.{ middle, low, high }, .valid = false },
+        .{ .summary = &.{ 0, low, middle, high }, .valid = false },
+        .{ .summary = &.{ low, middle, high, 64 }, .valid = false },
+        .{ .summary = &.{ low, middle, high, summaryEntry(511) }, .valid = false },
+        .{ .summary = &.{ low | summaryEntry(1), middle, high }, .valid = false },
+        .{ .summary = &.{ low, middle, middle, high }, .valid = false },
+        .{ .summary = &.{ low, middle | 1, high }, .valid = false },
+        .{ .summary = &.{}, .valid = false },
+    };
+    for (cases) |case| {
+        const bytes = try projection.encode(SummaryInput, a, .{
+            .frame = frame,
+            .summary = case.summary,
+            .width = 8001,
+        });
+        defer a.free(bytes);
+        var session = try base.Session.start(a, &prepared, bytes, .{});
+        defer session.deinit();
+        const outcome = try session.run(null);
+        try std.testing.expect(outcome == .completed);
+        var result = try projection.decode(SummaryOutput, a, try session.bytes(&outcome.completed));
+        defer result.deinit();
+        try std.testing.expect(result.value.canonical);
+        try std.testing.expectEqual(case.valid, result.value.forged);
+    }
+}
+
+fn expectRefused(prepared: *base.Prepared, comptime T: type, input: T) !void {
+    const bytes = try projection.encode(T, a, input);
+    defer a.free(bytes);
+    var session = try base.Session.start(a, prepared, bytes, .{});
+    defer session.deinit();
+    try std.testing.expect(try session.run(refusal_steps) == .failed);
+}
+
+const refusal_steps = 4096;
+
+test "frames refuse a block number of 2^32 or more before growing" {
+    const distant = @as(u64, 1) << 36;
+    var summary = try prepareSummaryValidity();
+    defer summary.deinit();
+    const far = [_]data.process_state.Binding{boundaryBinding(distant)};
+    try expectRefused(&summary, SummaryInput, .{
+        .frame = .{ .position = 0, .scope = 0, .bindings = &far, .owners = &.{} },
+        .summary = &.{},
+        .width = distant + 1,
+    });
+    var aliases = try prepareAliases();
+    defer aliases.deinit();
+    const near = [_]data.process_state.Binding{boundaryBinding(5)};
+    const Query = struct { frame: Activation, raw_slot: u64, blob: u64 };
+    try expectRefused(&aliases, Query, .{
+        .frame = .{ .position = 0, .scope = 0, .bindings = &near, .owners = &.{} },
+        .raw_slot = distant,
+        .blob = 7,
+    });
+}
+
+const WriteInput = struct { frame: Activation, slot: u64, value: data.graph.Value };
+
+fn prepareWriteCost() !base.Prepared {
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const d = try frames.define(&b);
+    const entry = try b.declare(&.{try projection.schema(WriteInput, &b)}, d.public, &.{}, &.{});
+    const input = try e.param(entry, 0);
+    const saved = try b.variable(d.schema);
+    const written = try b.variable(d.schema);
+    const projected = try e.call(d.to_public, &.{try b.reference(written)});
+    try b.define(entry, try b.bind(saved, try e.call(d.from_public, &.{
+        try e.field(input, 0),
+    }), try b.term(.{ .yield_then = try b.bind(written, try e.call(d.write, &.{
+        try b.reference(saved), try e.field(input, 1), try e.field(input, 2),
+    }), try b.term(.{ .yield_then = projected })) })));
+    return support.prepare(b.module(entry, e.unit));
+}
+
+fn writeCost(prepared: *base.Prepared, slots: []const u64, slot: u64) !u64 {
+    var bindings: [4]data.process_state.Binding = undefined;
+    for (slots, 0..) |bound, i| bindings[i] = boundaryBinding(bound);
+    const bytes = try projection.encode(WriteInput, a, .{
+        .frame = .{ .position = 0, .scope = 0, .bindings = bindings[0..slots.len], .owners = &.{} },
+        .slot = slot,
+        .value = boundaryBinding(slot).value,
+    });
+    defer a.free(bytes);
+    var session = try base.Session.start(a, prepared, bytes, .{});
+    defer session.deinit();
+    try std.testing.expect(try session.run(null) == .yielded);
+    const before = session.transitions;
+    try session.resumeYield();
+    try std.testing.expect(try session.run(null) == .yielded);
+    return session.transitions - before;
+}
+
+test "marking an empty block of the first summary group costs the same at any block" {
+    var prepared = try prepareWriteCost();
+    defer prepared.deinit();
+    const first = try writeCost(&prepared, &.{40}, 0);
+    for ([_]u64{ 5, 16, 31 }) |slot| {
+        try std.testing.expectEqual(first, try writeCost(&prepared, &.{40}, slot));
+    }
+    const far = try writeCost(&prepared, &.{600}, 512);
+    try std.testing.expectEqual(far, try writeCost(&prepared, &.{600}, 560));
 }

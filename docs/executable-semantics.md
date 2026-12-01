@@ -281,9 +281,15 @@ extracting its final field, avoiding another full parse of that subtree.
 Frames hold each slot as absent, an ordinary guest value or a raw scalar
 `(schema, bits:u64)`, so a slot has exactly one representation. Block `i` holds
 slots `16i` to `16i + 15`; bit `j` of its mask is set exactly when slot `16i + j`
-is bound, and bit `i mod 64` of summary word `i / 64` is set exactly when that mask
-is nonzero. Writes and clears update the slot and its mask bit, and the summary bit
-when the mask becomes nonzero or zero. Define `E(n)[i] = (n / 256^i) mod 256`
+is bound. The summary holds one word per group of 32 blocks with a nonzero mask, in
+increasing group order and nothing else: the low 32 bits hold the group's first block
+and bit `32 + (i mod 32)` is set exactly when block `i`'s mask is nonzero. Walks visit
+only these words, so their cost follows the bound blocks rather than the highest
+bound slot. Writes and clears update the slot and its mask bit; a mask that becomes
+nonzero sets its group bit, inserting the group's word in order, and a mask that
+becomes zero clears it, removing the word when the group empties. A block number of
+`2^32` or more is refused, and validation compares the summary with the one the
+masks determine. Define `E(n)[i] = (n / 256^i) mod 256`
 and `D(b) = sum(b[i] * 256^i)`, for eight bytes. The source implementations in
 `scalar.zig` satisfy `D(E(n)) = n` and `E(D(b)) = b` over their complete types:
 the positional sum is at most `2^64-1`, and every encoded digit is a byte.

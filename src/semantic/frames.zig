@@ -10,12 +10,14 @@ pub const Field = enum(usize) { position, scope, bindings, owners, masks, summar
 pub const Scalar = struct { schema: Id, bits: u64 };
 pub const Slot = union(enum) { absent, value: data.graph.Value, scalar: Scalar };
 pub const block_slots = 16;
-pub const summary_blocks = 64;
+pub const summary_blocks = 32;
+const run_blocks = 64;
 pub const empty_block: [block_slots]Slot = @splat(.absent);
-const empty_run: [summary_blocks][]const Slot = @splat(&empty_block);
-const zero_run: [summary_blocks]u64 = @splat(0);
-const bit_table: [summary_blocks]u64 = blk: {
-    var bits: [summary_blocks]u64 = undefined;
+const empty_run: [run_blocks][]const Slot = @splat(&empty_block);
+const zero_run: [run_blocks]u64 = @splat(0);
+const summary_step: u64 = 1 << 32;
+const bit_table: [block_slots]u64 = blk: {
+    var bits: [block_slots]u64 = undefined;
     for (&bits, 0..) |*item, at| item.* = @as(u64, 1) << at;
     break :blk bits;
 };
@@ -24,15 +26,28 @@ const hole_table: [block_slots]u64 = blk: {
     for (&holes, 0..) |*item, at| item.* = ~(@as(u64, 1) << at);
     break :blk holes;
 };
-const ordinal_modulus = 67;
-const ordinal_table: [ordinal_modulus]u64 = blk: {
-    var ordinals: [ordinal_modulus]u64 = @splat(0);
-    for (0..summary_blocks) |at| {
-        const below: u128 = (@as(u128, 1) << (at + 1)) - 1;
-        ordinals[@intCast(below % ordinal_modulus)] = at;
-    }
-    break :blk ordinals;
+const summary_bit_table: [summary_blocks]u64 = blk: {
+    var bits: [summary_blocks]u64 = undefined;
+    for (&bits, 0..) |*item, at| item.* = summary_step << at;
+    break :blk bits;
 };
+const summary_hole_table: [summary_blocks]u64 = blk: {
+    var holes: [summary_blocks]u64 = undefined;
+    for (&holes, 0..) |*item, at| item.* = ~(summary_step << at);
+    break :blk holes;
+};
+const ordinal_modulus = 67;
+const ordinal_table: [ordinal_modulus]u64 = ordinals(block_slots, 0);
+const summary_ordinal_table: [ordinal_modulus]u64 = ordinals(summary_blocks, 32);
+
+fn ordinals(comptime count: usize, comptime shift: usize) [ordinal_modulus]u64 {
+    var found: [ordinal_modulus]u64 = @splat(0);
+    for (0..count) |at| {
+        const below: u128 = ((@as(u128, 1) << (at + 1)) - 1) << shift;
+        found[@intCast(below % ordinal_modulus)] = at;
+    }
+    return found;
+}
 
 pub const Definition = struct {
     schema: Id,
@@ -66,7 +81,7 @@ pub const Definition = struct {
             try e.literal([]const []const Slot, &.{}),
             try e.literal([]const data.process_state.Owner, &.{}),
             try e.literal([]const u64, &.{}),
-            try e.literal([]const u64, &.{0}),
+            try e.literal([]const u64, &.{}),
         });
     }
 };
@@ -77,8 +92,9 @@ const Context = struct {
     owners: Id,
     width: Id,
     mask: Id,
-    summary_width: Id,
     summary_mask: Id,
+    step: Id,
+    low: Id,
     run: Id,
     modulus: Id,
     absent: Id,
@@ -89,10 +105,15 @@ const Context = struct {
     bits: Id,
     holes: Id,
     ordinals: Id,
+    summary_bits: Id,
+    summary_holes: Id,
+    summary_ordinals: Id,
+    nothing: Id,
     remove: Id,
     held: Id,
     mark: Id,
     unmark: Id,
+    mark_end: Id,
     grow_blocks: Id,
     grow_words: Id,
 
@@ -138,8 +159,11 @@ const Context = struct {
     fn bit(c: Context, at: Id) Error!Id {
         return c.e.required(c.bits, at);
     }
-    fn ordinal(c: Context, low: Id) Error!Id {
-        return c.e.required(c.ordinals, try c.e.binary(.integer_rem, low, c.modulus));
+    fn ordinal(c: Context, low: Id, modulus: Id) Error!Id {
+        return c.e.required(c.ordinals, try c.e.binary(.integer_rem, low, modulus));
+    }
+    fn summaryOrdinal(c: Context, low: Id, modulus: Id) Error!Id {
+        return c.e.required(c.summary_ordinals, try c.e.binary(.integer_rem, low, modulus));
     }
     fn clear(c: Context, word: Id, low: Id) Error!Id {
         return c.e.binary(.integer_bit_xor, word, low);
@@ -189,9 +213,10 @@ fn defineContext(e: Author, d: Definition, owners: Id) Error!Context {
         .owners = owners,
         .width = try b.constant(u64, block_slots),
         .mask = try b.constant(u64, block_slots - 1),
-        .summary_width = try b.constant(u64, summary_blocks),
         .summary_mask = try b.constant(u64, summary_blocks - 1),
-        .run = try b.constant(u64, summary_blocks + 1),
+        .step = try b.constant(u64, summary_step),
+        .low = try b.constant(u64, summary_step - 1),
+        .run = try b.constant(u64, run_blocks + 1),
         .modulus = try b.constant(u64, ordinal_modulus),
         .absent = try e.literal(Slot, .absent),
         .hollow = try e.literal([]const Slot, &.{}),
@@ -201,11 +226,16 @@ fn defineContext(e: Author, d: Definition, owners: Id) Error!Context {
         .bits = try e.literal([]const u64, &bit_table),
         .holes = try e.literal([]const u64, &hole_table),
         .ordinals = try e.literal([]const u64, &ordinal_table),
+        .summary_bits = try e.literal([]const u64, &summary_bit_table),
+        .summary_holes = try e.literal([]const u64, &summary_hole_table),
+        .summary_ordinals = try e.literal([]const u64, &summary_ordinal_table),
+        .nothing = try e.literal([]const u64, &.{}),
         .remove = try b.declare(&.{
             try projection.schema([]const Id, b), d.blocks, d.words, d.words,
         }, d.store, &.{}, &.{}),
         .held = try b.declare(&.{ owners, d.words }, owners, &.{}, &.{}),
         .mark = try b.declare(&.{ d.words, e.integer }, d.words, &.{}, &.{}),
+        .mark_end = try b.declare(&.{ d.words, e.integer }, d.words, &.{}, &.{}),
         .unmark = try b.declare(&.{ d.words, e.integer }, d.words, &.{}, &.{}),
         .grow_blocks = try b.declare(&.{ d.blocks, e.integer }, d.blocks, &.{}, &.{}),
         .grow_words = try b.declare(&.{ d.words, e.integer }, d.words, &.{}, &.{}),
@@ -284,23 +314,186 @@ fn emitGrow(c: Context, grow: Id, run: Id) Error!void {
 fn emitMarks(c: Context) Error!void {
     const e = c.e;
     const b = e.b;
+    const optional = try b.schema(.{ .sum = &.{ e.unit, e.integer } });
+    const scans = [2]Id{ try emitShift(c, 0), try emitShift(c, 1) };
+    try emitMarkEnd(c);
     inline for (.{ c.mark, c.unmark }, 0..) |function, kind| {
         const summary = try e.param(function, 0);
         const block = try e.param(function, 1);
-        const at = try b.variable(e.integer);
-        const word = try e.required(summary, try b.reference(at));
-        const bit = try c.bit(try e.binary(.integer_bit_and, block, c.summary_mask));
-        const changed = if (kind == 0) try e.binary(.integer_bit_or, word, bit) else try e.binary(
+        const nil = try b.variable(e.unit);
+        const found = try b.variable(e.integer);
+        const position = try b.variable(e.integer);
+        const lowest = try b.variable(e.integer);
+        const remaining = try b.variable(e.integer);
+        const first = try b.reference(found);
+        const at = try b.reference(position);
+        const base = try b.reference(lowest);
+        const cleared = try b.reference(remaining);
+        const target = try e.binary(.integer_sub, block, at);
+        const shifted = try e.call(scans[kind], &.{ summary, block });
+        const bit = try e.required(c.summary_bits, at);
+        const update = if (kind == 0)
+            try b.pure(try c.set(summary, e.zero, try e.binary(.integer_bit_or, first, bit)))
+        else
+            try b.bind(remaining, try b.pure(try e.binary(
+                .integer_bit_and,
+                first,
+                try e.required(c.summary_holes, at),
+            )), try e.when(
+                try e.binary(.equal, cleared, base),
+                try e.when(
+                    try e.binary(.equal, try c.length(summary), e.one),
+                    try b.pure(c.nothing),
+                    try withoutFirst(c, summary),
+                ),
+                try b.pure(try c.set(summary, e.zero, cleared)),
+            ));
+        const vacant = if (kind == 0) try created(c, summary, target, bit) else try b.pure(summary);
+        const body = try b.bind(lowest, try b.pure(try e.binary(
             .integer_bit_and,
-            word,
-            try b.primitive(e.integer, .integer_bit_not, &.{bit}, 0),
-        );
-        try b.define(function, try b.bind(
-            at,
-            try b.pure(try e.binary(.integer_div, block, c.summary_width)),
-            try b.pure(try c.set(summary, try b.reference(at), changed)),
-        ));
+            first,
+            c.low,
+        )), try e.when(try e.binary(.equal, base, target), update, shifted));
+        try b.define(function, try b.bind(position, try b.pure(try e.binary(
+            .integer_bit_and,
+            block,
+            c.summary_mask,
+        )), try b.term(.{ .match_sum = .{
+            .value = try b.primitive(optional, .sequence_get, &.{ summary, e.zero }, 0),
+            .cases = &.{
+                .{ .variable = nil, .body = vacant },
+                .{ .variable = found, .body = body },
+            },
+        } })));
     }
+}
+
+fn emitMarkEnd(c: Context) Error!void {
+    const e = c.e;
+    const b = e.b;
+    const summary = try e.param(c.mark_end, 0);
+    const block = try e.param(c.mark_end, 1);
+    const position = try b.variable(e.integer);
+    const index = try b.variable(e.integer);
+    const found = try b.variable(e.integer);
+    const at = try b.reference(position);
+    const last = try b.reference(found);
+    const target = try e.binary(.integer_sub, block, at);
+    const bit = try e.required(c.summary_bits, at);
+    const count = try c.length(summary);
+    const update = try b.bind(index, try b.pure(try c.fewer(count)), try b.bind(
+        found,
+        try b.pure(try e.required(summary, try b.reference(index))),
+        try e.when(try e.binary(
+            .equal,
+            try e.binary(.integer_bit_and, last, c.low),
+            target,
+        ), try b.pure(try c.set(
+            summary,
+            try b.reference(index),
+            try e.binary(.integer_bit_or, last, bit),
+        )), try created(c, summary, target, bit)),
+    ));
+    try b.define(c.mark_end, try b.bind(position, try b.pure(try e.binary(
+        .integer_bit_and,
+        block,
+        c.summary_mask,
+    )), try e.when(try c.none(summary), try created(c, summary, target, bit), update)));
+}
+
+fn emitShift(c: Context, comptime kind: usize) Error!Id {
+    const e = c.e;
+    const b = e.b;
+    const shift = try b.declare(&.{ c.d.words, e.integer }, c.d.words, &.{}, &.{});
+    const summary = try e.param(shift, 0);
+    const block = try e.param(shift, 1);
+    const parts = try b.schema(.{ .product = &.{ e.integer, c.d.words } });
+    const popped = try b.schema(.{ .sum = &.{ e.unit, parts } });
+    const nil = try b.variable(e.unit);
+    const pair = try b.variable(parts);
+    const position = try b.variable(e.integer);
+    const lowest = try b.variable(e.integer);
+    const remaining = try b.variable(e.integer);
+    const nested = try b.variable(c.d.words);
+    const head = try e.field(try b.reference(pair), 0);
+    const tail = try e.field(try b.reference(pair), 1);
+    const at = try b.reference(position);
+    const base = try b.reference(lowest);
+    const cleared = try b.reference(remaining);
+    const target = try e.binary(.integer_sub, block, at);
+    const bit = try e.required(c.summary_bits, at);
+    const deeper = try b.bind(nested, try e.call(shift, &.{ tail, block }), try b.pure(
+        try prepend(c, head, try b.reference(nested)),
+    ));
+    const same = if (kind == 0) try b.pure(try prepend(
+        c,
+        try e.binary(.integer_bit_or, head, bit),
+        tail,
+    )) else try b.bind(remaining, try b.pure(try e.binary(
+        .integer_bit_and,
+        head,
+        try e.required(c.summary_holes, at),
+    )), try e.when(
+        try e.binary(.equal, cleared, base),
+        try b.pure(tail),
+        try b.pure(try prepend(c, cleared, tail)),
+    ));
+    const before = if (kind == 0) try e.when(
+        try e.binary(.less, target, c.step),
+        try b.pure(try prepend(c, try e.binary(.integer_bit_or, bit, target), summary)),
+        try e.fail(),
+    ) else try b.pure(summary);
+    const vacant = if (kind == 0) try created(c, summary, target, bit) else try b.pure(summary);
+    const visit = try b.bind(lowest, try b.pure(try e.binary(
+        .integer_bit_and,
+        head,
+        c.low,
+    )), try e.when(
+        try e.binary(.equal, base, target),
+        same,
+        try e.when(try e.binary(.less, target, base), before, deeper),
+    ));
+    try b.define(shift, try b.bind(position, try b.pure(try e.binary(
+        .integer_bit_and,
+        block,
+        c.summary_mask,
+    )), try b.term(.{ .match_sum = .{
+        .value = try b.primitive(popped, .sequence_pop, &.{summary}, 0),
+        .cases = &.{
+            .{ .variable = nil, .body = vacant },
+            .{ .variable = pair, .body = visit },
+        },
+    } })));
+    return shift;
+}
+
+fn prepend(c: Context, item: Id, sequence: Id) Error!Id {
+    return c.concat(try c.append(c.nothing, item), sequence);
+}
+
+fn created(c: Context, summary: Id, target: Id, bit: Id) Error!Id {
+    const e = c.e;
+    return e.when(
+        try e.binary(.less, target, c.step),
+        try e.b.pure(try c.append(summary, try e.binary(.integer_bit_or, bit, target))),
+        try e.fail(),
+    );
+}
+
+fn withoutFirst(c: Context, summary: Id) Error!Id {
+    const e = c.e;
+    const b = e.b;
+    const parts = try b.schema(.{ .product = &.{ e.integer, c.d.words } });
+    const popped = try b.schema(.{ .sum = &.{ e.unit, parts } });
+    const nil = try b.variable(e.unit);
+    const pair = try b.variable(parts);
+    return b.term(.{ .match_sum = .{
+        .value = try b.primitive(popped, .sequence_pop, &.{summary}, 0),
+        .cases = &.{
+            .{ .variable = nil, .body = try e.fail() },
+            .{ .variable = pair, .body = try b.pure(try e.field(try b.reference(pair), 1)) },
+        },
+    } });
 }
 
 fn putting(c: Context, held: [3]Id, slot: Id, item: Id, next: anytype) Error!Id {
@@ -315,6 +508,7 @@ fn putting(c: Context, held: [3]Id, slot: Id, item: Id, next: anytype) Error!Id 
     const hollowed = try b.variable(c.d.blocks);
     const old = try b.variable(e.integer);
     const marked = try b.variable(c.d.words);
+    const extended = try b.variable(c.d.words);
     const grown = try b.variable(c.d.blocks);
     const widened = try b.variable(c.d.words);
     const index = try b.reference(at);
@@ -343,8 +537,12 @@ fn putting(c: Context, held: [3]Id, slot: Id, item: Id, next: anytype) Error!Id 
             kept,
         )),
     ));
-    const placed: Placed = .{ .summary = summary, .index = index, .offset = offset, .item = item };
-    const extend = try e.when(
+    const placed: Placed = .{
+        .summary = try b.reference(extended),
+        .offset = offset,
+        .item = item,
+    };
+    const extend = try b.bind(extended, try e.call(c.mark_end, &.{ summary, index }), try e.when(
         try e.binary(.equal, index, try c.length(blocks)),
         try placed.append(c, blocks, masks, next),
         try b.bind(grown, try e.call(c.grow_blocks, &.{ blocks, index }), try b.bind(
@@ -352,7 +550,7 @@ fn putting(c: Context, held: [3]Id, slot: Id, item: Id, next: anytype) Error!Id 
             try e.call(c.grow_words, &.{ masks, index }),
             try placed.append(c, try b.reference(grown), try b.reference(widened), next),
         )),
-    );
+    ));
     return b.bind(at, try b.pure(try c.index(slot)), try b.bind(
         off,
         try b.pure(try c.offset(slot)),
@@ -362,31 +560,15 @@ fn putting(c: Context, held: [3]Id, slot: Id, item: Id, next: anytype) Error!Id 
 
 const Placed = struct {
     summary: Id,
-    index: Id,
     offset: Id,
     item: Id,
 
     fn append(self: Placed, c: Context, blocks: Id, masks: Id, next: anytype) Error!Id {
-        const e = c.e;
-        const b = e.b;
-        const covered = try b.variable(c.d.words);
-        const marked = try b.variable(c.d.words);
-        const words = try e.binary(
-            .integer_div,
-            try e.binary(.integer_add, self.index, c.summary_width),
-            c.summary_width,
-        );
-        return b.bind(covered, try e.when(
-            try e.binary(.less, try c.length(self.summary), words),
-            try e.call(c.grow_words, &.{ self.summary, words }),
-            try b.pure(self.summary),
-        ), try b.bind(marked, try e.call(c.mark, &.{
-            try b.reference(covered), self.index,
-        }), try next.build(c, .{
+        return next.build(c, .{
             .blocks = try c.append(blocks, try c.set(c.full, self.offset, self.item)),
             .masks = try c.append(masks, try c.bit(self.offset)),
-            .summary = try b.reference(marked),
-        })));
+            .summary = self.summary,
+        });
     }
 };
 
@@ -781,7 +963,6 @@ fn emitDrop(c: Context) Error!void {
 }
 
 const Scan = struct {
-    words: Id,
     taken: Id,
     masks: Id,
 
@@ -790,7 +971,6 @@ const Scan = struct {
         const b = e.b;
         const shared = [_]Id{ c.d.blocks, c.d.words, c.d.words, e.integer, e.integer, e.integer };
         return .{
-            .words = try b.declare(&(shared ++ [_]Id{acc}), result, &.{}, &.{}),
             .taken = try b.declare(&(shared ++ [_]Id{acc}), result, &.{}, &.{}),
             .masks = try b.declare(
                 &(shared ++ [_]Id{ e.integer, e.integer, acc }),
@@ -800,17 +980,28 @@ const Scan = struct {
             ),
         };
     }
-    fn start(self: Scan, c: Context, held: [3]Id, acc: Id) Error!Id {
+    fn start(self: Scan, c: Context, held: [3]Id, acc: Id, visitor: anytype) Error!Id {
         const e = c.e;
-        return e.call(self.words, &.{
-            held[0],
-            held[1],
-            held[2],
-            try c.length(held[2]),
-            e.zero,
-            try e.required(held[2], e.zero),
-            acc,
-        });
+        const b = e.b;
+        const nil = try b.variable(e.unit);
+        const first = try b.variable(e.integer);
+        const word = try b.reference(first);
+        const optional = try b.schema(.{ .sum = &.{ e.unit, e.integer } });
+        return b.term(.{ .match_sum = .{
+            .value = try b.primitive(optional, .sequence_get, &.{ held[2], e.zero }, 0),
+            .cases = &.{
+                .{ .variable = nil, .body = try visitor.finish(c, acc) },
+                .{ .variable = first, .body = try e.call(self.taken, &.{
+                    held[0],
+                    held[1],
+                    held[2],
+                    try c.length(held[2]),
+                    try e.binary(.integer_bit_and, word, c.low),
+                    word,
+                    acc,
+                }) },
+            },
+        } });
     }
 };
 
@@ -868,7 +1059,7 @@ fn Visit(comptime Visitor: type) type {
                 self.word, self.block, self.mask, acc,
             });
             const exhausted = try e.when(
-                try e.binary(.equal, self.word, self.zero),
+                try e.binary(.equal, self.word, s.base),
                 try advance(c, s, self.visitor, acc, self.one),
                 words,
             );
@@ -879,18 +1070,25 @@ fn Visit(comptime Visitor: type) type {
 
 fn advance(c: Context, cursor: Cursor, visitor: anytype, acc: Id, one: Id) Error!Id {
     const e = c.e;
+    const b = e.b;
+    const entry = try b.variable(e.integer);
+    const word = try b.reference(entry);
     const later = try e.binary(.integer_sub, cursor.remaining, one);
     const next = try c.position(cursor.summary, later);
     const last = try e.binary(.equal, cursor.remaining, one);
-    return e.when(last, try visitor.finish(c, acc), try e.call(cursor.scan.words, &.{
-        cursor.blocks,
-        cursor.masks,
-        cursor.summary,
-        later,
-        try e.binary(.integer_mul, next, c.summary_width),
-        try e.required(cursor.summary, next),
-        acc,
-    }));
+    return e.when(last, try visitor.finish(c, acc), try b.bind(
+        entry,
+        try b.pure(try e.required(cursor.summary, next)),
+        try e.call(cursor.scan.taken, &.{
+            cursor.blocks,
+            cursor.masks,
+            cursor.summary,
+            later,
+            try e.binary(.integer_bit_and, word, c.low),
+            word,
+            acc,
+        }),
+    ));
 }
 
 fn visitLowest(
@@ -900,6 +1098,7 @@ fn visitLowest(
     block: Id,
     mask: Id,
     word: Id,
+    modulus: Id,
 ) Error!Id {
     const e = c.e;
     const b = e.b;
@@ -927,7 +1126,7 @@ fn visitLowest(
             .integer_bit_xor,
             mask,
             try b.reference(below),
-        ))), visited),
+        ), modulus)), visited),
     )));
 }
 
@@ -937,37 +1136,33 @@ fn emitTake(c: Context, words: Cursor, visitor: anytype) Error!Id {
     const below = try b.variable(e.integer);
     const block = try b.variable(e.integer);
     const mask = try b.variable(e.integer);
-    const index = try e.binary(.integer_add, words.base, try c.ordinal(try e.binary(
+    const modulus = try b.variable(e.integer);
+    const index = try e.binary(.integer_add, words.base, try c.summaryOrdinal(try e.binary(
         .integer_bit_xor,
         words.word,
         try b.reference(below),
-    )));
-    return b.bind(below, try b.pure(try e.binary(.integer_sub, words.word, e.one)), try b.bind(
-        block,
-        try b.pure(index),
-        try b.bind(mask, try b.pure(try e.required(
-            words.masks,
-            try b.reference(block),
-        )), try visitLowest(
-            c,
-            words,
-            visitor,
-            try b.reference(block),
-            try b.reference(mask),
-            try e.binary(.integer_bit_and, words.word, try b.reference(below)),
-        )),
-    ));
+    ), try b.reference(modulus)));
+    return b.bind(modulus, try b.pure(c.modulus), try b.bind(below, try b.pure(try e.binary(
+        .integer_sub,
+        words.word,
+        c.step,
+    )), try b.bind(block, try b.pure(index), try b.bind(mask, try b.pure(try e.required(
+        words.masks,
+        try b.reference(block),
+    )), try visitLowest(
+        c,
+        words,
+        visitor,
+        try b.reference(block),
+        try b.reference(mask),
+        try e.binary(.integer_bit_and, words.word, try b.reference(below)),
+        try b.reference(modulus),
+    )))));
 }
 
 fn emitScan(c: Context, scan: Scan, visitor: anytype) Error!void {
     const e = c.e;
     const b = e.b;
-    const words = try Cursor.of(c, scan, scan.words, 0);
-    try b.define(scan.words, try e.when(
-        try e.binary(.equal, words.word, e.zero),
-        try advance(c, words, visitor, words.acc, e.one),
-        try emitTake(c, words, visitor),
-    ));
     try b.define(scan.taken, try emitTake(c, try Cursor.of(c, scan, scan.taken, 0), visitor));
     const masks = try Cursor.of(c, scan, scan.masks, 2);
     try b.define(scan.masks, try visitLowest(
@@ -977,6 +1172,7 @@ fn emitScan(c: Context, scan: Scan, visitor: anytype) Error!void {
         try e.param(scan.masks, 6),
         try e.param(scan.masks, 7),
         masks.word,
+        c.modulus,
     ));
 }
 
@@ -1199,6 +1395,7 @@ fn emitProjection(c: Context, pack: Id) Error!void {
             c,
             try parts.held().arguments(c),
             try e.literal([]const data.process_state.Binding, &.{}),
+            visitor,
         ),
         try b.pure(try e.tuple(c.d.public, &.{
             try b.reference(parts.position),
@@ -1220,27 +1417,17 @@ fn emitFlush(c: Context) Error!Id {
     const stored = try Stored.init(c);
     const grown = try b.variable(c.d.blocks);
     const widened = try b.variable(c.d.words);
-    const covered = try b.variable(c.d.words);
     const marked = try b.variable(c.d.words);
-    const words = try e.binary(
-        .integer_div,
-        try e.binary(.integer_add, index, c.summary_width),
-        c.summary_width,
-    );
     const placed = try c.store(
         try c.append(try b.reference(grown), try e.param(flush, 2)),
         try c.append(try b.reference(widened), mask),
         try b.reference(marked),
     );
     const held = try stored.arguments(c);
-    const grow = try b.bind(grown, try e.call(c.grow_blocks, &.{ held[0], index }), try b.bind(
-        widened,
-        try e.call(c.grow_words, &.{ held[1], index }),
-        try b.bind(covered, try e.call(c.grow_words, &.{ held[2], words }), try b.bind(
-            marked,
-            try e.call(c.mark, &.{ try b.reference(covered), index }),
-            try b.pure(placed),
-        )),
+    const grow = try b.bind(marked, try e.call(c.mark_end, &.{ held[2], index }), try b.bind(
+        grown,
+        try e.call(c.grow_blocks, &.{ held[0], index }),
+        try b.bind(widened, try e.call(c.grow_words, &.{ held[1], index }), try b.pure(placed)),
     ));
     try b.define(flush, try e.when(
         try e.binary(.equal, mask, e.zero),
@@ -1306,7 +1493,7 @@ fn emitFill(c: Context, bindings: Id) Error!void {
     const empty = try c.store(
         try e.literal([]const []const Slot, &.{}),
         try e.literal([]const u64, &.{}),
-        try e.literal([]const u64, &.{0}),
+        try e.literal([]const u64, &.{}),
     );
     try b.define(c.d.from_public, try b.bind(filled, try e.call(fill, &.{
         listed, try c.length(listed), empty, e.zero, c.full, e.zero,
@@ -1355,6 +1542,7 @@ fn emitAliases(c: Context) Error!void {
         c,
         try parts.held().arguments(c),
         try e.param(c.d.aliases, 1),
+        Aliased{},
     )));
 }
 
@@ -1431,6 +1619,7 @@ fn emitReferences(c: Context) Error!void {
             c,
             try walked.held().arguments(c),
             try e.param(c.d.walk_references, 1),
+            walker,
         ),
     ));
     const outcome = try b.schema(.{ .product = &.{ c.d.blocks, e.boolean, changes.map.tree } });
@@ -1454,7 +1643,7 @@ fn emitReferences(c: Context) Error!void {
     const apply = try b.bind(changed, try rebase.start(c, held, try e.tuple(
         outcome,
         &.{ frame_blocks, try b.constant(bool, false), mapping },
-    )), try e.when(
+    ), rebaser), try e.when(
         try e.field(result, 1),
         try b.pure(try e.replace(frame, @backingInt(Field.bindings), try e.field(result, 0))),
         try b.pure(frame),
@@ -1490,51 +1679,74 @@ fn emitOccupancy(c: Context) Error!Id {
 
 const Validity = struct { check: Id, refused: Id };
 
+fn emitSame(c: Context) Error!Id {
+    const e = c.e;
+    const b = e.b;
+    const same = try b.declare(&.{ c.d.words, c.d.words, e.integer }, e.boolean, &.{}, &.{});
+    const left = try e.param(same, 0);
+    const right = try e.param(same, 1);
+    const remaining = try e.param(same, 2);
+    const at = try c.position(left, remaining);
+    try b.define(same, try e.when(
+        try c.done(remaining),
+        try b.pure(try b.constant(bool, true)),
+        try e.when(try e.binary(
+            .equal,
+            try e.required(left, at),
+            try e.required(right, at),
+        ), try e.call(same, &.{ left, right, try c.fewer(remaining) }), try b.pure(
+            try b.constant(bool, false),
+        )),
+    ));
+    return same;
+}
+
 fn emitValidBlocks(c: Context) Error!Validity {
     const e = c.e;
     const b = e.b;
     const occupancy = try emitOccupancy(c);
+    const same = try emitSame(c);
     const check = try b.declare(&.{
-        c.d.blocks, c.d.words, c.d.words, e.integer, e.integer,
+        c.d.blocks, c.d.words, c.d.words, e.integer, e.integer, c.d.words,
     }, e.boolean, &.{}, &.{});
     const blocks = try e.param(check, 0);
     const masks = try e.param(check, 1);
     const summary = try e.param(check, 2);
     const width = try e.param(check, 3);
     const remaining = try e.param(check, 4);
+    const expected = try e.param(check, 5);
     const index = try b.variable(e.integer);
     const at = try b.reference(index);
     const occupied = try b.variable(e.integer);
     const found = try b.reference(occupied);
+    const marked = try b.variable(c.d.words);
     const no = try b.pure(try b.constant(bool, false));
-    const yes = try b.pure(try b.constant(bool, true));
-    const next = try e.call(check, &.{ blocks, masks, summary, width, try c.fewer(remaining) });
-    const listed = try e.binary(.equal, try e.binary(.equal, try e.binary(
-        .integer_bit_and,
-        try e.required(summary, try e.binary(.integer_div, at, c.summary_width)),
-        try c.bit(try e.binary(.integer_bit_and, at, c.summary_mask)),
-    ), e.zero), try e.binary(.equal, found, e.zero));
+    const fewer = try c.fewer(remaining);
+    const next = try e.when(
+        try e.binary(.equal, found, e.zero),
+        try e.call(check, &.{ blocks, masks, summary, width, fewer, expected }),
+        try b.bind(marked, try e.call(c.mark_end, &.{ expected, at }), try e.call(check, &.{
+            blocks, masks, summary, width, fewer, try b.reference(marked),
+        })),
+    );
     const start = try c.first(at);
     const narrow = try e.binary(.less, width, try e.binary(.integer_add, start, c.width));
     const bounded = try e.when(narrow, try e.when(try e.binary(
         .less,
         found,
         try c.bit(try e.binary(.integer_sub, width, start)),
-    ), try e.when(listed, next, no), no), try e.when(listed, next, no));
+    ), next, no), next);
     const block = try e.required(blocks, at);
     const visit = try e.when(try e.binary(.equal, try c.length(block), c.width), try b.bind(
         occupied,
         try e.call(occupancy, &.{ block, e.zero, e.zero }),
         try e.when(try e.binary(.equal, found, try e.required(masks, at)), bounded, no),
     ), no);
-    const count = try c.length(blocks);
-    const tail = try e.binary(.integer_bit_and, count, c.summary_mask);
-    const last = try e.required(summary, try e.binary(.integer_sub, try c.length(summary), e.one));
-    const empty = try e.when(try e.binary(.equal, last, e.zero), yes, no);
+    const count = try c.length(expected);
     const closed = try e.when(
-        try e.binary(.equal, tail, e.zero),
-        try e.when(try e.binary(.equal, count, e.zero), empty, yes),
-        try e.when(try e.binary(.less, last, try c.bit(tail)), yes, no),
+        try e.binary(.equal, count, try c.length(summary)),
+        try e.call(same, &.{ expected, summary, count }),
+        no,
     );
     try b.define(check, try e.when(try c.done(remaining), closed, try b.bind(
         index,
@@ -1561,27 +1773,21 @@ fn emitValid(c: Context) Error!void {
         slots,
         try b.constant(u64, block_slots - 1),
     ), c.width);
-    const words = try e.binary(.integer_div, try e.binary(
-        .integer_add,
-        blocks_count,
-        try b.constant(u64, summary_blocks - 1),
-    ), c.summary_width);
-    const sized = try e.binary(.equal, try c.length(frame_summary), try e.binary(
-        .integer_add,
-        words,
-        try b.primitive(e.integer, .select, &.{
-            try e.binary(.equal, blocks_count, e.zero), e.one, e.zero,
-        }, 0),
-    ));
-    try b.define(c.d.valid, try e.when(try e.binary(.less, limit, blocks_count), no, try e.when(
-        try e.binary(.equal, try c.length(frame_masks), blocks_count),
+    const oversized = try e.binary(.less, limit, blocks_count);
+    try b.define(c.d.valid, try e.when(oversized, no, try e.when(
+        try e.binary(.less, c.step, blocks_count),
+        no,
         try e.when(
-            sized,
+            try e.binary(.equal, try c.length(frame_masks), blocks_count),
             try e.call(check, &.{
-                frame_blocks, frame_masks, frame_summary, slots, blocks_count,
+                frame_blocks,
+                frame_masks,
+                frame_summary,
+                slots,
+                blocks_count,
+                try e.literal([]const u64, &.{}),
             }),
             no,
         ),
-        no,
     )));
 }
