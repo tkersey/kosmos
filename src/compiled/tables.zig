@@ -101,6 +101,11 @@ pub const Tables = struct {
     spills: []const kci.Range,
 };
 
+pub const Corpus = struct {
+    seed: u64,
+    tables: Tables,
+};
+
 pub const Entry = struct {
     artifact: [32]u8,
     plan: [32]u8,

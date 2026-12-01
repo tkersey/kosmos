@@ -3018,4 +3018,14 @@ fn configureAhead(
     bench.root_module.addOptions("kosmos_selection", dependencies.selection);
     b.step("ahead-bench", "Install the packaged root's ahead-of-time replay and benchmark")
         .dependOn(&b.addInstallArtifact(bench, .{}).step);
+    const module = publication.sources(b, "test_ahead.zig");
+    module.addImport("ahead_registry", aheadRegistry(b, generator, packaged, true));
+    const corpus = b.addRunArtifact(generator);
+    corpus.addArgs(&.{ "corpus:0", "64" });
+    const corpus_tables = corpus.addOutputFileArg("ahead_corpus.zon");
+    module.addAnonymousImport("ahead_corpus", .{ .root_source_file = corpus_tables });
+    const tests = b.addRunArtifact(b.addTest(.{ .root_module = module }));
+    tests.has_side_effects = true;
+    b.step("check-ahead", "Check the packaged root's ahead-of-time form against T in lockstep")
+        .dependOn(&tests.step);
 }

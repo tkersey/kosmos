@@ -22,6 +22,11 @@ step; that code is its definition.
 | `src/compiled/code.zig` | `Code.create` binds validated main and projector images to the artifact and κ. `createImage` has no artifact and always fails `qualifies`. |
 | `src/compiled/identity.zig` | `over` computes κ with SHA-256 over length-framed inputs in order. `digest` caches it in process. |
 | `src/compiled/lockstep.zig` | `Triple`: the core, the compiled outer and the direct engine in lockstep. |
+| `src/compiled/tables.zig` | The table sources: `Image` reads a lowered image at run time; `Fixed` reads compiled-in tables at compile time. The engine's charge, edge transfer, terminators, counter observation and function arrival are written once over either source. |
+| `src/compiled/ahead.zig` | The ahead-of-time form: `Skeleton` derives each function's control at compile time from compiled-in tables and the engine's bodies; `bind` selects it for a role only when every compiled-in table equals the local, validated plan. |
+| `src/compiled/ahead_plan.zig` | The liveness rows the ahead-of-time form stores at its exits, derived from the validated facts, and the table equality `bind` decides with. |
+| `src/compiled/ahead_generate.zig` | The build-time generator: a `<sha256>.kar` root to ZON tables, which contain no code. |
+| `src/compiled/ahead_corpus.zig` | The compiled fuzz corpus: generated programs' tables for the `check-ahead` lane. |
 
 ## Laws
 
@@ -112,6 +117,38 @@ Errors propagated by `fuzz.sessions` through `try` can reach the caller directly
 - `multi-shot and W6 resident publication bytes agree across the three realizations` (`lockstep_tests.zig`)
 - `base and direct scalar outcomes agree on the sampled operand boundaries` (`lockstep_tests.zig`)
 
+### Ahead-of-time form
+
+An operator compiles approved roots into the product with
+`-Dahead=<absolute directory>` of `<sha256>.kar` files. Configuration refuses any
+other name and the generator refuses a file whose SHA-256 differs from its name.
+Nothing loads code at run time: the registry is a compile-time list of ZON tables,
+keyed by artifact identity and plan digest. `Code.create` binds a role's skeleton
+only after lowering and validation, and only if every compiled-in table, the
+layouts and the exit rows equal the local plan; otherwise the role runs on T.
+Selection is direct on the packaged pin, then the ahead-of-time form, then T,
+then base. The form keeps a function's registers in native locals and stores the
+validated live row to the window at a call, perform, yield, fuel stop, fault and
+`fail`; both forms record the block a fuel stop could not enter and the operation
+a failure stopped at, so the stored rows can be compared with T's window. Its
+compiler identity frames T's identity (sources, including the skeleton and
+generator), the tier `A`, the Zig version and the optimize mode. A fence on T's
+pair also fences the ahead-of-time pair; a fence on the ahead-of-time pair leaves
+T eligible.
+
+- `W6 agrees with T at every park in trace, transitions and events with dead slots trapped`,
+  `W6 quanta 1, 2, 3, 7, 63, 64 and 65 agree with T at every park` (`ahead_tests.zig`)
+- `one mutated element of any compiled-in table refuses to bind`,
+  `a changed lowered element, artifact or plan digest declines both roles to T` (`ahead_tests.zig`)
+- `the compiled fuzz corpus agrees with base under ahead-of-time code and covers each exit`,
+  `every exit leaves T's validated live rows in the window under ahead-of-time code` (`ahead_tests.zig`)
+- `the ahead-of-time compiler identity frames the tier identity, Zig version and mode` (`ahead_tests.zig`)
+- `W6 on ahead-of-time code makes no code allocator request and T's resident requests` (`ahead_tests.zig`)
+- `no compiled-path source loads code or maps memory executable` (`ahead_tests.zig`)
+- `an injected ahead-of-time discrepancy mints exactly one fence and later residents run T`,
+  `a T fence fences the ahead-of-time pair and later residents run base`,
+  `an ahead-of-time fence leaves the T pair eligible for new preparations` (`ahead_certification_tests.zig`)
+
 ## Checks
 
 - `zig build check-compiled` runs `src/compiled/tests.zig`.
@@ -123,6 +160,12 @@ Errors propagated by `fuzz.sessions` through `try` can reach the caller directly
   checks. No CI lane runs it.
 - `zig build compiled-bench` installs the W6 replay and benchmark. No check
   enforces a speed limit.
+- `zig build check-ahead` compiles the selected root's tables in trapped form,
+  which fills every dead window slot at each exit, records the rolling (block,
+  transitions) trace on both tiers, and runs `src/compiled/ahead_tests.zig` and
+  `src/compiled/ahead_certification_tests.zig`. It runs in its own lane.
+- `zig build ahead-bench` installs the selected root's ahead-of-time replay and
+  benchmark (`screen-replay`, `screen-sample`; forms `base`, `t`, `t2`, `a`).
 - The configuration check runs whenever `zig build` configures
   (`compilerOptions`).
 

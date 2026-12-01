@@ -13,6 +13,13 @@ const Native = repr.Native;
 
 pub const Error = repr.Error || error{ InvalidProgram, FuelExhausted, DepthExhausted };
 
+pub const tracing = @import("ahead_registry").trace;
+
+pub fn traced(trace: u64, block: u64, transitions: u64) u64 {
+    const step = [2]u64{ block, transitions };
+    return std.hash.Wyhash.hash(trace, std.mem.asBytes(&step));
+}
+
 pub const Cause = repr.Cause;
 
 pub const Request = struct { effect: u32, payload: Native };
@@ -95,6 +102,7 @@ pub const Engine = struct {
     failed_at: u32 = 0,
     payload: Native = .{ .word = 0, .schema = 0 },
     transitions: u64 = 0,
+    trace: u64 = 0,
     entries: Counter = .{},
     returns: Counter = .{},
     fuel: u64 = 0,
@@ -415,6 +423,7 @@ pub const Engine = struct {
         }
         self.fuel -|= lowered.charge;
         self.transitions +%= lowered.charge;
+        if (comptime tracing) self.trace = traced(self.trace, block, self.transitions);
         return lowered.ip;
     }
 

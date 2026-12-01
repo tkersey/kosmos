@@ -18,6 +18,7 @@ pub const Limits = struct {
     heap_words: u64 = 1 << 22,
     generic: bool = false,
     scratch: bool = false,
+    ahead: ?engine.Engine.Ahead = null,
 };
 
 pub const Coverage = struct {
@@ -216,7 +217,7 @@ const Pair = struct {
     }
 };
 
-fn arguments(
+pub fn arguments(
     compiled: *const lower.Compiled,
     heap: *repr.Heap,
     bytes: []const u8,
@@ -281,15 +282,11 @@ pub fn differential(
     defer heap.deinit();
     var machine = try engine.Engine.init(allocator, compiled, &heap, limits.engine);
     defer machine.deinit();
+    machine.ahead = if (limits.generic or limits.scratch) null else limits.ahead;
     var inputs: [8]repr.Native = undefined;
     tally.programs += 1;
-    const decoding = repr.decide(.segment, arguments, .{
-        compiled,
-        &heap,
-        case.arguments,
-        &inputs,
-    });
-    const decoded = switch (try decoding) {
+    const staged = repr.decide(.segment, arguments, .{ compiled, &heap, case.arguments, &inputs });
+    const decoded = switch (try staged) {
         .done => |natives| natives,
         .refused => {
             tally.deferred += 1;
