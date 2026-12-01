@@ -673,6 +673,8 @@ test "a cold shared check fails at the same caller allocation as a private check
     for (std.enums.values(Operation)) |operation| try expectColdEqualsPrivate(&trial, operation);
 }
 
+const retention_allocations_max = 64;
+
 test "a root export the shared checks cannot keep leaves every result as without sharing" {
     var trial: Trial = undefined;
     try trial.init();
@@ -682,8 +684,7 @@ test "a root export the shared checks cannot keep leaves every result as without
     };
     for (building) |op| {
         const expected = try swept(&trial, op, null, std.math.maxInt(usize));
-        var index: usize = 1;
-        while (true) : (index += 1) {
+        for (1..retention_allocations_max) |index| {
             var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
             const shared = checks.handle(try checks.Ledger.sharing(exhausted.allocator()));
             defer shared.release();
@@ -696,7 +697,7 @@ test "a root export the shared checks cannot keep leaves every result as without
                 break;
             }
             try std.testing.expectEqual(0, kept);
-        }
+        } else return error.RetentionUnbounded;
     }
 }
 

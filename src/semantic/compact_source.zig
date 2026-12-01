@@ -50,24 +50,42 @@ const Walker = struct {
 };
 
 fn owned(comptime T: type) bool {
-    return switch (@typeInfo(T)) {
-        .pointer => |pointer| {
-            if (pointer.size != .slice) @compileError("compact sources hold only slices");
-            return true;
-        },
-        .@"struct" => |info| {
-            inline for (info.field_types) |Field| if (comptime owned(Field)) return true;
-            return false;
-        },
-        .@"union" => |info| {
-            inline for (info.field_types) |Field| if (comptime owned(Field)) return true;
-            return false;
-        },
-        .optional => |optional| owned(optional.child),
-        .array => |array| owned(array.child),
-        else => false,
-    };
+    @setEvalBranchQuota(owned_visits_max * 64);
+    comptime var pending: [owned_depth_max]type = undefined;
+    comptime var count: usize = 1;
+    pending[0] = T;
+    inline for (0..owned_visits_max) |_| {
+        if (count == 0) return false;
+        count -= 1;
+        switch (@typeInfo(pending[count])) {
+            .pointer => |pointer| {
+                if (pointer.size != .slice) @compileError("compact sources hold only slices");
+                return true;
+            },
+            .@"struct" => |info| inline for (info.field_types) |Field| {
+                pending[count] = Field;
+                count += 1;
+            },
+            .@"union" => |info| inline for (info.field_types) |Field| {
+                pending[count] = Field;
+                count += 1;
+            },
+            .optional => |optional| {
+                pending[count] = optional.child;
+                count += 1;
+            },
+            .array => |array| {
+                pending[count] = array.child;
+                count += 1;
+            },
+            else => {},
+        }
+    }
+    @compileError("compact source type exceeds its walk bound: " ++ @typeName(T));
 }
+
+const owned_depth_max = 256;
+const owned_visits_max = 1024;
 
 fn Visit(comptime T: type) type {
     return struct {
