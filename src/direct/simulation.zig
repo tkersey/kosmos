@@ -1672,6 +1672,7 @@ const Handles = struct {
         var record = std.mem.zeroes(attempts.Record);
         record.contract = attempts.contract;
         record.key = .{ .issuer = 1, .sequence = 1 };
+        record.open = true;
         const bytes = try @import("../semantic/projection.zig").encode(
             attempts.Record,
             allocator,

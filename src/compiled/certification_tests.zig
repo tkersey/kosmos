@@ -100,10 +100,55 @@ fn flipEnd(record: []const u8) ![]u8 {
     var decoded = try attempts.read(a, record);
     defer decoded.deinit();
     var value = decoded.value;
-    var end = value.end.?;
-    end[end.len - 1] ^= 1;
-    value.end = end;
+    value.end.?.checkpoint[0] ^= 1;
     return projection.encode(attempts.Record, a, value);
+}
+
+fn endCapturePublication(capture_allocation: ?usize, exhaust: bool) !usize {
+    const host = try Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 0 });
+    defer host.destroy() catch @panic("capture Host");
+    try Certification.attach(host, issuer);
+    const prepared = try host.prepare(a, w6.image, .core);
+    defer host.releasePrepared(prepared) catch @panic("capture preparation");
+    var meter: @import("fuzz.zig").Meter = .{ .parent = a, .exhaust = exhaust };
+    const resident = try host.restore(
+        prepared,
+        meter.allocator(),
+        w6.state,
+        boundary.packaged_root,
+        null,
+    ).result;
+    defer host.discardResident(resident) catch @panic("capture resident");
+    var driven: Driven = .{};
+    defer driven.deinit();
+    const start = meter.requests;
+    if (capture_allocation) |offset| meter.fail_at = start + offset;
+    const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
+    const bytes = try publishArmed(host, resident, &driven, key);
+    defer a.free(bytes);
+    var record = try attempts.read(a, bytes);
+    defer record.deinit();
+    try std.testing.expect(record.value.start != null and record.value.steps.len == 1);
+    try std.testing.expect(record.value.steps[0].result == .published and !record.value.open);
+    const verdict = try verdictOf(host, prepared, bytes);
+    if (capture_allocation != null) {
+        try std.testing.expectEqual(1, meter.failures);
+        try std.testing.expectEqual(null, record.value.end);
+        const tag = std.meta.activeTag(verdict);
+        try std.testing.expectEqual(std.meta.Tag(Certification.Verdict).incomplete, tag);
+        try std.testing.expectEqual(attempts.Reason.capture, verdict.incomplete.reason);
+        try std.testing.expectError(error.InvalidState, Certification.fence(host, verdict));
+    } else {
+        try std.testing.expect(record.value.end != null and verdict == .agreement);
+    }
+    return meter.requests - start;
+}
+
+test "an allocation failure capturing the publication end cannot earn agreement" {
+    const allocations = try endCapturePublication(null, false);
+    const capture_allocation = allocations - 3;
+    _ = try endCapturePublication(capture_allocation, false);
+    _ = try endCapturePublication(capture_allocation, true);
 }
 
 test "rewritten execution waits for an attached publication owner" {
@@ -304,6 +349,11 @@ test "an attempt without its live start or with a lost step never certifies" {
     var decoded = try attempts.read(a, record);
     defer decoded.deinit();
     var value = decoded.value;
+    value.end = null;
+    const endless = try projection.encode(attempts.Record, a, value);
+    defer a.free(endless);
+    try std.testing.expectError(error.InvalidCapsule, attempts.read(a, endless));
+    value.end = decoded.value.end;
     value.start = null;
     const startless = try projection.encode(attempts.Record, a, value);
     defer a.free(startless);
@@ -407,7 +457,10 @@ fn expectIncompleteSlices(
 ) !void {
     var value = record;
     switch (reason) {
-        .open => value.open = true,
+        .open => {
+            value.open = true;
+            value.end = null;
+        },
         .start => value.start = null,
         .capture => value.lost = true,
         .restore => value.start = "invalid outer",
@@ -574,4 +627,59 @@ test "an understated unbounded publication retains the unsliced field order and 
         const observed = try sliced(host, prepared, bytes, &.{1}, true);
         try std.testing.expectEqualDeep(full, observed);
     }
+}
+
+test "a refused begin after a compiled finish certifies its terminal result against base replay" {
+    const core = @import("../semantic/session.zig");
+    const residents = @import("../interpreter_v2/resident.zig");
+    const capsule = @import("../semantic/capsule.zig");
+    const budget = std.math.maxInt(u64);
+    var prepared = try core.Prepared.initRealization(a, w6.image, .core);
+    defer prepared.deinit();
+    try prepared.selectCompiled(a);
+    var resident = try residents.Resident.restore(a, &prepared, w6.state);
+    defer resident.discard();
+    try resident.beginAdvance(.{ .cancel = .{ .text = "finish" } }, w6.quantum);
+    var cut = try resident.pump(budget);
+    defer cut.deinit();
+    try std.testing.expect(cut == .event and cut.event.value == .cut);
+    try std.testing.expectEqual(.cancelled, cut.event.value.cut.status);
+    const session = residents.simulation.execution(&resident).currentCore().?;
+    try session.driver.submit(.finish);
+    const key: attempts.Key = .{ .issuer = issuer, .sequence = 1 };
+    try resident.arm(key);
+    var closed = try resident.pump(budget);
+    defer closed.deinit();
+    try std.testing.expect(closed == .closed);
+    try std.testing.expectError(error.InvalidState, resident.beginAdvance(.none, 1));
+    const physical = try resident.physical();
+    try std.testing.expectEqual(.compiled, physical.executor);
+    try std.testing.expectEqual(0, physical.deopts.retired);
+    const record = (try resident.takeEvidence(a, key)) orelse return error.MissingEvidence;
+    defer a.free(record);
+    var decoded = try attempts.read(a, record);
+    defer decoded.deinit();
+    const value = &decoded.value;
+    try std.testing.expect(!value.open and !value.lost and value.compiled > 0);
+    try std.testing.expect(value.pair != null and value.start != null);
+    var start = try projection.decode(capsule.Outer, a, value.start.?);
+    defer start.deinit();
+    try std.testing.expect(start.value.operation == .finish);
+    try std.testing.expectEqual(2, value.steps.len);
+    try std.testing.expect(value.steps[0].input == .pump);
+    try std.testing.expect(value.steps[0].result.pumped == .closed);
+    try std.testing.expect(value.steps[1].input == .begin);
+    try std.testing.expect(value.steps[1].input.begin.control == .none);
+    try std.testing.expectEqual(1, value.steps[1].input.begin.quantum);
+    try std.testing.expectEqualStrings("InvalidState", value.steps[1].result.refused);
+    try std.testing.expect(value.end != null and value.end.? == .terminal);
+    const agreement = try attempts.Job.once(a, &prepared, record, budget);
+    try std.testing.expect(agreement.verdict.? == .agreement);
+    var altered = value.*;
+    altered.end.?.terminal.result[0] ^= 1;
+    const bytes = try projection.encode(attempts.Record, a, altered);
+    defer a.free(bytes);
+    const changed = try attempts.Job.once(a, &prepared, bytes, budget);
+    try std.testing.expectEqual(attempts.Field.end, changed.verdict.?.mismatch.field);
+    try std.testing.expectEqual(value.steps.len, changed.verdict.?.mismatch.step);
 }

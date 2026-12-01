@@ -131,7 +131,7 @@ const State = struct {
     switching: ?*SwitchStorage = null,
     fence: ?Fence = null,
     attempt: ?*attempts.Attempt = null,
-    evidence: ?*Evidence = null,
+    evidence: ?*attempts.Attempt = null,
 };
 pub const ReplayState = struct {
     outer: []const u8,
@@ -143,7 +143,6 @@ pub const ReplayState = struct {
     view: ?[]const u8,
 };
 
-const Evidence = struct { key: Key, bytes: []u8 };
 const Fence = enum {
     diverged,
     mismatched,
@@ -1009,7 +1008,7 @@ pub const Resident = struct {
         const state = try self.enter();
         defer self.leave();
         if (state.evidence) |evidence| if (std.meta.eql(evidence.key, key)) {
-            const bytes = try output.dupe(u8, evidence.bytes);
+            const bytes = try evidence.seal(output, false);
             dropEvidence(state);
             return bytes;
         };
@@ -1020,7 +1019,7 @@ pub const Resident = struct {
             attempt.destroy();
             return null;
         }
-        const bytes = try attempt.seal(output, null, true);
+        const bytes = try attempt.seal(output, true);
         state.attempt = null;
         attempt.destroy();
         return bytes;
@@ -1084,11 +1083,23 @@ pub const Resident = struct {
         return resident;
     }
 
-    pub fn outerDigest(self: *Resident) ![32]u8 {
+    pub fn certificationEnd(self: *Resident) !attempts.End {
         const state = try self.enter();
         defer self.leave();
+        return observeEnd(state);
+    }
+
+    fn observeEnd(state: *State) !attempts.End {
         const session = state.session.currentCore() orelse return error.InvalidState;
-        return session.driver.outer.checkpointDigest();
+        const driver = &session.driver;
+        const outer = &driver.outer;
+        if (!driver.closed) return .{ .checkpoint = try outer.checkpointDigest() };
+        const result = try outer.observe();
+        if (result != .completed) return error.InvalidState;
+        return .{ .terminal = .{
+            .schema = result.completed.schema,
+            .result = attempts.digest(try outer.bytes(&result.completed)),
+        } };
     }
 
     pub fn executingPair(self: *Resident) Refusal!?Pair {
@@ -1195,25 +1206,17 @@ pub const Resident = struct {
 
     fn settle(state: *State, attempt: *attempts.Attempt) void {
         state.attempt = null;
-        defer attempt.destroy();
-        const allocator = state.session.allocator;
-        const session = state.session.currentCore() orelse return;
-        const end: ?attempts.Digest = session.driver.outer.checkpointDigest() catch null;
-        const bytes = attempt.seal(allocator, end, false) catch return;
-        const evidence = allocator.create(Evidence) catch {
-            allocator.free(bytes);
-            return;
+        attempt.end = observeEnd(state) catch missing: {
+            attempt.lost = true;
+            break :missing null;
         };
-        evidence.* = .{ .key = attempt.key, .bytes = bytes };
         dropEvidence(state);
-        state.evidence = evidence;
+        state.evidence = attempt;
     }
 
     fn dropEvidence(state: *State) void {
         const evidence = state.evidence orelse return;
-        const allocator = state.session.allocator;
-        allocator.free(evidence.bytes);
-        allocator.destroy(evidence);
+        evidence.destroy();
         state.evidence = null;
     }
 

@@ -554,6 +554,11 @@ policy.
 `Diagnostics.Certification.openReplay` retains a prepared base execution and its
 record in a Host registry slot for the lifetime of the comparison. Supply the
 number of simultaneous jobs to `Diagnostics.Certification.createHost`.
+After the last step, replay compares the outer checkpoint digest while the
+service driver is live. When `finish` has closed the driver, replay compares
+the schema and digest of the outer's completed result. Agreement requires a
+match. A failed end capture yields incomplete evidence and cannot authorize
+release of a held request.
 `advanceReplay` returns a cumulative transition count and an optional verdict.
 A positive grant admits one trial when a step remains. Each additional trial
 in that advance must fit the remaining grant. Zero-work steps each

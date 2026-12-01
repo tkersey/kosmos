@@ -14,8 +14,13 @@ const capsules = @import("capsule.zig");
 const Fuel = lineage_root.Fuel;
 const ExpectedReply = runtime_types.ExpectedReply;
 
-pub const contract = "kosmos.certification/2";
+pub const contract = "kosmos.certification/3";
 pub const Digest = [32]u8;
+pub const End = union(enum) {
+    checkpoint: Digest,
+    terminal: struct { schema: u64, result: Digest },
+};
+const Capture = union(enum) { incomplete: Reason, closed: End };
 pub const Key = struct { issuer: u64, sequence: u64 };
 pub const Pair = struct { artifact: Digest, compiler: Digest, code: Digest };
 pub const Mode = invocation.CheckpointMode;
@@ -50,10 +55,19 @@ pub const Record = struct {
     view: bool,
     transitions: u64,
     steps: []const Step,
-    end: ?Digest,
+    end: ?End,
     open: bool,
     lost: bool,
     compiled: u64,
+
+    fn capture(self: *const Record) !Capture {
+        if (self.open) {
+            if (self.end != null) return error.InvalidCapsule;
+            return .{ .incomplete = .open };
+        }
+        if (self.lost) return .{ .incomplete = .capture };
+        return .{ .closed = self.end orelse return error.InvalidCapsule };
+    }
 };
 
 pub const Field = enum { result, work, outcome, checkpoint, trace, guest_work, event, end };
@@ -86,6 +100,7 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8) !projection.Owned(Record) {
     errdefer decoded.deinit();
     if (!std.mem.eql(u8, decoded.value.contract, contract)) return error.InvalidCapsule;
     if (decoded.value.key.issuer == 0) return error.InvalidCapsule;
+    _ = try decoded.value.capture();
     const canonical = try projection.encode(Record, a, decoded.value);
     defer a.free(canonical);
     if (!std.mem.eql(u8, canonical, bytes)) return error.InvalidCapsule;
@@ -105,6 +120,7 @@ pub const Attempt = struct {
     transitions: u64 = 0,
     steps: std.ArrayList(Step) = .empty,
     compiled: u64 = 0,
+    end: ?End = null,
 
     pub fn create(a: std.mem.Allocator, key: Key) !*Attempt {
         if (key.issuer == 0) return error.InvalidCapsule;
@@ -155,7 +171,7 @@ pub const Attempt = struct {
         };
     }
 
-    pub fn seal(self: *Attempt, output: std.mem.Allocator, end: ?Digest, open: bool) ![]u8 {
+    pub fn seal(self: *Attempt, output: std.mem.Allocator, open: bool) ![]u8 {
         assert(self.started);
         return projection.encode(Record, output, .{
             .contract = contract,
@@ -167,7 +183,7 @@ pub const Attempt = struct {
             .view = self.view,
             .transitions = self.transitions,
             .steps = self.steps.items,
-            .end = end,
+            .end = self.end,
             .open = open,
             .lost = self.lost,
             .compiled = self.compiled,
@@ -362,8 +378,8 @@ pub const Job = struct {
 
     fn begin(self: *Job) !?Verdict {
         const record = &self.record.value;
-        if (record.open) return self.incomplete(.open);
-        if (record.lost) return self.incomplete(.capture);
+        const capture = try record.capture();
+        if (capture == .incomplete) return self.incomplete(capture.incomplete);
         const start = record.start orelse return self.incomplete(.start);
         if (record.pair) |pair| if (!std.mem.eql(
             u8,
@@ -478,13 +494,13 @@ pub const Job = struct {
 
     fn finish(self: *Job) !Verdict {
         const record = &self.record.value;
-        if (record.end) |end| {
-            const actual = self.resident.outerDigest() catch |err| {
-                if (physical(err)) return err;
-                return self.mismatch(record.steps.len, .end);
-            };
-            if (!std.mem.eql(u8, &actual, &end)) return self.mismatch(record.steps.len, .end);
-        }
+        const capture = try record.capture();
+        if (capture == .incomplete) return self.incomplete(capture.incomplete);
+        const actual = self.resident.certificationEnd() catch |err| {
+            if (physical(err)) return err;
+            return self.mismatch(record.steps.len, .end);
+        };
+        if (!std.meta.eql(actual, capture.closed)) return self.mismatch(record.steps.len, .end);
         return .{ .agreement = .{
             .key = record.key,
             .pair = record.pair,
