@@ -62,10 +62,10 @@ pub fn build(b: *std.Build) void {
         options.kernel_realization,
     );
     const kernel = configureKernel(b, options, wasm_modules);
+    configureRewriteBenchmark(b, options, dependencies, runtime_modules, publication, kernel);
     configureCompiled(b, options, dependencies, publication, runtime_modules, wasm_modules);
-    const runtime_profile = configureRuntimeProfile(b, options, wasm_modules);
-    const artifact = artifact_images.selected_artifact;
-    const packages = configurePackages(b, kernel, runtime_profile, artifact);
+    const profile = configureRuntimeProfile(b, options, wasm_modules);
+    const packages = configurePackages(b, kernel, profile, artifact_images.selected_artifact);
     const fixtures = configureFixtures(b, options, host_modules, publication);
     const signatures = configureKernelSignatures(b, publication);
     configureHostApi(b, host_modules, publication, driver);
@@ -94,6 +94,46 @@ pub fn build(b: *std.Build) void {
         configureActivation(b, wasm_modules),
     );
     if (options.compile_only) configureCompileOnly(b);
+}
+
+fn configureRewriteBenchmark(
+    b: *std.Build,
+    options: Options,
+    dependencies: Dependencies,
+    runtime: RuntimeModules,
+    native: Publication,
+    kernel: Kernel,
+) void {
+    const module = native.sources(b, "bench_rewrites.zig");
+    module.link_libc = true;
+    const exe = b.addExecutable(.{ .name = "rewrite-bench", .root_module = module });
+    b.step("bench-rewrite-tools", "Install the native rewrite benchmark driver")
+        .dependOn(&b.addInstallArtifact(exe, .{}).step);
+    const run = b.addSystemCommand(&.{ "node", "--v8-pool-size=4" });
+    run.addFileArg2(b.path("bench/rewrites.mjs"), .{ .make_absolute = true });
+    run.addFileArg2(kernel.bin, .{ .make_absolute = true });
+    run.addArg("--native");
+    run.addFileArg2(exe.getEmittedBin(), .{ .make_absolute = true });
+    run.addArg("--out");
+    run.addDirectoryArg2(b.graph.path(.install_prefix, "rewrite-data"), .{ .make_absolute = true });
+    run.addPassthruArgs();
+    run.has_side_effects = true;
+    b.step("bench-rewrites", "Measure matched native and WASM rewrites (JSONL)")
+        .dependOn(&run.step);
+    const probe = configureWasmModules(
+        b,
+        options,
+        dependencies,
+        runtime,
+        options.kernel_realization,
+    );
+    probe.current_module.root_source_file = b.path("src/kernel_rewrite_probe.zig");
+    probe.current_module.export_symbol_names = &(kernel_abi.export_names ++ .{
+        "probe_buffer", "probe_refusal",
+    });
+    const diagnostic = configureKernel(b, options, probe);
+    b.step("bench-rewrite-probe", "Install the diagnostic-only compiled-plan probe")
+        .dependOn(&b.addInstallFile(diagnostic.bin, "runtime/rewrite-probe.wasm").step);
 }
 
 fn configureCompileOnly(b: *std.Build) void {
