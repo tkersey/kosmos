@@ -1,8 +1,28 @@
-import { Reader, UTF8, body, frame, field, concat, natural, copyBytes, digest, same } from "./wire.mjs";
+import { Reader, UTF8, body, frame, frameHeaderBytes, field, concat, natural, copyBytes, digest, same } from "./wire.mjs";
 import { decodeSchema, validateValue } from "./values.mjs";
+import { kosmosError } from "./errors.mjs";
 export { validateValue } from "./values.mjs";
 const encoder = new TextEncoder();
 const empty = new Uint8Array();
+const requestedTag = 1;
+export function kernelRequested(outcome) {
+  return outcome[frameHeaderBytes] === requestedTag;
+}
+export function recordContract(record) {
+  return UTF8.decode(new Reader(record).field());
+}
+export function decodeVerdict(input) {
+  const bytes = copyBytes(input);
+  if (bytes.length !== 130 || bytes[0] > 3) throw kosmosError("WORLD_KERNEL_PROTOCOL_INVALID", "Verdict has an unknown shape");
+  const view = new DataView(bytes.buffer);
+  const pair = bytes.subarray(34);
+  return Object.freeze({
+    verdict: ["agreement", "mismatch", "incomplete", "suspended"][bytes[0]],
+    issuer: view.getBigUint64(1, true), sequence: view.getBigUint64(9, true),
+    detail: bytes[17], step: view.getBigUint64(18, true), compiled: view.getBigUint64(26, true),
+    pair: pair.some(byte => byte !== 0) ? pair : null,
+  });
+}
 export function encodeInput({ image, initialArgs, state, control = "none", value = empty, quantum = null }) {
   image = copyBytes(image);
   body("ABL_BPI3", image);
@@ -37,7 +57,7 @@ export function decodeOutcome(bytes) {
   const checkpoint = () => reader.optional(() => { const state = reader.field(); body("ABL_PST3", state); return state; });
   switch (tag) {
     case 0n: result = { kind: "progressed", state: checkpoint() }; break;
-    case 1n: result = { kind: "requested", state: checkpoint(), request: reader.field() }; body("ABL_ERQ3", result.request); break;
+    case BigInt(requestedTag): result = { kind: "requested", state: checkpoint(), request: reader.field() }; body("ABL_ERQ3", result.request); break;
     case 2n: result = { kind: "yielded", state: checkpoint() }; break;
     case 3n: result = { kind: "completed", value: reader.field() }; break;
     case 4n: result = { kind: "failed", value: reader.field(), cleanupFailures: failures(reader.field()), cancellation: reader.optional(() => reason(reader)) }; break;

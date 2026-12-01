@@ -2,13 +2,13 @@
 import { compileKernelWasm, KERNEL_ABI_VERSION, wasmRange } from "./wasm.mjs";
 import { KERNEL_CONTROLS, KERNEL_ROLES } from "./abi.mjs";
 import { copyBytes, u64, UTF8 } from "./wire.mjs";
-import { decodeOutcome } from "./codec.mjs";
+import { decodeOutcome, decodeVerdict } from "./codec.mjs";
 import { kosmosError } from "./errors.mjs";
 const authority = Symbol("admitted kernel");
 const empty = new Uint8Array();
 
 export class Kernel {
-  #guest; #module; #identity; #tokens = new WeakMap();
+  #guest; #module; #identity; #tokens = new WeakMap(); #meter = null;
   static async create({ bytes, expectedSha256, instanceId }) {
     const module = await compileKernelWasm(bytes, expectedSha256);
     const instance = await WebAssembly.instantiate(module, {});
@@ -41,6 +41,7 @@ export class Kernel {
     });
   }
   #stage(bytes) {
+    this.#meter = null;
     const owned = copyBytes(bytes);
     this.#status(this.#guest.world_prepare_input(this.#identity, BigInt(owned.length)));
     wasmRange(this.#guest.memory, this.#guest.world_input_ptr(), BigInt(owned.length), "input").set(owned);
@@ -59,20 +60,29 @@ export class Kernel {
     return entry;
   }
   #allow(allowance) {
+    this.#meter = null;
     if (allowance === null || allowance === undefined) return;
     this.#status(this.#guest.world_prepare_allowance(this.#identity, u64(allowance)));
+  }
+  #metering(call) {
+    this.#meter = null;
+    try {
+      return call();
+    } finally {
+      this.#meter = Object.freeze({ remainder: this.#guest.world_remainder(), work: this.#guest.world_work() });
+    }
   }
   #call(name, values) {
     const roles = KERNEL_ROLES[name];
     if (roles.length !== Object.keys(values).length || !roles.every(role => Object.hasOwn(values, role))) throw new TypeError(`${name} roles differ from the ABI table`);
-    this.#status(this.#guest[name](...roles.map(role => values[role])));
+    this.#status(this.#metering(() => this.#guest[name](...roles.map(role => values[role]))));
   }
   setLimits({ input, working, output }) {
     this.#status(this.#guest.world_set_limits(this.#identity, u64(input), u64(working), u64(output)));
   }
   invoke(command) {
     const length = this.#stage(command);
-    this.#status(this.#guest.world_invoke(this.#identity, length));
+    this.#status(this.#metering(() => this.#guest.world_invoke(this.#identity, length)));
     return this.#bytes();
   }
   prepare(image) {
@@ -145,19 +155,13 @@ export class Kernel {
     const entry = this.#handle(token, "session"), length = this.#stage(record);
     this.#call("world_adopt", { instance: this.#identity, resident: entry.handle, input: length });
   }
-  replay(token, record, budget = (1n << 64n) - 1n) {
+  replayBytes(token, record, budget = (1n << 64n) - 1n) {
     const entry = this.#handle(token, "prepared"), length = this.#stage(record);
     this.#call("world_replay", { instance: this.#identity, prepared: entry.handle, budget: u64(budget), input: length });
-    const bytes = this.#bytes();
-    if (bytes.length !== 130 || bytes[0] > 3) throw kosmosError("WORLD_KERNEL_PROTOCOL_INVALID", "Verdict has an unknown shape");
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const pair = bytes.subarray(34, 130).slice();
-    return Object.freeze({
-      verdict: ["agreement", "mismatch", "incomplete", "suspended"][bytes[0]],
-      issuer: view.getBigUint64(1, true), sequence: view.getBigUint64(9, true),
-      detail: bytes[17], step: view.getBigUint64(18, true), compiled: view.getBigUint64(26, true),
-      pair: pair.some(byte => byte !== 0) ? pair : null,
-    });
+    return this.#bytes();
+  }
+  replay(token, record, budget) {
+    return decodeVerdict(this.replayBytes(token, record, budget));
   }
   fence(pair) {
     const owned = copyBytes(pair);
@@ -166,7 +170,7 @@ export class Kernel {
     this.#call("world_fence", { instance: this.#identity, input: length });
   }
   metered() {
-    return Object.freeze({ remainder: this.#guest.world_remainder(), work: this.#guest.world_work() });
+    return this.#meter;
   }
   drive(token, { control = "none", value = empty, quantum = null, checkpoint = false, allowance = null } = {}) {
     const entry = this.#handle(token, "session");

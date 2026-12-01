@@ -716,7 +716,7 @@ fn configureArtifactImages(
                 .root_module = b.createModule(
                     .{
                         .root_source_file = b.path("src/semantic_packaged.zig"),
-                        .target = options.host,
+                        .target = b.graph.host,
                         .optimize = host_modules.host_mode,
                     },
                 ),
@@ -1825,6 +1825,8 @@ const Fixtures = struct {
     fixture: *std.Build.Step.Compile,
     current_fixtures: *std.Build.Step.InstallArtifact,
     rewrites: std.Build.LazyPath,
+    eviction: std.Build.LazyPath,
+    rewrite_tool: std.Build.LazyPath,
 };
 
 fn configureFixtures(
@@ -1869,14 +1871,25 @@ fn configureFixtures(
         "native-consumer.bpi3",
     ).step);
 
-    const rewrites = b.addRunArtifact(b.addExecutable(.{
-        .name = "rewrite-fixtures",
-        .root_module = publication.sources(b, "src/rewrite_fixtures.zig"),
-    }));
+    const tool = b.addExecutable(.{
+        .name = "rewrite-tool",
+        .root_module = publication.sources(b, "src/rewrite_tool.zig"),
+    });
+    b.step("build-rewrite-tool", "Install the native rewrite fixture and replay tool")
+        .dependOn(&b.addInstallArtifact(tool, .{}).step);
+    const derive = b.addRunArtifact(tool);
+    derive.addArg("children");
+    const rewrites = derive.addOutputDirectoryArg("rewrites");
+    const evict = b.addRunArtifact(tool);
+    evict.addArg("eviction");
+    const eviction = evict.addOutputDirectoryArg("eviction");
+    evict.addFileArg2(rewrites.path(b, "c1.kar"), .{ .make_absolute = true });
     return .{
         .fixture = fixture,
         .current_fixtures = current_fixtures,
-        .rewrites = rewrites.addOutputDirectoryArg("rewrites"),
+        .rewrites = rewrites,
+        .eviction = eviction,
+        .rewrite_tool = tool.getEmittedBin(),
     };
 }
 
@@ -1955,6 +1968,7 @@ fn configureForeignChecks(
     current_check.addFileArg2(kernel.bin, .{});
     current_check.addFileArg2(fixtures.fixture.getEmittedBin(), .{ .make_absolute = true });
     current_check.addDirectoryArg2(fixtures.rewrites, .{ .make_absolute = true });
+    current_check.addFileArg2(fixtures.rewrite_tool, .{ .make_absolute = true });
     current_check.step.dependOn(&fixtures.current_fixtures.step);
     current_check.has_side_effects = true;
     current_check.expectStdOutMatch("ABI 6 native/Node canonical agreement");
@@ -2155,6 +2169,8 @@ fn configurePortableChecks(b: *std.Build, kernel: Kernel, fixtures: Fixtures) Po
     capacity.addFileArg2(b.path("test/current/capacity.mjs"), .{});
     capacity.addFileArg2(kernel.bin, .{});
     capacity.addFileArg2(fixtures.fixture.getEmittedBin(), .{ .make_absolute = true });
+    capacity.addDirectoryArg2(fixtures.rewrites, .{ .make_absolute = true });
+    capacity.addDirectoryArg2(fixtures.eviction, .{ .make_absolute = true });
     capacity.step.dependOn(&fixtures.current_fixtures.step);
     capacity.has_side_effects = true;
     b.step(

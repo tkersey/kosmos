@@ -35,7 +35,7 @@ export async function checkCapture(kosmos, kernel, fields) {
     error => error.code === "WORLD_CAPACITY" && error.details.arena === "output");
   assert.equal(deliveries.length, 0);
   await assert.rejects(host.handle({ op: "drive", session, quantum: 7 }), { code: "WORLD_CAPTURE_PENDING" });
-  await assert.rejects(host.retryCapture(session, { ...limits, output: 2 << 20 }), /sink offline/);
+  await assert.rejects(host.retryCapture(session, { ...limits, output: 2 << 20 }), { code: "WORLD_CAPTURE_UNDELIVERED" });
   await assert.rejects(host.handle({ op: "discard", session }), { code: "WORLD_CAPTURE_PENDING" });
   const output = await host.retryCapture(session);
   assert.equal(kosmos.decodeOutcome(output).kind, "progressed");
@@ -46,5 +46,71 @@ export async function checkCapture(kosmos, kernel, fields) {
   assert.equal(kosmos.decodeOutcome(await host.handle({ op: "drive", session, quantum: 3 })).kind, "progressed");
   assert.equal(deliveries.length, 2);
   await host.handle({ op: "discard", session });
+  await host.handle({ op: "release", prepared });
+  await checkPolicyBoundary(kosmos, kernel, fields, runtimeSha256);
+  return deliveries[1];
+}
+
+async function checkPolicyBoundary(kosmos, kernel, fields, runtimeSha256) {
+  const limits = { input: 2 << 20, working: 128 << 20, output: 2 << 20 };
+  const initialArgs = Uint8Array.of(30, 0, 0, 0, 0, 0, 0, 0);
+  const secret = { token: "sink-credential" };
+  const deciding = [];
+  const keys = [];
+  const host = await kosmos.RuntimeHost.create({
+    kernel, owner: 31n, limits, approve: () => runtimeSha256,
+    capture: ({ drive }) => {
+      const decision = Promise.withResolvers();
+      deciding.push({ drive, decision });
+      return decision.promise;
+    },
+    sink: ({ key }) => {
+      keys.push(key);
+      if (keys.length === 3) throw Object.assign(new Error("store refused"), secret);
+    },
+  });
+  const prepared = await host.handle({ op: "prepare", ...fields });
+  const sessions = [
+    await host.handle({ op: "start", prepared, initialArgs }),
+    await host.handle({ op: "start", prepared, initialArgs }),
+  ];
+  const payload = new Uint8Array();
+  const driven = [];
+  const kernelDrive = kosmos.Kernel.prototype.drive;
+  const driving = host.handle({ op: "drive", session: sessions[0], quantum: 7, value: payload });
+  while (deciding.length === 0) await Promise.resolve();
+  const [{ drive, decision }] = deciding;
+  assert.ok(Object.isFrozen(drive));
+  for (const op of ["discard", "close", "checkpoint", "drive"]) {
+    await assert.rejects(host.handle({ op, session: sessions[0] }), { code: "WORLD_CAPTURE_PENDING" });
+  }
+  kosmos.Kernel.prototype.drive = function (token, request) {
+    driven.push(request.value);
+    return kernelDrive.call(this, token, request);
+  };
+  try {
+    decision.resolve(true);
+    assert.equal(kosmos.decodeOutcome(await driving).kind, "progressed");
+  } finally {
+    kosmos.Kernel.prototype.drive = kernelDrive;
+  }
+  assert.equal(driven.length, 1);
+  assert.equal(new Set([payload, drive.value, driven[0]]).size, 3);
+  const second = host.handle({ op: "drive", session: sessions[1], quantum: 7 });
+  while (deciding.length === 1) await Promise.resolve();
+  deciding[1].decision.resolve(true);
+  await second;
+  assert.deepEqual(keys.map(key => key.sequence), [1n, 2n]);
+  const third = host.handle({ op: "drive", session: sessions[1], quantum: 7 });
+  while (deciding.length === 2) await Promise.resolve();
+  deciding[2].decision.resolve(true);
+  await assert.rejects(third, error => {
+    assert.equal(error.code, "WORLD_CAPTURE_UNDELIVERED");
+    assert.ok(!JSON.stringify({ ...error, message: error.message }).includes(secret.token));
+    return true;
+  });
+  await host.retryCapture(sessions[1]);
+  assert.deepEqual(keys.map(key => key.sequence), [1n, 2n, 3n, 3n]);
+  for (const session of sessions) await host.handle({ op: "discard", session });
   await host.handle({ op: "release", prepared });
 }

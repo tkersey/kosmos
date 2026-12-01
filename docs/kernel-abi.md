@@ -230,9 +230,11 @@ The expected digest must come from the embedding's trusted artifact metadata;
 computing it from an untrusted incoming kernel would not establish authenticity.
 
 A `Kernel` holder can approve arbitrary interpreter bytes and attach a publication
-owner. Give untrusted callers only the request boundary of a `RuntimeHost`. For a
-worker, keep the host in the worker and route message data to `host.handle(data)`.
-The embedder supplies the package pin, approval store and capture callbacks.
+owner. Give untrusted callers only the request boundary of a `RuntimeHost`, and
+only across a realm boundary: keep the host in a worker or process and route
+message data to `host.handle(data)`. Code in the host's realm can reach the
+kernel through shared intrinsics and is trusted. The embedder supplies the
+package pin, approval store and capture callbacks.
 
 ```js
 const host = await RuntimeHost.create({
@@ -242,6 +244,7 @@ const host = await RuntimeHost.create({
   owner: issuer,
   capture: ({ runtimeSha256, guestSha256, drive }) => selectTurn(runtimeSha256, guestSha256, drive),
   sink: evidence => storeEvidence(evidence),
+  holdRequests: true,
 });
 ```
 
@@ -251,6 +254,8 @@ base. Omit both capture callbacks to drive without arming. The host hashes owned
 copies of the KAR and guest, awaits the approval policy, and requires its answer to
 equal the KAR's lowercase SHA-256. That answer becomes both `expectedSha256` and
 the sole `approvedRoots` entry. A failed lookup or miss rejects with `WORLD_RUNTIME_UNAPPROVED`.
+Preparations are admitted one at a time, so the host holds at most one copy of
+an unapproved guest and KAR.
 The kernel still checks admission and guest binding. A kernel admission error
 includes its diagnostic and refusal in `error.details`.
 
@@ -269,9 +274,14 @@ Handle IDs are transferable strings scoped to the issuing host.
 | `close`, `discard` | session | | void |
 | `release` | prepared | | void |
 | `runtimeInfo` | handle | | executor, artifact, pair, fenced, owner |
+| `metered` | session | | `{ remainder, work }` of the session's last start, restore, drive or checkpoint, or null |
+| `replay` | prepared, record | budget | 130-byte base replay verdict |
 
 Releasing a preparation preserves live sessions and their runtime and guest
-identities. The embedder can call `host.fence(pairBytes)` with an authenticated
+identities. `restore` accepts any checkpoint the kernel decodes for the
+preparation; the host does not authenticate who produced it. The embedder can
+read working live bytes, peak bytes and reserved linear memory with
+`host.usage()`, and can call `host.fence(pairBytes)` with an authenticated
 96-byte pair. `runtimeInfo` returns the kernel's record unchanged: a preparation
 whose next start cannot select T reports base, and a resident reports its
 physical executor and moves to base at its next drive after a fence.
@@ -279,10 +289,27 @@ physical executor and moves to base at its next drive after a fence.
 When capture selects a drive, the host arms the resident with its issuer and next
 sequence. The sink receives `{ record, key, runtimeSha256, guestSha256, pair }`.
 The pair identifies the executing code at the start of the turn, accounting for
-any imported fence. A base turn without an executing pair carries null. The drive resolves
-after the sink accepts the record. While capture is in progress or delivery is
-pending, further session mutations reject with `WORLD_CAPTURE_PENDING`.
-After an extraction or sink failure the embedder can call
+any imported fence. A base turn without an executing pair carries null.
+`recordContract(record)` reads the leading contract string for routing.
+The current replay contract is `kosmos.certification/3`. Authenticate the
+record, guest, KAR and replayer verdict in the embedder.
+
+With `holdRequests`, an armed drive that publishes an external request keeps its
+output private until the sink accepts the record and the embedder calls
+`host.settle(key, verdictBytes)` with a matching agreement. Supply the 130 bytes
+from native replay or a `replay` request. An exhausted or incomplete verdict
+returns `"held"`. Agreement requires the issuer, sequence and full producing
+pair and returns `"released"`. A mismatch naming the same pair fences it when
+present, discards the session and returns `"discarded"`; the waiting drive
+rejects with `WORLD_CERTIFICATION_MISMATCH`, and the requester restores from a
+checkpoint it retained. Settling an issued key that is no longer held returns
+`"settled"` and changes nothing, so a retried delivery cannot publish twice.
+Only the embedder has the settlement method. Unarmed requests return directly.
+Other armed outputs return after sink acceptance. A sink failure reaches the
+requester as `WORLD_CAPTURE_UNDELIVERED` without the sink's error. The capture
+policy receives its own copy of the drive's payload. While capture, sink
+delivery or settlement is pending, further session mutations reject with
+`WORLD_CAPTURE_PENDING`. After an extraction or sink failure the embedder can call
 `host.retryCapture(session, limits?)` to finish the same delivery and obtain
 the original drive result. Updated limits allow retrying an output-capacity
 failure. Sequences start at one per host. A sink can deduplicate by attempt key
@@ -291,7 +318,9 @@ within a host, or across hosts with distinct issuers.
 The wrapper's prepared/session tokens belong to the actual Kernel object through
 a private WeakMap; copied, released and cross-instance tokens reject.
 `checkpoint(token, { transfer: true })` calls take_checkpoint and `discard(token)`
-calls `world_discard`. `Kernel.refusal()` reads the diagnostic text.
+calls `world_discard`. `Kernel.metered()` reports `world_remainder` and
+`world_work` of the last operation that reached the kernel, and null when the
+last operation stopped before its kernel call. `Kernel.refusal()` reads the diagnostic text.
 Returned bytes are detached copies. Shared mutable input buffers and forged
 Uint8Array brands reject. Invocation codecs retain the schema-directed value rules, including
 zero-size cardinality, bounds and UTF-8. Environmental tool semantics and checkpoint

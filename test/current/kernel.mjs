@@ -5,9 +5,11 @@ import { createHash } from "node:crypto";
 import * as kosmos from "../../src/embedding/index.mjs";
 import { inspectKernelWasm, KERNEL_EXPORT_NAMES, wasmRange } from "../../src/embedding/wasm.mjs";
 import { checkRewritten } from "./runtime_host.mjs";
+import { replayFiles, checkResourceReplay } from "./replay_peer.mjs";
+import { join } from "node:path";
 const { Kernel, encodeInput, decodeOutcome, decodeRequest, encodeResult } = kosmos;
 
-const [kernelPath, fixtureTool, rewrites] = process.argv.slice(2);
+const [kernelPath, fixtureTool, rewrites, replayer] = process.argv.slice(2);
 const bytes = new Uint8Array(await readFile(kernelPath));
 const expectedSha256 = createHash("sha256").update(bytes).digest("hex");
 const inspection = inspectKernelWasm(bytes);
@@ -405,6 +407,11 @@ assert.equal(raw.world_set_limits(999n, 1n, 1n << 32n, 1n), 2);
   assert.ok(compiled > 0n);
   k.close(session);
   assert.equal(k.metered().remainder, 0n);
+  k.setLimits({ ...limits, input: 1 });
+  assert.throws(() => k.start(prepared, integer(30), { allowance: grant }),
+    error => error.code === "WORLD_CAPACITY" && error.details.arena === "input");
+  assert.equal(k.metered(), null);
+  k.setLimits(limits);
   const pairBytes = Uint8Array.from(Buffer.from(planned.pair.artifact + planned.pair.compiler + planned.pair.code, "hex"));
   k.fence(pairBytes);
   assert.deepEqual([k.runtimeInfo(prepared).executor, k.runtimeInfo(prepared).fenced], ["base", true]);
@@ -413,7 +420,17 @@ assert.equal(raw.world_set_limits(999n, 1n, 1n << 32n, 1n), 2);
   k.discard(later);
   k.releasePrepared(prepared);
   if (rewrites) {
-    await checkRewritten(kosmos, { bytes, sha256: expectedSha256 }, rewrites, program, image("resource"), expected);
+    const kernel = { bytes, sha256: expectedSha256 };
+    const resource = image("resource");
+    const files = replayFiles(replayer, expectedSha256);
+    try {
+      await checkRewritten(kosmos, kernel, rewrites, program, resource, expected, files);
+      await checkResourceReplay(kosmos, kernel, {
+        guest: resource, artifact: await readFile(join(rewrites, "resource.kar")),
+      }, files, runtimeBytes, leaf);
+    } finally {
+      files.finish();
+    }
   }
 }
 

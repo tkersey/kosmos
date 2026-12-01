@@ -581,6 +581,20 @@ After an advance returns a verdict or an operational error, only abandonment is
 permitted. To retry an operational error, restore the last settled cursor or
 open the original record again.
 
+The wasm kernel emits `kosmos.certification/3`. Its record can cross to a native
+host that admits the same guest and KAR and replays on that interpreter's base
+executor. Agreement retains the producing compiler and code digests and its
+compiled segment count. Both hosts encode the same 130-byte verdict. The older
+`kosmos.certification/2` layout used an optional digest for the end. Route by the
+record's leading contract string before selecting a reader.
+
+Build the native peer with `zig build build-rewrite-tool`. Run
+`rewrite-tool replay GUEST KAR RECORD` for a binary verdict on stdout. Add
+`--fuel N` to bound each advance. With `--save CURSOR`, an unfinished first
+advance writes the cursor and returns the exhausted verdict. Resume in a new
+process with the same three inputs and `--restore CURSOR SHA256HEX`. The caller
+supplies the expected digest from its authenticated cursor settlement.
+
 ## Ownership boundary
 
 The host contract is every public declaration of `root.zig`, the stable

@@ -5,8 +5,11 @@ import { createHash } from "node:crypto";
 import { Kernel, encodeInput, decodeOutcome, decodeRequest, encodeResult } from "../../src/embedding/index.mjs";
 import { inspectKernelWasm, wasmRange } from "../../src/embedding/wasm.mjs";
 import { concat, natural } from "../../src/embedding/wire.mjs";
+import { nodeSessions, rewriteCases } from "./rewrite_cases.mjs";
+import { checkEviction } from "./rewrite_eviction.mjs";
+import { checkRewriteLimits } from "./rewrite_limits.mjs";
 
-const [kernelPath, fixtures] = process.argv.slice(2);
+const [kernelPath, fixtures, rewrites, evictionDirectory] = process.argv.slice(2);
 const code = new Uint8Array(await readFile(kernelPath));
 const host = await Kernel.create({ bytes: code, expectedSha256: createHash("sha256").update(code).digest("hex") });
 const limits = { input: 4 << 20, working: 128 << 20, output: 4 << 20 };
@@ -94,3 +97,7 @@ assert.equal(inspectKernelWasm(fixed).memory.maximumPages,pages);
   assert.deepEqual(host.invoke(command), expected);
 }
 console.log("Current input, working, output and physical-memory failures preserve unchanged retry input");
+const cases = await rewriteCases(code, fixtures, rewrites);
+console.log("rewritten Node workers", JSON.stringify(await nodeSessions(code, cases)));
+await checkRewriteLimits(code, fixtures, rewrites);
+await checkEviction(code, fixtures, rewrites, evictionDirectory);

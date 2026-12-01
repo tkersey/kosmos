@@ -1,20 +1,17 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { resolve, extname, join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { nodeSessions, rewriteCases } from "./rewrite_cases.mjs";
 import { chromium, firefox } from "./browser-tools/node_modules/playwright-core/index.mjs";
 import { Kernel, encodeInput, decodeOutcome, decodeRequest, encodeResult } from "../../src/embedding/index.mjs";
 const [kernelPath, fixtureTool, rewrites] = process.argv.slice(2);
 const kernel = await readFile(kernelPath);
-const sha256 = createHash("sha256").update(kernel).digest("hex");
-const image = new Uint8Array(execFileSync(fixtureTool, ["image", "resource"]));
-const resourceRuntime = await readFile(join(rewrites, "resource.kar"));
-const runtimeFamily = {
-  kernel: sha256, guest: createHash("sha256").update(image).digest("hex"),
-  runtime: createHash("sha256").update(resourceRuntime).digest("hex"),
-};
+const { family, cases } = await rewriteCases(kernel, fixtureTool, rewrites);
+const sha256 = family.kernel;
+const image = cases.find(fixture => fixture.name === "resource").guest;
 const meter = await Kernel.create({ bytes: kernel, expectedSha256: sha256 });
 meter.releasePrepared(meter.prepare(image));
 const idleWorking = String(meter.usage().workingLive);
@@ -25,9 +22,8 @@ const server = createServer(async (request, response) => {
     const path = new URL(request.url, "http://localhost").pathname;
     if (path === "/") { response.end("<!doctype html><title>Kosmos Worker conformance</title>"); return; }
     if (path === "/kernel.wasm") { response.setHeader("Content-Type", "application/wasm"); response.end(kernel); return; }
-    if (path === "/resource.kar") { response.end(resourceRuntime); return; }
-    if (path === "/runtime-family.json") { response.end(JSON.stringify(runtimeFamily)); return; }
-    const file = ["/worker.mjs", "/runtime_worker.mjs"].includes(path) ? resolve(import.meta.dirname, path.slice(1)) :
+    if (path === "/runtime-family.json") { response.end(JSON.stringify(family)); return; }
+    const file = ["/worker.mjs", "/runtime_worker.mjs", "/rewrite_sessions.mjs"].includes(path) ? resolve(import.meta.dirname, path.slice(1)) :
       /^\/src\/embedding\/[a-z-]+\.mjs$/.test(path) ? resolve(root, path.slice(1)) : null;
     if (!file) { response.writeHead(404); response.end(); return; }
     response.setHeader("Content-Type", extname(file) === ".mjs" ? "text/javascript" : "application/octet-stream");
@@ -38,9 +34,14 @@ await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const url = `http://127.0.0.1:${server.address().port}/`;
 const results = [];
 try {
+  await nodeSessions(kernel, { family, cases: cases.map(fixture => ({ ...fixture, sessions: 1 })) });
   for (const [engine, type] of [["chromium", chromium], ["firefox", firefox]]) {
-    const browser = await type.launch({ headless: true });
+    const firefoxHome = engine === "firefox" && process.platform === "darwin" ? join(tmpdir(), "kosmos-firefox-home") : null;
+    if (firefoxHome) await mkdir(firefoxHome, { recursive: true });
+    let browser;
     try {
+      const env = firefoxHome ? { ...process.env, CFFIXED_USER_HOME: firefoxHome } : undefined;
+      browser = await type.launch({ headless: true, env });
       const page = await browser.newPage();
       await page.goto(url);
       await page.evaluate(() => {
@@ -58,25 +59,14 @@ try {
         return { id, result: await window.workerCall(id, payload) };
       }, payload);
       const terminate = id => page.evaluate(id => { window.workers.get(id).terminate(); window.workers.delete(id); }, id);
-      const hosted = await page.evaluate(async image => {
-        const id = window.nextWorker++;
-        const worker = new Worker("/runtime_worker.mjs", { type: "module" });
-        window.workers.set(id, worker);
-        try {
-          const artifact = new Uint8Array(await (await fetch("/resource.kar")).arrayBuffer());
-          const prepared = await window.workerCall(id, { op: "prepare", guest: new Uint8Array(image), artifact });
-          if (prepared.error) return prepared;
-          const info = await window.workerCall(id, { op: "runtimeInfo", handle: prepared.value });
-          await window.workerCall(id, { op: "release", prepared: prepared.value });
-          return info;
-        } finally {
-          worker.terminate();
-          window.workers.delete(id);
-        }
-      }, Array.from(image));
-      assert.equal(hosted.error, undefined);
-      assert.equal(hosted.value.executor, "compiled");
-      assert.equal(hosted.value.artifact, runtimeFamily.runtime);
+      const rewritten = {};
+      for (const fixture of cases) {
+        rewritten[fixture.name] = await page.evaluate(async fixture => {
+          const { runSessions } = await import("/rewrite_sessions.mjs");
+          return runSessions(() => new Worker("/runtime_worker.mjs", { type: "module" }), fixture);
+        }, fixture);
+      }
+      console.error(engine, "rewritten workers", JSON.stringify(rewritten));
       const rejected = await start({ op: "start", sha256: "0".repeat(64), image: Array.from(image) });
       assert.equal(rejected.result.error, "WORLD_KERNEL_IDENTITY_INVALID");
       await terminate(rejected.id);
@@ -145,9 +135,9 @@ try {
       assert.deepEqual(new Uint8Array(continued.result.output), expectedReplay);
       assert.equal(continued.result.workingLive, idleWorking);
       await terminate(continued.id);
-      results.push({ engine, version: browser.version(), workersDestroyed: 10,
+      results.push({ engine, version: browser.version(), workersDestroyed: 13, rewritten,
         retainedScopedComputations: 2, restoredDiagnosticReplays: 1 });
-    } finally { await browser.close(); }
+    } finally { await browser?.close(); }
   }
 } finally { await new Promise(resolve => server.close(resolve)); }
 console.log(JSON.stringify({ check: "real browser Worker/native/fresh Worker transfer", kernelSha256: sha256, results }));

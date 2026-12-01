@@ -31,7 +31,7 @@ export function requireCompiledCoverage(compiled) {
   assert.ok(compiled > 0n, `expected positive compiled coverage, got ${compiled}`);
 }
 
-export async function runRecursive(kosmos, kernel, fields, issuer) {
+export async function runRecursive(kosmos, kernel, fields, issuer, peer) {
   const runtimeSha256 = sha256(fields.artifact);
   const guestSha256 = sha256(fields.guest);
   const approve = request => {
@@ -40,6 +40,7 @@ export async function runRecursive(kosmos, kernel, fields, issuer) {
     return runtimeSha256;
   };
   const outcomes = [];
+  const meters = [];
   let compiled = 0n, records = 0, lastSequence = -1n, replay, replayPrepared;
   if (issuer !== undefined) {
     replay = await kosmos.Kernel.create({ bytes: kernel.bytes, expectedSha256: kernel.sha256 });
@@ -55,10 +56,14 @@ export async function runRecursive(kosmos, kernel, fields, issuer) {
     lastSequence = event.key.sequence;
     assert.deepEqual(event.pair, executing.pair);
     assert.ok(event.record.byteLength > 0);
-    const verdict = replay.replay(replayPrepared, event.record);
+    assert.equal(kosmos.recordContract(event.record), "kosmos.certification/3");
+    const bytes = replay.replayBytes(replayPrepared, event.record);
+    if (peer) peer.compare(String(event.key.sequence), event, bytes);
+    const verdict = kosmos.decodeVerdict(bytes);
     assert.equal(verdict.verdict, "agreement");
     assert.equal(verdict.issuer, issuer);
     assert.equal(verdict.sequence, lastSequence);
+    assert.ok(verdict.step > 0n);
     assert.deepEqual(verdict.pair, pairBytes(event.pair));
     compiled += verdict.compiled;
     records++;
@@ -74,6 +79,10 @@ export async function runRecursive(kosmos, kernel, fields, issuer) {
   do {
     assert.ok(outcomes.length < 4096);
     const bytes = await host.handle({ op: "drive", session, quantum: 7, allowance, checkpoint: true });
+    const meter = await host.handle({ op: "metered", session });
+    assert.ok(meter.work > 0n);
+    assert.equal(meter.remainder + meter.work, allowance);
+    meters.push(meter.work);
     outcomes.push(bytes);
     if (issuer !== undefined) assert.equal(records, outcomes.length);
     kind = kosmos.decodeOutcome(bytes).kind;
@@ -81,7 +90,7 @@ export async function runRecursive(kosmos, kernel, fields, issuer) {
   assert.equal(kind, "completed");
   await host.handle({ op: "close", session });
   if (replay) replay.releasePrepared(replayPrepared);
-  return { planned, executing, compiled, outcomes, records };
+  return { planned, executing, compiled, outcomes, meters, records };
 }
 
 function checkCompiled(run) {
@@ -140,6 +149,18 @@ async function checkRefusals(kosmos, kernel, c1, c2, resource, rootDigest) {
   approved = first;
   await allPreparationSlots(() => host.handle({ op: "prepare", ...c1 }),
     prepared => host.handle({ op: "release", prepared }));
+  const staged = [];
+  const prepareRuntime = kosmos.Kernel.prototype.prepareRuntime;
+  kosmos.Kernel.prototype.prepareRuntime = function (request) {
+    staged.push({ expectedSha256: request.expectedSha256, approvedRoots: [...request.approvedRoots] });
+    return prepareRuntime.call(this, request);
+  };
+  try {
+    await host.handle({ op: "release", prepared: await host.handle({ op: "prepare", ...c1 }) });
+  } finally {
+    kosmos.Kernel.prototype.prepareRuntime = prepareRuntime;
+  }
+  assert.deepEqual(staged, [{ expectedSha256: first, approvedRoots: [first] }]);
 
   const raw = await kosmos.Kernel.create({ bytes: kernel.bytes, expectedSha256: kernel.sha256 });
   raw.setLimits(limits);
@@ -189,11 +210,40 @@ async function checkFence(kosmos, kernel, fields) {
   await imported.handle({ op: "release", prepared: cold });
 }
 
-export async function checkRewritten(kosmos, kernel, directory, guest, resource, rootDigest) {
+async function checkFencedCapture(kosmos, kernel, fields) {
+  const approved = sha256(fields.artifact);
+  const events = [];
+  const host = await kosmos.RuntimeHost.create({
+    kernel, limits, owner, approve: () => approved, capture: () => true, sink: event => events.push(event),
+  });
+  const replay = await kosmos.Kernel.create({ bytes: kernel.bytes, expectedSha256: kernel.sha256 });
+  replay.setLimits(limits);
+  const replayPrepared = replay.prepareRuntime({ ...fields, expectedSha256: approved, approvedRoots: [approved] });
+  const prepared = await host.handle({ op: "prepare", ...fields });
+  const session = await host.handle({ op: "start", prepared, initialArgs });
+  const resident = await host.handle({ op: "runtimeInfo", handle: session });
+  assert.equal(resident.executor, "compiled");
+  await host.handle({ op: "drive", session, quantum: 7 });
+  await host.fence(pairBytes(resident.pair));
+  await host.handle({ op: "drive", session, quantum: 7 });
+  assert.equal((await host.handle({ op: "runtimeInfo", handle: session })).executor, "base");
+  assert.deepEqual(events.map(event => event.pair), [resident.pair, null]);
+  const verdicts = events.map(event => replay.replay(replayPrepared, event.record));
+  assert.deepEqual(verdicts.map(verdict => verdict.verdict), ["agreement", "agreement"]);
+  assert.deepEqual(verdicts[0].pair, pairBytes(resident.pair));
+  assert.equal(verdicts[1].pair, null);
+  assert.equal(verdicts[1].compiled, 0n);
+  await host.handle({ op: "discard", session });
+  await host.handle({ op: "release", prepared });
+  replay.releasePrepared(replayPrepared);
+}
+
+export async function checkRewritten(kosmos, kernel, directory, guest, resource, rootDigest, files) {
   const c1 = { guest, artifact: await readFile(join(directory, "c1.kar")) };
   const c2 = { guest, artifact: await readFile(join(directory, "c2.kar")) };
   await checkRefusals(kosmos, kernel, c1, c2, resource, rootDigest);
-  const first = await runRecursive(kosmos, kernel, c1, owner);
+  const peer = files.subject("c1", c1);
+  const first = await runRecursive(kosmos, kernel, c1, owner, peer);
   checkCompiled(first);
   checkCompiled(await runRecursive(kosmos, kernel, c2, owner));
   const base = await runRecursive(kosmos, kernel, c1);
@@ -201,9 +251,18 @@ export async function checkRewritten(kosmos, kernel, directory, guest, resource,
   assert.equal(base.executing.executor, "base");
   assert.equal(base.compiled, 0n);
   assert.deepEqual(base.outcomes, first.outcomes);
+  assert.deepEqual(base.meters, first.meters);
   await checkFence(kosmos, kernel, c1);
+  await checkFencedCapture(kosmos, kernel, c1);
   const { checkCapture } = await import("./runtime_host_capture.mjs");
-  await checkCapture(kosmos, kernel, c1);
+  const retried = await checkCapture(kosmos, kernel, c1);
+  const replay = await kosmos.Kernel.create({ bytes: kernel.bytes, expectedSha256: kernel.sha256 });
+  replay.setLimits(limits);
+  const prepared = replay.prepareRuntime({ ...c1, expectedSha256: retried.runtimeSha256, approvedRoots: [retried.runtimeSha256] });
+  const verdict = replay.replayBytes(prepared, retried.record);
+  assert.equal(kosmos.decodeVerdict(verdict).verdict, "agreement");
+  peer.compare("retry", retried, verdict);
+  replay.releasePrepared(prepared);
 }
 
 if (!isMainThread && workerData?.check === "extracted runtime host") {
