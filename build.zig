@@ -333,21 +333,28 @@ const Dependencies = struct {
 
 fn configureRecoveryPrefetch(b: *std.Build, options: Options, deps: Dependencies) void {
     const prefetch = b.step("prefetch-recovery", "Install both pinned Horos sources for --system");
-    const ordinary = .{ deps.source, options.package.dependencies.horos.hash };
-    const recovery = .{ deps.recovery_source, options.package.horos_recovery.hash };
-    const packages = if (comptime std.mem.eql(
-        u8,
-        options.package.horos_recovery.hash,
-        options.package.dependencies.horos.hash,
-    )) .{ordinary} else .{ ordinary, recovery };
-    inline for (packages) |package| {
-        const install = b.addInstallDirectory(.{
-            .source_dir = package[0],
-            .install_dir = .prefix,
-            .install_subdir = package[1],
-        });
-        prefetch.dependOn(&install.step);
-    }
+    installHoros(b, prefetch, deps.source, options.package.dependencies.horos.hash);
+    if (comptime sharedHoros(options.package)) {
+        deps.recovery_source.addStepDependencies(prefetch);
+    } else installHoros(b, prefetch, deps.recovery_source, options.package.horos_recovery.hash);
+}
+
+fn installHoros(
+    b: *std.Build,
+    prefetch: *std.Build.Step,
+    source: std.Build.LazyPath,
+    hash: []const u8,
+) void {
+    const install = b.addInstallDirectory(.{
+        .source_dir = source,
+        .install_dir = .prefix,
+        .install_subdir = hash,
+    });
+    prefetch.dependOn(&install.step);
+}
+
+fn sharedHoros(comptime package: anytype) bool {
+    return std.mem.eql(u8, package.horos_recovery.hash, package.dependencies.horos.hash);
 }
 
 fn configureDependencies(b: *std.Build, options: Options) ?Dependencies {
@@ -402,7 +409,10 @@ fn configureDependencies(b: *std.Build, options: Options) ?Dependencies {
 
     return .{
         .source = source,
-        .recovery_source = recoverySource(b, options, recovery_override),
+        .recovery_source = if (recovery_override == null and comptime sharedHoros(options.package))
+            source
+        else
+            recoverySource(b, options, recovery_override),
         .data = data,
         .host_data = host_data,
         .public_kosmos = public_kosmos,
