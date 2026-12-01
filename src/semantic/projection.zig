@@ -193,6 +193,16 @@ pub fn schema(comptime T: type, builder: *source.Builder) source.Error!data.prog
     return native.lower(native.info(T), builder);
 }
 
+pub const Lowering = *const fn (*source.Builder) source.Error!data.program.Id;
+
+pub fn lowering(comptime T: type) Lowering {
+    return struct {
+        fn lower(builder: *source.Builder) source.Error!data.program.Id {
+            return schema(T, builder);
+        }
+    }.lower;
+}
+
 pub fn programBytes(a: std.mem.Allocator, admitted: *const data.program_image.Admitted) ![]u8 {
     return encodeProgram(a, admitted, .public);
 }
