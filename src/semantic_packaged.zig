@@ -3,9 +3,9 @@
 //! These fingerprints select that checked content; they are not derivation proof.
 const std = @import("std");
 pub const bytes = @embedFile("semantic-core.kar");
-pub const horos_package = "horos-9.0.0-flclaNrFXQAE47dyNC6wM0d3q2u5vUvZ5ISK3Mw5zStb";
+pub const horos_package = "horos-9.0.0-flclaAlGXwAdqS16S9ij4BcDe7ATSavi_X3JX9EsDEup";
 pub const source_sha256 = "dd7dd60130f84792a95407243dd557e33fba15d710d0d1ad2aaa01214f070c48";
-pub const artifact_sha256 = "d180939696eb1e3cc78a20f5764e878823e4e3d40531490507139f38bef0e70b";
+pub const artifact_sha256 = "330818900ade50de582a25a712c6df4653565cec094422e9b9da1e21f8d6fa6d";
 
 pub fn check(selected_horos: []const u8) !void {
     if (!std.mem.eql(u8, selected_horos, horos_package) or

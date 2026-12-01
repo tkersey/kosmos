@@ -994,6 +994,9 @@ pub const Session = struct {
                 const output = switch (destination) {
                     .none => null,
                     .allocate => |a| try a.dupe(u8, state),
+                    .allocate_if_granted => |a| a.dupe(u8, state) catch |err| switch (err) {
+                        error.OutOfMemory => null,
+                    },
                     .buffer => |buffer| copy: {
                         if (buffer.len < state.len) return error.Capacity;
                         @memmove(buffer[0..state.len], state);

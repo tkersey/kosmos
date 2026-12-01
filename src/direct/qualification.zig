@@ -4,10 +4,10 @@ const artifact = @import("../semantic/artifact.zig");
 const core = @import("../semantic/session.zig");
 const trusted = @import("../semantic/trusted.zig");
 pub const artifact_sha256 = hex(
-    "d180939696eb1e3cc78a20f5764e878823e4e3d40531490507139f38bef0e70b",
+    "330818900ade50de582a25a712c6df4653565cec094422e9b9da1e21f8d6fa6d",
 );
 pub const test_artifact_sha256 = hex(
-    "d180939696eb1e3cc78a20f5764e878823e4e3d40531490507139f38bef0e70b",
+    "330818900ade50de582a25a712c6df4653565cec094422e9b9da1e21f8d6fa6d",
 );
 
 fn hex(comptime value: []const u8) artifact.Digest {

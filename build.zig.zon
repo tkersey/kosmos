@@ -4,13 +4,13 @@
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0xda7fbe49074dc2bd,
     .horos_recovery = .{
-        .url = "https://github.com/tkersey/horos/archive/eb9974a0a290131c52b7b22c22f03a8de742d923.tar.gz",
-        .hash = "horos-9.0.0-flclaNrFXQAE47dyNC6wM0d3q2u5vUvZ5ISK3Mw5zStb",
+        .url = "https://github.com/tkersey/horos/archive/d79310bb9a75f6693828ca2a4af0b6bacac8475a.tar.gz",
+        .hash = "horos-9.0.0-flclaAlGXwAdqS16S9ij4BcDe7ATSavi_X3JX9EsDEup",
     },
     .dependencies = .{
         .horos = .{
-            .url = "https://github.com/tkersey/horos/archive/eb9974a0a290131c52b7b22c22f03a8de742d923.tar.gz",
-            .hash = "horos-9.0.0-flclaNrFXQAE47dyNC6wM0d3q2u5vUvZ5ISK3Mw5zStb",
+            .url = "https://github.com/tkersey/horos/archive/d79310bb9a75f6693828ca2a4af0b6bacac8475a.tar.gz",
+            .hash = "horos-9.0.0-flclaAlGXwAdqS16S9ij4BcDe7ATSavi_X3JX9EsDEup",
             .lazy = true,
         },
     },
