@@ -496,7 +496,7 @@ fn cumulative(costs: construction.UnitCosts) struct { decode: u64, fold: u64 } {
     return .{ .decode = decode, .fold = fold };
 }
 
-test "every lineage within the step ceiling accepted at its cumulative work threshold still passes" {
+test "a lineage within steps accepted at its cumulative work threshold still passes" {
     const thresholds = [_]u64{
         6_971_019, 10_963_670, 14_401_671, 50_852_435, 39_607_028, 56_874_896,
     };
@@ -1404,7 +1404,11 @@ fn deriveWithPolicy(
     return host.deriveRecord(ancestor, output, guest, proposal, policy);
 }
 
-fn nextProposal(arena: std.mem.Allocator, fx: *const Fixture, index: usize) !compiler.RecordProposal {
+fn nextProposal(
+    arena: std.mem.Allocator,
+    fx: *const Fixture,
+    index: usize,
+) !compiler.RecordProposal {
     const parent = fx.chain[index];
     var held = try trusted.Artifact.init(lasting, parent, artifact.digest(parent));
     defer held.deinit();
