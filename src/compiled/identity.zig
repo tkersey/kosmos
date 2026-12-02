@@ -48,7 +48,13 @@ pub fn over(
     return hash.finalResult();
 }
 
+const own_ahead = own: {
+    @setEvalBranchQuota(1_000_000);
+    break :own aheadOf(options.digest, builtin.zig_version_string, @tagName(builtin.mode));
+};
+
 pub fn ahead(tier_digest: [32]u8) [32]u8 {
+    if (std.mem.eql(u8, &tier_digest, &options.digest)) return own_ahead;
     return aheadOf(tier_digest, builtin.zig_version_string, @tagName(builtin.mode));
 }
 
