@@ -3030,16 +3030,18 @@ fn configureAheadChecks(
     const root = publication.sources(b, "test_ahead.zig");
     root.addImport("ahead_registry", aheadRegistry(b, generator, packaged, true));
     const corpus_module = publication.sources(b, "test_ahead_corpus.zig");
-    const unapproved: []const AheadRoot = &.{.{
-        .path = b.path("test/direct/release-9.3.0/semantic-core.kar"),
-        .name = "07f2541d7237f57c684f7654eebba77339831ecc39ba8ae4b3a9142bd4c4e761",
-    }};
-    corpus_module.addImport("ahead_registry", aheadRegistry(b, generator, unapproved, false));
+    corpus_module.addImport("ahead_registry", aheadRegistry(b, null, &.{}, false));
     const corpus = b.addRunArtifact(generator);
     corpus.addArgs(&.{ "corpus:0", "64" });
     const corpus_tables = corpus.addOutputFileArg("ahead_corpus.zon");
     corpus_module.addAnonymousImport("ahead_corpus", .{ .root_source_file = corpus_tables });
-    const all = b.step("check-ahead", "Check both ahead-of-time lanes");
+    const approval = publication.sources(b, "test_ahead_approval.zig");
+    const unapproved: []const AheadRoot = &.{.{
+        .path = b.path("test/direct/release-9.3.0/semantic-core.kar"),
+        .name = "07f2541d7237f57c684f7654eebba77339831ecc39ba8ae4b3a9142bd4c4e761",
+    }};
+    approval.addImport("ahead_registry", aheadRegistry(b, generator, unapproved, false));
+    const all = b.step("check-ahead", "Check every ahead-of-time lane");
     const Lane = struct { name: []const u8, description: []const u8, module: *std.Build.Module };
     const lanes = [_]Lane{
         .{
@@ -3049,8 +3051,13 @@ fn configureAheadChecks(
         },
         .{
             .name = "check-ahead-corpus",
-            .description = "Check the corpus and an approved root in both forms against base and T",
+            .description = "Check the compiled fuzz corpus in both forms against base and T",
             .module = corpus_module,
+        },
+        .{
+            .name = "check-ahead-approval",
+            .description = "Check an unapproved and an approved compiled-in root",
+            .module = approval,
         },
     };
     for (lanes) |lane| {

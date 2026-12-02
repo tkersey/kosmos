@@ -193,10 +193,12 @@ certifier, keyed by pair.
   which fills every dead window slot at each exit, records the rolling (block,
   transitions) trace on both tiers, and runs `src/compiled/ahead_tests.zig` and
   `src/compiled/ahead_certification_tests.zig`. `zig build check-ahead-corpus`
-  compiles the fuzz corpus's tables in both forms and the Kosmos 9.3.0 core in the
-  shipped plain form, and runs `src/compiled/ahead_corpus_tests.zig`,
-  `src/compiled/ahead_admission_tests.zig` and `src/compiled/ahead_plain_tests.zig`. Each runs in its own lane, and
-  `zig build check-ahead` runs both.
+  compiles the fuzz corpus's tables in both forms with no root compiled in, and
+  runs `src/compiled/ahead_corpus_tests.zig`. `zig build check-ahead-approval`
+  compiles the Kosmos 9.3.0 core in the shipped plain form, and runs
+  `src/compiled/ahead_admission_tests.zig` and `src/compiled/ahead_plain_tests.zig`.
+  Each runs in its own lane, so no lane compiles two roots' tables, and
+  `zig build check-ahead` runs all three.
 - `zig build ahead-bench` installs the selected root's ahead-of-time replay and
   benchmark (`screen-replay`, `screen-sample`; forms `base`, `t`, `t2`, `a`).
 - The configuration check runs whenever `zig build` configures
