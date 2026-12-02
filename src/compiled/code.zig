@@ -14,7 +14,6 @@ const checked_image = @import("checked_image.zig");
 const seal = @import("seal.zig");
 const literals = @import("literals.zig");
 const ahead = @import("ahead.zig");
-const Engine = @import("engine.zig").Engine;
 const Budget = @import("../interpreter_v2/allocation_budget.zig").Budget;
 pub const Role = contracts.Role;
 pub const Error = lower.Error || verify.Error ||
@@ -46,6 +45,7 @@ const Attempt = struct {
 pub const Test = if (builtin.is_test) struct {
     pub threadlocal var alter: ?*const fn (Role, *lower.Compiled) void = null;
     pub threadlocal var alter_projector: ?*const fn (*lower.Compiled) void = null;
+    pub threadlocal var bind_ahead: bool = true;
 } else void;
 
 pub const Absent = struct {
@@ -84,7 +84,7 @@ pub const Code = struct {
     compiler: [32]u8,
     references: std.atomic.Value(usize) = .init(1),
     projected: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
-    ahead: [2]?Engine.Ahead = .{ null, null },
+    ahead: ?ahead.Pair = null,
 
     pub fn create(
         allocator: std.mem.Allocator,
@@ -128,26 +128,21 @@ pub const Code = struct {
                 return null;
             };
             code.admission = core;
-            code.ahead = code.bindAhead(allocator);
+            code.ahead = code.bindAhead();
         }
         refusal.* = null;
         return code;
     }
 
-    fn bindAhead(self: *const Code, allocator: std.mem.Allocator) [2]?Engine.Ahead {
-        if (ahead.entries.len == 0) return .{ null, null };
-        const identity = self.artifact orelse return .{ null, null };
-        const projector = self.roleImage(.projector) orelse return .{ null, null };
-        const plan = self.code_digest;
-        const main = ahead.bind(allocator, identity, plan, .main, self.main) catch |err|
-            switch (err) {
-                error.OutOfMemory, error.InvalidState, error.LimitExceeded => null,
-            };
-        const helper = ahead.bind(allocator, identity, plan, .projector, projector) catch |err|
-            switch (err) {
-                error.OutOfMemory, error.InvalidState, error.LimitExceeded => null,
-            };
-        return .{ main, helper };
+    pub fn bindAhead(self: *const Code) ?ahead.Pair {
+        if (builtin.is_test and !Test.bind_ahead) return null;
+        const identity = self.artifact orelse return null;
+        const projector = self.roleImage(.projector) orelse return null;
+        return ahead.bind(identity, self.code_digest, self.main, projector);
+    }
+
+    pub fn runners(self: *const Code, eligible: bool) ?ahead.Pair {
+        return if (eligible) self.ahead else null;
     }
 
     pub fn aheadCompiler(self: *const Code) [32]u8 {

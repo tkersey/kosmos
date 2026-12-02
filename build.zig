@@ -3018,14 +3018,41 @@ fn configureAhead(
     bench.root_module.addOptions("kosmos_selection", dependencies.selection);
     b.step("ahead-bench", "Install the packaged root's ahead-of-time replay and benchmark")
         .dependOn(&b.addInstallArtifact(bench, .{}).step);
-    const module = publication.sources(b, "test_ahead.zig");
-    module.addImport("ahead_registry", aheadRegistry(b, generator, packaged, true));
+    configureAheadChecks(b, generator, publication, packaged);
+}
+
+fn configureAheadChecks(
+    b: *std.Build,
+    generator: *std.Build.Step.Compile,
+    publication: Publication,
+    packaged: []const AheadRoot,
+) void {
+    const root = publication.sources(b, "test_ahead.zig");
+    root.addImport("ahead_registry", aheadRegistry(b, generator, packaged, true));
+    const corpus_module = publication.sources(b, "test_ahead_corpus.zig");
+    corpus_module.addImport("ahead_registry", aheadRegistry(b, generator, &.{}, true));
     const corpus = b.addRunArtifact(generator);
     corpus.addArgs(&.{ "corpus:0", "64" });
     const corpus_tables = corpus.addOutputFileArg("ahead_corpus.zon");
-    module.addAnonymousImport("ahead_corpus", .{ .root_source_file = corpus_tables });
-    const tests = b.addRunArtifact(b.addTest(.{ .root_module = module }));
-    tests.has_side_effects = true;
-    b.step("check-ahead", "Check the packaged root's ahead-of-time form against T in lockstep")
-        .dependOn(&tests.step);
+    corpus_module.addAnonymousImport("ahead_corpus", .{ .root_source_file = corpus_tables });
+    const all = b.step("check-ahead", "Check both ahead-of-time lanes");
+    const Lane = struct { name: []const u8, description: []const u8, module: *std.Build.Module };
+    const lanes = [_]Lane{
+        .{
+            .name = "check-ahead-root",
+            .description = "Check the packaged root's ahead-of-time form against T in lockstep",
+            .module = root,
+        },
+        .{
+            .name = "check-ahead-corpus",
+            .description = "Check the compiled fuzz corpus's ahead-of-time form against base",
+            .module = corpus_module,
+        },
+    };
+    for (lanes) |lane| {
+        const tests = b.addRunArtifact(b.addTest(.{ .root_module = lane.module }));
+        tests.has_side_effects = true;
+        b.step(lane.name, lane.description).dependOn(&tests.step);
+        all.dependOn(&tests.step);
+    }
 }

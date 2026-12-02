@@ -33,8 +33,8 @@ fn artifactOf(host: *Host, prepared: boundary.Prepared) ![32]u8 {
     return (try Certification.describePrepared(host, prepared)).artifact;
 }
 
-fn armedRecord(host: *Host, resident: boundary.Resident) ![]u8 {
-    const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
+fn armedRecord(host: *Host, resident: boundary.Resident, sequence: u64) ![]u8 {
+    const key: Certification.Key = .{ .issuer = issuer, .sequence = sequence };
     try Certification.arm(host, resident, key);
     const published = try host.publish(resident, .{ .encoded = a }, .none, .{
         .quantum = w6.quantum,
@@ -55,7 +55,18 @@ fn flipped(record: []const u8) ![]u8 {
     return projection.encode(attempts.Record, a, value);
 }
 
-test "the ahead-of-time pair differs from T's and both certify W6 agreement on their own pair" {
+fn agreement(host: *Host, prepared: boundary.Prepared, sequence: u64) !Certification.Pair {
+    const resident = try restore(host, prepared);
+    defer host.discardResident(resident) catch @panic("agreement resident");
+    const record = try armedRecord(host, resident, sequence);
+    defer a.free(record);
+    const replayed = try Certification.replay(host, prepared, a, record, std.math.maxInt(u64));
+    const verdict = replayed.verdict.?;
+    try std.testing.expect(verdict == .agreement);
+    return verdict.agreement.pair.?;
+}
+
+test "the ahead-of-time pair differs from T's and each certifies W6 agreement on its own pair" {
     const host = try Host.create(a, .{ .prepared = 1, .resident = 2, .runtime = 0 });
     defer host.destroy() catch @panic("pair Host");
     try Certification.attach(host, issuer);
@@ -65,16 +76,15 @@ test "the ahead-of-time pair differs from T's and both certify W6 agreement on t
     const planned = (try Certification.planned(host, prepared)).?;
     try std.testing.expectEqualSlices(u8, &fixed(), &planned.compiler);
     try std.testing.expect(!std.mem.eql(u8, &tier(), &fixed()));
-    const resident = try restore(host, prepared);
-    defer host.discardResident(resident) catch @panic("pair resident");
-    const record = try armedRecord(host, resident);
-    defer a.free(record);
-    const replayed = try Certification.replay(host, prepared, a, record, std.math.maxInt(u64));
-    const verdict = replayed.verdict.?;
-    try std.testing.expect(verdict == .agreement);
-    try std.testing.expectEqualSlices(u8, &fixed(), &verdict.agreement.pair.?.compiler);
+    const ahead_pair = try agreement(host, prepared, 1);
+    try std.testing.expectEqualSlices(u8, &fixed(), &ahead_pair.compiler);
     try std.testing.expect(!try Certification.fenced(host, pairOf(artifact, fixed())));
     try std.testing.expect(!try Certification.fenced(host, pairOf(artifact, tier())));
+    try Certification.importFence(host, pairOf(artifact, fixed()));
+    const tier_pair = try agreement(host, prepared, 2);
+    try std.testing.expectEqualSlices(u8, &tier(), &tier_pair.compiler);
+    try std.testing.expectEqualSlices(u8, &ahead_pair.artifact, &tier_pair.artifact);
+    try std.testing.expectEqualSlices(u8, &ahead_pair.code, &tier_pair.code);
 }
 
 test "an injected ahead-of-time discrepancy mints exactly one fence and later residents run T" {
@@ -86,7 +96,7 @@ test "an injected ahead-of-time discrepancy mints exactly one fence and later re
     const artifact = try artifactOf(host, prepared);
     const resident = try restore(host, prepared);
     defer host.discardResident(resident) catch @panic("discrepancy resident");
-    const record = try armedRecord(host, resident);
+    const record = try armedRecord(host, resident, 1);
     defer a.free(record);
     const altered = try flipped(record);
     defer a.free(altered);
@@ -133,4 +143,30 @@ test "an ahead-of-time fence leaves the T pair eligible for new preparations" {
     try std.testing.expectEqual(.compiled, (try Diagnostics.physical(host, resident)).executor);
     const executing = (try Certification.executing(host, resident)).?;
     try std.testing.expectEqualSlices(u8, &tier(), &executing.compiler);
+}
+
+test "a T fence retires ahead-of-time code from running residents whose records name its pair" {
+    const host = try Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 0 });
+    defer host.destroy() catch @panic("running fence Host");
+    try Certification.attach(host, issuer);
+    const prepared = try host.prepare(a, w6.image, .core);
+    defer host.releasePrepared(prepared) catch @panic("running fence preparation");
+    const artifact = try artifactOf(host, prepared);
+    const resident = try restore(host, prepared);
+    defer host.discardResident(resident) catch @panic("running fence resident");
+    const executing = (try Certification.executing(host, resident)).?;
+    try std.testing.expectEqualSlices(u8, &fixed(), &executing.compiler);
+    const record = try armedRecord(host, resident, 1);
+    defer a.free(record);
+    var decoded = try attempts.read(a, record);
+    defer decoded.deinit();
+    try std.testing.expectEqualSlices(u8, &fixed(), &decoded.value.pair.?.compiler);
+    try Certification.importFence(host, pairOf(artifact, tier()));
+    try std.testing.expect(try Certification.fenced(host, pairOf(artifact, fixed())));
+    const published = try host.publish(resident, .{ .encoded = a }, .none, .{
+        .quantum = w6.quantum,
+    }).result;
+    defer a.free(published.outcome.encoded);
+    try std.testing.expectEqual(.base, (try Diagnostics.physical(host, resident)).executor);
+    try std.testing.expectEqual(null, try Certification.executing(host, resident));
 }

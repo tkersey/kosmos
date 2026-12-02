@@ -328,7 +328,8 @@ pub const Session = struct {
             &executor.heap,
             self.limits.main,
         );
-        executor.main.ahead = if (self.ahead) self.code.ahead[0] else null;
+        const runners = self.code.runners(self.ahead);
+        executor.main.ahead = if (runners) |pair| pair.main else null;
         executor.projector = null;
         if (self.code.roleImage(.projector)) |helper| {
             executor.projector = engine.Engine.dormant(
@@ -337,7 +338,7 @@ pub const Session = struct {
                 &executor.heap,
                 self.limits.projector,
             );
-            executor.projector.?.ahead = if (self.ahead) self.code.ahead[1] else null;
+            executor.projector.?.ahead = if (runners) |pair| pair.projector else null;
         }
         self.executor = executor;
         return executor;

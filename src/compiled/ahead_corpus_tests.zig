@@ -1,0 +1,224 @@
+// Copyright (c) 2026 World contributors. MIT license.
+const std = @import("std");
+const data = @import("horos_data");
+const kci = @import("kci.zig");
+const engine = @import("engine.zig");
+const tables = @import("tables.zig");
+const plan = @import("ahead_plan.zig");
+const ahead = @import("ahead.zig");
+const a = std.testing.allocator;
+
+const fuzz = @import("fuzz.zig");
+const generate = @import("generate.zig");
+const lower = @import("lower.zig");
+const corpus: []const tables.Corpus = @import("ahead_corpus");
+
+fn bound(comptime entry: *const tables.Corpus) !void {
+    var prng = std.Random.DefaultPrng.init(entry.seed);
+    var case = try generate.case(a, prng.random(), .{});
+    defer case.deinit(a);
+    const admitted = try data.program_image.Admitted.decode(a, case.image);
+    defer admitted.deinit();
+    const lowered = try lower.compile(a, admitted, .{});
+    defer lowered.deinit();
+    try std.testing.expect(plan.matches(&entry.tables, lowered));
+}
+
+test "the compiled fuzz corpus agrees with base under ahead-of-time code and covers each exit" {
+    ahead.coverage = .{};
+    var tally: fuzz.Tally = .{};
+    var present: std.EnumSet(kci.Code) = .empty;
+    inline for (corpus) |*entry| {
+        try bound(entry);
+        for (entry.tables.ops) |op| present.insert(op.code);
+        const run = ahead.Skeleton(&entry.tables, .trapped).run;
+        try fuzz.differential(a, entry.seed, .{}, .{ .ahead = run }, &tally);
+    }
+    try std.testing.expectEqual(corpus.len, tally.programs);
+    var missing = present;
+    missing.setIntersection(ahead.coverage.codes.complement());
+    var exits = ahead.coverage.exits.iterator();
+    std.debug.print("corpus {d} programs, exits:", .{corpus.len});
+    while (exits.next()) |exit| std.debug.print(" {t}", .{exit});
+    std.debug.print(", unexecuted codes {d}\n", .{missing.count()});
+    try std.testing.expectEqual(0, missing.count());
+    inline for (.{ .fuel, .fault, .call, .returned, .completed, .perform }) |exit|
+        try std.testing.expect(ahead.coverage.exits.contains(exit));
+}
+
+const repr = @import("repr.zig");
+const codec = @import("codec.zig");
+const budgets = [_]u64{ 1, 2, 3, 4, 5, 7, 9, 12, 16, 24, 32, 48, 64, 1 << 24 };
+
+const Walk = struct {
+    compiled: *const lower.Compiled,
+    derived: *const plan.Derived,
+    machines: *[2]engine.Engine,
+    heaps: *[2]repr.Heap,
+    random: std.Random,
+    bytes: std.ArrayList(u8) = .empty,
+    encoded: [2]std.ArrayList(u8) = .{ .empty, .empty },
+    exits: std.EnumSet(ahead.Departure) = .empty,
+    slots: u64 = 0,
+
+    fn deinit(self: *Walk) void {
+        self.bytes.deinit(a);
+        for (&self.encoded) |*list| list.deinit(a);
+    }
+
+    fn step(self: *Walk, budget: u64) !bool {
+        var results: [2]engine.Error!engine.Outcome = undefined;
+        for (self.machines, &results) |*machine, *result| result.* = machine.run(budget);
+        const outcome = results[0] catch |err| return self.stopped(err, results[1]);
+        const other = try results[1];
+        if (std.meta.activeTag(outcome) != std.meta.activeTag(other)) return error.ExitMismatch;
+        try self.frames();
+        return switch (outcome) {
+            .requested => |request| self.parked(request.effect),
+            .yielded => self.yielded(),
+            .failed => self.failed(),
+            .completed => false,
+        };
+    }
+
+    fn stopped(self: *Walk, err: anyerror, other: engine.Error!engine.Outcome) !bool {
+        if (other) |_| return error.ExitMismatch else |mirror| {
+            if (mirror != err) return error.ExitMismatch;
+        }
+        if (err != error.FuelExhausted) return false;
+        try self.frames();
+        _ = try self.same("transitions");
+        const entering = self.machines[1].entering;
+        try self.agree(self.machines[0].depth, self.derived.live[entering], &.{});
+        self.exits.insert(.fuel);
+        return false;
+    }
+
+    fn same(self: *Walk, comptime field: []const u8) !@FieldType(engine.Engine, field) {
+        const value = @field(self.machines[0], field);
+        if (value != @field(self.machines[1], field)) return error.ExitMismatch;
+        return value;
+    }
+
+    fn frames(self: *Walk) !void {
+        const depth = self.machines[0].depth;
+        if (depth != self.machines[1].depth) return error.ExitMismatch;
+        for (0..depth + 1) |index| {
+            const frame = self.machines[0].frames[index];
+            if (!std.meta.eql(frame, self.machines[1].frames[index])) return error.ExitMismatch;
+            if (index == 0) continue;
+            try self.agree(index - 1, self.derived.spills[frame.site], &.{});
+            self.exits.insert(.call);
+        }
+    }
+
+    fn parked(self: *Walk, effect: u32) !bool {
+        const site = try self.same("site");
+        try self.agree(self.machines[0].depth, self.derived.spills[site], &.{});
+        self.exits.insert(.perform);
+        const schema = self.compiled.program.effects[effect].result;
+        self.bytes.clearRetainingCapacity();
+        try generate.value(a, self.random, self.compiled.program.schemas, schema, &self.bytes);
+        for (self.machines, self.heaps) |*machine, *heap| {
+            var decoder: codec.Codec = .{ .catalog = &self.compiled.catalog, .heap = heap };
+            defer decoder.deinit();
+            const word = try decoder.decode(schema, self.bytes.items);
+            try machine.reply(.{ .word = word, .schema = schema });
+        }
+        return true;
+    }
+
+    fn yielded(self: *Walk) !bool {
+        const entering = try self.same("entering");
+        try self.agree(self.machines[0].depth, self.derived.live[entering], &.{});
+        self.exits.insert(.yield);
+        for (self.machines) |*machine| try machine.resumeYield();
+        return true;
+    }
+
+    fn failed(self: *Walk) !bool {
+        const ip = try self.same("failed_at");
+        const op = self.compiled.image.ops[ip];
+        const drops = op.drops.of(kci.Drop, self.compiled.image.drops);
+        const dropped: []const kci.Drop = if (op.code == .fail) drops else &.{};
+        try self.agree(self.machines[0].depth, self.derived.stops[ip], dropped);
+        self.exits.insert(if (op.code == .fail) .fail else .fault);
+        return false;
+    }
+
+    fn agree(self: *Walk, index: usize, row: kci.Range, dropped: []const kci.Drop) !void {
+        const function = self.machines[0].frames[index].function;
+        const layout = self.compiled.program.functions[function].layout.slots;
+        for (row.of(u32, self.derived.rows.items)) |slot| {
+            const released = for (dropped) |item| {
+                if (item.slot == slot) break true;
+            } else false;
+            if (released) continue;
+            const words = [2]repr.Word{
+                self.machines[0].registersOf(index).get(slot),
+                self.machines[1].registersOf(index).get(slot),
+            };
+            self.slots += 1;
+            if (words[0] == words[1]) continue;
+            if (words[1] == ahead.trap_word) return error.ExitMismatch;
+            for (&self.encoded, words) |*list, word| {
+                list.clearRetainingCapacity();
+                var encoder: codec.Encoder = .{ .catalog = &self.compiled.catalog, .allocator = a };
+                defer encoder.deinit();
+                try encoder.encode(layout[slot], word, list);
+            }
+            if (!std.mem.eql(u8, self.encoded[0].items, self.encoded[1].items))
+                return error.ExitMismatch;
+        }
+    }
+};
+
+const Exits = struct { departures: std.EnumSet(ahead.Departure) = .empty, slots: u64 = 0 };
+
+fn walked(seed: u64, run: engine.Engine.Ahead, budget: u64, exits: *Exits) !void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    var case = try generate.case(a, prng.random(), .{});
+    defer case.deinit(a);
+    const admitted = try data.program_image.Admitted.decode(a, case.image);
+    defer admitted.deinit();
+    const lowered = try lower.compile(a, admitted, .{});
+    defer lowered.deinit();
+    var derived = try plan.Derived.of(a, lowered);
+    defer derived.deinit(a);
+    var heaps: [2]repr.Heap = @splat(.{ .backing = a, .limit_words = 1 << 22 });
+    defer for (&heaps) |*heap| heap.deinit();
+    const limits = (fuzz.Limits{}).engine;
+    var machines: [2]engine.Engine = undefined;
+    machines[0] = try engine.Engine.init(a, lowered, &heaps[0], limits);
+    defer machines[0].deinit();
+    machines[1] = try engine.Engine.init(a, lowered, &heaps[1], limits);
+    defer machines[1].deinit();
+    machines[1].ahead = run;
+    for (&machines, &heaps) |*machine, *heap| {
+        var inputs: [8]repr.Native = undefined;
+        const decoded = try fuzz.arguments(lowered, heap, case.arguments, &inputs);
+        try machine.start(lowered.image.entry, decoded);
+    }
+    var walk: Walk = .{
+        .compiled = lowered,
+        .derived = &derived,
+        .machines = &machines,
+        .heaps = &heaps,
+        .random = prng.random(),
+    };
+    defer walk.deinit();
+    for (0..64) |_| if (!try walk.step(budget)) break;
+    exits.departures.setUnion(walk.exits);
+    exits.slots += walk.slots;
+}
+
+test "every exit leaves T's validated live rows in the window under ahead-of-time code" {
+    var exits: Exits = .{};
+    inline for (corpus) |*entry| {
+        const run = ahead.Skeleton(&entry.tables, .trapped).run;
+        for (budgets) |budget| try walked(entry.seed, run, budget, &exits);
+    }
+    std.debug.print("exit rows: {d} slots compared\n", .{exits.slots});
+    inline for (.{ .fuel, .fault, .call, .perform, .fail, .yield }) |exit|
+        try std.testing.expect(exits.departures.contains(exit));
+}

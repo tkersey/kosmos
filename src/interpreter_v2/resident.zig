@@ -1164,7 +1164,7 @@ pub const Resident = struct {
     pub fn pairOf(outer: *const drivers.Outer) ?Pair {
         if (comptime !@import("../compiled/code.zig").supported) return null;
         const code = outer.code() orelse return null;
-        const ahead = outer.* == .compiled and outer.compiled.ahead and code.ahead[0] != null;
+        const ahead = outer.* == .compiled and code.runners(outer.compiled.ahead) != null;
         return .{
             .artifact = code.artifact orelse return null,
             .compiler = if (ahead) code.aheadCompiler() else code.compiler,

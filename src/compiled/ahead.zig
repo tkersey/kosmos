@@ -48,7 +48,6 @@ pub const Coverage = struct {
 };
 
 pub var coverage: Coverage = .{};
-pub const Role = enum { main, projector };
 
 pub const mode: Mode = if (registry.trap) .trapped else .plain;
 
@@ -211,16 +210,18 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
                         else
                             continue :b jump(L, e, &words, op.alternate),
                         .unpack_product => {
-                            _ = e.unpack(s, op, &words);
+                            _ = e.unpack(s, op, &words, Engine.Stay{}) catch |err|
+                                return exit.stop(err);
                             continue :b label(L, K.edges[op.target].block);
                         },
                         .switch_variant => {
-                            const cases = comptime s.list(u32, op.list);
-                            const case = e.variantCase(s, op, &words) catch |err|
+                            const cases = comptime op.list.of(u32, K.indices);
+                            const case = e.variantTag(s, op, &words) catch |err|
                                 return exit.stop(err);
                             switch (case) {
                                 inline 0...cases.len - 1 => |t| {
-                                    _ = e.variantEdge(s, op, t, &words);
+                                    _ = e.variantCase(s, op, t, &words, Engine.Stay{}) catch |err|
+                                        return exit.stop(err);
                                     continue :b label(L, K.edges[cases[t]].block);
                                 },
                                 else => return exit.stop(error.InvalidState),
@@ -228,7 +229,8 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
                         },
                         .tail_call => if (comptime op.target == f) {
                             var buffer: [op.operands.len]Word = undefined;
-                            _ = e.replace(s, op, frame, frame, &buffer) catch |err|
+                            const arguments: Engine.Locals = .{ .words = &buffer };
+                            _ = e.replace(s, op, frame, frame, arguments, Engine.Stay{}) catch |err|
                                 return exit.stop(err);
                             mark(.local_tail);
                             continue :b label(L, K.functions[f].entry);
@@ -257,7 +259,7 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
         }
 
         inline fn jump(comptime L: type, e: *Engine, words: [*]Word, comptime edge: u32) L {
-            _ = e.transfer(s, words, edge, 0, null);
+            _ = @call(.always_inline, Engine.transferEdge, .{ e, s, words, edge, 0, null });
             return label(L, K.edges[edge].block);
         }
 
@@ -269,7 +271,7 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
         ) Error!?Outcome {
             const block = comptime K.blocks[bid];
             if (form == .trapped) coverage.codes.setUnion(comptime codes(bid));
-            _ = e.charge(s, bid) catch |err| {
+            _ = @call(.always_inline, Engine.enter, .{ e, s, bid }) catch |err| {
                 store(f, e, words, K.live[bid]);
                 mark(.fuel);
                 return err;
@@ -277,8 +279,8 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
             inline for (block.ip..comptime block.terminator()) |ip| {
                 const op = comptime K.ops[ip];
                 const view: Engine.Locals = .{ .words = words };
-                const arguments = .{ e, s, op.code, @as(comptime_int, ip), view };
-                const outcome = try @call(.always_inline, Engine.evaluate, arguments);
+                const arguments = .{ e, s, op.code, op, view };
+                const outcome = try @call(.always_inline, Engine.execute, arguments);
                 if (outcome) |failure| {
                     if (comptime K.faults[ip]) store(f, e, words, K.stops[ip]);
                     mark(.fault);
@@ -300,11 +302,12 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
                 .call => {
                     store(f, e, words, K.spills[bid]);
                     mark(.call);
-                    _ = try e.invoke(s, op, frame);
+                    _ = try e.invoke(s, op, frame, Engine.Stay{});
                 },
                 .tail_call => {
                     mark(.tail);
-                    _ = try e.replace(s, op, frame, Engine.Window{}, e.wordScratch().ptr);
+                    const into: Engine.Window = .{};
+                    _ = try e.replace(s, op, frame, into, Engine.Arguments{}, Engine.Stay{});
                 },
                 else => comptime unreachable,
             }
@@ -321,12 +324,12 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
             const ip = comptime K.blocks[bid].terminator();
             switch (op.code) {
                 .return_value => {
-                    const back = e.finish(s, op, words) orelse {
+                    const entering = try e.finish(s, op, words, Resumed{}) orelse {
                         mark(.completed);
                         return .{ .completed = .{ .word = words[op.slot], .schema = op.schema } };
                     };
                     mark(.returned);
-                    e.entering = try resumeEdge(e, back.continuation, back.returned);
+                    e.entering = entering;
                     return null;
                 },
                 .perform => {
@@ -337,11 +340,12 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
                 .fail => {
                     store(f, e, words, K.stops[ip]);
                     mark(.fail);
-                    return e.failing(s, ip, op, words);
+                    return e.fail(s, ip, op, words);
                 },
                 .yield_value => {
                     const destination = comptime K.edges[op.target].block;
-                    _ = e.transfer(s, words, op.target, 0, null);
+                    const edge = .{ e, s, words, op.target, 0, null };
+                    _ = @call(.always_inline, Engine.transferEdge, edge);
                     store(f, e, words, K.live[destination]);
                     e.entering = destination;
                     mark(.yield);
@@ -362,10 +366,23 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
             return result;
         }
 
+        const Resumed = struct {
+            pub inline fn go(_: Resumed, e: *Engine, continuation: u32, returned: Word) Error!u32 {
+                return resumeEdge(e, continuation, returned);
+            }
+        };
+
         fn resumeEdge(e: *Engine, continuation: u32, returned: Word) Error!u32 {
             if (comptime shape.continuations.len == 0) return error.InvalidState;
             return switch (@as(Continuations, @fromBackingInt(@intCast(continuation)))) {
-                inline else => |edge| e.transfer(s, e.window(), @backingInt(edge), returned, null),
+                inline else => |edge| @call(.always_inline, Engine.transferEdge, .{
+                    e,
+                    s,
+                    e.window(),
+                    @backingInt(edge),
+                    returned,
+                    null,
+                }),
                 _ => error.InvalidState,
             };
         }
@@ -382,56 +399,31 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
             comptime row: kci.Range,
         ) void {
             const window = e.window();
-            const slots = comptime row.of(u32, K.rows);
-            inline for (slots) |slot| window[slot] = words[slot];
-            if (form != .trapped) return;
-            inline for (0..K.functions[f].slots) |slot| {
-                if (comptime std.mem.indexOfScalar(u32, slots, slot) == null)
-                    window[slot] = trap_word;
-            }
+            if (form == .trapped) @memset(window[0..K.functions[f].slots], trap_word);
+            inline for (comptime row.of(u32, K.rows)) |slot| window[slot] = words[slot];
         }
     };
 }
 
+pub const Pair = struct { main: Engine.Ahead, projector: Engine.Ahead };
+
 pub fn bind(
-    allocator: std.mem.Allocator,
     artifact: [32]u8,
     code_plan: [32]u8,
-    role: Role,
-    compiled: *const lower.Compiled,
-) !?Engine.Ahead {
+    main: *const lower.Compiled,
+    projector: *const lower.Compiled,
+) ?Pair {
     inline for (entries) |*entry| {
         if (std.mem.eql(u8, &entry.artifact, &artifact) and
             std.mem.eql(u8, &entry.plan, &code_plan))
         {
-            const K = switch (role) {
-                .main => &entry.main,
-                .projector => &entry.projector,
-            };
-            if (!try matches(allocator, K, compiled)) return null;
-            return switch (role) {
-                .main => bound(&entry.main),
-                .projector => bound(&entry.projector),
+            if (!plan.matches(&entry.main, main)) return null;
+            if (!plan.matches(&entry.projector, projector)) return null;
+            return .{
+                .main = Skeleton(&entry.main, mode).run,
+                .projector = Skeleton(&entry.projector, mode).run,
             };
         }
     }
     return null;
-}
-
-fn bound(comptime K: *const tables.Tables) Engine.Ahead {
-    return Skeleton(K, mode).run;
-}
-
-pub fn matches(
-    allocator: std.mem.Allocator,
-    compiled_in: *const tables.Tables,
-    compiled: *const lower.Compiled,
-) !bool {
-    var derived = try plan.Derived.of(allocator, compiled);
-    defer derived.deinit(allocator);
-    const layouts = try plan.layouts(allocator, compiled);
-    defer allocator.free(layouts.kinds);
-    defer allocator.free(layouts.children);
-    const local = plan.tablesOf(compiled, layouts, &derived);
-    return plan.same(compiled_in, &local);
 }

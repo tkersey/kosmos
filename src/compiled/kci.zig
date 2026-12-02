@@ -177,50 +177,38 @@ pub const Effect = enum { consume, read, release, drop, write };
 pub const edge_effects = [_]Effect{ .consume, .read, .release, .drop, .write };
 
 pub fn transfer(
-    source: anytype,
     edge: Edge,
     moves: []const Move,
     drops: []const Drop,
     machine: anytype,
-) u32 {
-    return transferFixed(source, edge, moves, drops, machine);
-}
-
-pub inline fn transferFixed(
-    source: anytype,
-    edge: Edge,
-    moves: []const Move,
-    drops: []const Drop,
-    machine: anytype,
-) u32 {
+) @TypeOf(machine.*).Failure!u32 {
     std.debug.assert(moves.len == edge.moves.len and drops.len == edge.drops.len);
     inline for (edge_effects) |effect| switch (effect) {
-        .consume => if (edge.consume) machine.consume(),
-        .read => source.each(moves, Reading{}, machine),
-        .release => if (edge.returned_drop) machine.release(edge.returned_schema),
-        .drop => source.each(drops, Dropping{}, machine),
-        .write => source.each(moves, Writing{}, machine),
+        .consume => if (edge.consume) try machine.consume(),
+        .read => for (moves, 0..) |move, k| try machine.read(k, move),
+        .release => if (edge.returned_drop) try machine.release(edge.returned_schema),
+        .drop => for (drops) |item| try machine.drop(item),
+        .write => for (moves, 0..) |move, k| try machine.write(k, move),
     };
     return edge.block;
 }
 
-const Reading = struct {
-    pub inline fn visit(_: Reading, k: usize, move: Move, machine: anytype) void {
-        machine.read(k, move);
-    }
-};
-
-const Dropping = struct {
-    pub inline fn visit(_: Dropping, _: usize, item: Drop, machine: anytype) void {
-        machine.drop(item);
-    }
-};
-
-const Writing = struct {
-    pub inline fn visit(_: Writing, k: usize, move: Move, machine: anytype) void {
-        machine.write(k, move);
-    }
-};
+pub inline fn transferFixed(
+    comptime edge: Edge,
+    comptime moves: []const Move,
+    comptime drops: []const Drop,
+    machine: anytype,
+) @TypeOf(machine.*).Failure!u32 {
+    @setEvalBranchQuota(1 << 20);
+    inline for (edge_effects) |effect| switch (effect) {
+        .consume => if (edge.consume) try machine.consume(),
+        .read => inline for (moves, 0..) |move, k| try machine.read(k, move),
+        .release => if (edge.returned_drop) try machine.release(edge.returned_schema),
+        .drop => inline for (drops) |item| try machine.drop(item),
+        .write => inline for (moves, 0..) |move, k| try machine.write(k, move),
+    };
+    return edge.block;
+}
 
 pub const Class = enum(u8) {
     generic,

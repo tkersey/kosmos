@@ -4,7 +4,45 @@ const data = @import("horos_data");
 const p = data.program;
 const kci = @import("kci.zig");
 const lower = @import("lower.zig");
+const repr = @import("repr.zig");
 const tables = @import("tables.zig");
+
+pub const Row = enum { live, stops, spills };
+
+pub fn derive(compiled: *const lower.Compiled, sink: anytype) @TypeOf(sink.*).Error!void {
+    const image = &compiled.image;
+    const pool = compiled.facts.pool;
+    std.debug.assert(compiled.program.blocks.len == image.blocks.len);
+    for (compiled.program.blocks, compiled.facts.live, 0..) |block, rows, bid| {
+        const reachable = rows.len != 0;
+        try sink.block(bid, block.function, reachable);
+        if (!reachable) {
+            try sink.empty(.live, bid);
+            try sink.empty(.spills, bid);
+            continue;
+        }
+        try sink.row(.live, bid, pool.iterator(rows[0]));
+        const lowered = image.blocks[bid];
+        for (lowered.ip..lowered.terminator() + 1, 0..) |ip, position| {
+            const op = image.ops[ip];
+            const fault = !kci.terminates(op.code) and
+                image.sources[op.instruction].failures.len != 0;
+            try sink.fault(ip, fault);
+            if (!fault and op.code != .fail) {
+                try sink.empty(.stops, ip);
+                continue;
+            }
+            std.debug.assert(position < rows.len);
+            try sink.row(.stops, ip, pool.iterator(rows[position]));
+        }
+        const code = image.terminator(@intCast(bid)).code;
+        if (code != .call and code != .perform) {
+            try sink.empty(.spills, bid);
+            continue;
+        }
+        try sink.row(.spills, bid, compiled.spills(@intCast(bid)).iterator());
+    }
+}
 
 pub const Derived = struct {
     homes: []u32,
@@ -28,8 +66,7 @@ pub const Derived = struct {
 
     pub fn of(allocator: std.mem.Allocator, compiled: *const lower.Compiled) !Derived {
         const image = &compiled.image;
-        const blocks = compiled.program.blocks.len;
-        if (blocks != image.blocks.len) return error.InvalidState;
+        const blocks = image.blocks.len;
         var self: Derived = .{
             .homes = try allocator.alloc(u32, blocks),
             .reachable = &.{},
@@ -53,54 +90,124 @@ pub const Derived = struct {
         errdefer self.rows.deinit(allocator);
         @memset(self.faults, false);
         @memset(self.stops, .{});
-        @memset(self.spills, .{});
-        @memset(self.live, .{});
-        for (0..blocks) |bid| try self.block(allocator, compiled, @intCast(bid));
+        var building: Building = .{ .derived = &self, .allocator = allocator };
+        try derive(compiled, &building);
         return self;
     }
+};
 
-    fn block(
-        self: *Derived,
-        allocator: std.mem.Allocator,
-        compiled: *const lower.Compiled,
-        bid: u32,
-    ) !void {
-        const image = &compiled.image;
-        const rows = compiled.facts.live[bid];
-        self.homes[bid] = @intCast(compiled.program.blocks[bid].function);
-        self.reachable[bid] = rows.len != 0;
-        if (rows.len == 0) return;
-        const pool = compiled.facts.pool;
-        self.live[bid] = try self.row(allocator, pool.iterator(rows[0]));
-        const lowered = image.blocks[bid];
-        for (lowered.ip..lowered.terminator() + 1, 0..) |ip, position| {
-            const op = image.ops[ip];
-            const fault = !kci.terminates(op.code) and
-                image.sources[op.instruction].failures.len != 0;
-            self.faults[ip] = fault;
-            if (!fault and op.code != .fail) continue;
-            if (position >= rows.len) return error.InvalidState;
-            self.stops[ip] = try self.row(allocator, pool.iterator(rows[position]));
-        }
-        const terminator = image.terminator(bid);
-        if (terminator.code != .call and terminator.code != .perform) return;
-        self.spills[bid] = try self.row(allocator, compiled.spills(bid).iterator());
+const Building = struct {
+    derived: *Derived,
+    allocator: std.mem.Allocator,
+
+    pub const Error = error{ OutOfMemory, LimitExceeded };
+
+    pub fn block(self: *Building, bid: usize, home: p.Id, reachable: bool) Error!void {
+        self.derived.homes[bid] = @intCast(home);
+        self.derived.reachable[bid] = reachable;
     }
 
-    fn row(self: *Derived, allocator: std.mem.Allocator, members: anytype) !kci.Range {
+    pub fn fault(self: *Building, ip: usize, faults: bool) Error!void {
+        self.derived.faults[ip] = faults;
+    }
+
+    pub fn empty(self: *Building, comptime table: Row, index: usize) Error!void {
+        @field(self.derived, @tagName(table))[index] = .{};
+    }
+
+    pub fn row(self: *Building, comptime table: Row, index: usize, members: anytype) Error!void {
         var iterator = members;
-        const start = try kci.extent(self.rows.items.len, 0);
-        while (iterator.next()) |slot| try self.rows.append(allocator, @intCast(slot));
-        return .{ .start = start, .len = try kci.extent(self.rows.items.len - start, 0) };
+        const rows = &self.derived.rows;
+        const start = try kci.extent(rows.items.len, 0);
+        while (iterator.next()) |slot| try rows.append(self.allocator, @intCast(slot));
+        const len = try kci.extent(rows.items.len - start, 0);
+        @field(self.derived, @tagName(table))[index] = .{ .start = start, .len = len };
     }
 };
+
+const Comparing = struct {
+    expected: *const tables.Tables,
+    cursor: usize = 0,
+
+    pub const Error = error{Mismatch};
+
+    pub fn block(self: *Comparing, bid: usize, home: p.Id, reachable: bool) Error!void {
+        if (self.expected.homes[bid] != home) return error.Mismatch;
+        if (self.expected.reachable[bid] != reachable) return error.Mismatch;
+    }
+
+    pub fn fault(self: *Comparing, ip: usize, faults: bool) Error!void {
+        if (self.expected.faults[ip] != faults) return error.Mismatch;
+    }
+
+    pub fn empty(self: *Comparing, comptime table: Row, index: usize) Error!void {
+        const range = @field(self.expected, @tagName(table))[index];
+        if (range.start != 0 or range.len != 0) return error.Mismatch;
+    }
+
+    pub fn row(self: *Comparing, comptime table: Row, index: usize, members: anytype) Error!void {
+        const range = @field(self.expected, @tagName(table))[index];
+        const rows = self.expected.rows;
+        if (range.start != self.cursor or range.len > rows.len - self.cursor) return error.Mismatch;
+        var iterator = members;
+        for (rows[self.cursor..][0..range.len]) |slot| {
+            const member = iterator.next() orelse return error.Mismatch;
+            if (member != slot) return error.Mismatch;
+        }
+        if (iterator.next() != null) return error.Mismatch;
+        self.cursor += range.len;
+    }
+};
+
+const Origin = enum { image, layouts, blocks, ops, rows };
+
+fn origin(comptime name: []const u8) Origin {
+    if (@hasField(kci.Image, name)) return .image;
+    if (std.mem.eql(u8, name, "layouts")) return .layouts;
+    if (std.mem.eql(u8, name, "rows")) return .rows;
+    for ([_][]const u8{ "homes", "reachable", "live", "spills" }) |table| {
+        if (std.mem.eql(u8, name, table)) return .blocks;
+    }
+    for ([_][]const u8{ "faults", "stops" }) |table| {
+        if (std.mem.eql(u8, name, table)) return .ops;
+    }
+    @compileError("compiled-in table without a local origin: " ++ name);
+}
+
+pub fn matches(expected: *const tables.Tables, compiled: *const lower.Compiled) bool {
+    const image = &compiled.image;
+    inline for (@typeInfo(tables.Tables).@"struct".field_names) |name| {
+        const table = @field(expected, name);
+        const agrees = switch (comptime origin(name)) {
+            .image => equal(table, @field(image, name)),
+            .layouts => sameLayouts(table, compiled.catalog.layouts),
+            .blocks => table.len == image.blocks.len,
+            .ops => table.len == image.ops.len,
+            .rows => true,
+        };
+        if (!agrees) return false;
+    }
+    var comparing: Comparing = .{ .expected = expected };
+    derive(compiled, &comparing) catch |err| switch (err) {
+        error.Mismatch => return false,
+    };
+    return comparing.cursor == expected.rows.len;
+}
+
+fn sameLayouts(expected: tables.Layouts, catalog: []const repr.Layout) bool {
+    if (expected.kinds.len != catalog.len or expected.children.len != catalog.len) return false;
+    for (expected.kinds, expected.children, catalog) |kind, children, layout| {
+        if (kind != layout.kind or !std.mem.eql(p.Id, children, layout.children)) return false;
+    }
+    return true;
+}
 
 pub fn layouts(
     allocator: std.mem.Allocator,
     compiled: *const lower.Compiled,
 ) !tables.Layouts {
     const source = compiled.catalog.layouts;
-    const kinds = try allocator.alloc(@import("repr.zig").Kind, source.len);
+    const kinds = try allocator.alloc(repr.Kind, source.len);
     errdefer allocator.free(kinds);
     const children = try allocator.alloc([]const p.Id, source.len);
     for (source, kinds, children) |layout, *kind, *child| {
@@ -140,26 +247,8 @@ pub fn tablesOf(
     };
 }
 
-pub fn same(compiled: *const tables.Tables, local: *const tables.Tables) bool {
-    inline for (@typeInfo(tables.Tables).@"struct".field_names) |name| {
-        if (!equal(@field(compiled, name), @field(local, name))) return false;
-    }
-    return true;
-}
-
-fn equal(left: anytype, right: @TypeOf(left)) bool {
-    const T = @TypeOf(left);
-    if (T == tables.Layouts) {
-        if (!items(left.kinds, right.kinds) or left.children.len != right.children.len)
-            return false;
-        for (left.children, right.children) |a, b| if (!std.mem.eql(p.Id, a, b)) return false;
-        return true;
-    }
-    if (@typeInfo(T) != .pointer) return std.meta.eql(left, right);
-    return items(left, right);
-}
-
-fn items(left: anytype, right: @TypeOf(left)) bool {
+fn equal(left: anytype, right: anytype) bool {
+    if (@typeInfo(@TypeOf(left)) != .pointer) return left == right;
     if (left.len != right.len) return false;
     for (left, right) |a, b| if (!std.meta.eql(a, b)) return false;
     return true;

@@ -644,269 +644,291 @@ fn growth(needed: usize) usize {
     return @max(4, needed +| needed / 2);
 }
 
-pub const Repr = struct {
-    pub const Value = Native;
-    allocator: std.mem.Allocator = .failing,
-    schemas: []const p.Schema,
-    catalog: *const Catalog,
-    heap: *Heap,
-    literals: []const Literal = &.{},
+pub const Tier = enum { lowered, ahead };
 
-    pub fn adopt(self: *const Repr, value: Native) Word {
-        if (!value.owned and self.catalog.counted(value.schema)) dup(value.word);
-        return value.word;
+pub const Repr = Representation(.lowered);
+pub const AheadRepr = Representation(.ahead);
+
+comptime {
+    std.debug.assert(@sizeOf(Repr) == @sizeOf(AheadRepr));
+    for (@typeInfo(Repr).@"struct".field_names) |name| {
+        std.debug.assert(@offsetOf(Repr, name) == @offsetOf(AheadRepr, name));
     }
+}
 
-    pub fn release(self: *Repr, value: Native) void {
-        self.heap.drop(self.catalog, value.schema, value.word);
-    }
+pub fn Representation(comptime tier: Tier) type {
+    return struct {
+        const Self = @This();
+        pub const form = tier;
+        pub const Value = Native;
+        allocator: std.mem.Allocator = .failing,
+        schemas: []const p.Schema,
+        catalog: *const Catalog,
+        heap: *Heap,
+        literals: []const Literal = &.{},
 
-    pub fn constant(self: *Repr, id: p.Id) Error!Native {
-        const index = std.math.cast(usize, id) orelse return error.InvalidState;
-        if (index >= self.literals.len) return error.InvalidState;
-        return .{ .word = self.literal(index), .schema = self.literals[index].source.schema };
-    }
+        pub fn adopt(self: *const Self, value: Native) Word {
+            if (!value.owned and self.catalog.counted(value.schema)) dup(value.word);
+            return value.word;
+        }
 
-    pub fn literal(self: *const Repr, index: usize) Word {
-        return self.literals[index].word;
-    }
-
-    pub fn checkedBits(_: *Repr, _: p.Schema, value: Native) Error![8]u8 {
-        return ops.bitsOf(value.word);
-    }
-
-    pub fn bits(_: *const Repr, value: Native) [8]u8 {
-        return ops.bitsOf(value.word);
-    }
-
-    pub fn word(_: *const Repr, schema: p.Id, scalar: [8]u8) Native {
-        return .{ .word = ops.index(scalar), .schema = schema };
-    }
-
-    pub fn aggregate(self: *Repr, schema: p.Id, parts: Parts) Error!Native {
-        const layout = self.catalog.layouts[@intCast(schema)];
-        const result: Word = switch (layout.kind) {
-            .empty => empty,
-            .tag => tag: {
-                if (parts.tag >= layout.children.len) return error.InvalidState;
-                break :tag tagged(parts.tag);
-            },
-            .product => product: {
-                if (parts.fields.len != layout.children.len) return error.InvalidState;
-                break :product try self.product(parts.fields);
-            },
-            .sum => sum: {
-                if (parts.tag >= layout.children.len or parts.fields.len != 1)
-                    return error.InvalidState;
-                break :sum try self.sum(@intCast(parts.tag), parts.fields[0]);
-            },
-            .sequence => if (parts.fields.len == 0) 0 else sequence: {
-                const count = parts.fields.len;
-                const cell = try self.heap.sequence(count, count);
-                for (parts.fields, 0..) |field, i| elements(cell)[i] = self.adopt(field);
-                break :sequence cell;
-            },
-            .scalar, .blob => return error.InvalidState,
-        };
-        return .{ .word = result, .schema = schema };
-    }
-
-    pub fn product(self: *Repr, parts: []const Native) Error!Word {
-        const cell = try self.heap.product(parts.len);
-        for (parts, 0..) |field, i| fields(cell)[i] = self.adopt(field);
-        return cell;
-    }
-
-    pub fn sum(self: *Repr, tag: u32, payload: Native) Error!Word {
-        const cell = try self.heap.sum(tag, 0);
-        fields(cell)[0] = self.adopt(payload);
-        return cell;
-    }
-
-    pub fn project(self: *Repr, value: Native, index: p.Id) Error!Native {
-        const layout = self.catalog.layouts[@intCast(value.schema)];
-        if (layout.kind != .product or index >= layout.children.len) return error.InvalidState;
-        const child = layout.children[@intCast(index)];
-        const result = member(value.word, @intCast(index), self.catalog.counted(child));
-        return .{ .word = result, .schema = child };
-    }
-
-    pub fn variantTag(self: *Repr, value: Native) Error!p.Id {
-        return switch (self.catalog.kind(value.schema)) {
-            .tag, .sum => |kind| discriminant(value.word, kind),
-            else => error.InvalidState,
-        };
-    }
-
-    pub fn variantPayload(self: *Repr, value: Native, tag: p.Id) Error!Native {
-        const layout = self.catalog.layouts[@intCast(value.schema)];
-        if (tag >= layout.children.len) return error.InvalidState;
-        const child = layout.children[@intCast(tag)];
-        if (layout.kind != .tag and layout.kind != .sum) return error.InvalidState;
-        const counted = self.catalog.counted(child);
-        return .{ .word = carried(value.word, layout.kind, counted), .schema = child };
-    }
-
-    pub fn collection(self: *Repr, value: Native) Error!Items {
-        const layout = self.catalog.layouts[@intCast(value.schema)];
-        if (layout.kind != .sequence) return error.InvalidState;
-        var result: Items = .{
-            .schema = value.schema,
-            .element = layout.element,
-            .word = value.word,
-            .count = length(value.word),
-            .owned = value.owned,
-        };
-        if (result.owned and result.word != 0 and result.count == 0) {
+        pub fn release(self: *Self, value: Native) void {
             self.heap.drop(self.catalog, value.schema, value.word);
-            result.word = 0;
         }
-        return result;
-    }
 
-    pub fn find(self: *Repr, items: Items, at: u64) Error!?Native {
-        if (at >= items.count) return null;
-        return try self.get(items, at);
-    }
-
-    pub fn get(self: *Repr, items: Items, at: u64) Error!Native {
-        if (at >= items.count) return error.InvalidState;
-        const result = elements(items.word)[if (repeated(items.word)) 0 else @intCast(at)];
-        if (self.catalog.counted(items.element)) dup(result);
-        return .{ .word = result, .schema = items.element };
-    }
-
-    fn retained(schema: p.Id, items: Items) Native {
-        if (!items.owned) dup(items.word);
-        return .{ .word = items.word, .schema = schema };
-    }
-
-    fn duplicate(self: *Repr, items: Items, to: [*]Word, from: usize, count: usize) void {
-        if (repeated(items.word)) {
-            @memset(to[0..count], storage(items.word)[0]);
-        } else {
-            const source = elements(items.word)[from..][0..count];
-            @memcpy(to[0..count], source);
-            if (self.catalog.counted(items.element)) for (source) |element| dup(element);
+        pub fn constant(self: *Self, id: p.Id) Error!Native {
+            const index = std.math.cast(usize, id) orelse return error.InvalidState;
+            if (index >= self.literals.len) return error.InvalidState;
+            return .{ .word = self.literal(index), .schema = self.literals[index].source.schema };
         }
-        self.heap.statistics.copied += 1;
-        self.heap.statistics.copied_words += count;
-    }
 
-    fn consume(self: *Repr, items: Items) void {
-        if (items.owned) self.heap.drop(self.catalog, items.schema, items.word);
-    }
+        pub fn literal(self: *const Self, index: usize) Word {
+            return self.literals[index].word;
+        }
 
-    fn reserve(self: *Repr, items: Items, extra: usize) Error!Word {
-        const count: usize = @intCast(items.count);
-        const needed = try Heap.addExtent(count, extra);
-        if (items.owned and unique(items.word)) {
-            const cell = sequenceHeader(items.word);
-            self.heap.statistics.in_place += 1;
-            if (needed <= cell.capacity - cell.offset) return items.word;
-            if (needed <= cell.capacity) {
-                const base = storage(items.word);
-                std.mem.copyForwards(Word, base[0..count], base[cell.offset..][0..count]);
-                cell.offset = 0;
-                return items.word;
+        pub fn checkedBits(_: *Self, _: p.Schema, value: Native) Error![8]u8 {
+            return ops.bitsOf(value.word);
+        }
+
+        pub fn bits(_: *const Self, value: Native) [8]u8 {
+            return ops.bitsOf(value.word);
+        }
+
+        pub fn word(_: *const Self, schema: p.Id, scalar: [8]u8) Native {
+            return .{ .word = ops.index(scalar), .schema = schema };
+        }
+
+        pub fn aggregate(self: *Self, schema: p.Id, parts: Parts) Error!Native {
+            const layout = self.catalog.layouts[@intCast(schema)];
+            const result: Word = switch (layout.kind) {
+                .empty => empty,
+                .tag => tag: {
+                    if (parts.tag >= layout.children.len) return error.InvalidState;
+                    break :tag tagged(parts.tag);
+                },
+                .product => product: {
+                    if (parts.fields.len != layout.children.len) return error.InvalidState;
+                    break :product try self.product(parts.fields);
+                },
+                .sum => sum: {
+                    if (parts.tag >= layout.children.len or parts.fields.len != 1)
+                        return error.InvalidState;
+                    break :sum try self.sum(@intCast(parts.tag), parts.fields[0]);
+                },
+                .sequence => if (parts.fields.len == 0) 0 else sequence: {
+                    const count = parts.fields.len;
+                    const cell = try self.heap.sequence(count, count);
+                    for (parts.fields, 0..) |field, i| elements(cell)[i] = self.adopt(field);
+                    break :sequence cell;
+                },
+                .scalar, .blob => return error.InvalidState,
+            };
+            return .{ .word = result, .schema = schema };
+        }
+
+        pub fn product(self: *Self, parts: []const Native) Error!Word {
+            const cell = try self.heap.product(parts.len);
+            for (parts, 0..) |field, i| fields(cell)[i] = self.adopt(field);
+            return cell;
+        }
+
+        pub fn sum(self: *Self, tag: u32, payload: Native) Error!Word {
+            const cell = try self.heap.sum(tag, 0);
+            fields(cell)[0] = self.adopt(payload);
+            return cell;
+        }
+
+        pub fn project(self: *Self, value: Native, index: p.Id) Error!Native {
+            const layout = self.catalog.layouts[@intCast(value.schema)];
+            if (layout.kind != .product or index >= layout.children.len) return error.InvalidState;
+            const child = layout.children[@intCast(index)];
+            const result = member(value.word, @intCast(index), self.catalog.counted(child));
+            return .{ .word = result, .schema = child };
+        }
+
+        pub fn variantTag(self: *Self, value: Native) Error!p.Id {
+            return switch (self.catalog.kind(value.schema)) {
+                .tag, .sum => |kind| discriminant(value.word, kind),
+                else => error.InvalidState,
+            };
+        }
+
+        pub fn variantPayload(self: *Self, value: Native, tag: p.Id) Error!Native {
+            const layout = self.catalog.layouts[@intCast(value.schema)];
+            if (tag >= layout.children.len) return error.InvalidState;
+            const child = layout.children[@intCast(tag)];
+            if (layout.kind != .tag and layout.kind != .sum) return error.InvalidState;
+            const counted = self.catalog.counted(child);
+            return .{ .word = carried(value.word, layout.kind, counted), .schema = child };
+        }
+
+        pub fn collection(self: *Self, value: Native) Error!Items {
+            const layout = self.catalog.layouts[@intCast(value.schema)];
+            if (layout.kind != .sequence) return error.InvalidState;
+            var result: Items = .{
+                .schema = value.schema,
+                .element = layout.element,
+                .word = value.word,
+                .count = length(value.word),
+                .owned = value.owned,
+            };
+            if (result.owned and result.word != 0 and result.count == 0) {
+                self.heap.drop(self.catalog, value.schema, value.word);
+                result.word = 0;
             }
-            const grown = try self.heap.sequence(count, growth(needed));
-            @memcpy(storage(grown)[0..count], elements(items.word)[0..count]);
-            self.heap.release(items.word, 2 + @as(usize, cell.capacity));
-            return grown;
+            return result;
         }
-        const copy = try self.heap.sequence(count, growth(needed));
-        if (count != 0) self.duplicate(items, storage(copy), 0, count);
-        self.consume(items);
-        return copy;
-    }
 
-    pub fn appended(self: *Repr, schema: p.Id, items: Items, item: Native) Error!Native {
-        const cell = try self.reserve(items, 1);
-        const head = sequenceHeader(cell);
-        elements(cell)[head.len] = self.adopt(item);
-        head.len += 1;
-        return .{ .word = cell, .schema = schema };
-    }
+        pub fn find(self: *Self, items: Items, at: u64) Error!?Native {
+            if (at >= items.count) return null;
+            return try self.get(items, at);
+        }
 
-    pub fn concatenated(self: *Repr, schema: p.Id, items: Items, other: Items) Error!Native {
-        if (other.count == 0) return retained(schema, items);
-        const extra: usize = @intCast(other.count);
-        const cell = try self.reserve(items, extra);
-        const head = sequenceHeader(cell);
-        self.duplicate(other, elements(cell) + head.len, 0, extra);
-        head.len += @intCast(extra);
-        return .{ .word = cell, .schema = schema };
-    }
+        pub fn get(self: *Self, items: Items, at: u64) Error!Native {
+            if (at >= items.count) return error.InvalidState;
+            const result = elements(items.word)[if (repeated(items.word)) 0 else @intCast(at)];
+            if (self.catalog.counted(items.element)) dup(result);
+            return .{ .word = result, .schema = items.element };
+        }
 
-    pub fn replaced(self: *Repr, schema: p.Id, items: Items, at: u64, item: Native) Error!Native {
-        const index: usize = @intCast(at);
-        if (items.owned and unique(items.word)) {
-            const slot = &elements(items.word)[index];
-            const old = slot.*;
-            slot.* = self.adopt(item);
-            self.heap.statistics.in_place += 1;
-            self.heap.drop(self.catalog, items.element, old);
+        fn retained(schema: p.Id, items: Items) Native {
+            if (!items.owned) dup(items.word);
             return .{ .word = items.word, .schema = schema };
         }
-        const count: usize = @intCast(items.count);
-        const copy = try self.heap.sequence(count, count);
-        self.duplicate(items, elements(copy), 0, index);
-        self.duplicate(items, elements(copy) + index + 1, index + 1, count - index - 1);
-        elements(copy)[index] = self.adopt(item);
-        self.consume(items);
-        return .{ .word = copy, .schema = schema };
-    }
 
-    pub fn taken(self: *Repr, schema: p.Id, items: Items, count: u64) Error!Native {
-        if (count == items.count) return retained(schema, items);
-        const kept: usize = @intCast(count);
-        if (items.owned and unique(items.word)) {
-            const cell = sequenceHeader(items.word);
-            const removed = elements(items.word)[kept..cell.len];
-            cell.len = @intCast(kept);
-            self.heap.statistics.in_place += 1;
-            for (removed) |element| self.heap.drop(self.catalog, items.element, element);
-            return .{ .word = items.word, .schema = schema };
+        fn duplicate(self: *Self, items: Items, to: [*]Word, from: usize, count: usize) void {
+            if (repeated(items.word)) {
+                @memset(to[0..count], storage(items.word)[0]);
+            } else {
+                const source = elements(items.word)[from..][0..count];
+                @memcpy(to[0..count], source);
+                if (self.catalog.counted(items.element)) for (source) |element| dup(element);
+            }
+            self.heap.statistics.copied += 1;
+            self.heap.statistics.copied_words += count;
         }
-        if (kept == 0) {
+
+        fn consume(self: *Self, items: Items) void {
+            if (items.owned) self.heap.drop(self.catalog, items.schema, items.word);
+        }
+
+        fn reserve(self: *Self, items: Items, extra: usize) Error!Word {
+            const count: usize = @intCast(items.count);
+            const needed = try Heap.addExtent(count, extra);
+            if (items.owned and unique(items.word)) {
+                const cell = sequenceHeader(items.word);
+                self.heap.statistics.in_place += 1;
+                if (needed <= cell.capacity - cell.offset) return items.word;
+                if (needed <= cell.capacity) {
+                    const base = storage(items.word);
+                    std.mem.copyForwards(Word, base[0..count], base[cell.offset..][0..count]);
+                    cell.offset = 0;
+                    return items.word;
+                }
+                const grown = try self.heap.sequence(count, growth(needed));
+                @memcpy(storage(grown)[0..count], elements(items.word)[0..count]);
+                self.heap.release(items.word, 2 + @as(usize, cell.capacity));
+                return grown;
+            }
+            const copy = try self.heap.sequence(count, growth(needed));
+            if (count != 0) self.duplicate(items, storage(copy), 0, count);
             self.consume(items);
-            return .{ .word = 0, .schema = schema };
+            return copy;
         }
-        const copy = try self.heap.sequence(kept, kept);
-        self.duplicate(items, elements(copy), 0, kept);
-        self.consume(items);
-        return .{ .word = copy, .schema = schema };
-    }
 
-    pub fn dropped(self: *Repr, schema: p.Id, items: Items, start: u64) Error!Native {
-        if (start == 0) return retained(schema, items);
-        if (start >= items.count) {
+        pub fn appended(self: *Self, schema: p.Id, items: Items, item: Native) Error!Native {
+            const cell = try self.reserve(items, 1);
+            const head = sequenceHeader(cell);
+            elements(cell)[head.len] = self.adopt(item);
+            head.len += 1;
+            return .{ .word = cell, .schema = schema };
+        }
+
+        pub fn concatenated(self: *Self, schema: p.Id, items: Items, other: Items) Error!Native {
+            if (other.count == 0) return retained(schema, items);
+            const extra: usize = @intCast(other.count);
+            const cell = try self.reserve(items, extra);
+            const head = sequenceHeader(cell);
+            self.duplicate(other, elements(cell) + head.len, 0, extra);
+            head.len += @intCast(extra);
+            return .{ .word = cell, .schema = schema };
+        }
+
+        pub fn replaced(
+            self: *Self,
+            schema: p.Id,
+            items: Items,
+            at: u64,
+            item: Native,
+        ) Error!Native {
+            const index: usize = @intCast(at);
+            if (items.owned and unique(items.word)) {
+                const slot = &elements(items.word)[index];
+                const old = slot.*;
+                slot.* = self.adopt(item);
+                self.heap.statistics.in_place += 1;
+                self.heap.drop(self.catalog, items.element, old);
+                return .{ .word = items.word, .schema = schema };
+            }
+            const count: usize = @intCast(items.count);
+            const copy = try self.heap.sequence(count, count);
+            self.duplicate(items, elements(copy), 0, index);
+            self.duplicate(items, elements(copy) + index + 1, index + 1, count - index - 1);
+            elements(copy)[index] = self.adopt(item);
             self.consume(items);
-            return .{ .word = 0, .schema = schema };
+            return .{ .word = copy, .schema = schema };
         }
-        const skipped: usize = @intCast(start);
-        if (items.owned and unique(items.word)) {
-            const cell = sequenceHeader(items.word);
-            const removed = elements(items.word)[0..skipped];
-            cell.offset += @intCast(skipped);
-            cell.len -= @intCast(skipped);
-            self.heap.statistics.in_place += 1;
-            for (removed) |element| self.heap.drop(self.catalog, items.element, element);
-            return .{ .word = items.word, .schema = schema };
+
+        pub fn taken(self: *Self, schema: p.Id, items: Items, count: u64) Error!Native {
+            if (count == items.count) return retained(schema, items);
+            const kept: usize = @intCast(count);
+            if (items.owned and unique(items.word)) {
+                const cell = sequenceHeader(items.word);
+                const removed = elements(items.word)[kept..cell.len];
+                cell.len = @intCast(kept);
+                self.heap.statistics.in_place += 1;
+                for (removed) |element| self.heap.drop(self.catalog, items.element, element);
+                return .{ .word = items.word, .schema = schema };
+            }
+            if (kept == 0) {
+                self.consume(items);
+                return .{ .word = 0, .schema = schema };
+            }
+            const copy = try self.heap.sequence(kept, kept);
+            self.duplicate(items, elements(copy), 0, kept);
+            self.consume(items);
+            return .{ .word = copy, .schema = schema };
         }
-        const kept: usize = @intCast(items.count - start);
-        const copy = try self.heap.sequence(kept, kept);
-        self.duplicate(items, elements(copy), skipped, kept);
-        self.consume(items);
-        return .{ .word = copy, .schema = schema };
-    }
 
-    pub fn blobBytes(_: *Repr, value: Native) Error![]const u8 {
-        return bytes(value.word);
-    }
+        pub fn dropped(self: *Self, schema: p.Id, items: Items, start: u64) Error!Native {
+            if (start == 0) return retained(schema, items);
+            if (start >= items.count) {
+                self.consume(items);
+                return .{ .word = 0, .schema = schema };
+            }
+            const skipped: usize = @intCast(start);
+            if (items.owned and unique(items.word)) {
+                const cell = sequenceHeader(items.word);
+                const removed = elements(items.word)[0..skipped];
+                cell.offset += @intCast(skipped);
+                cell.len -= @intCast(skipped);
+                self.heap.statistics.in_place += 1;
+                for (removed) |element| self.heap.drop(self.catalog, items.element, element);
+                return .{ .word = items.word, .schema = schema };
+            }
+            const kept: usize = @intCast(items.count - start);
+            const copy = try self.heap.sequence(kept, kept);
+            self.duplicate(items, elements(copy), skipped, kept);
+            self.consume(items);
+            return .{ .word = copy, .schema = schema };
+        }
 
-    pub fn blob(self: *Repr, schema: p.Id, parts: []const []const u8) Error!Native {
-        return .{ .word = try self.heap.filled(parts), .schema = schema };
-    }
-};
+        pub fn blobBytes(_: *Self, value: Native) Error![]const u8 {
+            return bytes(value.word);
+        }
+
+        pub fn blob(self: *Self, schema: p.Id, parts: []const []const u8) Error!Native {
+            return .{ .word = try self.heap.filled(parts), .schema = schema };
+        }
+    };
+}

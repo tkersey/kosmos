@@ -1,14 +1,14 @@
 const std = @import("std");
 const handoff = @import("src/compiled/handoff_probe.zig");
 const identity = @import("src/compiled/identity.zig");
-const metering = @import("src/compiled/metering_tests.zig");
+const metering = @import("src/compiled/metering.zig");
 
 pub const emitHandoff = handoff.produce;
 pub const compilerDigest = identity.digest;
 
 test {
     _ = @import("src/compiled/tests.zig");
-    _ = metering;
+    _ = @import("src/compiled/metering_tests.zig");
 }
 
 comptime {
@@ -25,7 +25,8 @@ fn failure(err: anyerror) u64 {
 }
 
 fn meteredPublication() callconv(.c) u64 {
-    metering.matchedPublication(std.heap.wasm_allocator) catch |err| return failure(err);
+    const compiler = identity.digest();
+    metering.matchedPublication(std.heap.wasm_allocator, compiler) catch |err| return failure(err);
     return 0;
 }
 

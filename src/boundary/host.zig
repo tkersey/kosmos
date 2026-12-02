@@ -376,8 +376,8 @@ fn preparedPair(owner: *const State, prepared: *const session.Prepared) ?residen
     const code = plan.code orelse return null;
     const artifact_id = code.artifact orelse return null;
     const ahead = code.aheadCompiler();
-    const selected = prepared.ahead and code.ahead[0] != null and
-        !owner.fenced(artifact_id, ahead);
+    const eligible = prepared.ahead and !owner.fenced(artifact_id, ahead);
+    const selected = code.runners(eligible) != null;
     return .{
         .artifact = artifact_id,
         .compiler = if (selected) ahead else code.compiler,

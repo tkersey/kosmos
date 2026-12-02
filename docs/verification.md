@@ -9,6 +9,7 @@ exempt from that budget and has an independent 10-minute job timeout.
 The native roots preserve the evaluator and language contracts:
 
 - `check-compiled` and `check-compiled-lockstep`: the [native compiled executor](compiled-base.md) and its three-way comparison.
+- `check-ahead-root` and `check-ahead-corpus`: the [ahead-of-time form](compiled-base.md#ahead-of-time-form) of the packaged root against T, and of the compiled fuzz corpus against base.
 - `check-storage`: current base storage and allocation contracts.
 - `check-native`: shared native source/session/restore checks and storage tests.
 - `check-publication`: the public-module subset for predecessor large-state
