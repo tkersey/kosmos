@@ -483,7 +483,91 @@ test "private and shared checks agree at every lineage work unit boundary" {
     for (budgetLinks(fx)) |link| try agreement.workLimits(fx.root, link);
 }
 
-const Forgery = enum { root, helpers, guest, sibling, prefix, rule, delta, terminal, rerooted };
+fn cumulative(costs: construction.UnitCosts) struct { decode: u64, fold: u64 } {
+    var decode = costs.envelope;
+    var fold = costs.begin;
+    for (costs.steps) |step| {
+        decode += step.decode;
+        fold += step.fold;
+    }
+    return .{ .decode = decode, .fold = fold };
+}
+
+test "every lineage accepted at its cumulative work threshold still passes" {
+    const thresholds = [_]u64{
+        6_971_019, 10_963_670, 14_401_671, 50_852_435, 39_607_028, 56_874_896,
+    };
+    for (budgetLinks(try fixture()), thresholds) |link, prior| {
+        const costs = try agreement.unitCosts(link.child);
+        defer a.free(costs.steps);
+        const old = cumulative(costs);
+        const threshold = @max(costs.evidence_bytes, old.decode, old.fold);
+        std.debug.print("depth {d}: cumulative decode {d}, fold {d}, threshold {d}\n", .{
+            costs.steps.len, old.decode, old.fold, threshold,
+        });
+        for ([_]u64{ prior, threshold, old.decode + old.fold }) |work| {
+            const policy: ValidationPolicy = .{ .work = work };
+            try expectOutcome(.{}, try privately(standalone, .{ link.child, policy }));
+        }
+    }
+}
+
+const meter_fields = [_][]const u8{
+    "charge", "charges", "meter", "remaining", "left", "spent", "budget",
+};
+
+fn RetainedFields(comptime T: type, comptime parents: []const type) type {
+    for (parents) |parent| if (T == parent) return struct {
+        const has_meter = false;
+    };
+    const path = parents ++ .{T};
+    return struct {
+        const has_meter = switch (@typeInfo(T)) {
+            inline .@"struct", .@"union" => |info| blk: {
+                for (info.field_names) |name| {
+                    for (meter_fields) |key| if (std.mem.eql(u8, name, key)) break :blk true;
+                    const policy = T == relation.Policy or T == source.specialize.Policy;
+                    if (!policy and std.mem.eql(u8, name, "work")) break :blk true;
+                    if (RetainedFields(@FieldType(T, name), path).has_meter) break :blk true;
+                }
+                break :blk false;
+            },
+            inline .optional, .pointer, .array => |info| RetainedFields(info.child, path).has_meter,
+            else => false,
+        };
+    };
+}
+
+test "a retained lineage carries no meter into a resumed rewrite" {
+    @setEvalBranchQuota(250_000);
+    try std.testing.expect(!RetainedFields(construction.Lineage, &.{}).has_meter);
+    const link = (try fixture()).afterSpecialization();
+    const costs = try agreement.unitCosts(link.child);
+    defer a.free(costs.steps);
+    const policy: ValidationPolicy = .{ .work = agreement.widest(costs) };
+    try std.testing.expect(policy.work < cumulative(costs).fold);
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    const host = try hostOf(shared);
+    defer destroyHost(host);
+    try expectOutcome(.{}, try standalone(host, link.parent, policy));
+    const before = statistics(shared);
+    try expectOutcome(.{}, try standalone(host, link.child, policy));
+    try std.testing.expectEqual(before.resumes + 1, statistics(shared).resumes);
+}
+
+const Forgery = enum {
+    root,
+    helpers,
+    guest,
+    sibling,
+    prefix,
+    rule,
+    delta,
+    terminal,
+    rerooted,
+    last_delta,
+};
 
 fn reencoded(bytes: []const u8, forgery: Forgery, fx: *const Fixture) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(a);
@@ -521,6 +605,11 @@ fn reencoded(bytes: []const u8, forgery: Forgery, fx: *const Fixture) ![]u8 {
             stored.steps,
             if (forgery == .delta) 0 else stored.steps.len - 2,
         ),
+        .last_delta => {
+            const steps = try storage.dupe(construction.StoredStep, stored.steps);
+            steps[steps.len - 1].successor.prefix = std.math.maxInt(u64);
+            stored.steps = steps;
+        },
         .rerooted => {
             stored.root = fx.alternate.bytes;
             var lineage = bundle.lineage.?;
@@ -626,7 +715,7 @@ fn expectForgery(
 test "altered evidence is refused from a retained parent exactly as from the root" {
     const fx = try fixture();
     for (std.enums.values(Forgery)) |forgery| {
-        if (forgery == .rerooted) continue;
+        if (forgery == .rerooted or forgery == .last_delta) continue;
         _ = try expectForgery(fx, fx.link(2), forgery, .{});
     }
     _ = try expectForgery(fx, fx.link(1), .guest, .{});
@@ -635,6 +724,41 @@ test "altered evidence is refused from a retained parent exactly as from the roo
     const approved = [_]artifact.Digest{fx.alternate.identity};
     const rerooted = try expectForgery(fx, fx.link(1), .rerooted, .{ .approved_roots = &approved });
     try std.testing.expect(rerooted.failure.len != 0);
+}
+
+fn expectDepthRefusal(
+    host: *Host,
+    link: Link,
+    bytes: []const u8,
+    policy: ValidationPolicy,
+    expected: Outcome,
+) !void {
+    try expectOutcome(expected, try standalone(host, bytes, policy));
+    try expectOutcome(expected, try ancestry(host, bytes, link.parent, policy));
+}
+
+test "the step ceiling refuses a lineage before its malformed last delta is read" {
+    const fx = try fixture();
+    const count = 2;
+    const link = fx.link(count - 1);
+    const bytes = try forged(fx, link.child, .last_delta);
+    defer a.free(bytes);
+    for ([_]u64{ count - 1, count }) |steps| {
+        const policy: ValidationPolicy = .{ .steps = steps };
+        const expected: Outcome = if (steps < count)
+            .{ .failure = "Limit", .reason = "RelationLimit" }
+        else
+            .{ .failure = "InvalidInput", .reason = "InvalidSourceDelta" };
+        const private = try hostOf(null);
+        defer destroyHost(private);
+        try expectDepthRefusal(private, link, bytes, policy, expected);
+        const shared = try checks.Checks.create();
+        defer shared.release();
+        const host = try hostOf(shared);
+        defer destroyHost(host);
+        try expectOutcome(.{}, try standalone(host, link.parent, policy));
+        try expectDepthRefusal(host, link, bytes, policy, expected);
+    }
 }
 
 test "a retained parent serves only its own policy" {
@@ -1105,4 +1229,152 @@ test "a declined resume uses private scratch when the named parent is a sibling"
 
 test "a declined resume uses private scratch when the restored terminal differs" {
     try declinedScratch(.terminal);
+}
+
+const DeepFixture = struct {
+    inlined: Link,
+    final: Link,
+};
+
+var deep_cached: ?DeepFixture = null;
+
+fn deriveFixture(
+    host: *Host,
+    fx: *const Fixture,
+    parent: []const u8,
+    steps: []const relation.RecordStep,
+    output: std.mem.Allocator,
+) ![]u8 {
+    const ancestor = try host.admitRuntime(a, parent, artifact.digest(parent));
+    defer host.releaseRuntime(ancestor) catch @panic("lost fixture ancestor");
+    const proposal: compiler.RecordProposal = .{
+        .selected = steps[steps.len - 1].successor,
+        .steps = steps,
+    };
+    return host.deriveRecord(ancestor, output, fx.guest, proposal, .{});
+}
+
+fn deepFixture(fx: *const Fixture) !*const DeepFixture {
+    if (deep_cached == null) deep_cached = try buildDeepFixture(fx);
+    return &deep_cached.?;
+}
+
+fn buildDeepFixture(fx: *const Fixture) !DeepFixture {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    const host = try hostOf(shared);
+    defer destroyHost(host);
+    const seed = fx.afterSpecialization();
+    var held = try trusted.Artifact.init(a, seed.child, artifact.digest(seed.child));
+    defer held.deinit();
+    const guest = try data.program_image.Admitted.decode(a, fx.guest);
+    defer guest.deinit();
+    const proposal = try proposalOf(scratch, .inline_call, &held, guest);
+    const third = try deriveFixture(host, fx, seed.child, proposal.steps, lasting);
+    errdefer lasting.free(third);
+    const forward = try relocated(scratch, proposal.selected);
+    const backward = try relocated(scratch, forward.successor);
+    const pair = [_]relation.RecordStep{
+        try relation.encodeRecordStep(scratch, forward),
+        try relation.encodeRecordStep(scratch, backward),
+    };
+    var suffix: [14]relation.RecordStep = undefined;
+    for (&suffix, 0..) |*step, index| step.* = pair[index % pair.len];
+    const parent = try deriveFixture(host, fx, third, suffix[0..13], lasting);
+    errdefer lasting.free(parent);
+    const child = try deriveFixture(host, fx, parent, suffix[13..], lasting);
+    return .{
+        .inlined = .{ .child = third, .parent = seed.child, .grandparent = seed.parent },
+        .final = .{ .child = child, .parent = parent, .grandparent = third },
+    };
+}
+
+test "specialization and sixteen further steps publish the same cuts cold and resumed" {
+    const fx = try fixture();
+    const deep = try deepFixture(fx);
+    try driveChecked(fx, deep.inlined);
+    const costs = try @import("shared_validation_tests.zig").unitCosts(deep.inlined.child);
+    defer a.free(costs.steps);
+    try std.testing.expectEqual(3, costs.steps.len);
+    const old = cumulative(costs);
+    try std.testing.expect(old.fold > (ValidationPolicy{}).work);
+    const message = "specialization, relocation, inline call: cumulative fold {d}, decode {d}\n";
+    std.debug.print(message, .{ old.fold, old.decode });
+    try driveChecked(fx, deep.final);
+}
+
+fn guestAfterIdentities(fx: *const Fixture, output: std.mem.Allocator) !Link {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    const host = try hostOf(shared);
+    defer destroyHost(host);
+    var root = try trusted.Artifact.init(a, fx.root, artifact.digest(fx.root));
+    defer root.deinit();
+    var exported = try compiler.exportSource(a, &root);
+    defer exported.deinit();
+    const steps: [8]relation.RecordStep = @splat(.{
+        .successor = exported.value.selected.module,
+        .rule = .identity,
+    });
+    const parent = try deriveFixture(host, fx, fx.root, &steps, output);
+    errdefer output.free(parent);
+    const guest = try data.program_image.Admitted.decode(a, fx.guest);
+    defer guest.deinit();
+    const last = try specialized(scratch, &exported, &root, guest);
+    const record = try relation.encodeRecordStep(scratch, last);
+    return .{
+        .parent = parent,
+        .child = try deriveFixture(host, fx, parent, &.{record}, output),
+        .grandparent = fx.root,
+    };
+}
+
+fn expectLastUnit(link: Link, work: u64, expected: Outcome) !void {
+    const policy: ValidationPolicy = .{ .work = work };
+    try expectOutcome(expected, try privately(standalone, .{ link.child, policy }));
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    const host = try hostOf(shared);
+    defer destroyHost(host);
+    try expectOutcome(.{}, try standalone(host, link.parent, policy));
+    const before = statistics(shared);
+    try expectOutcome(expected, try standalone(host, link.child, policy));
+    const alone = statistics(shared);
+    try std.testing.expect(alone.hits > before.hits);
+    try expectOutcome(expected, try ancestry(host, link.child, link.parent, policy));
+    const against = statistics(shared);
+    try std.testing.expect(against.hits > alone.hits);
+    if (expected.failure.len == 0) {
+        try std.testing.expectEqual(before.resumes + 1, alone.resumes);
+        try std.testing.expectEqual(alone.resumes + 1, against.resumes);
+    }
+}
+
+test "a cheap prefix lends no work to a guest specialization" {
+    const fx = try fixture();
+    const link = try guestAfterIdentities(fx, a);
+    defer a.free(link.parent);
+    defer a.free(link.child);
+    const costs = try @import("shared_validation_tests.zig").unitCosts(link.child);
+    defer a.free(costs.steps);
+    try std.testing.expectEqual(9, costs.steps.len);
+    const last = costs.steps[costs.steps.len - 1];
+    const largest = @max(last.decode, last.fold);
+    const below = largest - 1;
+    var prefix = @max(costs.evidence_bytes, costs.envelope, costs.begin);
+    for (costs.steps[0 .. costs.steps.len - 1]) |unit| {
+        prefix = @max(prefix, unit.decode, unit.fold);
+    }
+    try std.testing.expect(below >= prefix);
+    std.debug.print("prefix maximum {d}, specialization decode {d}, fold {d}\n", .{
+        prefix, last.decode, last.fold,
+    });
+    try expectLastUnit(link, below, .{ .failure = "Limit", .reason = "RelationLimit" });
+    try expectLastUnit(link, largest, .{});
 }
