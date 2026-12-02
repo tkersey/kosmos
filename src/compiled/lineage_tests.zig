@@ -460,10 +460,6 @@ test "a source export of a retained runtime matches the private export byte for 
     }
 }
 
-fn admittedOf(held: *const trusted.Artifact) !artifact.Admitted {
-    return (try trusted.view(held)).borrow();
-}
-
 fn retainedLeft(fx: *const Fixture, index: usize) !u64 {
     const shared = try checks.Checks.create();
     defer shared.release();
@@ -476,55 +472,15 @@ fn retainedLeft(fx: *const Fixture, index: usize) !u64 {
     return lease.state().fold.left;
 }
 
-const Limits = struct { points: [9]u64, resumed_rejections: usize = 0, resumed: usize = 0 };
-
-fn limitsOf(fx: *const Fixture, index: usize) !Limits {
-    const child = fx.chain[index];
-    var held = try trusted.Artifact.init(a, child, artifact.digest(child));
-    defer held.deinit();
-    const admitted = try admittedOf(&held);
-    const decode: u64 = try construction.evidenceCharge(a, &admitted, functions.validation(.{}));
-    const relation_work = (ValidationPolicy{}).work - try retainedLeft(fx, index);
-    const shared = try checks.Checks.create();
-    defer shared.release();
-    try retainParent(shared, fx, index + 1, .{});
-    const table = checks.ledger(shared).retained().?;
-    const policy = functions.shared(.{}, checks.ledger(shared));
-    var lease = table.find(artifact.digest(fx.chain[index - 1]), policy) orelse
-        return error.MissingWitness;
-    defer lease.release();
-    const first = lease.state().charges[0];
-    const replayed = decode - first.rule;
-    return .{ .points = .{
-        decode - 1,    decode,                    relation_work - 1,
-        relation_work, relation_work + 1,         replayed - 1,
-        replayed,      replayed - first.read - 1, replayed - first.read,
-    } };
-}
-
-test "work limits decide the same way from a retained parent as from the root" {
+test "shared checks agree with fresh private checks at scratch and work limits" {
     const fx = try fixture();
-    for ([_]usize{ 1, kinds.len - 1 }) |index| {
-        var limits = try limitsOf(fx, index);
-        for (limits.points) |work| {
-            const policy: ValidationPolicy = .{ .work = work };
-            const child = fx.chain[index];
-            const parent = fx.parent(index);
-            const expected = try privately(ancestry, .{ child, parent, policy });
-            const shared = try checks.Checks.create();
-            defer shared.release();
-            try retainParent(shared, fx, index, policy);
-            const host = try hostOf(shared);
-            defer destroyHost(host);
-            const hits = statistics(shared).hits;
-            const actual = try ancestry(host, child, parent, policy);
-            errdefer std.debug.print("work {d}: {any} {any}\n", .{ work, expected, actual });
-            try expectOutcome(expected, actual);
-            const reused = statistics(shared).hits != hits;
-            limits.resumed += @intFromBool(reused);
-            if (reused and actual.failure.len != 0) limits.resumed_rejections += 1;
-        }
-        try std.testing.expect(limits.resumed_rejections != 0);
+    const agreement = @import("shared_validation_tests.zig");
+    const links = [_]Link{
+        fx.link(0), fx.link(1), fx.link(kinds.len - 1), fx.afterSpecialization(),
+    };
+    for (links) |link| {
+        try agreement.scratchLimits(fx.root, link);
+        try agreement.workLimits(fx.root, link);
     }
 }
 
@@ -982,7 +938,7 @@ fn ancestryWith(
 
 const sweep_strides = 16;
 
-fn following(index: usize, total: usize) usize {
+pub fn following(index: usize, total: usize) usize {
     if (index < 3 or index + 3 >= total) return index + 1;
     return @min(index + @max(total / sweep_strides, 1), total - 3);
 }

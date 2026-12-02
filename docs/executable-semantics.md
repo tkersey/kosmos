@@ -64,10 +64,9 @@ that hold up to 64 acceptances. `Host.createWithChecks` shares one `kosmos.Check
 between Hosts, so a worker Host that validates a candidate spares the execution Host
 that prepares it a second validation. Shared checks also keep the checked source
 export of up to four roots, keyed by the root identity, the checker's source identity
-and every policy field. A lookup that misses builds the export on the caller's
-scratch exactly as without sharing, so it makes the same allocations and returns the
-same result or refusal; the checks then keep a compact copy of only the source bundle,
-schemas and root facts that reuse reads. Derivation, validation and
+and every policy field. A miss builds the root export with the caller's scratch
+allocator as on a private Host. The checks keep a compact copy of the source
+bundle, schemas and root facts that later checks read. Derivation, validation and
 `Compiler.exportSourceWithChecks` read a kept export instead of rebuilding it, and a
 candidate whose carried root bytes hash to its lineage root uses the kept root without
 admitting those bytes again. Plain validation of a root uses a kept export but never
@@ -91,6 +90,19 @@ that readers still hold after eviction. The test `one byte budget bounds shared
 checks while readers hold evicted exports and lineages` measures that bound above
 the fixed Ledger size as writers reclaim the least recently used idle entries
 across both tables or decline to keep a copy.
+
+With enough scratch memory, checking a child through shared checks gives the same
+result, or the same public error and refusal reason, as the same check on a
+fresh private Host. With limited scratch, a shared check succeeds whenever the private
+check succeeds. If the private check runs out of memory, a kept verdict, export or
+lineage can let the shared check return the result of the private check with
+enough memory. The test `shared checks agree with fresh private checks at scratch
+and work limits` compares both validation calls at sampled allocation failures
+and around each evidence, decode and relation-work boundary. It uses standalone
+private validation as the reference for a child of a kept parent. When a work
+limit refuses the parent itself, it compares ancestry checks on both Hosts. An
+ancestry check can then report the parent’s refusal before a standalone check
+of the child would encounter its own.
 
 `Checks.create` takes its memory from the operating system's page allocator, which any
 thread may use, so no Host allocator is ever reached from another Host's thread. The
