@@ -2,4 +2,5 @@
 test {
     _ = @import("src/compiled/ahead_corpus_tests.zig");
     _ = @import("src/compiled/ahead_admission_tests.zig");
+    _ = @import("src/compiled/ahead_plain_tests.zig");
 }

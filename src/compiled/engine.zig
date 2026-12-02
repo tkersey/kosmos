@@ -1,5 +1,6 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
+const builtin = @import("builtin");
 const data = @import("horos_data");
 const p = data.program;
 const ir = data.activation;
@@ -22,6 +23,10 @@ pub fn traced(trace: u64, block: u64, transitions: u64) u64 {
 }
 
 pub const Cause = repr.Cause;
+
+pub const Test = if (builtin.is_test) struct {
+    pub threadlocal var stopped: ?*const fn (*const Engine, Error) void = null;
+} else void;
 
 pub const Request = struct { effect: u32, payload: Native };
 
@@ -366,7 +371,11 @@ pub const Engine = struct {
         self.hard_limit = hard_limit;
         self.fuel = fuel;
         errdefer self.state = .poisoned;
-        const outcome = if (self.ahead) |ahead| try ahead(self) else try self.dispatch();
+        const attempt = if (self.ahead) |ahead| ahead(self) else self.dispatch();
+        const outcome = attempt catch |err| {
+            if (comptime builtin.is_test) if (Test.stopped) |observe| observe(self, err);
+            return err;
+        };
         self.state = switch (outcome) {
             .requested => .parked,
             .yielded => .yielded,

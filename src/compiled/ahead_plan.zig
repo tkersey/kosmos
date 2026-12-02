@@ -13,17 +13,24 @@ pub fn derive(compiled: *const lower.Compiled, sink: anytype) @TypeOf(sink.*).Er
     const image = &compiled.image;
     const pool = compiled.facts.pool;
     std.debug.assert(compiled.program.blocks.len == image.blocks.len);
+    var next: usize = 0;
     for (compiled.program.blocks, compiled.facts.live, 0..) |block, rows, bid| {
         const reachable = rows.len != 0;
+        const lowered = image.blocks[bid];
+        std.debug.assert(lowered.ip == next);
+        next = lowered.terminator() + 1;
         try sink.block(bid, block.function, reachable);
         if (!reachable) {
             try sink.empty(.live, bid);
+            for (lowered.ip..next) |ip| {
+                try sink.fault(ip, false);
+                try sink.empty(.stops, ip);
+            }
             try sink.empty(.spills, bid);
             continue;
         }
         try sink.row(.live, bid, pool.iterator(rows[0]));
-        const lowered = image.blocks[bid];
-        for (lowered.ip..lowered.terminator() + 1, 0..) |ip, position| {
+        for (lowered.ip..next, 0..) |ip, position| {
             const op = image.ops[ip];
             const fault = !kci.terminates(op.code) and
                 image.sources[op.instruction].failures.len != 0;
@@ -42,6 +49,7 @@ pub fn derive(compiled: *const lower.Compiled, sink: anytype) @TypeOf(sink.*).Er
         }
         try sink.row(.spills, bid, compiled.spills(@intCast(bid)).iterator());
     }
+    std.debug.assert(next == image.ops.len);
 }
 
 pub const Derived = struct {
@@ -88,8 +96,6 @@ pub const Derived = struct {
         self.spills = try allocator.alloc(kci.Range, blocks);
         errdefer allocator.free(self.spills);
         errdefer self.rows.deinit(allocator);
-        @memset(self.faults, false);
-        @memset(self.stops, .{});
         var building: Building = .{ .derived = &self, .allocator = allocator };
         try derive(compiled, &building);
         return self;
@@ -128,15 +134,21 @@ const Building = struct {
 const Comparing = struct {
     expected: *const tables.Tables,
     cursor: usize = 0,
+    blocks: usize = 0,
+    ops: usize = 0,
 
     pub const Error = error{Mismatch};
 
     pub fn block(self: *Comparing, bid: usize, home: p.Id, reachable: bool) Error!void {
+        if (bid != self.blocks) return error.Mismatch;
+        self.blocks += 1;
         if (self.expected.homes[bid] != home) return error.Mismatch;
         if (self.expected.reachable[bid] != reachable) return error.Mismatch;
     }
 
     pub fn fault(self: *Comparing, ip: usize, faults: bool) Error!void {
+        if (ip != self.ops) return error.Mismatch;
+        self.ops += 1;
         if (self.expected.faults[ip] != faults) return error.Mismatch;
     }
 
@@ -191,7 +203,9 @@ pub fn matches(expected: *const tables.Tables, compiled: *const lower.Compiled) 
     derive(compiled, &comparing) catch |err| switch (err) {
         error.Mismatch => return false,
     };
-    return comparing.cursor == expected.rows.len;
+    return comparing.cursor == expected.rows.len and
+        comparing.blocks == expected.homes.len and
+        comparing.ops == expected.faults.len;
 }
 
 fn sameLayouts(expected: tables.Layouts, catalog: []const repr.Layout) bool {

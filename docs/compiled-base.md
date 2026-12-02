@@ -127,14 +127,18 @@ keyed by artifact identity and plan digest. `Code.create` binds after lowering a
 validation, and binds both roles only if every compiled-in table of both roles, the
 layouts and the exit rows equal the local plan; otherwise both roles run on T. The
 comparison walks the validated facts once, with the same walk the generator builds
-the tables with, and allocates nothing, so a mismatch prepares exactly as a build
-without compiled-in roots. The compiled session installs both roles' forms from
+the tables with, visits every block and every operation in order, unreachable ones
+included, and allocates nothing, so a mismatch prepares exactly as a build without
+compiled-in roots. The compiled session installs both roles' forms from
 one value, `Code.runners`, which the reported pair also reads. Selection is direct
 on the packaged pin, then the ahead-of-time form, then T, then base. The form keeps
 a function's registers in native locals and stores the validated live row to the
 window at a call, perform, yield, fuel stop, fault and `fail`; it records the block
 a fuel stop could not enter, and both forms record the operation a failure stopped
-at, so the stored rows can be compared with T's window. Its compiler identity
+at, so the stored rows can be compared with T's window. Every reachable block of a
+function is an entry of its switch that loads the block's live row, so the form resumes
+from the block a fuel stop recorded while every transfer inside the function stays a
+direct jump. Its compiler identity
 frames T's identity (sources, including the skeleton and generator), the tier `A`,
 the Zig version and the optimize mode. A fence on T's pair also fences the
 ahead-of-time pair and retires running residents from it; a fence on the
@@ -146,15 +150,23 @@ artifact; marking them suspect, the hold rule and probation counts belong to the
 certifier, keyed by pair.
 
 - `W6 agrees with T at every park in both roles' traces, events and stored exit rows`,
-  `W6 quanta 1, 2, 3, 7, 63, 64 and 65 agree with T at every park` (`ahead_tests.zig`)
+  `W6 quanta 1, 2, 3, 7, 63, 64 and 65 agree with T at every park`,
+  `W6 fuel stops in both roles leave T's rows at a resumable block under small grants`
+  (`ahead_tests.zig`)
 - `one mutated element of any compiled-in table refuses to bind`,
   `a changed lowered element, artifact or plan digest declines both roles to T`,
-  `a projector-only table mismatch runs both roles and reports the pair on T` (`ahead_tests.zig`)
+  `a projector-only table mismatch runs both roles and reports the pair on T`,
+  `a plan compares the faults and stops of unreachable blocks` (`ahead_tests.zig`)
 - `binding allocates nothing: preparation requests equal a build without compiled-in roots`,
   `W6 on ahead-of-time code makes no code allocator request and T's resident requests` (`ahead_tests.zig`)
 - `finite W6 publication and projection grants meter exactly under ahead-of-time code` (`ahead_tests.zig`)
 - `the compiled fuzz corpus agrees with base under ahead-of-time code and covers each exit`,
-  `every exit leaves T's validated live rows in the window under ahead-of-time code` (`ahead_corpus_tests.zig`)
+  `every exit leaves T's validated live rows in the window under ahead-of-time code`,
+  `the shipped plain form agrees with base on the compiled fuzz corpus`,
+  `an ahead-of-time fuel stop at any block resumes to T's outcome and transitions`
+  (`ahead_corpus_tests.zig`)
+- `the shipped plain form runs an approved root in lockstep with T at every publication`
+  (`ahead_plain_tests.zig`)
 - `an unapproved root with compiled-in code is refused exactly as without it` (`ahead_admission_tests.zig`)
 - `the ahead-of-time compiler identity frames the tier identity, Zig version and mode` (`ahead_tests.zig`)
 - `no compiled-path source loads code or maps memory executable` (`ahead_tests.zig`)
@@ -181,9 +193,9 @@ certifier, keyed by pair.
   which fills every dead window slot at each exit, records the rolling (block,
   transitions) trace on both tiers, and runs `src/compiled/ahead_tests.zig` and
   `src/compiled/ahead_certification_tests.zig`. `zig build check-ahead-corpus`
-  compiles the fuzz corpus's tables and the unapproved Kosmos 9.3.0 core in trapped
-  form and runs `src/compiled/ahead_corpus_tests.zig` and
-  `src/compiled/ahead_admission_tests.zig`. Each runs in its own lane, and
+  compiles the fuzz corpus's tables in both forms and the Kosmos 9.3.0 core in the
+  shipped plain form, and runs `src/compiled/ahead_corpus_tests.zig`,
+  `src/compiled/ahead_admission_tests.zig` and `src/compiled/ahead_plain_tests.zig`. Each runs in its own lane, and
   `zig build check-ahead` runs both.
 - `zig build ahead-bench` installs the selected root's ahead-of-time replay and
   benchmark (`screen-replay`, `screen-sample`; forms `base`, `t`, `t2`, `a`).

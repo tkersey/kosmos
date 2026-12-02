@@ -60,10 +60,7 @@ const Shape = struct {
 fn shapeOf(comptime K: *const tables.Tables) Shape {
     comptime {
         @setEvalBranchQuota(1 << 26);
-        var entered: [K.blocks.len]bool = @splat(false);
-        for (K.functions) |function| {
-            if (K.reachable[function.entry]) entered[function.entry] = true;
-        }
+        const entered: [K.blocks.len]bool = K.reachable[0..K.blocks.len].*;
         var seen: [K.edges.len]bool = @splat(false);
         var continuations: [K.edges.len]u32 = undefined;
         var count: usize = 0;
@@ -75,7 +72,6 @@ fn shapeOf(comptime K: *const tables.Tables) Shape {
                 .yield_value => op.target,
                 else => continue,
             };
-            entered[K.edges[edge].block] = true;
             if (op.code != .call or seen[edge]) continue;
             seen[edge] = true;
             continuations[count] = edge;
@@ -201,8 +197,7 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
                     const bid = comptime value & ~run_bit;
                     const stopped = body(f, e, &words, bid) catch |err| return exit.stop(err);
                     if (stopped) |outcome| return exit.stop(outcome);
-                    const ip = comptime K.blocks[bid].terminator();
-                    const op = comptime K.ops[ip];
+                    const op = comptime K.ops[K.blocks[bid].terminator()];
                     switch (comptime op.code) {
                         .jump => continue :b jump(L, e, &words, op.target),
                         .branch => if (e.truth(op, &words))

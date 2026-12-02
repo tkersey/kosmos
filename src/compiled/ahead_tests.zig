@@ -107,6 +107,9 @@ const Lockstep = struct {
     fixed: driver.Driver,
     quantum: u64,
     rows: ?Rows,
+    budget: ?u64 = null,
+    cut_grant: ?u64 = null,
+    stops: ?*Stops = null,
     replied: usize = 0,
     observed: bool = false,
     parks: u64 = 0,
@@ -144,13 +147,37 @@ const Lockstep = struct {
     }
 
     fn pump(self: *Lockstep) !void {
-        var left = try self.tier.pump(null);
-        defer left.deinit();
-        var right = try self.fixed.pump(null);
-        defer right.deinit();
-        try std.testing.expectEqual(std.meta.activeTag(left), std.meta.activeTag(right));
-        try self.park();
-        if (left != .event) return;
+        var budget = self.budget;
+        for (0..2) |_| {
+            var right = try self.fixed.pump(budget);
+            defer right.deinit();
+            var left = try self.tier.pump(budget);
+            defer left.deinit();
+            try std.testing.expectEqual(std.meta.activeTag(left), std.meta.activeTag(right));
+            if (self.stops) |stops| try stops.settled();
+            try self.park();
+            if (left == .suspended and budget != null) {
+                budget = null;
+                continue;
+            }
+            try self.events(&left, &right);
+            if (self.cut_grant) |grant| if (left == .event) try self.probe(grant);
+            return;
+        }
+        return error.Runaway;
+    }
+
+    fn probe(self: *Lockstep, grant: u64) !void {
+        for ([_]*driver.Driver{ &self.fixed, &self.tier }) |owner| {
+            var fuel: lineage_root.Fuel = .init(grant);
+            const bytes = owner.checkpointWithFuel(a, &fuel) catch continue;
+            a.free(bytes);
+        }
+        if (self.stops) |stops| try stops.settled();
+    }
+
+    fn events(_: *Lockstep, left: *driver.Pump, right: *driver.Pump) !void {
+        if (left.* != .event) return;
         const expected = try projection.encode(service.Event, a, left.event.value);
         defer a.free(expected);
         const actual = try projection.encode(service.Event, a, right.event.value);
@@ -209,9 +236,24 @@ const Lockstep = struct {
     }
 };
 
+const Grants = struct { pump: ?u64 = null, cut: ?u64 = null };
+
 fn drive(shared: *const core.Prepared, quantum: u64, rows: bool) !Lockstep {
+    return driveWith(shared, quantum, rows, .{}, null);
+}
+
+fn driveWith(
+    shared: *const core.Prepared,
+    quantum: u64,
+    rows: bool,
+    grants: Grants,
+    stops: ?*Stops,
+) !Lockstep {
     var lockstep = try Lockstep.init(shared, quantum, rows);
     errdefer lockstep.deinit();
+    lockstep.budget = grants.pump;
+    lockstep.cut_grant = grants.cut;
+    lockstep.stops = stops;
     try lockstep.pump();
     for (0..w6.exchanges_max * 64) |_| {
         if (!try lockstep.step()) break;
@@ -474,4 +516,179 @@ test "W6 on ahead-of-time code makes no code allocator request and T's resident 
 
 test "finite W6 publication and projection grants meter exactly under ahead-of-time code" {
     try metering.matchedPublication(a, identity.ahead(identity.digest()));
+}
+
+const Stop = struct {
+    role: usize,
+    depth: u32,
+    entering: u32,
+    frames: []engine.Frame,
+    rows: std.ArrayList(u8),
+
+    fn deinit(self: *Stop) void {
+        a.free(self.frames);
+        self.rows.deinit(a);
+        self.* = undefined;
+    }
+};
+
+const Stops = struct {
+    compiled: [2]*const lower.Compiled,
+    derived: [2]plan.Derived,
+    pending: std.ArrayList(Stop) = .empty,
+    counts: [2]u64 = .{ 0, 0 },
+    slots: u64 = 0,
+    failure: ?anyerror = null,
+
+    fn init(code: *const code_module.Code) !Stops {
+        const projector = code.roleImage(.projector) orelse return error.MissingProjector;
+        var main = try plan.Derived.of(a, code.main);
+        errdefer main.deinit(a);
+        return .{
+            .compiled = .{ code.main, projector },
+            .derived = .{ main, try plan.Derived.of(a, projector) },
+        };
+    }
+
+    fn deinit(self: *Stops) void {
+        for (self.pending.items) |*stop| stop.deinit();
+        self.pending.deinit(a);
+        for (&self.derived) |*derived| derived.deinit(a);
+        self.* = undefined;
+    }
+
+    fn settled(self: *Stops) !void {
+        if (self.failure) |failure| return failure;
+        if (self.pending.items.len != 0) return error.UnmatchedStop;
+    }
+
+    fn record(self: *Stops, machine: *const engine.Engine) !void {
+        const role: usize = for (self.compiled, 0..) |compiled, index| {
+            if (machine.compiled == compiled) break index;
+        } else return error.UnknownRole;
+        const top = machine.frames[machine.depth];
+        if (machine.ahead != null) {
+            const derived = &self.derived[role];
+            const resumable = machine.entering < derived.reachable.len and
+                derived.reachable[machine.entering] and
+                derived.homes[machine.entering] == top.function;
+            if (!resumable) return error.UnresumableStop;
+            var stop: Stop = .{
+                .role = role,
+                .depth = machine.depth,
+                .entering = machine.entering,
+                .frames = try a.dupe(engine.Frame, machine.frames[0 .. machine.depth + 1]),
+                .rows = .empty,
+            };
+            errdefer stop.deinit();
+            try self.encode(&stop, machine);
+            return self.pending.append(a, stop);
+        }
+        const index = for (self.pending.items, 0..) |stop, index| {
+            if (stop.role == role) break index;
+        } else return error.UnmatchedStop;
+        var stop = self.pending.orderedRemove(index);
+        defer stop.deinit();
+        if (stop.depth != machine.depth) return error.ExitMismatch;
+        for (stop.frames, machine.frames[0 .. machine.depth + 1]) |left, right| {
+            if (!std.meta.eql(left, right)) return error.ExitMismatch;
+        }
+        var tier: Stop = .{
+            .role = role,
+            .depth = stop.depth,
+            .entering = stop.entering,
+            .frames = &.{},
+            .rows = .empty,
+        };
+        defer tier.rows.deinit(a);
+        try self.encode(&tier, machine);
+        if (!std.mem.eql(u8, stop.rows.items, tier.rows.items)) return error.ExitMismatch;
+        self.counts[role] += 1;
+    }
+
+    fn encode(self: *Stops, stop: *Stop, machine: *const engine.Engine) !void {
+        const compiled = self.compiled[stop.role];
+        const derived = &self.derived[stop.role];
+        var encoder: codec.Encoder = .{ .catalog = &compiled.catalog, .allocator = a };
+        defer encoder.deinit();
+        for (0..stop.depth + 1) |index| {
+            const frame = machine.frames[index];
+            const row = if (index == stop.depth)
+                derived.live[stop.entering]
+            else
+                derived.spills[machine.frames[index + 1].site];
+            const layout = compiled.program.functions[frame.function].layout.slots;
+            for (row.of(u32, derived.rows.items)) |slot| {
+                const word = machine.registersOf(index).get(slot);
+                if (machine.ahead != null and word == ahead.trap_word) return error.ExitMismatch;
+                try encoder.encode(layout[slot], word, &stop.rows);
+                self.slots += 1;
+            }
+        }
+    }
+};
+
+threadlocal var watching: ?*Stops = null;
+
+fn observed(machine: *const engine.Engine, err: engine.Error) void {
+    if (err != error.FuelExhausted) return;
+    const stops = watching orelse return;
+    stops.record(machine) catch |failure| {
+        if (stops.failure == null) stops.failure = failure;
+    };
+}
+
+test "W6 fuel stops in both roles leave T's rows at a resumable block under small grants" {
+    var shared = try prepared();
+    defer shared.deinit();
+    var stops = try Stops.init(shared.plan.?.code.?);
+    defer stops.deinit();
+    watching = &stops;
+    defer watching = null;
+    engine.Test.stopped = observed;
+    defer engine.Test.stopped = null;
+    for ([_]u64{ 1, 2, 3, 7, 64, 65, 1000 }) |grant| {
+        var pumped = try driveWith(&shared, w6.quantum, false, .{ .pump = grant }, &stops);
+        defer pumped.deinit();
+        var cut = try driveWith(&shared, w6.quantum, false, .{ .cut = grant }, &stops);
+        defer cut.deinit();
+    }
+    std.debug.print("W6 fuel stops: main {d}, projector {d}, {d} slots\n", .{
+        stops.counts[0],
+        stops.counts[1],
+        stops.slots,
+    });
+    try std.testing.expect(stops.counts[0] > 0);
+    try std.testing.expect(stops.counts[1] > 0);
+}
+
+test "a plan compares the faults and stops of unreachable blocks" {
+    var shared = try prepared();
+    defer shared.deinit();
+    const compiled = shared.plan.?.code.?.main;
+    const rows = @constCast(compiled.facts.live);
+    const bid = for (rows, 0..) |row, index| {
+        if (row.len != 0 and compiled.image.blocks[index].charge > 1) break index;
+    } else return error.NoBlock;
+    const kept = rows[bid];
+    rows[bid] = &.{};
+    defer rows[bid] = kept;
+    var derived = try plan.Derived.of(a, compiled);
+    defer derived.deinit(a);
+    const layout = try plan.layouts(a, compiled);
+    defer {
+        a.free(layout.kinds);
+        a.free(layout.children);
+    }
+    const expected = plan.tablesOf(compiled, layout, &derived);
+    try std.testing.expect(!expected.reachable[bid]);
+    try std.testing.expect(plan.matches(&expected, compiled));
+    const ip = compiled.image.blocks[bid].ip;
+    derived.faults[ip] = true;
+    try std.testing.expect(!plan.matches(&expected, compiled));
+    derived.faults[ip] = false;
+    derived.stops[ip] = .{ .len = 1 };
+    try std.testing.expect(!plan.matches(&expected, compiled));
+    derived.stops[ip] = .{};
+    try std.testing.expect(plan.matches(&expected, compiled));
 }

@@ -222,3 +222,133 @@ test "every exit leaves T's validated live rows in the window under ahead-of-tim
     inline for (.{ .fuel, .fault, .call, .perform, .fail, .yield }) |exit|
         try std.testing.expect(exits.departures.contains(exit));
 }
+
+test "the shipped plain form agrees with base on the compiled fuzz corpus" {
+    var tally: fuzz.Tally = .{};
+    inline for (corpus) |*entry| {
+        const run = ahead.Skeleton(&entry.tables, .plain).run;
+        try fuzz.differential(a, entry.seed, .{}, .{ .ahead = run }, &tally);
+    }
+    try std.testing.expectEqual(corpus.len, tally.programs);
+}
+
+const Resumed = struct {
+    compiled: *const lower.Compiled,
+    machines: *[2]engine.Engine,
+    heaps: *[2]repr.Heap,
+    random: std.Random,
+    bytes: std.ArrayList(u8) = .empty,
+    encoded: [2]std.ArrayList(u8) = .{ .empty, .empty },
+    resumes: u64 = 0,
+
+    fn deinit(self: *Resumed) void {
+        self.bytes.deinit(a);
+        for (&self.encoded) |*list| list.deinit(a);
+    }
+
+    fn step(self: *Resumed, budget: u64) !bool {
+        const reference = self.machines[0].run(1 << 24);
+        const stopped = self.afterStop(budget);
+        if (self.machines[0].transitions != self.machines[1].transitions)
+            return error.ResumeMismatch;
+        const outcome = reference catch |err| {
+            if (stopped) |_| return error.ResumeMismatch else |mirror| {
+                if (mirror != err) return error.ResumeMismatch;
+            }
+            return false;
+        };
+        const other = try stopped;
+        if (std.meta.activeTag(outcome) != std.meta.activeTag(other)) return error.ResumeMismatch;
+        switch (outcome) {
+            .requested => |request| {
+                try self.same(request.payload, other.requested.payload);
+                try self.reply(request.effect);
+                return true;
+            },
+            .yielded => {
+                for (self.machines) |*machine| try machine.resumeYield();
+                return true;
+            },
+            .completed => |value| try self.same(value, other.completed),
+            .failed => |value| try self.same(value, other.failed),
+        }
+        return false;
+    }
+
+    fn afterStop(self: *Resumed, budget: u64) engine.Error!engine.Outcome {
+        return self.machines[1].runHard(budget) catch |err| {
+            if (err != error.FuelExhausted) return err;
+            self.machines[1].state = .ready;
+            self.resumes += 1;
+            return self.machines[1].run(1 << 24);
+        };
+    }
+
+    fn same(self: *Resumed, left: repr.Native, right: repr.Native) !void {
+        if (left.schema != right.schema) return error.ResumeMismatch;
+        for (&self.encoded, [2]repr.Word{ left.word, right.word }) |*list, word| {
+            list.clearRetainingCapacity();
+            var encoder: codec.Encoder = .{ .catalog = &self.compiled.catalog, .allocator = a };
+            defer encoder.deinit();
+            try encoder.encode(left.schema, word, list);
+        }
+        if (!std.mem.eql(u8, self.encoded[0].items, self.encoded[1].items))
+            return error.ResumeMismatch;
+    }
+
+    fn reply(self: *Resumed, effect: u32) !void {
+        const schema = self.compiled.program.effects[effect].result;
+        self.bytes.clearRetainingCapacity();
+        try generate.value(a, self.random, self.compiled.program.schemas, schema, &self.bytes);
+        for (self.machines, self.heaps) |*machine, *heap| {
+            var decoder: codec.Codec = .{ .catalog = &self.compiled.catalog, .heap = heap };
+            defer decoder.deinit();
+            const word = try decoder.decode(schema, self.bytes.items);
+            try machine.reply(.{ .word = word, .schema = schema });
+        }
+    }
+};
+
+fn resumedFrom(seed: u64, run: engine.Engine.Ahead, budget: u64) !u64 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    var case = try generate.case(a, prng.random(), .{});
+    defer case.deinit(a);
+    const admitted = try data.program_image.Admitted.decode(a, case.image);
+    defer admitted.deinit();
+    const lowered = try lower.compile(a, admitted, .{});
+    defer lowered.deinit();
+    var heaps: [2]repr.Heap = @splat(.{ .backing = a, .limit_words = 1 << 22 });
+    defer for (&heaps) |*heap| heap.deinit();
+    const limits = (fuzz.Limits{}).engine;
+    var machines: [2]engine.Engine = undefined;
+    machines[0] = try engine.Engine.init(a, lowered, &heaps[0], limits);
+    defer machines[0].deinit();
+    machines[1] = try engine.Engine.init(a, lowered, &heaps[1], limits);
+    defer machines[1].deinit();
+    machines[1].ahead = run;
+    for (&machines, &heaps) |*machine, *heap| {
+        var inputs: [8]repr.Native = undefined;
+        const decoded = try fuzz.arguments(lowered, heap, case.arguments, &inputs);
+        try machine.start(lowered.image.entry, decoded);
+    }
+    var resumed: Resumed = .{
+        .compiled = lowered,
+        .machines = &machines,
+        .heaps = &heaps,
+        .random = prng.random(),
+    };
+    defer resumed.deinit();
+    for (0..64) |_| if (!try resumed.step(budget)) break;
+    return resumed.resumes;
+}
+
+test "an ahead-of-time fuel stop at any block resumes to T's outcome and transitions" {
+    var resumes: u64 = 0;
+    inline for (corpus) |*entry| {
+        const run = ahead.Skeleton(&entry.tables, .trapped).run;
+        for (budgets[0 .. budgets.len - 1]) |budget|
+            resumes += try resumedFrom(entry.seed, run, budget);
+    }
+    std.debug.print("resumed fuel stops: {d}\n", .{resumes});
+    try std.testing.expect(resumes > 0);
+}
