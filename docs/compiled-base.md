@@ -138,7 +138,9 @@ at, so the stored rows can be compared with T's window. Its compiler identity
 frames T's identity (sources, including the skeleton and generator), the tier `A`,
 the Zig version and the optimize mode. A fence on T's pair also fences the
 ahead-of-time pair and retires running residents from it; a fence on the
-ahead-of-time pair leaves T eligible. Certification records name the pair that ran,
+ahead-of-time pair leaves T eligible. Every compiled-session constructor takes that
+decision as an argument, and a driver carries the decision of the preparation it was
+built from into the sessions it builds for capsule restore and rehydration. Certification records name the pair that ran,
 so a certifier can find the subjects that ran ahead-of-time code on a fenced
 artifact; marking them suspect, the hold rule and probation counts belong to the
 certifier, keyed by pair.
@@ -160,7 +162,9 @@ certifier, keyed by pair.
   `an injected ahead-of-time discrepancy mints exactly one fence and later residents run T`,
   `a T fence fences the ahead-of-time pair and later residents run base`,
   `a T fence retires ahead-of-time code from running residents whose records name its pair`,
-  `an ahead-of-time fence leaves the T pair eligible for new preparations` (`ahead_certification_tests.zig`)
+  `an ahead-of-time fence leaves the T pair eligible for new preparations`,
+  `with only the ahead-of-time pair fenced, capsule restore and rehydration run T's pair`
+  (`ahead_certification_tests.zig`)
 
 ## Checks
 

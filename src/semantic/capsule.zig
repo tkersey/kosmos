@@ -133,7 +133,11 @@ pub fn publishWithFuel(
                 .checkpoint = checkpoint,
                 .last_cut = pump.last_cut,
                 .root = pump.root,
-            }, .{ .binding = pump.binding, .literals = pump.literalLease() }, fuel);
+            }, .{
+                .binding = pump.binding,
+                .literals = pump.literalLease(),
+                .ahead = pump.ahead,
+            }, fuel);
             candidate.deinit();
         } else if (pump.operation == null) try sameStatus(a, pump, pump.last_cut, fuel);
     }
@@ -263,6 +267,7 @@ pub fn rehydrateWithCodeAndFuel(
     }, .{
         .binding = original.binding,
         .literals = if (code) |owner| owner.literalLease() else original.literalLease(),
+        .ahead = original.ahead,
     }, fuel);
     errdefer candidate.deinit();
     try candidate.prepareContinuation(destination, code);
@@ -295,7 +300,7 @@ pub fn restoreSelected(
     bytes: []const u8,
     verifier: Verifier,
 ) !driver.Driver {
-    return restoreWithPreparation(a, guest, origin, target, bytes, verifier, .{});
+    return restoreWithPreparation(a, guest, origin, target, bytes, verifier, .{ .ahead = true });
 }
 
 pub fn restoreWithPreparation(
@@ -333,6 +338,7 @@ pub fn restoreWithCodeAndFuel(
     return restoreWithPreparationAndFuel(a, guest, origin, target, bytes, verifier, .{
         .code = code,
         .literals = if (code) |owner| owner.literalLease() else null,
+        .ahead = true,
     }, fuel);
 }
 
@@ -495,7 +501,7 @@ fn reconstruct(
         destination,
         .{ .state = state.state },
         cut.root,
-        .{ .binding = plan.binding, .literals = plan.literals },
+        .{ .binding = plan.binding, .literals = plan.literals, .ahead = plan.ahead },
     );
     errdefer restored.deinit();
     var first = try restored.runOperation(fuel);
@@ -551,6 +557,7 @@ fn restoreOuterExecution(
         .guest = guest_lease,
         .selected = retained,
         .root = root,
+        .ahead = plan.ahead,
         .outer = outer,
         .binding = binding,
         .initial = initial_copy,
@@ -592,6 +599,7 @@ pub fn restoreOuter(
         .guest = guest_lease,
         .selected = retained,
         .root = root,
+        .ahead = plan.ahead,
         .outer = outer,
         .binding = binding,
         .initial = initial_copy,

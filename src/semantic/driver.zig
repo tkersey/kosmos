@@ -39,7 +39,7 @@ pub const Preparation = struct {
     code: ?*CompiledCode = null,
     binding: ?*Binding = null,
     literals: ?LiteralLease = null,
-    ahead: bool = true,
+    ahead: bool,
 };
 const Compiled = if (compiled_code.supported) compiled.Session else noreturn;
 const CompiledTransaction = if (compiled_code.supported) compiled.Session.Transaction else noreturn;
@@ -200,6 +200,7 @@ pub const Driver = struct {
     selected: trusted.Artifact,
     outer: Outer,
     root: lineage_root.Root,
+    ahead: bool,
     binding: ?*Binding = null,
     operation: ?Operation = .initialize,
     /// Retained until the next command, so an outer publication can name the
@@ -301,6 +302,7 @@ pub const Driver = struct {
         return startBound(a, guest, selected, initial, origin, .{
             .code = code,
             .literals = if (code) |owner| owner.literalLease() else null,
+            .ahead = true,
         });
     }
     pub fn startBound(
@@ -330,10 +332,7 @@ pub const Driver = struct {
         errdefer a.free(input);
         const program = try bind(a, &lease, executed, plan.binding);
         errdefer if (program) |owned| owned.release();
-        var outer = try startExecutor(a, executed, input, plan.code, program);
-        if (compiled_code.supported) if (outer == .compiled) {
-            outer.compiled.ahead = plan.ahead;
-        };
+        var outer = try startExecutor(a, executed, input, plan, program);
         attachBaseLiterals(&outer, executed, plan.literals);
         return .{
             .allocator = a,
@@ -341,6 +340,7 @@ pub const Driver = struct {
             .selected = retained,
             .initial = input,
             .root = root,
+            .ahead = plan.ahead,
             .binding = program,
             .outer = outer,
         };
@@ -388,10 +388,10 @@ pub const Driver = struct {
         a: std.mem.Allocator,
         selected: trusted.View,
         input: []const u8,
-        code: ?*CompiledCode,
+        plan: Preparation,
         program: ?*Binding,
     ) !Outer {
-        if (compiled_code.supported) if (qualified(selected, code)) |candidate| {
+        if (compiled_code.supported) if (qualified(selected, plan.code)) |candidate| {
             if (program) |owned| {
                 if (try owned.prepare(candidate)) return .{
                     .compiled = try compiled.Session.startBound(
@@ -401,6 +401,7 @@ pub const Driver = struct {
                         input,
                         selected.bridge(),
                         owned,
+                        plan.ahead,
                     ),
                 };
             } else return .{ .compiled = try compiled.Session.start(
@@ -411,6 +412,7 @@ pub const Driver = struct {
                 selected.bridge(),
                 false,
                 .{},
+                plan.ahead,
             ) };
         };
         const arguments = if (program) |owned|
@@ -440,6 +442,7 @@ pub const Driver = struct {
                 self.outer.base,
                 selected.bridge(),
                 artifact.hasProgramArgument(selected.bundle()),
+                self.ahead,
             );
             if (self.binding) |owned| active.useBinding(owned);
             self.outer = .{ .compiled = active };

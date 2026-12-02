@@ -56,6 +56,7 @@ fn crossCounter(allocator: std.mem.Allocator, origin: u64) !void {
         .{},
         false,
         limits,
+        true,
     );
     defer candidate.deinit();
     reference.transitions = origin;

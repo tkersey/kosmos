@@ -109,7 +109,7 @@ pub const Session = struct {
     discarded_transitions: u64 = 0,
     conversion_bytes: u64 = 0,
     retired: bool = false,
-    ahead: bool = true,
+    ahead: bool,
 
     storage_statistics: @FieldType(@FieldType(base.Session, "store"), "statistics") = null,
     entry_counter: ?base.Counter = null,
@@ -147,6 +147,7 @@ pub const Session = struct {
         effects: profile.Bridge,
         program_argument: bool,
         limits: Limits,
+        ahead: bool,
     ) Error!Session {
         const admitted = try executable.admitted();
         _ = try profile.check(admitted, effects);
@@ -161,6 +162,7 @@ pub const Session = struct {
             .effects = effects,
             .limits = limits,
             .program_argument = program_argument,
+            .ahead = ahead,
         };
         errdefer result.deinit();
         const admission = try repr.decide(.admission, admitArguments, .{
@@ -181,6 +183,7 @@ pub const Session = struct {
         initial: []const u8,
         effects: profile.Bridge,
         binding: *Binding,
+        ahead: bool,
     ) Error!Session {
         const admitted = try executable.admitted();
         if (!code.boundTo(binding.artifact_id) or
@@ -197,6 +200,7 @@ pub const Session = struct {
             .effects = effects,
             .limits = .{},
             .program_argument = true,
+            .ahead = ahead,
         };
         errdefer self.deinit();
         self.useBinding(binding);
@@ -241,6 +245,7 @@ pub const Session = struct {
         fallback: base.Session,
         effects: profile.Bridge,
         program_argument: bool,
+        ahead: bool,
     ) Session {
         code.retain();
         var bound = fallback;
@@ -257,6 +262,7 @@ pub const Session = struct {
             .program_argument = program_argument,
             .transitions = fallback.transitions,
             .phase = .{ .fallback = bound },
+            .ahead = ahead,
         };
     }
 

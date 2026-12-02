@@ -53,6 +53,7 @@ const Pair = struct {
             effects,
             false,
             chosen.limits,
+            true,
         );
         self.code.release();
     }
@@ -213,6 +214,7 @@ const Fixture = struct {
             self.effects,
             false,
             .{ .main = .{ .registers = 1 << 15, .frames = 1 << 10 } },
+            true,
         );
     }
 
@@ -402,6 +404,7 @@ fn starved(fixture: *Fixture) !compiled.Session {
         fixture.effects,
         false,
         .{ .main = .{ .registers = 1 << 15, .frames = 1 << 10 }, .budget_ratio = 1 },
+        true,
     );
 }
 
@@ -699,6 +702,7 @@ const Parking = struct {
             .{ .effects = admitted.program().effects },
             false,
             limits,
+            true,
         );
     }
 

@@ -645,7 +645,12 @@ fn oppositeCloneClaim(
         &owner.selected,
         bytes,
         custody.verifier(),
-        .{ .code = code, .binding = owner.binding, .literals = code.literalLease() },
+        .{
+            .code = code,
+            .binding = owner.binding,
+            .literals = code.literalLease(),
+            .ahead = owner.ahead,
+        },
     );
     if (valid) {
         var restored = try candidate;
