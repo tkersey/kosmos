@@ -554,8 +554,10 @@ pub const Session = struct {
     fn segment(self: *Session, fuel: u64, hard_limit: bool, work: *u64) Error!engine.Outcome {
         const executor = try self.executorFor();
         const machine_ = &executor.main;
-        machine_.entries = .{ .functions = if (self.entry_counter) |c| c.functions else &.{} };
-        machine_.returns = .{ .functions = if (self.return_counter) |c| c.functions else &.{} };
+        machine_.count(
+            if (self.entry_counter) |counter| counter.functions else &.{},
+            if (self.return_counter) |counter| counter.functions else &.{},
+        );
         machine_.transitions = self.transitions;
         if (self.phase == .initial) {
             const inputs = try self.decodeArguments(try machine_.inputScratch());

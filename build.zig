@@ -1448,6 +1448,45 @@ fn configureCompiled(
         "check-compiled-lockstep",
         "Check core, compiled and direct in three-way lockstep on the packaged core",
     ).dependOn(&run_lockstep.step);
+    check.dependOn(configureNatives(b, options, dependencies, publication, runtime_modules));
+}
+
+fn configureNatives(
+    b: *std.Build,
+    options: Options,
+    dependencies: Dependencies,
+    publication: Publication,
+    runtime_modules: RuntimeModules,
+) *std.Build.Step {
+    const module = b.createModule(.{
+        .root_source_file = b.path("natives_generate.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+        .imports = &.{
+            .{ .name = "horos_data", .module = dependencies.data },
+            .{ .name = "horos", .module = b.modules.get("horos").? },
+            .{ .name = "packaged_runtime", .module = b.createModule(.{
+                .root_source_file = runtime_modules.runtime_source,
+                .target = options.target,
+                .optimize = options.optimize,
+            }) },
+        },
+    });
+    const generator = b.addExecutable(.{ .name = "natives-manifest", .root_module = module });
+    generator.root_module.addOptions("compiler_options", dependencies.compiler.qualification);
+    generator.root_module.addOptions("kosmos_selection", dependencies.selection);
+    const write = b.addRunArtifact(generator);
+    write.has_side_effects = true;
+    write.setCwd(b.path("."));
+    write.addArg("src/compiled/natives_manifest.zig");
+    b.step("natives-manifest", "Regenerate the qualified natives manifest")
+        .dependOn(&write.step);
+    const tests = b.addTest(.{ .root_module = publication.sources(b, "test_natives.zig") });
+    const run = b.addRunArtifact(tests);
+    run.has_side_effects = true;
+    const check = b.step("check-natives", "Check natives qualification, manifest and binding");
+    check.dependOn(&run.step);
+    return check;
 }
 
 const lineage_sweeps = [_][]const u8{
@@ -2699,6 +2738,7 @@ const CompilerOptions = struct {
     kernel_direct: *std.Build.Step.Options,
     host: *std.Build.Step.Options,
     kernel: *std.Build.Step.Options,
+    qualification: *std.Build.Step.Options,
     source_paths: []const []const u8,
 };
 
@@ -2751,11 +2791,14 @@ fn compilerOptions(b: *std.Build, options: Options) CompilerOptions {
         .{ &result.kernel_direct, kernelTarget(b, options.profile), false, "direct" },
         .{ &result.host, options.host, false, "lockstep" },
         .{ &result.kernel, kernelTarget(b, options.profile), false, "lockstep" },
+        .{ &result.qualification, options.target, false, "lockstep" },
     }) |selected| {
         const target = selected[1].result;
         const name = b.fmt("{t}-{t}-{t}", .{ target.cpu.arch, target.os.tag, target.abi });
+        const qualification = selected[0] == &result.qualification;
         var hash = prefix;
         hashFrame(&hash, name);
+        if (qualification) hashFrame(&hash, "qualification");
         const item = b.addOptions();
         item.addOption([32]u8, "digest", hash.finalResult());
         item.addOption([]const u8, "target", name);
@@ -2767,6 +2810,7 @@ fn compilerOptions(b: *std.Build, options: Options) CompilerOptions {
             selected[0] == &result.kernel_comparison;
         item.addOption(bool, "compare_candidate", compare);
         item.addOption([]const u8, "linked", selected[3]);
+        item.addOption(bool, "qualification", qualification);
         selected[0].* = item;
     }
     return result;

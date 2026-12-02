@@ -182,6 +182,12 @@ certifier, keyed by pair.
 
 - `zig build check-compiled` runs `src/compiled/tests.zig`.
 - `zig build check-compiled-lockstep` runs `src/compiled/lockstep_tests.zig`.
+- `zig build check-natives` runs `src/compiled/natives_tests.zig`, which
+  requires a fresh qualification of every native kind on its test image to
+  reproduce `src/compiled/natives_manifest.zig` byte for byte. `check-compiled`
+  depends on it.
+- `zig build natives-manifest` rewrites `src/compiled/natives_manifest.zig` from
+  that qualification.
 - `zig build compiled-fuzz` installs `compiled-fuzz FIRST COUNT`, which runs
   `fuzz.differential` and `fuzz.sessions` over the seed range. Seeds divisible by
   16 also run the scratch and forced-generic differentials. JSON tallies report

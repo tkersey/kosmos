@@ -228,16 +228,33 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
                             var buffer: [op.operands.len]Word = undefined;
                             const arguments: Engine.Locals = .{ .words = &buffer };
                             const looped = .{ e, s, op, frame, frame, arguments, Engine.Stay{} };
-                            _ = @call(.always_inline, Engine.replace, looped) catch |err|
+                            const arrival = @call(.always_inline, Engine.replace, looped) catch |err|
                                 return exit.stop(err);
                             mark(.local_tail);
+                            if (comptime Engine.seam) switch (e.land(arrival)) {
+                                .callee => {},
+                                .caller => return,
+                                .finished => return exit.stop(.{ .completed = e.returned }),
+                            };
                             continue :b label(L, K.functions[f].entry);
                         } else {
-                            leave(f, e, &words, bid, op) catch |err| return exit.stop(err);
+                            const landing = leave(f, e, &words, bid, op) catch |err|
+                                return exit.stop(err);
+                            if (comptime Engine.seam) switch (landing) {
+                                .callee => {},
+                                .caller => return,
+                                .finished => return exit.stop(.{ .completed = e.returned }),
+                            };
                             return @call(.always_tail, comptime locals[op.target].?, .{ e, exit });
                         },
                         .call => {
-                            leave(f, e, &words, bid, op) catch |err| return exit.stop(err);
+                            const landing = leave(f, e, &words, bid, op) catch |err|
+                                return exit.stop(err);
+                            if (comptime Engine.seam) switch (landing) {
+                                .callee => {},
+                                .caller => return,
+                                .finished => return exit.stop(.{ .completed = e.returned }),
+                            };
                             return @call(.always_tail, comptime locals[op.target].?, .{ e, exit });
                         },
                         else => {
@@ -294,24 +311,26 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
             words: *[width(f)]Word,
             comptime bid: u32,
             comptime op: kci.Op,
-        ) Error!void {
+        ) Error!Engine.Landing {
             const frame: Engine.Locals = .{ .words = words };
-            switch (op.code) {
-                .call => {
+            const arrival = switch (op.code) {
+                .call => arrival: {
                     store(f, e, words, K.spills[bid]);
                     mark(.call);
                     const invoked = .{ e, s, op, frame, Engine.Stay{} };
-                    _ = try @call(.always_inline, Engine.invoke, invoked);
+                    break :arrival try @call(.always_inline, Engine.invoke, invoked);
                 },
-                .tail_call => {
+                .tail_call => arrival: {
                     mark(.tail);
                     const into: Engine.Window = .{};
                     const tail = .{ e, s, op, frame, into, Engine.Arguments{}, Engine.Stay{} };
-                    _ = try @call(.always_inline, Engine.replace, tail);
+                    break :arrival try @call(.always_inline, Engine.replace, tail);
                 },
                 else => comptime unreachable,
-            }
+            };
+            if (comptime Engine.seam) return e.land(arrival);
             e.entering = K.functions[op.target].entry;
+            return .callee;
         }
 
         inline fn stop(

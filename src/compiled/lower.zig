@@ -9,6 +9,7 @@ const profile = @import("../base/profile.zig");
 const kci = @import("kci.zig");
 const repr = @import("repr.zig");
 const literal_source = @import("literals.zig");
+const natives = @import("natives.zig");
 
 pub const Error = literal_source.Error || profile.Error || sets.Error ||
     data.program_image.Error || error{ UnsupportedBaseOperation, LivenessShape, LimitExceeded };
@@ -38,6 +39,7 @@ pub const Compiled = struct {
     anchored: []const sets.Root,
     prepared_literals: *const literal_source.Prepared,
     work: kci.Work = .{},
+    natives: natives.Seam(natives.Bound) = natives.absent(natives.Bound),
 
     pub fn deinit(self: *Compiled) void {
         const owned: *Owned = @fieldParentPtr("compiled", self);
@@ -45,6 +47,20 @@ pub const Compiled = struct {
         self.prepared_literals.destroy();
         owned.arena.deinit();
         allocator.destroy(owned);
+    }
+
+    pub fn bindNatives(
+        self: *Compiled,
+        scratch: std.mem.Allocator,
+        rows: []const natives.Row,
+    ) Error!void {
+        if (comptime !natives.seam) return;
+        const owned: *Owned = @fieldParentPtr("compiled", self);
+        self.natives = try natives.bind(owned.arena.allocator(), scratch, .{
+            .program = self.program,
+            .image = &self.image,
+            .catalog = &self.catalog,
+        }, rows);
     }
 
     pub fn spills(self: *const Compiled, block: u32) SpillRow {

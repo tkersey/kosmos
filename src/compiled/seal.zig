@@ -2,6 +2,7 @@
 const std = @import("std");
 const kci = @import("kci.zig");
 const lower = @import("lower.zig");
+const natives = @import("natives.zig");
 const Role = @import("role_contracts.zig").Role;
 const Digest = [32]u8;
 
@@ -112,6 +113,17 @@ pub fn image(
             out.number(u64, field.len);
             out.rows(@typeInfo(@TypeOf(field)).pointer.child, field);
         } else out.number(@TypeOf(field), field);
+    }
+    if (natives.seam and compiled.natives.bindings.len != 0) {
+        const bindings = compiled.natives.bindings;
+        out.frame("natives");
+        out.number(u64, bindings.len);
+        for (bindings) |binding| {
+            out.number(u32, binding.function);
+            out.number(u8, @backingInt(binding.kind));
+            for (binding.cost) |cost| out.number(u64, cost);
+            for (binding.parameters) |parameter| out.number(u32, parameter);
+        }
     }
     return out.finish();
 }

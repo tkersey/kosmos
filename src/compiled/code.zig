@@ -14,6 +14,7 @@ const checked_image = @import("checked_image.zig");
 const seal = @import("seal.zig");
 const literals = @import("literals.zig");
 const ahead = @import("ahead.zig");
+const natives = @import("natives.zig");
 const Budget = @import("../interpreter_v2/allocation_budget.zig").Budget;
 pub const Role = contracts.Role;
 pub const Error = lower.Error || verify.Error ||
@@ -235,6 +236,7 @@ pub const Code = struct {
             return error.InvalidTranslation;
         }
         report.* = try checked_image.validate(allocator, admitted, compiled, &attempt.at);
+        try compiled.bindNatives(allocator, &natives.manifest.rows);
         return compiled;
     }
 

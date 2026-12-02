@@ -1,6 +1,7 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
 const builtin = @import("builtin");
+const options = @import("compiler_options");
 const data = @import("horos_data");
 const p = data.program;
 const ir = data.activation;
@@ -9,6 +10,7 @@ const kci = @import("kci.zig");
 const repr = @import("repr.zig");
 const lower = @import("lower.zig");
 const tables = @import("tables.zig");
+const natives = @import("natives.zig");
 const Word = repr.Word;
 const Native = repr.Native;
 
@@ -40,7 +42,18 @@ pub const Outcome = union(enum) {
 pub const Limits = struct {
     frames: u32 = 1 << 12,
     registers: u32 = 1 << 20,
+    natives: Seam(bool) = if (seam) true else {},
 };
+
+const counting = builtin.is_test or options.qualification;
+const Visits = if (counting) ?[]u64 else void;
+
+pub const seam = natives.seam;
+const Seam = natives.Seam;
+const absent = natives.absent;
+pub const Step = if (seam) ?u32 else u32;
+pub const Arrival = if (seam) union(enum) { entered: u32, returned: Word } else u32;
+pub const Landing = enum { callee, caller, finished };
 
 pub const Frame = struct { function: u32, base: u32, continuation: u32, site: u32 };
 
@@ -116,6 +129,10 @@ pub const Engine = struct {
     state: State = .idle,
     ahead: ?Ahead = null,
     scratch_ready: bool = false,
+    arriving: Seam(bool) = absent(bool),
+    declined: Seam([]bool) = absent([]bool),
+    returned: Seam(Native) = absent(Native),
+    visits: Visits = if (counting) null else {},
     operand_scratch: Scratch(Native, kci.operands_max) = .{ .common = undefined },
     word_scratch: Scratch(Word, kci.operands_max) = .{ .common = undefined },
     move_scratch: Scratch(Word, lower.moves_max) = .{ .common = undefined },
@@ -146,8 +163,13 @@ pub const Engine = struct {
             .values = compiled.representation(heap),
             .limits = limits,
             .scratch_ready = compiled.image.operands_max <= kci.operands_max and
-                compiled.image.moves_max <= lower.moves_max,
+                compiled.image.moves_max <= lower.moves_max and
+                boundOf(compiled, limits) == 0,
         };
+    }
+
+    fn boundOf(compiled: *const lower.Compiled, limits: Limits) usize {
+        return if (seam and limits.natives) compiled.natives.bindings.len else 0;
     }
 
     pub fn prepareScratch(self: *Engine) Error!void {
@@ -157,9 +179,15 @@ pub const Engine = struct {
         errdefer operands.deinit(self.allocator, width);
         var words = try Scratch(Word, kci.operands_max).init(self.allocator, width);
         errdefer words.deinit(self.allocator, width);
-        self.move_scratch = try .init(self.allocator, self.image.moves_max);
+        var moves = try Scratch(Word, lower.moves_max).init(self.allocator, self.image.moves_max);
+        errdefer moves.deinit(self.allocator, self.image.moves_max);
+        if (seam) {
+            self.declined = try self.allocator.alloc(bool, boundOf(self.compiled, self.limits));
+        }
+        self.move_scratch = moves;
         self.operand_scratch = operands;
         self.word_scratch = words;
+        self.protect();
         self.scratch_ready = true;
     }
 
@@ -170,6 +198,7 @@ pub const Engine = struct {
             self.word_scratch.deinit(self.allocator, width);
             self.move_scratch.deinit(self.allocator, self.image.moves_max);
         }
+        if (seam) self.allocator.free(self.declined);
         self.freeFile(Frame, self.frames);
         self.freeFile(Word, self.registers);
         self.* = undefined;
@@ -181,6 +210,23 @@ pub const Engine = struct {
 
     fn wordScratch(self: *Engine) []Word {
         return self.word_scratch.get(self.image.operands_max);
+    }
+
+    pub fn count(self: *Engine, entries: []const p.Id, returns: []const p.Id) void {
+        self.entries = .{ .functions = entries };
+        self.returns = .{ .functions = returns };
+        self.protect();
+    }
+
+    fn protect(self: *Engine) void {
+        if (comptime !seam) return;
+        const bindings = self.compiled.natives.bindings;
+        if (self.declined.len == 0) return;
+        for (bindings, self.declined) |*binding, *declined| {
+            const protected = binding.intersects(self.entries.functions) or
+                binding.intersects(self.returns.functions);
+            declined.* = protected and !natives.faulty(.protected);
+        }
     }
 
     pub fn reset(self: *Engine) void {
@@ -355,6 +401,7 @@ pub const Engine = struct {
         self.focus();
         const into: Based = .{ .base = 0 };
         self.entering = self.enterFunction(Lowered{}, function, into, words[0..arguments.len]);
+        if (seam) self.arriving = true;
         self.state = .ready;
     }
 
@@ -371,7 +418,7 @@ pub const Engine = struct {
         self.hard_limit = hard_limit;
         self.fuel = fuel;
         errdefer self.state = .poisoned;
-        const attempt = if (self.ahead) |ahead| ahead(self) else self.dispatch();
+        const attempt = self.launch();
         const outcome = attempt catch |err| {
             if (comptime builtin.is_test) if (Test.stopped) |observe| observe(self, err);
             return err;
@@ -384,6 +431,19 @@ pub const Engine = struct {
         return outcome;
     }
 
+    inline fn launch(self: *Engine) Error!Outcome {
+        if (comptime seam) if (self.arriving) {
+            self.arriving = false;
+            const function = self.frames[0].function;
+            const into: Based = .{ .base = 0 };
+            if (try self.native(function, into)) |word| {
+                _ = self.unwind(word);
+                return .{ .completed = self.returned };
+            }
+        };
+        return if (self.ahead) |ahead| ahead(self) else self.dispatch();
+    }
+
     pub fn reply(self: *Engine, value: Native) Error!void {
         if (self.state != .parked) return error.InvalidState;
         errdefer self.state = .poisoned;
@@ -391,11 +451,13 @@ pub const Engine = struct {
         self.values.release(self.payload);
         self.payload = .{ .word = 0, .schema = 0 };
         self.entering = self.applyEdge(self.window(), self.pending, word);
+        if (seam) self.arriving = false;
         self.state = .ready;
     }
 
     pub fn resumeYield(self: *Engine) Error!void {
         if (self.state != .yielded) return error.InvalidState;
+        if (seam) self.arriving = false;
         self.state = .ready;
     }
 
@@ -452,14 +514,33 @@ pub const Engine = struct {
     };
 
     const Enter = struct {
+        const Result = Step;
+
         inline fn go(_: Enter, engine: *Engine, block: u32) Error!u32 {
             return engine.enter(Lowered{}, block);
+        }
+
+        inline fn arrived(_: Enter, engine: *Engine, arrival: Arrival) Error!Step {
+            if (comptime !seam) return engine.enter(Lowered{}, arrival);
+            return switch (arrival) {
+                .entered => |block| try engine.enter(Lowered{}, block),
+                .returned => |word| if (engine.unwind(word)) |block|
+                    try engine.enter(Lowered{}, block)
+                else
+                    null,
+            };
         }
     };
 
     pub const Stay = struct {
+        pub const Result = Arrival;
+
         pub inline fn go(_: Stay, _: *Engine, block: u32) Error!u32 {
             return block;
+        }
+
+        pub inline fn arrived(_: Stay, _: *Engine, arrival: Arrival) Error!Arrival {
+            return arrival;
         }
     };
 
@@ -471,6 +552,9 @@ pub const Engine = struct {
     };
 
     pub fn enter(self: *Engine, s: anytype, block: anytype) Error!u32 {
+        if (counting) if (self.visits) |visits| {
+            visits[block] +%= 1;
+        };
         const lowered = s.block(self, block);
         if ((lowered.guard or self.hard_limit) and lowered.charge > self.fuel) {
             if (comptime @TypeOf(s).fixed) self.entering = block;
@@ -703,6 +787,55 @@ pub const Engine = struct {
         return self.transferEdge(s, registers, index, returned, scrutinee);
     }
 
+    fn native(self: *Engine, function: u32, into: anytype) Error!?Word {
+        if (self.declined.len == 0) return null;
+        const slot = self.compiled.natives.slot(function) orelse return null;
+        if (self.declined[slot]) return null;
+        const binding = &self.compiled.natives.bindings[slot];
+        const callee = self.image.functions[function];
+        const inputs = callee.inputs.of(u32, self.image.indices);
+        const registers = into.at(self);
+        var words: [natives.inputs_max]Word = undefined;
+        for (inputs, words[0..inputs.len]) |slot_id, *word| word.* = registers[slot_id];
+        var context: natives.Context = .{
+            .heap = self.heap,
+            .catalog = self.catalog,
+            .inputs = words[0..inputs.len],
+            .parameters = binding.parameters,
+        };
+        const accepted = try natives.attempt(binding, &context, self.fuel) orelse return null;
+        self.fuel -|= accepted.charge;
+        self.transitions +%= accepted.charge;
+        return accepted.word;
+    }
+
+    pub fn unwind(self: *Engine, word: Word) ?u32 {
+        const function = self.frames[self.depth].function;
+        self.returns.observe(function);
+        if (self.depth == 0) {
+            const schema = self.compiled.program.functions[function].result;
+            self.returned = .{ .word = word, .schema = @intCast(schema) };
+            return null;
+        }
+        const continuation = self.frames[self.depth].continuation;
+        self.depth -= 1;
+        self.focus();
+        return self.applyEdge(self.window(), continuation, word);
+    }
+
+    pub fn land(self: *Engine, arrival: Arrival) Landing {
+        switch (arrival) {
+            .entered => |block| {
+                self.entering = block;
+                return .callee;
+            },
+            .returned => |word| {
+                self.entering = self.unwind(word) orelse return .finished;
+                return .caller;
+            },
+        }
+    }
+
     fn dispatch(self: *Engine) Error!Outcome {
         const code = self.image.ops;
         var ip = try self.enter(Lowered{}, self.entering);
@@ -728,7 +861,11 @@ pub const Engine = struct {
                 continue :dispatch code[ip].code;
             },
             .tail_call => {
-                ip = try self.tailCall(code[ip]);
+                const step = try self.tailCall(code[ip]);
+                ip = if (comptime seam)
+                    step orelse return .{ .completed = self.returned }
+                else
+                    step;
                 continue :dispatch code[ip].code;
             },
             .return_value => {
@@ -1124,11 +1261,16 @@ pub const Engine = struct {
         into: anytype,
         arguments: ?[]const Word,
         comptime always: bool,
-    ) u32 {
+    ) Error!Arrival {
         const arrival = .{ self, s, function, into, arguments };
         const inlined = comptime @TypeOf(s).fixed or always;
-        if (inlined) return @call(.always_inline, enterFunction, arrival);
-        return self.enterFunction(s, function, into, arguments);
+        const entry = if (inlined)
+            @call(.always_inline, enterFunction, arrival)
+        else
+            self.enterFunction(s, function, into, arguments);
+        if (comptime !seam) return entry;
+        const word = try self.native(function, into) orelse return .{ .entered = entry };
+        return .{ .returned = word };
     }
 
     pub fn invoke(
@@ -1137,7 +1279,7 @@ pub const Engine = struct {
         op: anytype,
         view: anytype,
         then: anytype,
-    ) Error!u32 {
+    ) Error!@TypeOf(then).Result {
         const frame = self.frames[self.depth];
         const base = self.end(frame);
         const callee = s.function(self, op.target);
@@ -1157,11 +1299,12 @@ pub const Engine = struct {
         };
         self.focus();
         const into: Based = .{ .base = base };
-        return then.go(self, self.arrive(s, op.target, into, null, true));
+        return then.arrived(self, try self.arrive(s, op.target, into, null, true));
     }
 
     fn call(self: *Engine, op: kci.Op) Error!u32 {
-        return self.invoke(Lowered{}, op, Window{}, Enter{});
+        const step = try self.invoke(Lowered{}, op, Window{}, Enter{});
+        return if (comptime seam) step.? else step;
     }
 
     pub fn replace(
@@ -1172,7 +1315,7 @@ pub const Engine = struct {
         into: anytype,
         buffer: anytype,
         then: anytype,
-    ) Error!u32 {
+    ) Error!@TypeOf(then).Result {
         const base = self.frames[self.depth].base;
         const callee = s.function(self, op.target);
         if (op.guard) {
@@ -1184,10 +1327,10 @@ pub const Engine = struct {
         self.release(s, view.at(self), op.drops);
         self.frames[self.depth].function = op.target;
         const target = if (@TypeOf(into) == Window) Based{ .base = base } else into;
-        return then.go(self, self.arrive(s, op.target, target, arguments, false));
+        return then.arrived(self, try self.arrive(s, op.target, target, arguments, false));
     }
 
-    fn tailCall(self: *Engine, op: kci.Op) Error!u32 {
+    fn tailCall(self: *Engine, op: kci.Op) Error!Step {
         return self.replace(Lowered{}, op, Window{}, Window{}, Arguments{}, Enter{});
     }
 
