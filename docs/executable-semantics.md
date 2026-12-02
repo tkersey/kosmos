@@ -73,18 +73,29 @@ admitting those bytes again. Plain validation of a root uses a kept export but n
 builds one. A copy that the checks cannot allocate is not kept, and the call's result
 is unchanged.
 
-Shared checks also keep checked lineages. A derived runtime is checked as its root's
-evidence followed by one fold over its relation steps; after it passes, the fold's
-state, interface mapping, guest scope, per-step decode charges and step records are
-kept as one compact block keyed by the runtime identity, the checker's source identity
-and every policy field. A refused ancestry check can still keep the candidate's checked lineage,
-as a standalone check would. It records no acceptance.
-Checking, deriving from or exporting a runtime whose parent is
-kept resumes that fold over the steps the parent does not hold and replays the parent's
-decode charges in their original order; a kept runtime is not checked again. A
-candidate whose root bytes, guest, step records or terminal module differ from its kept
-parent is checked from its root. Every check applies the policy's work limit to
-the evidence length before decoding it.
+Shared checks keep the fold state, interface mapping, guest scope and step records of
+a derived runtime that passes standalone validation. The key includes the runtime,
+the checker and every policy field. A refused ancestry check can still keep the
+candidate's checked lineage, just as a standalone check would. It records no acceptance.
+
+When a lineage needs checking, the decoder reads its envelope once. If the root, guest and
+prefix records match a kept parent, it restores the module at the end of that prefix. A match lets
+the check resume the parent's fold using only the new steps. A mismatch makes it
+continue the same decode to the root. It uses the bytes it already restored.
+The kept lineage carries no work balance.
+
+The evidence length must fit `work` before decoding starts. Reading the envelope
+has its own allowance of `work`. Immediately afterward, a lineage longer than
+`steps` is refused with `RelationLimit`, before any step is restored. The check
+then decodes the steps from last to first. Restoring a step, reading its module
+and reading its rule share one fresh allowance. Next, admitting the root to the
+fold gets a fresh allowance, as does checking each step from first to last.
+The first unit that fails determines the refusal. A cheap step gives no credit
+to another step.
+
+By default, `work` is 64,000,000 and `steps` is 256. A cold check spends at most
+`(steps + 1) × 2 × work` metered units. Its scratch grows linearly with depth
+for steps of bounded size because all decoded steps stay live in one arena.
 
 Shared checks reserve space before allocating and spend at most 64 MiB by default
 on exports, lineages, their headers and temporary copy storage, including blocks
@@ -98,13 +109,10 @@ result, or the same public error and refusal reason, as the same check on a
 fresh private Host. With limited scratch, a shared check succeeds whenever the private
 check succeeds. If the private check runs out of memory, a kept verdict, export or
 lineage can let the shared check return the result of the private check with
-enough memory. The test `shared checks agree with fresh private checks at scratch
-and work limits` compares both validation calls at sampled allocation failures
-and around each evidence, decode and relation-work boundary. It uses standalone
-private validation as the reference for a child of a kept parent. When a work
-limit refuses the parent itself, it compares ancestry checks on both Hosts. An
-ancestry check can then report the parent’s refusal before a standalone check
-of the child would encounter its own.
+enough memory. Tests compare both Hosts at scratch limits and one unit either side
+of each work boundary. When the parent passes, they also compare shared ancestry
+with both private ancestry and private standalone validation. When the parent fails, ancestry can report its
+refusal before a standalone check reaches the child's first failing unit.
 
 `Checks.create` takes its memory from the operating system's page allocator, which any
 thread may use, so no Host allocator is ever reached from another Host's thread. The

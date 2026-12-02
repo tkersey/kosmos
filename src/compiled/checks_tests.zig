@@ -870,3 +870,92 @@ test "a leased root export stays indexed when an idle export can supply the slot
     leased.release();
     try std.testing.expectEqual(kept * capacity, exports.statistics().retained_bytes);
 }
+
+fn blobProgram(opcode: data.program.Opcode, from: u64, to: u64) ![]u8 {
+    const span = opcode == .blob_span;
+    const inputs: []const u64 = if (span) &.{ 0, 1, 2, 3 } else &.{ 0, 1, 2 };
+    const capacity: data.program.InstructionFailure = .{ .kind = .capacity_exceeded, .value = 0 };
+    const program: data.activation.Program = .{
+        .roots = .{ .entry = 0, .result = to, .failure = 0 },
+        .schemas = &.{ .unit, .u64, .text, .bytes, .{ .bounded_bytes = 8 }, .u8, .{
+            .array = .{ .element = 5, .length = 4 },
+        } },
+        .constants = &.{.{ .schema = 0, .bytes = &.{} }},
+        .effects = &.{},
+        .functions = &.{.{
+            .entry = 0,
+            .inputs = inputs,
+            .layout = .{ .slots = &.{ from, 1, 1, 3, to } },
+            .result = to,
+        }},
+        .blocks = &.{.{
+            .function = 0,
+            .instructions = &.{.{
+                .destination = 4,
+                .opcode = opcode,
+                .operands = inputs,
+                .failures = if (span) &.{} else &.{capacity},
+            }},
+            .terminator = .{ .return_value = 4 },
+        }},
+    };
+    return data.program_image.encodeAlloc(a, data.program_image.Image.unhinted(program));
+}
+
+test "guest preparation, base admission and projections preserve the Kosmos blob operations" {
+    const Prepared = @import("../interpreter_v2/prepared.zig").Prepared;
+    const profile = @import("../base/profile.zig");
+    const Case = struct { opcode: data.program.Opcode, from: u64, to: u64, refusal: ?anyerror };
+    for ([_]Case{
+        .{ .opcode = .blob_span, .from = 3, .to = 1, .refusal = error.InvalidTag },
+        .{ .opcode = .blob_slice, .from = 2, .to = 3, .refusal = error.TypeMismatch },
+        .{ .opcode = .blob_slice, .from = 6, .to = 3, .refusal = error.TypeMismatch },
+        .{ .opcode = .blob_slice, .from = 3, .to = 6, .refusal = error.TypeMismatch },
+        .{ .opcode = .blob_slice, .from = 3, .to = 4, .refusal = null },
+    }) |case| {
+        const image = try blobProgram(case.opcode, case.from, case.to);
+        defer a.free(image);
+        const program = try data.program_image.Admitted.decode(a, image);
+        defer program.deinit();
+        if (case.refusal) |err| {
+            try std.testing.expectError(err, Prepared.init(a, image));
+            const base_check = profile.check(program, .{});
+            try std.testing.expectError(error.UnsupportedBaseOperation, base_check);
+            for (std.enums.values(projection.Format)) |format|
+                try std.testing.expectError(err, projection.encodeProgram(a, program, format));
+        } else {
+            var guest = try Prepared.init(a, image);
+            defer guest.deinit();
+            _ = try profile.check(program, .{});
+            for (std.enums.values(projection.Format)) |format| {
+                const bytes = try projection.encodeProgram(a, program, format);
+                a.free(bytes);
+            }
+        }
+    }
+}
+
+test "old and current opcode catalogs identify all three guest projection formats" {
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const formats = [_]projection.Format{ .release_9_3, .public, .planned };
+    const roots = [_]u64{
+        try projection.schema(projection.ReleaseProgram(data), &builder),
+        try projection.schema(projection.Program, &builder),
+        try projection.schema(projection.PlannedProgram, &builder),
+    };
+    const schemas = builder.schemas.items;
+    for (roots, formats) |root, format|
+        try std.testing.expectEqual(format, try projection.format(schemas, root, null));
+    const current = comptime data.schema.native.enumTags(data.program.Opcode);
+    var replaced = false;
+    for (schemas) |*shape| {
+        if (shape.* == .enumeration and std.mem.eql(u32, shape.enumeration, &current)) {
+            shape.enumeration = shape.enumeration[0..48];
+            replaced = true;
+        }
+    }
+    try std.testing.expect(replaced);
+    for (roots, formats) |root, format|
+        try std.testing.expectEqual(format, try projection.format(schemas, root, null));
+}

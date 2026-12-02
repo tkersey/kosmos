@@ -1114,13 +1114,12 @@ fn expectEvidencePolicy(
     defer a.free(bytes);
     var candidate = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer candidate.deinit();
-    if (compiler.validate(a, &candidate)) {
-        return error.TestUnexpectedResult;
-    } else |err| switch (err) {
-        error.Capacity, error.RelationLimit => {},
-        else => return err,
-    }
-    try compiler.validateWithPolicy(a, &candidate, .{ .work = 1_000_000_000 });
+    try compiler.validate(a, &candidate);
+    try std.testing.expectError(
+        error.RelationLimit,
+        compiler.validateWithPolicy(a, &candidate, .{ .steps = steps.len - 1 }),
+    );
+    try compiler.validateWithPolicy(a, &candidate, .{ .steps = steps.len });
 }
 
 test "generated scalar candidates measure actual evaluator work on identical guest cuts" {

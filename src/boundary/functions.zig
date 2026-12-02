@@ -149,12 +149,14 @@ pub const Policy = struct {
 
 pub const ValidationPolicy = struct {
     work: u64 = (legacy.ValidationPolicy{}).work,
+    steps: u64 = (legacy.ValidationPolicy{}).steps,
     approved_roots: []const Digest = &.{},
 };
 
 pub fn validation(policy: ValidationPolicy) legacy.ValidationPolicy {
     return .{
         .work = policy.work,
+        .steps = policy.steps,
         .approved_roots = policy.approved_roots,
         .horos_package = packaged.horos_package,
     };

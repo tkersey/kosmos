@@ -594,6 +594,7 @@ pub fn HostOf(comptime compiler: type) type {
                 .horos_package = functions.Compiler(compiler).horos_package,
                 .approved_roots = policy.approved_roots,
                 .work = policy.work,
+                .steps = policy.steps,
                 .exports = self.ownerState().ledger.shared(),
                 .lineages = self.ownerState().ledger.retained(),
             };

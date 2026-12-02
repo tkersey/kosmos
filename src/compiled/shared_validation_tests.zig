@@ -160,35 +160,37 @@ fn addBoundary(limits: *std.ArrayList(u64), value: u64) !void {
     }
 }
 
-fn workLimitsOf(link: suite.Link) ![]u64 {
-    const shared = try Shared.create();
-    defer shared.release();
-    try suite.expectOutcome(.{}, try check(shared, link, .standalone, a, .{}));
-    const policy = functions.shared(.{}, checks.ledger(shared));
-    const table = checks.ledger(shared).retained().?;
-    var lease = table.find(artifact.digest(link.child), policy) orelse
-        return error.MissingChildLineage;
-    defer lease.release();
-    var held = try trusted.Artifact.init(a, link.child, artifact.digest(link.child));
+pub fn unitCosts(bytes: []const u8) !construction.UnitCosts {
+    var held = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer held.deinit();
     const admitted = (try trusted.view(&held)).borrow();
-    var limit: u64 = try construction.evidenceCharge(a, &admitted, functions.validation(.{}));
+    return construction.unitCosts(a, &admitted, functions.validation(.{}));
+}
+
+pub fn widest(costs: construction.UnitCosts) u64 {
+    var work = @max(costs.evidence_bytes, costs.envelope, costs.begin);
+    for (costs.steps) |step| work = @max(work, step.decode, step.fold);
+    return work;
+}
+
+fn workLimitsOf(costs: construction.UnitCosts) ![]u64 {
     var limits: std.ArrayList(u64) = .empty;
     errdefer limits.deinit(a);
-    try addBoundary(&limits, admitted.content.value.evidence.len);
-    try addBoundary(&limits, (ValidationPolicy{}).work - lease.state().fold.left);
-    try addBoundary(&limits, limit);
-    for (lease.state().charges) |charge| {
-        for ([_]u64{ charge.rule, charge.read, charge.restore }) |cost| {
-            limit -= cost;
-            try addBoundary(&limits, limit);
-        }
+    try addBoundary(&limits, costs.evidence_bytes);
+    try addBoundary(&limits, costs.envelope);
+    try addBoundary(&limits, costs.begin);
+    for (costs.steps) |step| {
+        try addBoundary(&limits, step.decode);
+        try addBoundary(&limits, step.fold);
     }
     return limits.toOwnedSlice(a);
 }
 
 pub fn workLimits(root: []const u8, link: suite.Link) !void {
-    const limits = try workLimitsOf(link);
+    const costs = try unitCosts(link.child);
+    defer a.free(costs.steps);
+    const threshold = widest(costs);
+    const limits = try workLimitsOf(costs);
     defer a.free(limits);
     var hit = false;
     var refused = false;
@@ -196,6 +198,8 @@ pub fn workLimits(root: []const u8, link: suite.Link) !void {
     for (limits) |work| {
         const policy: ValidationPolicy = .{ .work = work };
         const expected = try check(null, link, .standalone, a, policy);
+        errdefer std.debug.print("work {d}, widest unit {d}\n", .{ work, threshold });
+        try std.testing.expectEqual(work >= threshold, expected.failure.len == 0);
         const shared = try Shared.create();
         defer shared.release();
         const ready = try warmParent(shared, root, link, policy);
@@ -217,6 +221,9 @@ pub fn workLimits(root: []const u8, link: suite.Link) !void {
         if (expected.failure.len == 0) passed = true else refused = true;
     }
     try std.testing.expect(hit and refused and passed);
+    std.debug.print("depth {d}: {d} distinct work limits, minimum passing work {d}\n", .{
+        costs.steps.len, limits.len, threshold,
+    });
 }
 
 pub fn declinedScratch(link: suite.Link, valid: bool) !void {

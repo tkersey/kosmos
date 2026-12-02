@@ -460,28 +460,27 @@ test "a source export of a retained runtime matches the private export byte for 
     }
 }
 
-fn retainedLeft(fx: *const Fixture, index: usize) !u64 {
-    const shared = try checks.Checks.create();
-    defer shared.release();
-    try retainParent(shared, fx, index + 1, .{});
-    const table = checks.ledger(shared).retained().?;
-    const policy = functions.shared(.{}, checks.ledger(shared));
-    var lease = table.find(artifact.digest(fx.chain[index]), policy) orelse
-        return error.MissingWitness;
-    defer lease.release();
-    return lease.state().fold.left;
-}
+const agreement = @import("shared_validation_tests.zig");
 
-test "shared checks agree with fresh private checks at scratch and work limits" {
+test "shared checks agree with fresh private checks at scratch limits" {
     const fx = try fixture();
-    const agreement = @import("shared_validation_tests.zig");
     const links = [_]Link{
         fx.link(0), fx.link(1), fx.link(kinds.len - 1), fx.afterSpecialization(),
     };
-    for (links) |link| {
-        try agreement.scratchLimits(fx.root, link);
-        try agreement.workLimits(fx.root, link);
-    }
+    for (links) |link| try agreement.scratchLimits(fx.root, link);
+}
+
+fn budgetLinks(fx: *const Fixture) [kinds.len + specialized_kinds.len]Link {
+    var links: [kinds.len + specialized_kinds.len]Link = undefined;
+    for (0..kinds.len) |i| links[i] = fx.link(i);
+    links[kinds.len] = .{ .child = fx.specialized[0], .parent = fx.root, .grandparent = null };
+    links[kinds.len + 1] = fx.afterSpecialization();
+    return links;
+}
+
+test "private and shared checks agree at every lineage work unit boundary" {
+    const fx = try fixture();
+    for (budgetLinks(fx)) |link| try agreement.workLimits(fx.root, link);
 }
 
 const Forgery = enum { root, helpers, guest, sibling, prefix, rule, delta, terminal, rerooted };
@@ -644,8 +643,14 @@ test "a retained parent serves only its own policy" {
     const child = fx.chain[index];
     const parent = fx.parent(index);
     const approved = [_]artifact.Digest{artifact.digest(fx.root)};
-    const work = (ValidationPolicy{}).work - try retainedLeft(fx, index) - 1;
-    for ([_]ValidationPolicy{ .{ .work = work }, .{ .approved_roots = &approved } }) |policy| {
+    const costs = try agreement.unitCosts(child);
+    defer a.free(costs.steps);
+    const policies = [_]ValidationPolicy{
+        .{ .work = agreement.widest(costs) - 1 },
+        .{ .steps = costs.steps.len - 1 },
+        .{ .approved_roots = &approved },
+    };
+    for (policies) |policy| {
         const expected = try privately(ancestry, .{ child, parent, policy });
         const shared = try checks.Checks.create();
         defer shared.release();

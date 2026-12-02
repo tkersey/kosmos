@@ -163,7 +163,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Compiler` | namespace |  |
 | `kosmos.Compiler.checker_identity` | value | `*const [24:0]u8 = "kosmos.source-relation/1"` |
 | `kosmos.Compiler.Policy` | struct | `{ work: u64 = 8000000, keys_per_function: usize = 128, depth: usize = 1024 }` |
-| `kosmos.Compiler.ValidationPolicy` | struct | `{ work: u64 = 64000000, approved_roots: []const Digest = &.{} }` |
+| `kosmos.Compiler.ValidationPolicy` | struct | `{ work: u64 = 64000000, steps: u64 = 256, approved_roots: []const Digest = &.{} }` |
 | `kosmos.Compiler.RootSource` | struct | `{ module: source.ast.Module, roles: []const Compiler.SourceRole, entries: Compiler.SourceEntries, helpers: [4]u64, hooks: semantic.authored_root.Hooks = .{ .control = null, .storage = null } }` |
 | `kosmos.Compiler.Options` | struct | `{ hooks: Instrumentation.Hooks = .{ .control = false, .storage = false }, policy: Compiler.Policy = .{ .work = 8000000, .keys_per_function = 128, .depth = 1024 } }` |
 | `kosmos.Compiler.horos_package` | value | `*const [56:0]u8 = "horos-9.0.0-flclaKj_XwDb_3WCXnbI0xGjeKz9bLLktbKPbyreQR4F"` |
