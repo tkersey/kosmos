@@ -43,12 +43,12 @@ export async function runSessions(openWorker, fixture) {
     const { value: replayPrepared } = await call(receiver, prepare);
     const { value: planned } = await call(source, { op: "runtimeInfo", handle: prepared });
     check(planned.executor === "compiled" && planned.artifact === digest, "Expected the approved compiled plan");
-    let reserved, sequence = 0n, compiled = 0n;
+    let reserved, records = 0, compiled = 0n;
     for (let index = 0; index < sessions; index++) {
       const { value: session } = await call(source, { op: "start", prepared, initialArgs });
       const { value: resident } = await call(source, { op: "runtimeInfo", handle: session });
       check(resident.executor === "compiled" && resident.artifact === digest, "Expected compiled resident");
-      let coverage = 0n;
+      let coverage = 0n, turn = 0n;
       for (const { command, expected } of turns) {
         const result = await call(source, { op: "drive", session, ...command });
         check(same(result.value, expected), "Drive outcome differs from native bytes");
@@ -58,7 +58,8 @@ export async function runSessions(openWorker, fixture) {
         check(event.runtimeSha256 === digest && pair?.artifact === resident.pair.artifact &&
           pair.compiler === resident.pair.compiler && pair.code === resident.pair.code,
           "Sink delivered evidence for another runtime or pair");
-        coverage += await replayTurn(receiver, replayPrepared, event, resident.pair, ++sequence);
+        coverage += await replayTurn(receiver, replayPrepared, event, resident.pair, BigInt(index) << 32n | ++turn);
+        records += 1;
       }
       check(coverage > 0n, "Expected positive compiled coverage for the session");
       compiled += coverage;
@@ -70,7 +71,7 @@ export async function runSessions(openWorker, fixture) {
     }
     await call(source, { op: "release", prepared });
     await call(receiver, { op: "release", prepared: replayPrepared });
-    return { sessions, records: Number(sequence), compiled: Number(compiled),
+    return { sessions, records, compiled: Number(compiled),
       workingLive: Number(usage.workingLive), reserved };
   } finally {
     await Promise.all([source.terminate(), receiver.terminate()]);

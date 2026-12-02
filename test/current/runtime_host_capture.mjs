@@ -100,7 +100,8 @@ async function checkPolicyBoundary(kosmos, kernel, fields, runtimeSha256) {
   while (deciding.length === 1) await Promise.resolve();
   deciding[1].decision.resolve(true);
   await second;
-  assert.deepEqual(keys.map(key => key.sequence), [1n, 2n]);
+  const secondSession = (1n << 32n) + 1n;
+  assert.deepEqual(keys.map(key => key.sequence), [1n, secondSession]);
   const third = host.handle({ op: "drive", session: sessions[1], quantum: 7 });
   while (deciding.length === 2) await Promise.resolve();
   deciding[2].decision.resolve(true);
@@ -110,7 +111,7 @@ async function checkPolicyBoundary(kosmos, kernel, fields, runtimeSha256) {
     return true;
   });
   await host.retryCapture(sessions[1]);
-  assert.deepEqual(keys.map(key => key.sequence), [1n, 2n, 3n, 3n]);
+  assert.deepEqual(keys.map(key => key.sequence), [1n, secondSession, secondSession + 1n, secondSession + 1n]);
   for (const session of sessions) await host.handle({ op: "discard", session });
   await host.handle({ op: "release", prepared });
 }

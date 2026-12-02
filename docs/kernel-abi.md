@@ -287,9 +287,12 @@ read working live bytes, peak bytes and reserved linear memory with
 whose next start cannot select T reports base, and a resident reports its
 physical executor and moves to base at its next drive after a fence.
 
-When capture selects a drive, the host arms the resident with its issuer and next
-sequence. The sink receives `{ record, key, runtimeSha256, guestSha256, pair }`.
-The pair identifies the executing code at the start of the turn, accounting for
+When capture selects a drive, the host arms the resident with its issuer and a
+sequence whose high 32 bits number the session within the host and whose low 32
+bits count the session's armed turns from one. A session arms at most 2^32 − 1
+turns and a host numbers at most 2^32 sessions; a drive past either limit rejects
+with `WORLD_CAPACITY`. The sink receives
+`{ record, key, runtimeSha256, guestSha256, pair }`. The pair identifies the executing code at the start of the turn, accounting for
 any imported fence. A base turn without an executing pair carries null.
 `recordContract(record)` reads the leading contract string for routing.
 The current replay contract is `kosmos.certification/4`. Authenticate the
@@ -307,29 +310,35 @@ returns one of five outcomes:
 
 - `"held"`: an exhausted verdict, an incomplete verdict for origin (the replay ran
   an interpreter other than the record's), or any incomplete verdict on a turn
-  that is not held, while the turn's session is live or a checkpoint or session
-  here descends from the turn. The attempt stays open, so a later verdict for it
+  that is not held, when the turn has neither agreed nor failed and the host still
+  tracks its session (below). The attempt stays open, so a later verdict for it
   still counts.
 - `"released"`: agreement on the held turn. It does not wait for verdicts on
   earlier turns.
 - `"discarded"`: a mismatch on a turn whose session is live here, or any other
   incomplete verdict on the held turn, which can never agree.
 - `"orphaned"`: a mismatch on a turn whose session is no longer live here because
-  it was closed, discarded or transferred, or on a turn that already agreed.
+  it was closed, discarded or transferred, including a held turn an incomplete
+  verdict already failed.
 - `"settled"`: nothing changed. This covers agreement on a turn that is not held,
-  an incomplete or exhausted verdict on a turn nothing here descends from, and
-  every repeat of a verdict that already returned an outcome, so a retried
-  delivery cannot publish twice.
+  an incomplete or exhausted verdict on a turn that agreed or failed or whose
+  session the host no longer tracks, and a repeat of a mismatch or incomplete
+  verdict that already returned its outcome for the turn, so a retried delivery
+  cannot publish twice.
 
-A mismatch fences the pair it names; one for a turn that ran on base names none.
-A mismatch, or the incomplete verdict that fails a held turn, also fails everything
-on this host that descends from the turn: its session if still live, each
-checkpoint taken after the turn, whether by a `checkpoint` request or in a drive
-outcome, each session restored here from such a checkpoint, and their later
-checkpoints and restorations in turn. Failed sessions are discarded, and a held
-request or delivery pending on one rejects with `WORLD_CERTIFICATION_MISMATCH` or
-`WORLD_CERTIFICATION_INCOMPLETE`. Restoring a failed checkpoint here rejects with
-the same error. The requester restores from a checkpoint taken before the turn.
+A mismatch fences the pair it names, once per turn; one for a turn that ran on
+base names none. A mismatch, or the incomplete verdict that fails a held turn, also
+fails everything on this host that descends from the turn: its session if still
+live, each checkpoint taken after the turn, whether by a `checkpoint` request or
+in a drive outcome, each session restored here from such a checkpoint, and their
+later checkpoints and restorations in turn. This holds for every verdict order
+while the turn is unsettled or its session is still live here, so a mismatch after
+agreement fails the live session too. Once a turn has agreed and its session has
+closed, been discarded or been transferred, a mismatch for it fails nothing here.
+Failed sessions are discarded, and a held request or delivery pending on one
+rejects with `WORLD_CERTIFICATION_MISMATCH` or `WORLD_CERTIFICATION_INCOMPLETE`.
+Restoring a failed checkpoint here rejects with the same error. The requester
+restores from a checkpoint taken before the turn.
 
 The host records a failure before it fences or discards anything. If a fence or a
 discard throws, `settle` throws, and the next settlement or request first
@@ -339,20 +348,23 @@ and later repeats return `"settled"`.
 
 The host recognizes its own checkpoints by a non-cryptographic fingerprint of
 their length and bytes, taken when it returns the checkpoint. It fingerprints a
-checkpoint only while an armed turn that the checkpoint descends from is
-unsettled, and drops the fingerprint once those turns agree. A failed
-checkpoint's fingerprint stays for the host's lifetime. Equal bytes always match.
-Distinct bytes that happen to share a fingerprint can only make a restored session
-descend from more turns than it does, so it may be refused or discarded, never
-spared. A turn left open keeps the fingerprints of the checkpoints after it, so
-settling every armed turn bounds them. A session restored from bytes the host
-never fingerprinted descends from nothing here.
+checkpoint, and keeps the fingerprint, while the checkpoint descends from an armed
+turn that is unsettled or whose session is still live here. A failed checkpoint's
+fingerprint stays for the host's lifetime. A live session that has armed a turn
+therefore keeps one fingerprint per checkpoint it returns until it ends, and
+settling every armed turn bounds the rest. Equal bytes always match. Distinct bytes
+that happen to share a fingerprint can only make a restored session descend from
+more turns than it does, so it may be refused or discarded, never spared. A
+session restored from bytes the host does not keep descends from nothing here. The
+host tracks a session while it is live, and afterwards while it keeps the
+fingerprint of a checkpoint the session returned or a session restored from one.
 
 The embedder still owns three things. It authenticates the record, guest, KAR and
 replayer verdict. It fences the pair in every other kernel instance or host with
 `fence(pair)`. After `"discarded"` or `"orphaned"`, it treats as failed every
 checkpoint taken after the turn that it restored, or could restore, on another
-host: it discards sessions restored from one there and does not restore it again.
+host, and after `"orphaned"` for a turn that had agreed, on this host too: it
+discards sessions restored from one and does not restore it again.
 
 A sink failure reaches the requester as `WORLD_CAPTURE_UNDELIVERED` without the
 sink's error. The capture policy receives its own copy of the drive's payload.
@@ -360,7 +372,7 @@ While capture, sink delivery or settlement is pending, further session mutations
 reject with `WORLD_CAPTURE_PENDING`. After an extraction or sink failure the embedder can call
 `host.retryCapture(session, limits?)` to finish the same delivery and obtain
 the original drive result. Updated limits allow retrying an output-capacity
-failure. Sequences start at one per host. A sink can deduplicate by attempt key
+failure. Keys are unique within a host. A sink can deduplicate by attempt key
 within a host, or across hosts with distinct issuers.
 
 The wrapper's prepared/session tokens belong to the actual Kernel object through

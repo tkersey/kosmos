@@ -273,7 +273,13 @@ async function checkLost(kosmos, kernel, fields, files, peer, replay, prepared, 
   const later = await host.handle({ op: "prepare", ...fields });
   const info = await host.handle({ op: "runtimeInfo", handle: later });
   assert.deepEqual([info.executor, info.fenced], ["compiled", false]);
-  for (const prepared of [live, later]) await host.handle({ op: "release", prepared });
+  await host.handle({ op: "release", prepared: later });
+  const end = altered(files, peer, replay, prepared, "lost", event, path, "end");
+  assert.deepEqual([end[0], end[17]], [1, 7]);
+  assert.equal(host.settle(event.key, end), "orphaned");
+  assert.equal(host.settle(event.key, end), "settled");
+  assert.equal(host.settle(event.key, native), "settled");
+  await expectFenced(host, fields, live);
 }
 
 async function checkEarlierTurns(kosmos, kernel, fields, files, peer, replay, prepared, failing) {
@@ -302,6 +308,8 @@ async function checkEarlierTurns(kosmos, kernel, fields, files, peer, replay, pr
   assert.equal(native[0], 0);
   await held(host, session, () => executions, 0);
   const rejected = assert.rejects(driving.result, mismatch);
+  let settled = "pending";
+  driving.result.then(() => { settled = "resolved"; }, () => { settled = "rejected"; });
   if (failing === null) {
     assert.equal(host.settle(earlier.key, lost), "held");
     await held(host, session, () => executions, 0);
@@ -317,10 +325,13 @@ async function checkEarlierTurns(kosmos, kernel, fields, files, peer, replay, pr
     }
     await setImmediate();
     assert.equal(executions, 0, "a failed " + failing + " released the held request");
+    assert.equal(settled, "pending");
+    assert.equal(host.settle(earlier.key, end), "discarded");
+    await setImmediate();
+    assert.equal(settled, "rejected", "a retried " + failing + " left its recorded failures unfinished");
     assert.equal(host.settle(event.key, native), "settled");
     await rejected;
     await assert.rejects(host.handle({ op: "runtimeInfo", handle: other }), { code: "WORLD_HANDLE_INVALID" });
-    assert.equal(host.settle(earlier.key, end), "discarded");
     assert.equal(host.settle(second.key, second.end), "discarded");
     assert.equal(host.settle(second.key, second.end), "settled");
   }
@@ -378,6 +389,53 @@ async function checkTransferred(kosmos, kernel, fields, files, peer, replay, pre
   await expectFenced(host, fields, live);
 }
 
+async function checkContradicted(kosmos, kernel, fields, files, peer, replay, prepared) {
+  const { host, session, prepared: live, next } = await prepareHost(kosmos, kernel, fields);
+  const turn = next({ quantum: 1 }, bytes => kosmos.decodeOutcome(bytes).kind);
+  const event = await turn.event;
+  assert.equal(await turn.result, "progressed");
+  const { path, native } = peer.compare("contradicted", event, replay.replayBytes(prepared, event.record));
+  const end = altered(files, peer, replay, prepared, "contradicted", event, path, "end");
+  const after = await host.handle({ op: "checkpoint", session });
+  assert.equal(host.settle(event.key, native), "settled");
+  let executions = 0;
+  const driving = next({}, () => executions++);
+  const later = await driving.event;
+  const agreed = peer.compare("contradicted-held", later, replay.replayBytes(prepared, later.record)).native;
+  assert.equal(agreed[0], 0);
+  await held(host, session, () => executions, 0);
+  const rejected = assert.rejects(driving.result, mismatch);
+  assert.equal(host.settle(event.key, end), "discarded");
+  assert.equal(host.settle(later.key, agreed), "settled");
+  await rejected;
+  assert.equal(host.settle(event.key, end), "settled");
+  assert.equal(executions, 0);
+  await assert.rejects(host.handle({ op: "runtimeInfo", handle: session }), { code: "WORLD_HANDLE_INVALID" });
+  await assert.rejects(host.handle({ op: "restore", prepared: live, state: after }), mismatch);
+  await expectFenced(host, fields, live);
+}
+
+async function checkDescent(kosmos, kernel, fields, files, peer, replay, prepared) {
+  const { host, session, prepared: live, next } = await prepareHost(kosmos, kernel, fields);
+  const turn = next({ quantum: 1 }, bytes => kosmos.decodeOutcome(bytes).kind);
+  const event = await turn.event;
+  assert.equal(await turn.result, "progressed");
+  const { path } = peer.compare("descent", event, replay.replayBytes(prepared, event.record));
+  const end = altered(files, peer, replay, prepared, "descent", event, path, "end");
+  const first = await host.handle({ op: "checkpoint", session });
+  const middle = await host.handle({ op: "restore", prepared: live, state: first });
+  await host.handle({ op: "drive", session: middle, allowance, quantum: 1 });
+  const second = await host.handle({ op: "checkpoint", session: middle, transfer: true });
+  const last = await host.handle({ op: "restore", prepared: live, state: second });
+  assert.equal(host.settle(event.key, end), "discarded");
+  for (const handle of [session, last]) {
+    await assert.rejects(host.handle({ op: "runtimeInfo", handle }), { code: "WORLD_HANDLE_INVALID" });
+  }
+  assert.notDeepEqual(first, second);
+  for (const state of [first, second]) await assert.rejects(host.handle({ op: "restore", prepared: live, state }), mismatch);
+  await expectFenced(host, fields, live);
+}
+
 async function checkSlices(kosmos, fields, files, peer, replay, prepared) {
   replay.attachOwner(owner);
   const approved = hash(fields.artifact);
@@ -428,6 +486,8 @@ export async function checkResourceReplay(kosmos, kernel, fields, files, runtime
     await checkEarlierTurns(kosmos, kernel, fields, files, peer, replay, prepared, failing);
   await checkDiscarded(kosmos, kernel, fields, files, peer, replay, prepared);
   await checkTransferred(kosmos, kernel, fields, files, peer, replay, prepared);
+  await checkContradicted(kosmos, kernel, fields, files, peer, replay, prepared);
+  await checkDescent(kosmos, kernel, fields, files, peer, replay, prepared);
   for (const field of ["end", "outcome", "reply"])
     await checkMutation(kosmos, kernel, fields, files, peer, replay, prepared, packaged, recovery, field);
   await checkSlices(kosmos, fields, files, peer, replay, prepared);

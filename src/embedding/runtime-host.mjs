@@ -44,6 +44,10 @@ async function sha256(bytes) {
 }
 
 const origin = 4;
+const turnBits = 32n;
+const turnMask = (1n << turnBits) - 1n;
+const turnLimit = 0xffffffff;
+const lineLimit = 0x100000000;
 
 function pairText(pair) {
   return pair === null ? null : pair.artifact + pair.compiler + pair.code;
@@ -63,15 +67,16 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
   if (limits !== undefined) kernel.setLimits(limits);
   if (issuer !== null) kernel.attachOwner(issuer);
   const handles = new Map();
-  const attempts = new Map();
+  const lines = new Map();
+  const failures = new Map();
   const lineage = new Map();
   const fences = new Map();
   const doomed = new Set();
-  let sequence = 0n;
+  let nextLine = 0;
   let admitting = Promise.resolve();
 
   function descent() {
-    return { session: null, open: new Set(), blocked: 0, children: [], records: [], head: 0, failedAt: null, failure: null };
+    return { id: null, session: null, turns: 0, open: new Map(), blocked: 0, children: [], records: [], head: 0, failedAt: null, failure: null };
   }
 
   function retain(token, identity, meter = null, line = descent()) {
@@ -88,8 +93,12 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     progress(entry.line);
   }
 
-  function unsettled(line) {
-    return line.open.size !== 0 || line.blocked !== 0;
+  function tracking(line) {
+    return line.turns !== 0 || line.blocked !== 0;
+  }
+
+  function live(line) {
+    return line !== null && line.session !== null && line.session.failure === null ? line : null;
   }
 
   function failed(record) {
@@ -97,61 +106,70 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
   }
 
   function progress(line) {
+    if (line.blocked === 0) {
+      const floor = line.session !== null ? 1 : line.open.size === 0 ? line.turns + 1 : line.open.keys().next().value;
+      const limit = line.failedAt !== null && line.failedAt < floor ? line.failedAt : floor;
+      while (line.head < line.records.length && line.records[line.head].mark < limit) {
+        forget(line.records[line.head]);
+        line.records[line.head] = null;
+        line.head += 1;
+      }
+      if (line.head * 2 > line.records.length) {
+        line.records = line.records.slice(line.head);
+        line.head = 0;
+      }
+      const released = line.children.filter(link => link.mark < limit);
+      if (released.length !== 0) {
+        line.children = line.children.filter(link => link.mark >= limit);
+        for (const link of released) {
+          link.line.blocked -= 1;
+          progress(link.line);
+        }
+      }
+    }
     if (line.session === null && line.head === line.records.length && line.children.length === 0) {
-      for (const attempt of line.open) attempts.delete(attempt.sequence);
       line.open.clear();
+      lines.delete(line.id);
     }
-    if (line.blocked !== 0) return;
-    const floor = line.open.size === 0 ? sequence + 1n : line.open.values().next().value.sequence;
-    const limit = line.failedAt !== null && line.failedAt < floor ? line.failedAt : floor;
-    while (line.head < line.records.length && line.records[line.head].mark < limit) {
-      forget(line.records[line.head]);
-      line.records[line.head] = null;
-      line.head += 1;
-    }
-    if (line.head * 2 > line.records.length) {
-      line.records = line.records.slice(line.head);
-      line.head = 0;
-    }
-    const released = line.children.filter(link => link.mark < limit);
-    if (released.length === 0) return;
-    line.children = line.children.filter(link => link.mark >= limit);
-    for (const link of released) {
-      link.line.blocked -= 1;
-      progress(link.line);
-    }
-  }
-
-  function issue(sequence, line, pair) {
-    const attempt = { sequence, line, pair, failure: null, outcome: null };
-    line.open.add(attempt);
-    attempts.set(sequence, attempt);
   }
 
   function forget(record) {
-    const records = lineage.get(record.print);
-    records.delete(record);
-    if (records.size === 0) lineage.delete(record.print);
+    const known = lineage.get(record.print);
+    if (known === record) {
+      lineage.delete(record.print);
+      return;
+    }
+    known.delete(record);
+    if (known.size === 1) lineage.set(record.print, known.values().next().value);
   }
 
   function remember(entry, state) {
-    if (state === null || !unsettled(entry.line)) return;
-    const record = { line: entry.line, mark: sequence, print: fingerprint(state) };
+    if (state === null || !tracking(entry.line)) return;
+    const record = { line: entry.line, mark: entry.line.turns, print: fingerprint(state) };
     entry.line.records.push(record);
-    const records = lineage.get(record.print) ?? new Set();
-    records.add(record);
-    lineage.set(record.print, records);
+    const known = lineage.get(record.print);
+    if (known === undefined) lineage.set(record.print, record);
+    else if (known instanceof Set) known.add(record);
+    else lineage.set(record.print, new Set([known, record]));
+  }
+
+  function matching(state) {
+    const known = lineage.get(fingerprint(state));
+    return known === undefined ? [] : known instanceof Set ? [...known] : [known];
   }
 
   function published(entry, output, outcome = undefined) {
-    if (unsettled(entry.line)) remember(entry, outcome === undefined ? outcomeCheckpoint(output) : outcome.state ?? null);
+    if (tracking(entry.line)) remember(entry, outcome === undefined ? outcomeCheckpoint(output) : outcome.state ?? null);
     return output;
   }
 
-  function agree(attempt) {
-    attempts.delete(attempt.sequence);
-    attempt.line.open.delete(attempt);
-    progress(attempt.line);
+  function attempt(sequence, turn, line, pair) {
+    return { sequence, turn, line, pair, failure: null, reports: { mismatch: null, incomplete: null } };
+  }
+
+  function agree(issued) {
+    issued.line.open.delete(issued.turn);
+    progress(issued.line);
   }
 
   function doom(line, at, failure) {
@@ -163,22 +181,21 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
       doomed.add(line.session);
     }
     for (const link of line.children) {
-      if (link.mark >= at) doom(link.line, 0n, failure);
+      if (link.mark >= at) doom(link.line, 0, failure);
     }
   }
 
-  function fail(attempt, verdict) {
-    const mismatch = verdict.verdict === "mismatch";
-    attempt.failure = mismatch
+  function fail(issued, verdict, kind) {
+    issued.failure ??= kind === "mismatch"
       ? kosmosError("WORLD_CERTIFICATION_MISMATCH", "Replay disagreed; restore from a retained checkpoint")
       : kosmosError("WORLD_CERTIFICATION_INCOMPLETE", "Replay cannot verify this turn; restore from a retained checkpoint");
-    attempt.outcome = attempt.line?.session ? "discarded" : "orphaned";
-    if (mismatch && verdict.pair) fences.set(hex(verdict.pair), verdict.pair);
-    attempts.set(attempt.sequence, attempt);
-    if (attempt.line === null) return;
-    attempt.line.open.delete(attempt);
-    doom(attempt.line, attempt.sequence, attempt.failure);
-    progress(attempt.line);
+    issued.reports[kind] = issued.line?.session ? "discarded" : "orphaned";
+    if (kind === "mismatch" && verdict.pair) fences.set(hex(verdict.pair), verdict.pair);
+    failures.set(issued.sequence, issued);
+    if (issued.line === null) return;
+    issued.line.open.delete(issued.turn);
+    doom(issued.line, issued.turn, issued.failure);
+    progress(issued.line);
   }
 
   function finish() {
@@ -194,9 +211,10 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     }
   }
 
-  function reported(attempt) {
-    const outcome = attempt.outcome;
-    attempt.outcome = "settled";
+  function reported(issued, kind) {
+    const outcome = kind === null ? null : issued.reports[kind];
+    if (outcome === null) return "settled";
+    issued.reports[kind] = "settled";
     return outcome;
   }
 
@@ -248,14 +266,14 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
 
   function restore(request) {
     const state = lineage.size === 0 ? request.state : copyBytes(request.state);
-    const records = lineage.size === 0 ? undefined : lineage.get(fingerprint(state));
+    const records = lineage.size === 0 ? [] : matching(state);
     const { token, identity } = lookup(request.prepared, "prepared");
-    for (const record of records ?? []) {
+    for (const record of records) {
       if (failed(record)) throw record.line.failure;
     }
     const session = kernel.restore(token, state, request);
     const line = descent();
-    for (const record of records ?? []) {
+    for (const record of records) {
       line.blocked += 1;
       record.line.children.push({ line, mark: record.mark });
     }
@@ -270,34 +288,42 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
   }
 
   function settle(key, verdictBytes) {
-    const attempt = u64(key.sequence);
+    const sequence = u64(key.sequence);
     const verdict = decodeVerdict(verdictBytes);
-    const named = verdict.verdict === "suspended" || (verdict.issuer === issuer && verdict.sequence === attempt);
-    if (issuer === null || u64(key.issuer) !== issuer || attempt === 0n || attempt > sequence || !named) {
+    const named = verdict.verdict === "suspended" || (verdict.issuer === issuer && verdict.sequence === sequence);
+    const id = Number(sequence >> turnBits);
+    const turn = Number(sequence & turnMask);
+    const line = lines.get(id) ?? null;
+    if (issuer === null || u64(key.issuer) !== issuer || turn === 0 || id >= nextLine ||
+        (line !== null && turn > line.turns) || !named) {
       throw kosmosError("WORLD_SETTLEMENT_INVALID", "Verdict does not name an attempt of this host");
     }
-    const issued = attempts.get(attempt);
-    if (issued?.failure) {
-      finish();
-      return reported(issued);
-    }
     const open = verdict.verdict === "suspended" || (verdict.verdict === "incomplete" && verdict.detail === origin);
-    if (issued && !open && verdict.verdict !== "incomplete" && (verdict.pair && hex(verdict.pair)) !== issued.pair) {
+    const kind = verdict.verdict === "mismatch" || (verdict.verdict === "incomplete" && !open) ? verdict.verdict : null;
+    const failure = failures.get(sequence) ?? null;
+    const issued = failure ?? line?.open.get(turn) ?? null;
+    if (issued !== null && issued.pair !== undefined && !open && verdict.verdict !== "incomplete" &&
+        (verdict.pair && hex(verdict.pair)) !== issued.pair) {
       throw kosmosError("WORLD_SETTLEMENT_INVALID", "Verdict names another executing pair");
     }
-    const holding = issued?.line?.session?.hold?.attempt === attempt;
-    if (verdict.verdict === "mismatch" || (verdict.verdict === "incomplete" && !open && holding)) {
-      const failing = issued ?? { sequence: attempt, line: null, pair: null, failure: null, outcome: null };
-      fail(failing, verdict);
+    if (failure !== null) {
+      if (kind === "mismatch" && failure.reports.mismatch === null) fail(failure, verdict, kind);
       finish();
-      return reported(failing);
+      return reported(failure, kind);
+    }
+    if (kind === "mismatch" || (kind === "incomplete" && line?.session?.hold?.attempt === sequence)) {
+      const failing = issued ?? attempt(sequence, turn, live(line), undefined);
+      fail(failing, verdict, kind);
+      finish();
+      return reported(failing, kind);
     }
     finish();
-    const current = attempts.get(attempt);
-    if (verdict.verdict !== "agreement") return current ? "held" : "settled";
-    const session = current?.line.session ?? null;
-    const held = session?.hold?.attempt === attempt ? session.hold : null;
-    if (current) agree(current);
+    const current = lines.get(id)?.open.get(turn) ?? null;
+    if (verdict.verdict !== "agreement") return current === null ? "settled" : "held";
+    if (current === null) return "settled";
+    const session = current.line.session;
+    const held = session?.hold?.attempt === sequence ? session.hold : null;
+    agree(current);
     if (held === null) return "settled";
     session.hold = null;
     held.gate.resolve();
@@ -342,11 +368,22 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
       finish();
       if (entry.failure) throw entry.failure;
       if (!selected) return published(entry, charged(entry, () => kernel.drive(entry.token, request)));
+      const line = entry.line;
+      if (line.turns === turnLimit || (line.id === null && nextLine === lineLimit)) {
+        throw kosmosError("WORLD_CAPACITY", "No attempt key is left for this session", { arena: "attempts" });
+      }
       const info = kernel.runtimeInfo(entry.token);
-      const key = Object.freeze({ issuer, sequence: ++sequence });
+      const id = line.id ?? nextLine;
+      const key = Object.freeze({ issuer, sequence: BigInt(id) << turnBits | BigInt(line.turns + 1) });
       kernel.arm(entry.token, key);
+      if (line.id === null) {
+        line.id = id;
+        nextLine += 1;
+        lines.set(id, line);
+      }
+      line.turns += 1;
       const turn = { key, pair: info.fenced ? null : info.pair };
-      issue(key.sequence, entry.line, pairText(turn.pair));
+      line.open.set(line.turns, attempt(key.sequence, line.turns, line, pairText(turn.pair)));
       entry.pending = turn;
       try {
         turn.output = charged(entry, () => kernel.drive(entry.token, request));
