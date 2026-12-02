@@ -103,7 +103,7 @@ test "an injected ahead-of-time discrepancy mints exactly one fence and later re
     const replayed = try Certification.replay(host, prepared, a, altered, std.math.maxInt(u64));
     const verdict = replayed.verdict.?;
     try std.testing.expect(verdict == .mismatch);
-    try std.testing.expectEqualSlices(u8, &fixed(), &verdict.mismatch.pair.compiler);
+    try std.testing.expectEqualSlices(u8, &fixed(), &verdict.mismatch.pair.?.compiler);
     try Certification.fence(host, verdict);
     try std.testing.expect(try Certification.fenced(host, pairOf(artifact, fixed())));
     try std.testing.expect(!try Certification.fenced(host, pairOf(artifact, tier())));
