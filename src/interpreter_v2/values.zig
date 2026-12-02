@@ -101,15 +101,19 @@ const Collection = struct {
                 ) else 0,
             };
         }
+        fn decode(self: @This(), values: *Values) Error!g.Value {
+            return decodeItem(try self.materialize(values), values);
+        }
     };
     fn slice(self: Collection, values: *Values, start: u64, count: u64) Error!Collection {
         if (values.store.statistics) |statistics| statistics.collection_range_checks +|= 1;
         if (start > self.count or count > self.count - start) return error.InvalidLength;
-        return (CheckedRange{
-            .collection = self,
-            .start = start,
-            .count = count,
-        }).materialize(values);
+        const range: CheckedRange = .{ .collection = self, .start = start, .count = count };
+        return range.materialize(values) catch |failure| {
+            const index = try values.releaseOffsets(failure);
+            defer values.offsets = index;
+            return range.materialize(values);
+        };
     }
     fn find(self: Collection, values: *Values, index: u64) Error!?g.Value {
         if (values.store.statistics) |statistics| statistics.collection_index_checks +|= 1;
@@ -140,12 +144,12 @@ const Collection = struct {
         };
         // index < count proves that [index, index+1) is in this exact view,
         // including the maximum-u64 and zero-width element cases.
-        const item = try (CheckedRange{
-            .collection = self,
-            .start = index,
-            .count = 1,
-        }).materialize(values);
-        const result = try decodeItem(item, values);
+        const item: CheckedRange = .{ .collection = self, .start = index, .count = 1 };
+        const result = item.decode(values) catch |failure| retry: {
+            const offsets = try values.releaseOffsets(failure);
+            defer values.offsets = offsets;
+            break :retry try item.decode(values);
+        };
         if (key) |selected| try values.store.rememberProjection(selected, result);
         return result;
     }
@@ -213,6 +217,14 @@ pub const Values = struct {
             element,
             reader,
         );
+    }
+
+    fn releaseOffsets(self: *Values, failure: Error) Error!*ElementOffsets {
+        if (failure != error.OutOfMemory) return failure;
+        const index = self.offsets orelse return failure;
+        if (!index.release()) return failure;
+        self.offsets = null;
+        return index;
     }
 
     fn schemaFacts(self: *Values) Error!data.admission.SchemaFacts {

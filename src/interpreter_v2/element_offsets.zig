@@ -23,6 +23,13 @@ pub const ElementOffsets = struct {
         self.positions.clearRetainingCapacity();
     }
 
+    pub fn release(self: *ElementOffsets) bool {
+        const held = self.positions.capacity() != 0;
+        self.clear();
+        self.positions.clearAndFree(self.allocator);
+        return held;
+    }
+
     pub fn prune(self: *ElementOffsets, alive: []const bool) void {
         var i = self.positions.count();
         while (i > 0) {

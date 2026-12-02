@@ -5,6 +5,7 @@ const g = data.graph;
 const Values = @import("values.zig").Values;
 const Store = @import("store.zig").Store;
 const ElementOffsets = @import("element_offsets.zig").ElementOffsets;
+const Budget = @import("allocation_budget.zig").Budget;
 const maximum = std.math.maxInt(u64);
 
 test "encoded sequence cursors avoid rebuilding progressively shorter tails" {
@@ -433,6 +434,73 @@ fn expectSameElement(plain: *Values, indexed: *Values, blob: g.Value, i: u64) !v
     const expected = try plain.get(items, i);
     const actual = try indexed.get(items, i);
     try std.testing.expectEqualSlices(u8, try plain.bytes(&expected), try indexed.bytes(&actual));
+}
+
+const BudgetLookup = struct { fill: ?u64, target: u64 };
+
+test "an indexed lookup sharing a budget with its store is refused only where a plain one is" {
+    var encoded: [4608]u8 = undefined;
+    var writer: data.wire.Writer = .{ .output = &encoded };
+    try writer.natural(201);
+    for (0..200) |i| try writer.bytes(&.{@intCast(i)});
+    const large: [4096]u8 = @splat(7);
+    try writer.bytes(&large);
+    const lookups = [_]BudgetLookup{
+        .{ .fill = null, .target = 200 },
+        .{ .fill = 200, .target = 150 },
+        .{ .fill = 150, .target = 200 },
+        .{ .fill = 200, .target = 200 },
+    };
+    for (lookups) |lookup| {
+        var headroom: usize = 0;
+        while (!try agreeWithinBudget(encoded[0..writer.position], lookup, headroom))
+            headroom += 1;
+    }
+}
+
+fn agreeWithinBudget(bytes: []const u8, lookup: BudgetLookup, headroom: usize) !bool {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const schemas = [_]p.Schema{ .bytes, .{ .seq = 0 } };
+    const facts = try data.admission.schemas(arena.allocator(), &schemas);
+    var plain_budget: Budget = .{ .parent = arena.allocator(), .limit = std.math.maxInt(usize) };
+    var indexed_budget: Budget = .{ .parent = arena.allocator(), .limit = std.math.maxInt(usize) };
+    var plain_store: Store = .{ .allocator = plain_budget.allocator() };
+    var indexed_store: Store = .{ .allocator = indexed_budget.allocator() };
+    var offsets: ElementOffsets = .{ .allocator = indexed_budget.allocator() };
+    var plain: Values = .{
+        .allocator = plain_budget.allocator(),
+        .schemas = &schemas,
+        .store = &plain_store,
+        .facts = facts,
+    };
+    var indexed: Values = .{
+        .allocator = indexed_budget.allocator(),
+        .schemas = &schemas,
+        .store = &indexed_store,
+        .facts = facts,
+        .offsets = &offsets,
+    };
+    const literal: p.Literal = .{ .schema = 1, .bytes = bytes };
+    const plain_items = try plain.collection(try plain_store.literal(&schemas, literal));
+    const indexed_items = try indexed.collection(try indexed_store.literal(&schemas, literal));
+    if (lookup.fill) |fill| {
+        _ = try plain.get(plain_items, fill);
+        _ = try indexed.get(indexed_items, fill);
+        try std.testing.expect(offsets.positions.count() == 1);
+    }
+    try std.testing.expect(plain_budget.live <= indexed_budget.live);
+    plain_budget.limit = plain_budget.live + headroom;
+    indexed_budget.limit = plain_budget.limit;
+    const expected = plain.get(plain_items, lookup.target);
+    const actual = indexed.get(indexed_items, lookup.target);
+    const value = expected catch |failure| {
+        try std.testing.expectError(failure, actual);
+        return false;
+    };
+    const got = try actual;
+    try std.testing.expectEqualSlices(u8, try plain.bytes(&value), try indexed.bytes(&got));
+    return offsets.positions.count() != 0;
 }
 
 test "offset pruning removes exactly the dead blobs with all allocations refused" {
