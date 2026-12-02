@@ -210,7 +210,8 @@ pub fn workLimits(root: []const u8, link: suite.Link) !void {
             expected,
             ready,
         );
-        const against = if (ready) expected else try check(null, link, .against, a, policy);
+        const against = try check(null, link, .against, a, policy);
+        if (ready) try suite.expectOutcome(expected, against);
         const related = try expectWarm(shared, link, .against, a, policy, against, against, ready);
         if (alone or related) hit = true;
         if (expected.failure.len == 0) passed = true else refused = true;
