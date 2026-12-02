@@ -67,7 +67,7 @@ export function replayFiles(tool, kernel) {
 }
 
 function agreement(kosmos, event, bytes) {
-  assert.equal(kosmos.recordContract(event.record), contract + "3");
+  assert.equal(kosmos.recordContract(event.record), contract + "4");
   assert.equal(bytes.length, 130);
   const verdict = Buffer.from(bytes);
   assert.equal(verdict[0], 0);
@@ -184,7 +184,7 @@ async function exerciseRequests(kosmos, kernel, fields, files, peer, replay, pre
   return recovery;
 }
 
-async function checkMutation(kosmos, kernel, fields, files, peer, replay, prepared, recovery, mutation) {
+async function checkMutation(kosmos, kernel, fields, files, peer, replay, prepared, packaged, recovery, mutation) {
   const { host, session, prepared: live, next } = await prepareHost(kosmos, kernel, fields, recovery.state);
   let executions = 0;
   const driving = next(recovery.options, () => executions++);
@@ -193,7 +193,7 @@ async function checkMutation(kosmos, kernel, fields, files, peer, replay, prepar
   agreement(kosmos, event, wasm);
   const { path } = peer.compare("before-" + mutation, event, wasm);
   const record = files.mutate(mutation, path);
-  assert.equal(kosmos.recordContract(record), contract + "3");
+  assert.equal(kosmos.recordContract(record), contract + "4");
   const altered = replay.replayBytes(prepared, record);
   const { native } = peer.compare(mutation, { ...event, record }, altered);
   assert.equal(native[0], 1);
@@ -231,6 +231,10 @@ async function checkMutation(kosmos, kernel, fields, files, peer, replay, prepar
   const { native: baseNative } = peer.compare("base-" + mutation, { ...baseEvent, record: baseRecord }, baseAltered);
   assert.deepEqual([baseNative[0], baseNative[17]], [1, native[17]], mutation + " base mismatch field");
   assert.equal(baseNative.subarray(34).toString("hex"), noPair);
+  await held(host, restored, () => executions, 0);
+  const wrongRuntime = execFileSync(files.tool, ["replay", peer.inputs[0], packaged, basePath]);
+  assert.deepEqual([wrongRuntime[0], wrongRuntime[17]], [2, 4]);
+  assert.equal(host.settle(baseEvent.key, wrongRuntime), "held");
   await held(host, restored, () => executions, 0);
   const baseRejected = assert.rejects(base.result, mismatch);
   assert.equal(host.settle(baseEvent.key, baseNative), "discarded");
@@ -348,7 +352,7 @@ export async function checkResourceReplay(kosmos, kernel, fields, files, runtime
   await checkLost(kosmos, kernel, fields, files, peer, replay, prepared, recovery);
   await checkEarlierTurns(kosmos, kernel, fields, files, peer, replay, prepared);
   for (const field of ["end", "outcome", "reply"])
-    await checkMutation(kosmos, kernel, fields, files, peer, replay, prepared, recovery, field);
+    await checkMutation(kosmos, kernel, fields, files, peer, replay, prepared, packaged, recovery, field);
   await checkSlices(kosmos, fields, files, peer, replay, prepared);
   replay.releasePrepared(prepared);
 }

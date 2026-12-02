@@ -14,7 +14,7 @@ const capsules = @import("capsule.zig");
 const Fuel = lineage_root.Fuel;
 const ExpectedReply = runtime_types.ExpectedReply;
 
-pub const contract = "kosmos.certification/3";
+pub const contract = "kosmos.certification/4";
 pub const Digest = [32]u8;
 pub const End = union(enum) {
     checkpoint: Digest,
@@ -48,6 +48,7 @@ pub const Step = struct { input: Input, grant: ?u64, work: u64, result: Result }
 pub const Record = struct {
     contract: []const u8,
     key: Key,
+    artifact: Digest,
     pair: ?Pair,
     start: ?[]const u8,
     expected: ?ExpectedReply,
@@ -100,6 +101,8 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8) !projection.Owned(Record) {
     errdefer decoded.deinit();
     if (!std.mem.eql(u8, decoded.value.contract, contract)) return error.InvalidCapsule;
     if (decoded.value.key.issuer == 0) return error.InvalidCapsule;
+    if (decoded.value.pair) |pair| if (!std.mem.eql(u8, &pair.artifact, &decoded.value.artifact))
+        return error.InvalidCapsule;
     _ = try decoded.value.capture();
     const canonical = try projection.encode(Record, a, decoded.value);
     defer a.free(canonical);
@@ -112,6 +115,7 @@ pub const Attempt = struct {
     key: Key,
     started: bool = false,
     lost: bool = false,
+    artifact: Digest = @splat(0),
     pair: ?Pair = null,
     start: ?[]const u8 = null,
     expected: ?ExpectedReply = null,
@@ -139,6 +143,7 @@ pub const Attempt = struct {
         const owned = self.arena.allocator();
         self.started = true;
         self.lost = value.lost;
+        self.artifact = value.artifact;
         self.pair = value.pair;
         self.start = try a.dupe(u8, value.start.?);
         self.expected = value.expected;
@@ -176,6 +181,7 @@ pub const Attempt = struct {
         return projection.encode(Record, output, .{
             .contract = contract,
             .key = self.key,
+            .artifact = self.artifact,
             .pair = self.pair,
             .start = self.start,
             .expected = self.expected,
@@ -381,11 +387,8 @@ pub const Job = struct {
         const capture = try record.capture();
         if (capture == .incomplete) return self.incomplete(capture.incomplete);
         const start = record.start orelse return self.incomplete(.start);
-        if (record.pair) |pair| if (!std.mem.eql(
-            u8,
-            &pair.artifact,
-            &(try self.prepared.runtime.identity()),
-        )) return self.incomplete(.origin);
+        if (!std.mem.eql(u8, &record.artifact, &(try self.prepared.runtime.identity())))
+            return self.incomplete(.origin);
         self.resident = self.open(start) catch |err| {
             if (physical(err)) return err;
             return self.incomplete(.restore);

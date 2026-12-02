@@ -292,7 +292,7 @@ sequence. The sink receives `{ record, key, runtimeSha256, guestSha256, pair }`.
 The pair identifies the executing code at the start of the turn, accounting for
 any imported fence. A base turn without an executing pair carries null.
 `recordContract(record)` reads the leading contract string for routing.
-The current replay contract is `kosmos.certification/3`. Authenticate the
+The current replay contract is `kosmos.certification/4`. Authenticate the
 record, guest, KAR and replayer verdict in the embedder.
 
 With `holdRequests`, an armed drive that publishes an external request keeps its

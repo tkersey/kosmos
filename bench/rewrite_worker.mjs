@@ -102,8 +102,9 @@ function matchOutputs(actual, expected) {
 function coverage(record, input, cut) {
   const reader = new Reader(record);
   const word = () => new DataView(reader.take(8).buffer).getBigUint64(0, true);
-  if (UTF8.decode(reader.field()) !== "kosmos.certification/3" ||
+  if (UTF8.decode(reader.field()) !== "kosmos.certification/4" ||
       word() !== BigInt(input.issuer) || word() !== BigInt(cut + 1)) throw new Error("wrong certification record");
+  reader.take(32);
   if (!reader.optional(() => reader.take(96))) throw new Error("missing compiled pair");
   if (!reader.optional(() => reader.field())) throw new Error("missing certification start");
   const expectedReply = () => ({ identity: reader.take(32), effect: word() });

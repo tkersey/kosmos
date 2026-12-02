@@ -56,7 +56,7 @@ export async function runRecursive(kosmos, kernel, fields, issuer, peer) {
     lastSequence = event.key.sequence;
     assert.deepEqual(event.pair, executing.pair);
     assert.ok(event.record.byteLength > 0);
-    assert.equal(kosmos.recordContract(event.record), "kosmos.certification/3");
+    assert.equal(kosmos.recordContract(event.record), "kosmos.certification/4");
     const bytes = replay.replayBytes(replayPrepared, event.record);
     if (peer) peer.compare(String(event.key.sequence), event, bytes);
     const verdict = kosmos.decodeVerdict(bytes);

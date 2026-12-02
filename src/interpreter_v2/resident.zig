@@ -1192,6 +1192,7 @@ pub const Resident = struct {
             if (attempts.physical(err)) return err;
             break :start null;
         };
+        attempt.artifact = try session.driver.selected.identity();
         attempt.transitions = session.transitions;
         attempt.expected = state.expected;
         attempt.reply = session.driver.expected_reply;

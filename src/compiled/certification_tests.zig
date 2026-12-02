@@ -653,6 +653,14 @@ test "an attempt without its live start or with a lost step never certifies" {
     const dropped = try verdictOf(host, prepared, lost);
     try std.testing.expectEqual(attempts.Reason.capture, dropped.incomplete.reason);
     value.lost = false;
+    value.pair = null;
+    value.artifact[0] ^= 1;
+    const foreign = try projection.encode(attempts.Record, a, value);
+    defer a.free(foreign);
+    const elsewhere = try verdictOf(host, prepared, foreign);
+    try std.testing.expectEqual(attempts.Reason.origin, elsewhere.incomplete.reason);
+    value.pair = decoded.value.pair;
+    value.artifact = decoded.value.artifact;
     value.key.issuer = 0;
     const anonymous = try projection.encode(attempts.Record, a, value);
     defer a.free(anonymous);
@@ -751,7 +759,10 @@ fn expectIncompleteSlices(
         .start => value.start = null,
         .capture => value.lost = true,
         .restore => value.start = "invalid outer",
-        .origin => value.pair.?.artifact[0] ^= 1,
+        .origin => {
+            value.artifact[0] ^= 1;
+            value.pair.?.artifact[0] ^= 1;
+        },
     }
     const bytes = try projection.encode(attempts.Record, a, value);
     defer a.free(bytes);
@@ -875,6 +886,11 @@ test "every slicing and durable cursor preserves the complete certification resu
     var decoded = try attempts.read(a, record);
     defer decoded.deinit();
     try expectUnderstatedPump(host, prepared, decoded.value);
+    var misnamed = decoded.value;
+    misnamed.pair.?.artifact[0] ^= 1;
+    const unbound = try projection.encode(attempts.Record, a, misnamed);
+    defer a.free(unbound);
+    try std.testing.expectError(error.InvalidCapsule, attempts.read(a, unbound));
     inline for (@typeInfo(attempts.Reason).@"enum".field_names) |name|
         try expectIncompleteSlices(host, prepared, decoded.value, @field(attempts.Reason, name));
 }
