@@ -135,6 +135,24 @@ async function retryCompletesFailures() {
   assert.equal(env.host.settle(first.key, verdict("mismatch", first.key.sequence)), "settled");
 }
 
+async function mismatchAfterClose() {
+  reset(Math.random);
+  const env = await host();
+  const session = await env.host.handle({ op: "start", prepared: env.prepared });
+  const first = await drive(env, session, false);
+  assert.equal(first.state, "resolved");
+  assert.equal(env.host.settle(first.key, verdict("agreement", first.key.sequence)), "settled");
+  const second = await drive(env, session, false);
+  assert.equal(second.state, "resolved");
+  const state = await env.host.handle({ op: "checkpoint", session });
+  const child = await env.host.handle({ op: "restore", prepared: env.prepared, state });
+  await env.host.handle({ op: "close", session });
+  assert.equal(env.host.settle(first.key, verdict("mismatch", first.key.sequence)), "orphaned");
+  assert.equal(await alive(env, child), false, "a kept checkpoint's restored session survived a late mismatch");
+  assert.equal(await refused(env, state), "WORLD_CERTIFICATION_MISMATCH");
+  assert.equal(env.host.settle(second.key, verdict("agreement", second.key.sequence)), "settled");
+}
+
 async function descentAcrossRestores() {
   reset(Math.random);
   const env = await host();
@@ -164,46 +182,74 @@ async function explore(seed, steps) {
   reset(rng);
   const env = await host(() => rng() < 0.8);
   const sessions = new Map();
-  const states = new Map();
+  const states = new Set();
   const turns = new Map();
-  const failed = new Set();
+  const emissions = [];
   let fences = 0;
   let fencing = false;
   const log = [];
   const attached = s => s.live || s.limbo;
   const idle = () => [...sessions.entries()].filter(([, s]) => s.live && s.drive === null);
-  const window = turn => turn.status === "open" || (turn.status === "agreed" && turn.session.live);
-  function emit(bytes, ancestry) {
-    const key = hexOf(bytes);
-    const known = states.get(key) ?? new Set();
-    for (const sequence of ancestry) known.add(sequence);
-    states.set(key, known);
+  function newSession(parents) {
+    return { parents, turns: [], live: true, drive: null, failure: null, limbo: false };
   }
-  function doom(sequence) {
-    failed.add(sequence);
-    for (const [, s] of sessions) {
-      if (s.live && s.ancestry.has(sequence)) Object.assign(s, { live: false, doomed: true, limbo: true });
+  function kept(emission) {
+    const { session, count, failure } = emission;
+    return failure !== null || session.parents.some(kept) ||
+      (count > 0 && attached(session)) ||
+      session.turns.some((turn, index) => index < count && turn.status === "open");
+  }
+  function holdsSession(session) {
+    return attached(session) || emissions.some(e => e.session === session && kept(e));
+  }
+  function emit(bytes, session) {
+    const key = hexOf(bytes);
+    states.add(key);
+    const count = session.turns.length;
+    if (count || session.parents.some(kept)) emissions.push({ key, session, count, failure: null });
+  }
+  function doom(origin, first, reason) {
+    const failed = new Set();
+    for (const session of sessions.values()) {
+      if (session !== origin && !session.parents.some(parent => failed.has(parent))) continue;
+      session.failure ??= reason;
+      if (session.live) Object.assign(session, { live: false, limbo: true });
+      for (const e of emissions) {
+        if (e.session !== session || (session === origin && e.count < first) || !kept(e)) continue;
+        e.failure = session.failure;
+        failed.add(e);
+      }
     }
   }
-  function finished() {
-    if (fencing) fences += 1;
-    fencing = false;
+  function finish() {
+    if (fencing) {
+      if (control.fenceThrows) return "fence unavailable";
+      fencing = false;
+      fences++;
+    }
+    for (const session of sessions.values()) {
+      if (!session.limbo) continue;
+      if (control.discardThrows) return "discard unavailable";
+      session.limbo = false;
+    }
+    return null;
   }
-  async function check(label) {
+  function handle(request) {
+    assert.equal(finish(), null);
+    return env.host.handle(request);
+  }
+  async function checkDrives(label) {
     await flush();
-    finished();
-    for (const [id, s] of sessions) {
-      s.limbo = false;
-      assert.equal(await alive(env, id), s.live, `${label}: liveness of ${id.slice(0, 6)} doomed=${s.doomed} log ${log.slice(-14)}`);
+    for (const s of sessions.values()) {
       if (s.drive === null) continue;
-      if (s.doomed) {
+      if (s.failure && (!attached(s) || s.drive.released)) {
         assert.equal(s.drive.state, "rejected", `${label}: a failed session's held request must reject`);
-        assert.match(s.drive.error.code, /WORLD_CERTIFICATION_/, label);
+        assert.equal(s.drive.error.code, s.failure, label);
         s.drive = null;
       } else if (s.drive.released) {
         assert.equal(s.drive.state, "resolved", `${label}: a released request must resolve`);
         const outcome = decodeOutcome(s.drive.value);
-        if (outcome.state) emit(outcome.state, s.ancestry);
+        if (outcome.state) emit(outcome.state, s);
         s.drive = null;
       } else {
         assert.equal(s.drive.state, "pending", `${label}: a held request resolved without agreement`);
@@ -211,54 +257,84 @@ async function explore(seed, steps) {
     }
     assert.equal(control.fences, fences, `${label}: fences log ${log.slice(-14)}`);
   }
-  function expect(turn, kind, heldNow) {
-    if (turn.owed.has(kind)) return [turn.owed.get(kind)];
-    const s = turn.session;
-    if (turn.status === "failed") {
-      if (kind === "mismatch" && !turn.reported.has("mismatch")) return [attached(s) ? "discarded" : "orphaned"];
-      return ["settled"];
+  async function check(label) {
+    assert.equal(finish(), null);
+    for (const [id, s] of sessions) {
+      assert.equal(await alive(env, id), s.live, `${label}: liveness of ${id.slice(0, 6)} log ${log.slice(-14)}`);
     }
-    if (turn.status === "agreed") return kind === "mismatch" ? [s.live ? "discarded" : "orphaned"] : ["settled"];
-    if (kind === "agreement") return [heldNow && s.live ? "released" : "settled"];
-    if (kind === "mismatch" || (kind === "incomplete" && heldNow)) return [attached(s) ? "discarded" : "orphaned"];
-    return s.live ? ["held"] : ["held", "settled"];
+    await checkDrives(label);
   }
-  function apply(sequence, turn, kind, heldNow) {
-    const failing = kind === "mismatch" || (kind === "incomplete" && heldNow && turn.status === "open");
-    if (kind === "mismatch" && !turn.reported.has("mismatch")) fencing = true;
-    if (failing && window(turn)) doom(sequence);
+  function settle(turn, sequence, kind, label) {
+    const s = turn.session;
+    const held = turn.status === "open" && s.drive === turn.drive && attached(s);
+    const failing = (kind === "mismatch" && !turn.reported.has(kind)) ||
+      (kind === "incomplete" && held);
+    const throwing = failing && rng() < 0.3 ? pick(["fenceThrows", "discardThrows"]) : null;
     if (failing) {
-      turn.status = "failed";
+      turn.owed.set(kind, attached(s) ? "discarded" : "orphaned");
       turn.reported.add(kind);
-    } else if (kind === "agreement" && turn.status === "open") {
-      turn.status = "agreed";
-      if (heldNow && turn.session.live) turn.session.drive.released = true;
+      if (kind === "mismatch") fencing = true;
+      if (holdsSession(s)) {
+        doom(s, turn.count, kind === "mismatch" ? "WORLD_CERTIFICATION_MISMATCH" : "WORLD_CERTIFICATION_INCOMPLETE");
+      }
+      turn.status = "failed";
+    }
+    if (throwing) control[throwing] = true;
+    try {
+      const predictedError = finish();
+      const apply = () => env.host.settle({ issuer, sequence }, verdict(kind, sequence));
+      if (predictedError !== null) {
+        assert.throws(apply, { message: predictedError }, label);
+        log.push(`settle-${kind}-throws`);
+        return false;
+      }
+      let expected = "settled";
+      if (turn.owed.has(kind)) {
+        expected = turn.owed.get(kind);
+        turn.owed.delete(kind);
+      } else if (turn.status === "open" && holdsSession(s)) {
+        if (kind === "agreement") {
+          turn.status = "agreed";
+          if (held && s.live) {
+            s.drive.released = true;
+            expected = "released";
+          }
+        } else {
+          expected = "held";
+        }
+      }
+      assert.equal(apply(), expected, `${label}: ${kind} expected ${expected} log ${log.slice(-12)}`);
+      log.push(`settle-${kind}`);
+      return true;
+    } finally {
+      if (throwing) control[throwing] = false;
     }
   }
   for (let step = 0; step < steps; step++) {
     const roll = rng();
     const label = `seed ${seed} step ${step}`;
     if (roll < 0.08 || idle().length === 0 && ![...sessions.values()].some(s => s.drive)) {
-      const id = await env.host.handle({ op: "start", prepared: env.prepared });
-      sessions.set(id, { ancestry: new Set(), live: true, drive: null, doomed: false, limbo: false });
+      const id = await handle({ op: "start", prepared: env.prepared });
+      sessions.set(id, newSession([]));
       log.push("start");
     } else if (roll < 0.40 && idle().length) {
       const [id, s] = pick(idle());
       const before = env.events.length;
       const result = { state: "pending", released: false, value: null, error: null };
       s.drive = result;
-      env.host.handle({ op: "drive", session: id, checkpoint: true })
+      handle({ op: "drive", session: id, checkpoint: true })
         .then(value => Object.assign(result, { state: "resolved", value }), error => Object.assign(result, { state: "rejected", error }));
       await flush();
       if (env.events.length > before) {
         const sequence = env.events.at(-1).key.sequence;
         assert.ok(!turns.has(sequence), `${label}: repeated key`);
-        s.ancestry.add(sequence);
-        turns.set(sequence, { session: s, status: "open", held: result.state === "pending", owed: new Map(), reported: new Set() });
+        const turn = { session: s, count: s.turns.length + 1, status: "open", drive: result, owed: new Map(), reported: new Set() };
+        s.turns.push(turn);
+        turns.set(sequence, turn);
       }
       if (result.state === "resolved") {
         const outcome = decodeOutcome(result.value);
-        if (outcome.state) emit(outcome.state, s.ancestry);
+        if (outcome.state) emit(outcome.state, s);
         s.drive = null;
       } else {
         assert.equal(result.state, "pending", label);
@@ -267,67 +343,30 @@ async function explore(seed, steps) {
     } else if (roll < 0.50 && idle().length) {
       const [id, s] = pick(idle());
       const transfer = rng() < 0.4;
-      emit(await env.host.handle({ op: "checkpoint", session: id, transfer }), s.ancestry);
+      emit(await handle({ op: "checkpoint", session: id, transfer }), s);
       if (transfer) s.live = false;
       log.push(transfer ? "transfer" : "checkpoint");
     } else if (roll < 0.60 && states.size) {
-      const key = pick([...states.keys()]);
-      const ancestry = states.get(key);
-      const refusal = [...ancestry].some(sequence => failed.has(sequence));
-      try {
-        const id = await env.host.handle({ op: "restore", prepared: env.prepared, state: Buffer.from(key, "hex") });
-        assert.ok(!refusal, `${label}: a failed checkpoint restored`);
-        sessions.set(id, { ancestry: new Set(ancestry), live: true, drive: null, doomed: false, limbo: false });
-      } catch (error) {
-        assert.ok(refusal, `${label}: restore refused: ${error.message}`);
-        assert.match(error.code, /WORLD_CERTIFICATION_/, label);
-      }
+      const key = pick([...states]);
+      const restore = handle({ op: "restore", prepared: env.prepared, state: Buffer.from(key, "hex") });
+      const parents = emissions.filter(e => e.key === key && kept(e));
+      const failure = parents.find(e => e.failure !== null);
+      if (failure) await assert.rejects(restore, { code: failure.failure }, label);
+      else sessions.set(await restore, newSession(parents));
       log.push("restore");
     } else if (roll < 0.66 && idle().length) {
       const [id, s] = pick(idle());
-      await env.host.handle({ op: pick(["close", "discard"]), session: id });
+      await handle({ op: pick(["close", "discard"]), session: id });
       s.live = false;
       log.push("end");
     } else if (turns.size) {
       const sequence = pick([...turns.keys()]);
       const turn = turns.get(sequence);
-      const s = turn.session;
-      const heldNow = turn.held && turn.status === "open" && attached(s) && s.drive !== null && !s.drive.released;
       const kind = pick(["agreement", "agreement", "mismatch", "incomplete", "incomplete", "origin", "suspended"]);
-      const expected = expect(turn, kind, heldNow);
-      const effect = kind === "mismatch" ? !turn.reported.has("mismatch")
-        : kind === "incomplete" && heldNow && turn.status === "open";
-      const throwing = effect && rng() < 0.3 ? pick(["fenceThrows", "discardThrows"]) : null;
-      let outcome = null;
-      if (throwing) control[throwing] = true;
-      try {
-        outcome = env.host.settle({ issuer, sequence }, verdict(kind, sequence));
-      } catch (error) {
-        assert.ok(throwing, `${label}: settle threw ${error.message}`);
-        assert.match(error.message, /unavailable/, label);
-      } finally {
-        control[throwing] = false;
-      }
-      if (outcome === null) {
-        const owed = expected[0];
-        apply(sequence, turn, kind, heldNow);
-        turn.owed.set(kind, owed);
-        if (throwing === "discardThrows") finished();
-        log.push(`settle-${kind}-throws`);
-        await flush();
-        for (const [, other] of sessions) {
-          if (other.drive && !other.doomed && !other.drive.released) {
-            assert.equal(other.drive.state, "pending", `${label}: a request released while a failure is unfinished`);
-          }
-        }
+      if (!settle(turn, sequence, kind, label)) {
+        await checkDrives(label);
         continue;
       }
-      assert.ok(expected.includes(outcome),
-        `${label}: ${kind} on ${turn.status}${heldNow ? " held" : ""} live=${s.live} got ${outcome} expected ${expected} log ${log.slice(-12)}`);
-      if (turn.owed.has(kind)) turn.owed.delete(kind);
-      else apply(sequence, turn, kind, heldNow);
-      finished();
-      log.push(`settle-${kind}`);
     } else {
       continue;
     }
@@ -339,6 +378,7 @@ await mismatchAfterIncomplete();
 await mismatchAfterAgreement();
 await retryCompletesFailures();
 await descentAcrossRestores();
+await mismatchAfterClose();
 const [first, count, steps] = (process.argv.length > 2 ? process.argv.slice(2) : ["1", "200", "150"]).map(Number);
 for (let seed = first; seed < first + count; seed++) await explore(seed, steps);
-console.log(JSON.stringify({ ancestry: "agrees", scenarios: 4, seeds: count, steps }));
+console.log(JSON.stringify({ ancestry: "agrees", scenarios: 5, seeds: count, steps }));

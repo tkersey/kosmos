@@ -98,11 +98,11 @@ async function held(host, session, executions, expected) {
   await assert.rejects(host.handle({ op: "checkpoint", session }), { code: "WORLD_CAPTURE_PENDING" });
 }
 
-async function prepareHost(kosmos, kernel, fields, state) {
+async function prepareHost(kosmos, kernel, fields, state, holdRequests = true) {
   let delivery = Promise.withResolvers();
   const host = await kosmos.RuntimeHost.create({
     kernel, limits, owner, approve: () => hash(fields.artifact), capture: ({ drive }) => drive.checkpoint === true,
-    sink: event => delivery.resolve(event), holdRequests: true,
+    sink: event => delivery.resolve(event), holdRequests,
   });
   const prepared = await host.handle({ op: "prepare", ...fields });
   const session = state
@@ -359,6 +359,31 @@ async function checkDiscarded(kosmos, kernel, fields, files, peer, replay, prepa
   await expectFenced(host, fields, live);
 }
 
+async function checkAgreedAfterDiscard(kosmos, kernel, fields, files, peer, replay, prepared) {
+  const { host, session, prepared: live, next } = await prepareHost(kosmos, kernel, fields, undefined, false);
+  const first = next({ quantum: 1 }, bytes => kosmos.decodeOutcome(bytes).kind);
+  const event = await first.event;
+  assert.equal(await first.result, "progressed");
+  const { path, native } = peer.compare("agreed-discard", event, replay.replayBytes(prepared, event.record));
+  assert.equal(native[0], 0);
+  assert.equal(host.settle(event.key, native), "settled");
+  const second = next({ quantum: 1 });
+  const later = await second.event;
+  await second.result;
+  const state = await host.handle({ op: "checkpoint", session });
+  const restored = await host.handle({ op: "restore", prepared: live, state });
+  await host.handle({ op: "discard", session });
+  const end = altered(files, peer, replay, prepared, "agreed-discard", event, path, "end");
+  assert.deepEqual([end[0], end[17]], [1, 7]);
+  assert.equal(host.settle(event.key, end), "orphaned");
+  await assert.rejects(host.handle({ op: "runtimeInfo", handle: restored }), { code: "WORLD_HANDLE_INVALID" });
+  await assert.rejects(host.handle({ op: "restore", prepared: live, state }), mismatch);
+  const agreed = replay.replayBytes(prepared, later.record);
+  assert.equal(agreed[0], 0);
+  assert.equal(host.settle(later.key, agreed), "settled");
+  await expectFenced(host, fields, live);
+}
+
 async function checkTransferred(kosmos, kernel, fields, files, peer, replay, prepared) {
   const { host, session, prepared: live, next } = await prepareHost(kosmos, kernel, fields);
   const before = await host.handle({ op: "checkpoint", session });
@@ -485,6 +510,7 @@ export async function checkResourceReplay(kosmos, kernel, fields, files, runtime
   for (const failing of [null, "fence", "discard"])
     await checkEarlierTurns(kosmos, kernel, fields, files, peer, replay, prepared, failing);
   await checkDiscarded(kosmos, kernel, fields, files, peer, replay, prepared);
+  await checkAgreedAfterDiscard(kosmos, kernel, fields, files, peer, replay, prepared);
   await checkTransferred(kosmos, kernel, fields, files, peer, replay, prepared);
   await checkContradicted(kosmos, kernel, fields, files, peer, replay, prepared);
   await checkDescent(kosmos, kernel, fields, files, peer, replay, prepared);

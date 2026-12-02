@@ -97,10 +97,6 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     return line.turns !== 0 || line.blocked !== 0;
   }
 
-  function live(line) {
-    return line !== null && line.session !== null && line.session.failure === null ? line : null;
-  }
-
   function failed(record) {
     return record.line.failedAt !== null && record.line.failedAt <= record.mark;
   }
@@ -312,7 +308,7 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
       return reported(failure, kind);
     }
     if (kind === "mismatch" || (kind === "incomplete" && line?.session?.hold?.attempt === sequence)) {
-      const failing = issued ?? attempt(sequence, turn, live(line), undefined);
+      const failing = issued ?? attempt(sequence, turn, line, undefined);
       fail(failing, verdict, kind);
       finish();
       return reported(failing, kind);
