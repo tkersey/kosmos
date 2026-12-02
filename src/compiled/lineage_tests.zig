@@ -4,6 +4,7 @@ const data = @import("horos_data");
 const source = @import("horos").source;
 const facade = @import("../semantic/session.zig");
 const compiler = @import("../semantic/runtime_compiler.zig");
+const source_compiler = @import("../semantic/compiler.zig");
 const construction = @import("../semantic/construction.zig");
 const trusted = @import("../semantic/trusted.zig");
 const artifact = @import("../semantic/artifact.zig");
@@ -37,11 +38,19 @@ const specialized_kinds = [_]Kind{ .specialization, .relocation };
 
 pub const Link = struct { child: []const u8, parent: []const u8, grandparent: ?[]const u8 };
 
+pub const Alternate = struct {
+    bytes: []const u8,
+    identity: artifact.Digest,
+    generic: artifact.Digest,
+    emitter: artifact.Digest,
+};
+
 pub const Fixture = struct {
     guest: []const u8,
     root: []const u8,
     chain: [kinds.len][]const u8,
     specialized: [specialized_kinds.len][]const u8,
+    alternate: Alternate,
 
     pub fn parent(self: *const Fixture, index: usize) []const u8 {
         return if (index == 0) self.root else self.chain[index - 1];
@@ -91,6 +100,39 @@ fn buildFixture() !Fixture {
             guest_bytes,
             guest,
         ),
+        .alternate = try alternateRoot(encoded),
+    };
+}
+
+fn alternateRoot(root: []const u8) !Alternate {
+    var build = try artifact.Admitted.init(lasting, root, artifact.digest(root));
+    defer build.deinit();
+    var exported = try source_compiler.exportSource(lasting, &build);
+    defer exported.deinit();
+    var definition = try source_compiler.SourceDefinition.init(lasting, false, .{});
+    defer definition.deinit();
+    _ = try definition.builder.constant(bool, false);
+    var helpers: [4]u64 = undefined;
+    for (exported.value.helpers, &helpers) |helper, *entry| entry.* = helper.source.module.entry;
+    const bytes = try source_compiler.compileRoot(lasting, .{
+        .module = definition.module(),
+        .roles = exported.value.generic_roles,
+        .entries = exported.value.generic_entries,
+        .helpers = helpers,
+    }, .{ .horos_package = build.content.value.manifest.compiler.horos_package });
+    const identity = artifact.digest(bytes);
+    var admitted = try artifact.Admitted.init(lasting, bytes, identity);
+    defer admitted.deinit();
+    const approved = [_]artifact.Digest{identity};
+    var described = try source_compiler.exportSourceWithPolicy(lasting, &admitted, .{
+        .approved_roots = &approved,
+    });
+    defer described.deinit();
+    return .{
+        .bytes = bytes,
+        .identity = identity,
+        .generic = described.value.generic.digest,
+        .emitter = described.value.emitter,
     };
 }
 
@@ -486,7 +528,7 @@ test "work limits decide the same way from a retained parent as from the root" {
     }
 }
 
-const Forgery = enum { root, helpers, guest, sibling, prefix, rule, delta, terminal };
+const Forgery = enum { root, helpers, guest, sibling, prefix, rule, delta, terminal, rerooted };
 
 fn reencoded(bytes: []const u8, forgery: Forgery, fx: *const Fixture) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(a);
@@ -524,6 +566,14 @@ fn reencoded(bytes: []const u8, forgery: Forgery, fx: *const Fixture) ![]u8 {
             stored.steps,
             if (forgery == .delta) 0 else stored.steps.len - 2,
         ),
+        .rerooted => {
+            stored.root = fx.alternate.bytes;
+            var lineage = bundle.lineage.?;
+            lineage.root = fx.alternate.identity;
+            lineage.generic_source = fx.alternate.generic;
+            bundle.lineage = lineage;
+            bundle.manifest.source = fx.alternate.emitter;
+        },
         .root => unreachable,
     }
     var size: data.wire.Writer = .{};
@@ -549,8 +599,7 @@ fn alteredDelta(
     return steps;
 }
 
-fn forged(fx: *const Fixture, index: usize, forgery: Forgery) ![]u8 {
-    const bytes = fx.chain[index];
+fn forged(fx: *const Fixture, bytes: []const u8, forgery: Forgery) ![]u8 {
     if (forgery != .root) return reencoded(bytes, forgery, fx);
     const start = std.mem.indexOf(u8, bytes, fx.root) orelse return error.MissingWitness;
     const changed = try a.dupe(u8, bytes);
@@ -558,29 +607,43 @@ fn forged(fx: *const Fixture, index: usize, forgery: Forgery) ![]u8 {
     return changed;
 }
 
-fn expectForgery(fx: *const Fixture, index: usize, forgery: Forgery) !void {
-    const bytes = try forged(fx, index, forgery);
+fn expectForgery(
+    fx: *const Fixture,
+    link: Link,
+    forgery: Forgery,
+    policy: ValidationPolicy,
+) !Outcome {
+    const bytes = try forged(fx, link.child, forgery);
     defer a.free(bytes);
-    const parent = if (forgery == .sibling) fx.chain[0] else fx.parent(index);
-    const expected = try privately(ancestry, .{ bytes, parent, ValidationPolicy{} });
-    const alone = try privately(standalone, .{ bytes, ValidationPolicy{} });
+    const parent = if (forgery == .sibling) fx.chain[0] else link.parent;
+    const expected = try privately(ancestry, .{ bytes, parent, policy });
+    const alone = try privately(standalone, .{ bytes, policy });
     errdefer std.debug.print("{t}: {any} {any}\n", .{ forgery, expected, alone });
     try std.testing.expect(expected.failure.len != 0);
     const shared = try checks.Checks.create();
     defer shared.release();
-    try retainParent(shared, fx, index, .{});
+    if (link.grandparent) |known| try retain(shared, link.parent, known, policy);
     for (0..2) |_| {
         const host = try hostOf(shared);
         defer destroyHost(host);
-        try expectOutcome(expected, try ancestry(host, bytes, parent, .{}));
-        try expectOutcome(alone, try standalone(host, bytes, .{}));
+        try expectOutcome(expected, try ancestry(host, bytes, parent, policy));
+        try expectOutcome(alone, try standalone(host, bytes, policy));
     }
+    return alone;
 }
 
 test "altered evidence is refused from a retained parent exactly as from the root" {
     const fx = try fixture();
-    for (std.enums.values(Forgery)) |forgery| try expectForgery(fx, 2, forgery);
-    try expectForgery(fx, 1, .guest);
+    for (std.enums.values(Forgery)) |forgery| {
+        if (forgery == .rerooted) continue;
+        _ = try expectForgery(fx, fx.link(2), forgery, .{});
+    }
+    _ = try expectForgery(fx, fx.link(1), .guest, .{});
+    const guest = try expectForgery(fx, fx.afterSpecialization(), .guest, .{});
+    try std.testing.expect(guest.failure.len != 0);
+    const approved = [_]artifact.Digest{fx.alternate.identity};
+    const rerooted = try expectForgery(fx, fx.link(1), .rerooted, .{ .approved_roots = &approved });
+    try std.testing.expect(rerooted.failure.len != 0);
 }
 
 test "a retained parent serves only its own policy" {

@@ -836,6 +836,7 @@ fn decodeLineage(
     const stored = try data.record.readBounded(StoredEvidence, &reader, a, &remaining);
     try reader.finish();
     if (parent) |known| if (!extends(bundle, stored, known)) return null;
+    const budget = remaining;
     const shared = if (parent) |known| known.steps.len else 0;
     const charges = try a.alloc(Charge, stored.steps.len);
     const fresh = try a.alloc(relation.Step, stored.steps.len - shared);
@@ -851,7 +852,14 @@ fn decodeLineage(
     if (parent) |known| {
         if (!try replayPrefix(a, successor, stored.steps, known, charges, &remaining)) return null;
     }
+    assert(budget - remaining == chargeTotal(charges));
     return .{ .stored = stored, .fresh = fresh, .charges = charges, .terminal = terminal };
+}
+
+fn chargeTotal(charges: []const Charge) usize {
+    var total: usize = 0;
+    for (charges) |charge| total += charge.restore + charge.read + charge.rule;
+    return total;
 }
 
 fn extends(bundle: artifact.Bundle, stored: StoredEvidence, parent: *const Lineage) bool {
@@ -1074,8 +1082,7 @@ pub fn evidenceCharge(
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const decoded = (try decodeLineage(arena.allocator(), candidate, null, policy)).?;
-    var total: usize = 0;
-    for (decoded.charges) |charge| total += charge.restore + charge.read + charge.rule;
+    const total = chargeTotal(decoded.charges);
     var reader: data.wire.Reader = .{ .input = candidate.content.value.evidence };
     var remaining: usize = std.math.maxInt(usize);
     _ = try data.record.readBounded(StoredEvidence, &reader, arena.allocator(), &remaining);
