@@ -3,6 +3,7 @@ const std = @import("std");
 const code = @import("code.zig");
 const seal = @import("seal.zig");
 const lower = @import("lower.zig");
+const alterations = @import("plan_alterations.zig");
 const facade = @import("../semantic/session.zig");
 const trusted = @import("../semantic/trusted.zig");
 const w6 = @import("w6.zig");
@@ -17,17 +18,7 @@ threadlocal var changed: bool = false;
 
 fn exchangeConstant(role: code.Role, compiled: *lower.Compiled) void {
     if (role != selected) return;
-    const literals = compiled.program.constants;
-    for (@constCast(compiled.image.ops)) |*op| {
-        if (op.code != .constant) continue;
-        const literal = literals[@intCast(op.immediate)];
-        for (literals, 0..) |other, i| {
-            if (i == op.immediate or other.schema != literal.schema) continue;
-            op.immediate = i;
-            changed = true;
-            return;
-        }
-    }
+    if (alterations.apply(.constant, compiled)) changed = true;
 }
 
 test "a same-schema source-index substitution rejects the whole plan in every role" {
@@ -50,7 +41,7 @@ test "a same-schema source-index substitution rejects the whole plan in every ro
 }
 
 fn replaceSource(role: code.Role, compiled: *lower.Compiled) void {
-    if (role == .clone_rebase) compiled.program.roots.result +%= 1;
+    if (role == .clone_rebase) _ = alterations.apply(.source, compiled);
 }
 
 test "runtime program fields must still refer to the checked source" {

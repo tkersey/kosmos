@@ -451,7 +451,13 @@ The optional foreign-environment roots have distinct consumers:
   resident execution and every restored quantum-one cut.
 - `check-kernel`: the real JS embedding and canonical native/WASM ABI observations,
   many objects per instance with handle misuse refused, and `src/embedding/abi.mjs`
-  equal to the table generated from the Host signatures.
+  equal to the table generated from the Host signatures. It also runs the plan
+  probe, a test-mode build of the kernel in which tier T's existing test hook can
+  alter one compiled role between lowering and validation. On a fresh instance
+  per role, each of the five altered roles is refused by the in-WASM validator
+  naming that role, the child prepares and runs on base with no pair, its
+  outcomes equal the native bytes and its replay covers no compiled segment.
+  The hook exists only in test builds, so the shipped kernel is unchanged.
 - `check-capacity`: guest buffer bounds, physical memory growth and unchanged retry
   input; the fixed-memory case changes only the real module's memory declaration.
   Its existing large-request fixture uses Horos named functions and nested

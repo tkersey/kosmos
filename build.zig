@@ -67,9 +67,9 @@ pub fn build(b: *std.Build) void {
     const profile = configureRuntimeProfile(b, options, wasm_modules);
     const packages = configurePackages(b, kernel, profile, artifact_images.selected_artifact);
     const fixtures = configureFixtures(b, options, host_modules, publication);
-    const signatures = configureKernelSignatures(b, publication);
     configureHostApi(b, host_modules, publication, driver);
-    const foreign_checks = configureForeignChecks(b, kernel, packages, fixtures, signatures);
+    const plan = configurePlanProbe(b, options, dependencies, runtime_modules);
+    const foreign_checks = configureForeignChecks(b, kernel, plan, packages, fixtures, publication);
     const identity = configureIdentityChecks(b, options.host, dependencies, wasm_modules, kernel);
     foreign_checks.current_check.step.dependOn(identity);
     const source_checks = configureSourceChecks(b, options, dependencies, kernel, fixtures);
@@ -1721,6 +1721,38 @@ fn configureKernel(b: *std.Build, options: Options, wasm_modules: WasmModules) K
     return .{ .bin = link.addOutputFileArg2("kosmos-kernel.wasm", .{}) };
 }
 
+fn configurePlanProbe(
+    b: *std.Build,
+    options: Options,
+    dependencies: Dependencies,
+    runtime: RuntimeModules,
+) Kernel {
+    const modules = configureWasmModules(
+        b,
+        options,
+        dependencies,
+        runtime,
+        options.kernel_realization,
+    );
+    modules.current_module.root_source_file = b.path("src/kernel_plan_probe.zig");
+    modules.current_module.export_symbol_names = &(kernel_abi.export_names ++ .{
+        "probe_buffer", "probe_refusal", "probe_alter", "probe_altered",
+    });
+    const probe = b.addTest(.{
+        .name = "kernel-plan-probe",
+        .root_module = modules.current_module,
+        .filters = &.{"the plan probe runs no tests"},
+        .test_runner = .{ .path = b.path("src/kernel_plan_runner.zig"), .mode = .simple },
+        .use_llvm = options.profile.wasmBackend == .llvm,
+        .use_lld = options.profile.wasmLinker == .lld,
+    });
+    probe.entry = .disabled;
+    probe.export_memory = true;
+    probe.stack_size = options.profile.stackBytes;
+    probe.max_memory = options.maximum_memory;
+    return .{ .bin = probe.getEmittedBin() };
+}
+
 fn configureIdentityChecks(
     b: *std.Build,
     host: std.Build.ResolvedTarget,
@@ -1986,10 +2018,12 @@ fn configureHostApi(
 fn configureForeignChecks(
     b: *std.Build,
     kernel: Kernel,
+    plan: Kernel,
     packages: Packages,
     fixtures: Fixtures,
-    signatures: *std.Build.Step,
+    publication: Publication,
 ) ForeignChecks {
+    const signatures = configureKernelSignatures(b, publication);
     const current_package_check = b.addSystemCommand(&.{"node"});
     current_package_check.addFileArg2(b.path("test/current/package.mjs"), .{});
     current_package_check.addDirectoryArg2(
@@ -2013,10 +2047,16 @@ fn configureForeignChecks(
     current_check.has_side_effects = true;
     current_check.expectStdOutMatch("ABI 6 native/Node canonical agreement");
     current_check.step.dependOn(signatures);
-    b.step(
-        "check-kernel",
-        "Check ABI 6 and current native/Node transfer",
-    ).dependOn(&current_check.step);
+    const plan_probe = b.addSystemCommand(&.{"node"});
+    plan_probe.addFileArg2(b.path("test/current/plan_probe.mjs"), .{});
+    plan_probe.addFileArg2(plan.bin, .{});
+    plan_probe.addFileArg2(fixtures.fixture.getEmittedBin(), .{ .make_absolute = true });
+    plan_probe.addDirectoryArg2(fixtures.rewrites, .{ .make_absolute = true });
+    plan_probe.has_side_effects = true;
+    plan_probe.expectStdOutMatch("five altered roles refused in wasm");
+    const check_kernel = b.step("check-kernel", "Check ABI 6 and current native/Node transfer");
+    check_kernel.dependOn(&current_check.step);
+    check_kernel.dependOn(&plan_probe.step);
 
     return .{ .current_package_check = current_package_check, .current_check = current_check };
 }
