@@ -647,6 +647,9 @@ pub fn derive(
     const exported = leased.root();
     try validateGuestScope(ancestor.content.value.guest, guest.identity());
     const start: ?*const Lineage = if (parent) |*held| &held.state else null;
+    const prefix: u64 = if (start) |known| known.steps.len else 0;
+    const total = std.math.add(u64, prefix, proposal.steps.len) catch return error.RelationLimit;
+    if (total > policy.steps) return error.RelationLimit;
     const base = if (start) |known| known.fold.before else exported.value.selected.module;
     const initial = if (start) |known| known.mapping else initialMapping(exported);
     const mapping = try transport(storage, initial, base, proposal.steps);
