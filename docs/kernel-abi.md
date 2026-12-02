@@ -308,8 +308,10 @@ ran on base, fences a named pair, discards the session and returns
 Every other incomplete verdict means the record can never agree: the session is
 discarded without a fence, `"discarded"` is returned and the drive rejects with
 `WORLD_CERTIFICATION_INCOMPLETE`. Either way the requester restores from a
-checkpoint it retained. Settling an issued key that is no longer held returns
-`"settled"` and changes nothing, so a retried delivery cannot publish twice.
+checkpoint it retained. If the fence or the discard throws, the hold and the
+session remain and the same settlement can be repeated. Settling an issued key
+that is no longer held returns `"settled"` and changes nothing, so a retried
+delivery cannot publish twice.
 Only the embedder has the settlement method. Unarmed requests return directly.
 Other armed outputs return after sink acceptance. A sink failure reaches the
 requester as `WORLD_CAPTURE_UNDELIVERED` without the sink's error. The capture

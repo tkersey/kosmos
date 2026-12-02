@@ -199,6 +199,16 @@ async function checkMutation(kosmos, kernel, fields, files, peer, replay, prepar
   assert.equal(native[0], 1);
   assert.equal(native[17], { end: 7, outcome: 2, reply: 2 }[mutation], mutation + " mismatch field");
   await held(host, session, () => executions, 0);
+  for (const operation of ["fence", "discard"]) {
+    const original = kosmos.Kernel.prototype[operation];
+    kosmos.Kernel.prototype[operation] = () => { throw new Error(operation + " unavailable"); };
+    try {
+      assert.throws(() => host.settle(event.key, native), { message: operation + " unavailable" });
+    } finally {
+      kosmos.Kernel.prototype[operation] = original;
+    }
+    await held(host, session, () => executions, 0);
+  }
   const rejected = assert.rejects(driving.result, mismatch);
   assert.equal(host.settle(event.key, native), "discarded");
   await rejected;

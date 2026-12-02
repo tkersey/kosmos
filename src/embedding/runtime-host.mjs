@@ -138,13 +138,14 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     if (verdict.verdict !== "incomplete" && (verdict.pair && hex(verdict.pair)) !== held.pair) {
       throw kosmosError("WORLD_SETTLEMENT_INVALID", "Verdict names another executing pair");
     }
-    holds.delete(attempt);
     if (verdict.verdict === "agreement") {
+      holds.delete(attempt);
       held.gate.resolve();
       return "released";
     }
     if (verdict.pair) kernel.fence(verdict.pair);
     kernel.discard(held.entry.token);
+    holds.delete(attempt);
     handles.delete(held.session);
     held.gate.reject(verdict.verdict === "mismatch"
       ? kosmosError("WORLD_CERTIFICATION_MISMATCH", "Replay disagreed; restore from a retained checkpoint")
