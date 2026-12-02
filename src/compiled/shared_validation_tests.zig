@@ -217,3 +217,42 @@ pub fn workLimits(root: []const u8, link: suite.Link) !void {
     }
     try std.testing.expect(hit and refused and passed);
 }
+
+pub fn declinedScratch(link: suite.Link, valid: bool) !void {
+    const seed = try Shared.create();
+    defer seed.release();
+    const host = try suite.hostOf(seed);
+    defer suite.destroyHost(host);
+    try suite.expectOutcome(.{}, try suite.standalone(host, link.parent, .{}));
+    const owner = checks.ledger(seed);
+    const identity = artifact.digest(link.parent);
+    var parent = owner.retained().?.find(identity, functions.shared(.{}, owner)) orelse
+        return error.MissingParentLineage;
+    defer parent.release();
+    owner.storage.clear();
+    var counting = failing(std.math.maxInt(usize));
+    const ample = try check(null, link, .standalone, counting.allocator(), .{});
+    try std.testing.expectEqual(valid, ample.failure.len == 0);
+    const total = counting.allocations;
+    for (0..total + 1) |offset| {
+        const index = total - offset;
+        const shared = try Shared.create();
+        defer shared.release();
+        const ledger = checks.ledger(shared);
+        const policy = functions.shared(.{}, ledger);
+        const kept: construction.Held = .{ .state = parent.state().*, .root = null, .lease = null };
+        ledger.retained().?.keep(identity, policy, &kept);
+        try std.testing.expectEqual(1, checks.statistics(shared).lineages.?.records);
+        try std.testing.expectEqual(0, checks.statistics(shared).exports.?.indexed_bytes);
+        var cold = failing(index);
+        const private = try check(null, link, .standalone, cold.allocator(), .{});
+        var limited = failing(index);
+        const actual = try check(shared, link, .standalone, limited.allocator(), .{});
+        errdefer std.debug.print("valid {} allocation {d}/{d}\n", .{ valid, index, total });
+        try suite.expectOutcome(private, actual);
+        try std.testing.expectEqual(cold.allocations, limited.allocations);
+        try std.testing.expectEqual(cold.allocated_bytes, limited.allocated_bytes);
+        try std.testing.expectEqual(1, checks.statistics(shared).lineages.?.hits);
+    }
+    std.debug.print("declined resume valid {} matched {d} indices\n", .{ valid, total + 1 });
+}

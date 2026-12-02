@@ -1045,3 +1045,23 @@ test "a lineage the shared checks cannot keep leaves every result as without sha
 test {
     _ = @import("lineage_lifetime_tests.zig");
 }
+
+fn declinedScratch(forgery: Forgery) !void {
+    const fx = try fixture();
+    const sibling = forgery == .sibling;
+    const child = try forged(fx, fx.specialized[@intFromBool(!sibling)], forgery);
+    defer a.free(child);
+    try @import("shared_validation_tests.zig").declinedScratch(.{
+        .child = child,
+        .parent = if (sibling) fx.chain[0] else fx.specialized[0],
+        .grandparent = fx.root,
+    }, sibling);
+}
+
+test "a declined resume uses private scratch when the named parent is a sibling" {
+    try declinedScratch(.sibling);
+}
+
+test "a declined resume uses private scratch when the restored terminal differs" {
+    try declinedScratch(.terminal);
+}

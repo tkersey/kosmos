@@ -818,6 +818,7 @@ pub fn validateCorrespondence(
 }
 
 const Decoded = struct {
+    resumed: bool,
     stored: StoredEvidence,
     fresh: []const relation.Step,
     charges: []const Charge,
@@ -829,32 +830,49 @@ fn decodeLineage(
     candidate: *const artifact.Admitted,
     parent: ?*const Lineage,
     policy: ValidationPolicy,
-) !?Decoded {
+) !Decoded {
     const bundle = candidate.content.value;
     var remaining = std.math.cast(usize, policy.work) orelse std.math.maxInt(usize);
     if (bundle.evidence.len > remaining) return error.RelationLimit;
     var reader: data.wire.Reader = .{ .input = bundle.evidence };
     const stored = try data.record.readBounded(StoredEvidence, &reader, a, &remaining);
     try reader.finish();
-    if (parent) |known| if (!extends(bundle, stored, known)) return null;
+    var prefix = parent;
+    if (prefix) |known| if (!extends(bundle, stored, known)) {
+        noteResumption(policy, false);
+        prefix = null;
+    };
     const budget = remaining;
-    const shared = if (parent) |known| known.steps.len else 0;
     const charges = try a.alloc(Charge, stored.steps.len);
-    const fresh = try a.alloc(relation.Step, stored.steps.len - shared);
+    const steps = try a.alloc(relation.Step, stored.steps.len);
     const terminal = try moduleBytes(a, stored.selected);
     var successor: []const u8 = terminal;
-    var index = stored.steps.len;
-    while (index > shared) {
-        index -= 1;
-        const step = try decodeStep(a, successor, stored.steps[index], &remaining, &charges[index]);
-        fresh[index - shared] = step.decoded;
-        successor = step.bytes;
-    }
-    if (parent) |known| {
-        if (!try replayPrefix(a, successor, stored.steps, known, charges, &remaining)) return null;
+    var index = steps.len;
+    while (index > 0) {
+        const last = index - 1;
+        const record = stored.steps[last];
+        const left = remaining;
+        successor = try restoreDelta(a, successor, record.successor, &remaining);
+        charges[last].restore = left - remaining;
+        if (prefix) |known| if (index == known.steps.len) {
+            if (std.mem.eql(u8, successor, known.terminal)) {
+                try replayPrefix(known, charges, &remaining);
+                break;
+            }
+            noteResumption(policy, false);
+            prefix = null;
+        };
+        steps[last] = try decodeStep(a, successor, record.rule, &remaining, &charges[last]);
+        index = last;
     }
     assert(budget - remaining == chargeTotal(charges));
-    return .{ .stored = stored, .fresh = fresh, .charges = charges, .terminal = terminal };
+    return .{
+        .resumed = prefix != null,
+        .stored = stored,
+        .fresh = steps[index..],
+        .charges = charges,
+        .terminal = terminal,
+    };
 }
 
 fn chargeTotal(charges: []const Charge) usize {
@@ -881,43 +899,27 @@ fn extends(bundle: artifact.Bundle, stored: StoredEvidence, parent: *const Linea
     return true;
 }
 
-const Restored = struct { bytes: []const u8, decoded: relation.Step };
-
 fn decodeStep(
     a: std.mem.Allocator,
-    successor: []const u8,
-    record: StoredStep,
+    restored: []const u8,
+    rule: relation.RecordRule,
     remaining: *usize,
     charge: *Charge,
-) !Restored {
+) !relation.Step {
     var left = remaining.*;
-    const restored = try restoreDelta(a, successor, record.successor, remaining);
-    charge.restore = left - remaining.*;
-    left = remaining.*;
     var reader: data.wire.Reader = .{ .input = restored };
     const module = try data.record.readBounded(source.ast.Module, &reader, a, remaining);
     try reader.finish();
     charge.read = left - remaining.*;
     left = remaining.*;
-    const step = try retainDecodedStep(a, module, record.rule, remaining);
+    const step = try retainDecodedStep(a, module, rule, remaining);
     charge.rule = left - remaining.*;
-    return .{ .bytes = restored, .decoded = step };
+    return step;
 }
 
-fn replayPrefix(
-    a: std.mem.Allocator,
-    successor: []const u8,
-    steps: []const StoredStep,
-    parent: *const Lineage,
-    charges: []Charge,
-    remaining: *usize,
-) !bool {
-    const shared = parent.steps.len;
-    if (shared == 0) return true;
-    const last = shared - 1;
-    const restored = try restoreDelta(a, successor, steps[last].successor, remaining);
-    if (!std.mem.eql(u8, restored, parent.terminal)) return false;
-    assert(restored.len == parent.charges[last].restore);
+fn replayPrefix(parent: *const Lineage, charges: []Charge, remaining: *usize) !void {
+    const last = parent.steps.len - 1;
+    assert(charges[last].restore == parent.charges[last].restore);
     try spendDecoded(parent.charges[last].read, remaining);
     try spendDecoded(parent.charges[last].rule, remaining);
     charges[last] = parent.charges[last];
@@ -931,7 +933,6 @@ fn replayPrefix(
         try spendDecoded(charge.rule, remaining);
         charges[index] = charge;
     }
-    return true;
 }
 
 fn spendDecoded(bytes: usize, remaining: *usize) !void {
@@ -939,28 +940,32 @@ fn spendDecoded(bytes: usize, remaining: *usize) !void {
     remaining.* -= bytes;
 }
 
+const Checked = struct { held: Held, resumed: bool };
+
 fn checkLineage(
     arena: *Arena,
     candidate: *const artifact.Admitted,
     policy: ValidationPolicy,
     parent: ?*const Lineage,
     given: ?*const compiler.CheckedRoot,
-) !?Held {
+) !Checked {
     const scratch = arena.allocator();
-    const decoded = try decodeLineage(scratch, candidate, parent, policy) orelse return null;
+    const decoded = try decodeLineage(scratch, candidate, parent, policy);
     var leased = if (given == null)
         try rootOf(arena, candidate, decoded.stored.root, policy)
     else
         null;
     errdefer if (leased) |*held| held.release();
     const root = given orelse leased.?.root();
+    const prefix = if (decoded.resumed) parent else null;
     const held: Held = .{
-        .state = try checkDecoded(scratch, candidate, root, decoded, parent, policy),
+        .state = try checkDecoded(scratch, candidate, root, decoded, prefix, policy),
         .root = leased,
         .lease = null,
     };
     if (policy.lineages) |table| table.keep(candidate.identity, policy, &held);
-    return held;
+    if (decoded.resumed) noteResumption(policy, true);
+    return .{ .held = held, .resumed = decoded.resumed };
 }
 
 fn rootPolicy(a: std.mem.Allocator, initial: Mapping, policy: ValidationPolicy) !relation.Policy {
@@ -1060,18 +1065,12 @@ fn lineageOf(
     }
     var parent = if (policy.lineages) |table| table.find(lineage.parent, policy) else null;
     errdefer if (parent) |*held| held.release();
-    const resumed = if (parent) |*held|
-        try checkLineage(arena, candidate, policy, held.state(), given)
-    else
-        null;
-    if (parent != null) noteResumption(policy, resumed != null);
-    if (resumed == null) if (parent) |*held| {
-        held.release();
-        parent = null;
-    };
-    var result = resumed orelse (try checkLineage(arena, candidate, policy, null, given)).?;
-    result.lease = parent;
-    return result;
+    const prefix = if (parent) |*held| held.state() else null;
+    var checked = try checkLineage(arena, candidate, policy, prefix, given);
+    if (checked.resumed) {
+        checked.held.lease = parent;
+    } else if (parent) |*held| held.release();
+    return checked.held;
 }
 
 fn noteResumption(policy: ValidationPolicy, resumed: bool) void {
@@ -1086,7 +1085,7 @@ pub fn evidenceCharge(
 ) !usize {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const decoded = (try decodeLineage(arena.allocator(), candidate, null, policy)).?;
+    const decoded = try decodeLineage(arena.allocator(), candidate, null, policy);
     const total = chargeTotal(decoded.charges);
     var reader: data.wire.Reader = .{ .input = candidate.content.value.evidence };
     var remaining: usize = std.math.maxInt(usize);
@@ -1153,15 +1152,10 @@ fn admitChild(
     if (candidate.content.value.evidence.len > policy.work) return error.RelationLimit;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const resumed = if (parent) |known|
-        try checkLineage(&arena, candidate, policy, known, null)
-    else
-        null;
-    if (parent != null) noteResumption(policy, resumed != null);
-    var held = resumed orelse (try checkLineage(&arena, candidate, policy, null, null)).?;
-    defer held.release();
-    if (parent != null and resumed == null) return error.InvalidAncestor;
-    if (held.state.prefix != if (parent) |known| known.steps.len else 0)
+    var checked = try checkLineage(&arena, candidate, policy, parent, null);
+    defer checked.held.release();
+    if (parent != null and !checked.resumed) return error.InvalidAncestor;
+    if (checked.held.state.prefix != if (parent) |known| known.steps.len else 0)
         return error.InvalidAncestor;
 }
 
