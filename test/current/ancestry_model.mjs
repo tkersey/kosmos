@@ -94,7 +94,7 @@ async function mismatchAfterIncomplete() {
   assert.equal(held.error.code, "WORLD_CERTIFICATION_INCOMPLETE");
 }
 
-async function mismatchAfterAgreement() {
+async function mismatchAfterAgreement(releaseFirst = false) {
   reset(Math.random);
   const env = await host();
   const session = await env.host.handle({ op: "start", prepared: env.prepared });
@@ -105,6 +105,7 @@ async function mismatchAfterAgreement() {
   const held = await drive(env, session, true);
   assert.equal(held.state, "pending");
   const fences = control.fences;
+  if (releaseFirst) assert.equal(env.host.settle(held.key, verdict("agreement", held.key.sequence)), "released");
   assert.equal(env.host.settle(first.key, verdict("mismatch", first.key.sequence)), "discarded");
   assert.equal(control.fences, fences + 1);
   assert.equal(env.host.settle(held.key, verdict("agreement", held.key.sequence)), "settled");
@@ -153,13 +154,14 @@ async function mismatchAfterClose() {
   assert.equal(env.host.settle(second.key, verdict("agreement", second.key.sequence)), "settled");
 }
 
-async function descentAcrossRestores() {
+async function descentAcrossRestores(agreeAtRestore = false) {
   reset(Math.random);
   const env = await host();
   const origin = await env.host.handle({ op: "start", prepared: env.prepared });
   const turn = await drive(env, origin, false);
   const first = await env.host.handle({ op: "checkpoint", session: origin });
   const middle = await env.host.handle({ op: "restore", prepared: env.prepared, state: first });
+  if (agreeAtRestore) assert.equal(env.host.settle(turn.key, verdict("agreement", turn.key.sequence)), "settled");
   control.requestRate = 0;
   await env.host.handle({ op: "drive", session: middle });
   assert.equal(env.events.length, 1);
@@ -310,6 +312,16 @@ async function explore(seed, steps) {
       if (throwing) control[throwing] = false;
     }
   }
+  function settleBurst(label) {
+    const sequences = [...turns.keys()];
+    const count = 2 + Math.floor(rng() * 3);
+    for (let i = 0; i < count; i++) {
+      const sequence = pick(sequences);
+      const kind = pick(["agreement", "agreement", "mismatch", "incomplete", "incomplete", "origin", "suspended"]);
+      if (!settle(turns.get(sequence), sequence, kind, label)) return false;
+    }
+    return true;
+  }
   for (let step = 0; step < steps; step++) {
     const roll = rng();
     const label = `seed ${seed} step ${step}`;
@@ -360,10 +372,7 @@ async function explore(seed, steps) {
       s.live = false;
       log.push("end");
     } else if (turns.size) {
-      const sequence = pick([...turns.keys()]);
-      const turn = turns.get(sequence);
-      const kind = pick(["agreement", "agreement", "mismatch", "incomplete", "incomplete", "origin", "suspended"]);
-      if (!settle(turn, sequence, kind, label)) {
+      if (!settleBurst(label)) {
         await checkDrives(label);
         continue;
       }
@@ -379,6 +388,8 @@ await mismatchAfterAgreement();
 await retryCompletesFailures();
 await descentAcrossRestores();
 await mismatchAfterClose();
+await mismatchAfterAgreement(true);
+await descentAcrossRestores(true);
 const [first, count, steps] = (process.argv.length > 2 ? process.argv.slice(2) : ["1", "200", "150"]).map(Number);
 for (let seed = first; seed < first + count; seed++) await explore(seed, steps);
-console.log(JSON.stringify({ ancestry: "agrees", scenarios: 5, seeds: count, steps }));
+console.log(JSON.stringify({ ancestry: "agrees", scenarios: 7, seeds: count, steps }));
