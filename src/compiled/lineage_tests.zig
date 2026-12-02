@@ -942,3 +942,7 @@ test "a lineage the shared checks cannot keep leaves every result as without sha
         try std.testing.expect((try retainedWith(fx, index, fail_index, expected)).induced);
     }
 }
+
+test {
+    _ = @import("lineage_lifetime_tests.zig");
+}

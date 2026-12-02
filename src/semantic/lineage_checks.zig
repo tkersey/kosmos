@@ -158,7 +158,13 @@ pub const Lineages = struct {
         _ = (if (resumed) &self.resumes else &self.declines).fetchAdd(1, .monotonic);
     }
 
-    pub fn keep(self: *Lineages, identity: Digest, policy: Policy, state: *const Lineage) void {
+    pub fn keep(
+        self: *Lineages,
+        identity: Digest,
+        policy: Policy,
+        checked: *const construction.Held,
+    ) void {
+        const state = &checked.state;
         const wanted = key(self.checker, identity, policy);
         if (self.holds(wanted)) return;
         const size = compact.measureValue(Lineage, self.allocator, state.*) catch return;

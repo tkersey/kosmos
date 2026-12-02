@@ -1,5 +1,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
+const Arena = std.heap.ArenaAllocator;
 const data = @import("horos_data");
 const source = @import("horos").source;
 const relation = source.relation;
@@ -609,16 +610,16 @@ fn buildBundle(
 }
 
 fn rootOf(
-    scratch: std.mem.Allocator,
+    arena: *Arena,
     carrier: *const artifact.Admitted,
     bytes: []const u8,
     policy: ValidationPolicy,
 ) !root_exports.Lease {
     const lineage = carrier.content.value.lineage orelse return error.InvalidRealization;
     if (root_exports.carried(policy, lineage.root, bytes, .probing)) |shared| return shared;
-    var root = try rootArtifact(scratch, carrier, bytes);
+    var root = try rootArtifact(arena.allocator(), carrier, bytes);
     defer root.deinit();
-    return root_exports.lease(scratch, &root, policy);
+    return root_exports.lease(arena.child_allocator, &root, policy);
 }
 
 fn rootArtifact(
@@ -657,14 +658,14 @@ pub fn derive(
     const policy = optionsPolicy(options);
     try policy.checkCompiler(ancestor.content.value.manifest);
     var parent = if (ancestor.content.value.lineage != null)
-        try lineageOf(storage, ancestor, policy, null)
+        try lineageOf(&arena, ancestor, policy, null)
     else
         null;
     defer if (parent) |*held| held.release();
     var leased = if (parent) |*held|
-        try held.rootLease(storage, ancestor, policy)
+        try held.rootLease(&arena, ancestor, policy)
     else
-        try root_exports.lease(storage, ancestor, policy);
+        try root_exports.lease(a, ancestor, policy);
     defer leased.release();
     const exported = leased.root();
     try validateGuestScope(ancestor.content.value.guest, guest.identity());
@@ -938,24 +939,28 @@ fn spendDecoded(bytes: usize, remaining: *usize) !void {
     remaining.* -= bytes;
 }
 
-const Checked = struct { state: Lineage, root: ?root_exports.Lease };
-
 fn checkLineage(
-    scratch: std.mem.Allocator,
+    arena: *Arena,
     candidate: *const artifact.Admitted,
     policy: ValidationPolicy,
     parent: ?*const Lineage,
     given: ?*const compiler.CheckedRoot,
-) !?Checked {
+) !?Held {
+    const scratch = arena.allocator();
     const decoded = try decodeLineage(scratch, candidate, parent, policy) orelse return null;
     var leased = if (given == null)
-        try rootOf(scratch, candidate, decoded.stored.root, policy)
+        try rootOf(arena, candidate, decoded.stored.root, policy)
     else
         null;
     errdefer if (leased) |*held| held.release();
     const root = given orelse leased.?.root();
-    const state = try checkDecoded(scratch, candidate, root, decoded, parent, policy);
-    return .{ .state = state, .root = leased };
+    const held: Held = .{
+        .state = try checkDecoded(scratch, candidate, root, decoded, parent, policy),
+        .root = leased,
+        .lease = null,
+    };
+    if (policy.lineages) |table| table.keep(candidate.identity, policy, &held);
+    return held;
 }
 
 fn rootPolicy(a: std.mem.Allocator, initial: Mapping, policy: ValidationPolicy) !relation.Policy {
@@ -1029,7 +1034,7 @@ pub const Held = struct {
 
     fn rootLease(
         self: *Held,
-        scratch: std.mem.Allocator,
+        arena: *Arena,
         carrier: *const artifact.Admitted,
         policy: ValidationPolicy,
     ) !root_exports.Lease {
@@ -1037,12 +1042,12 @@ pub const Held = struct {
             self.root = null;
             return root;
         }
-        return rootOf(scratch, carrier, self.state.root, policy);
+        return rootOf(arena, carrier, self.state.root, policy);
     }
 };
 
 fn lineageOf(
-    scratch: std.mem.Allocator,
+    arena: *Arena,
     candidate: *const artifact.Admitted,
     policy: ValidationPolicy,
     given: ?*const compiler.CheckedRoot,
@@ -1056,7 +1061,7 @@ fn lineageOf(
     var parent = if (policy.lineages) |table| table.find(lineage.parent, policy) else null;
     errdefer if (parent) |*held| held.release();
     const resumed = if (parent) |*held|
-        try checkLineage(scratch, candidate, policy, held.state(), given)
+        try checkLineage(arena, candidate, policy, held.state(), given)
     else
         null;
     if (parent != null) noteResumption(policy, resumed != null);
@@ -1064,9 +1069,9 @@ fn lineageOf(
         held.release();
         parent = null;
     };
-    const result = resumed orelse (try checkLineage(scratch, candidate, policy, null, given)).?;
-    if (policy.lineages) |table| table.keep(candidate.identity, policy, &result.state);
-    return .{ .lease = parent, .root = result.root, .state = result.state };
+    var result = resumed orelse (try checkLineage(arena, candidate, policy, null, given)).?;
+    result.lease = parent;
+    return result;
 }
 
 fn noteResumption(policy: ValidationPolicy, resumed: bool) void {
@@ -1097,7 +1102,7 @@ pub fn validate(
     if (candidate.content.value.evidence.len > policy.work) return error.RelationLimit;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var held = try lineageOf(arena.allocator(), candidate, policy, null);
+    var held = try lineageOf(&arena, candidate, policy, null);
     held.release();
 }
 
@@ -1134,7 +1139,7 @@ pub fn validateAgainstWithPolicy(
     try policy.checkCompiler(ancestor.content.value.manifest);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var parent = try lineageOf(arena.allocator(), ancestor, policy, null);
+    var parent = try lineageOf(&arena, ancestor, policy, null);
     defer parent.release();
     return admitChild(a, candidate, &parent.state, policy);
 }
@@ -1148,22 +1153,16 @@ fn admitChild(
     if (candidate.content.value.evidence.len > policy.work) return error.RelationLimit;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const scratch = arena.allocator();
-    var resumed = if (parent) |known|
-        try checkLineage(scratch, candidate, policy, known, null)
+    const resumed = if (parent) |known|
+        try checkLineage(&arena, candidate, policy, known, null)
     else
         null;
     if (parent != null) noteResumption(policy, resumed != null);
-    if (resumed) |*result| if (result.root) |*root| root.release();
-    if (resumed == null) {
-        var full = (try checkLineage(scratch, candidate, policy, null, null)).?;
-        if (full.root) |*root| root.release();
-        if (parent != null or full.state.prefix != 0) return error.InvalidAncestor;
-        resumed = full;
-    }
-    const state = resumed.?.state;
-    if (state.prefix != if (parent) |known| known.steps.len else 0) return error.InvalidAncestor;
-    if (policy.lineages) |table| table.keep(candidate.identity, policy, &state);
+    var held = resumed orelse (try checkLineage(&arena, candidate, policy, null, null)).?;
+    defer held.release();
+    if (parent != null and resumed == null) return error.InvalidAncestor;
+    if (held.state.prefix != if (parent) |known| known.steps.len else 0)
+        return error.InvalidAncestor;
 }
 
 pub fn exportHelpers(
@@ -1193,7 +1192,7 @@ pub fn exportSource(
     defer temporary.deinit();
     const scratch = temporary.allocator();
     const decoded = try decodeEvidenceWithPolicy(scratch, candidate.content.value.evidence, policy);
-    return exportCandidate(a, scratch, candidate, decoded, policy);
+    return exportCandidate(a, &temporary, candidate, decoded, policy);
 }
 
 pub fn exportedSource(
@@ -1207,22 +1206,22 @@ pub fn exportedSource(
     const decoded = try decodeEvidenceWithPolicy(scratch, candidate.content.value.evidence, policy);
     const lineage = candidate.content.value.lineage orelse return error.InvalidRealization;
     var leased = root_exports.carried(policy, lineage.root, decoded.root, .deciding) orelse
-        return (try exportCandidate(a, scratch, candidate, decoded, policy)).value;
+        return (try exportCandidate(a, &temporary, candidate, decoded, policy)).value;
     defer leased.release();
     var root = leased.root().*;
     root.value = try root_exports.copy(a, root.value);
     const retained = try artifact.Admitted.init(a, try candidate.encode(a), candidate.identity);
-    return (try describe(a, scratch, &root, &retained, policy)).value;
+    return (try describe(a, &temporary, &root, &retained, policy)).value;
 }
 
 fn exportCandidate(
     a: std.mem.Allocator,
-    scratch: std.mem.Allocator,
+    temporary: *Arena,
     candidate: *const artifact.Admitted,
     decoded: Evidence,
     policy: ValidationPolicy,
 ) !compiler.ExportedSource {
-    var root = try rootArtifact(scratch, candidate, decoded.root);
+    var root = try rootArtifact(temporary.allocator(), candidate, decoded.root);
     defer root.deinit();
     var exported = try compiler.exportRoot(a, &root, policy);
     errdefer exported.deinit();
@@ -1233,7 +1232,7 @@ fn exportCandidate(
         candidate.identity,
     );
     const checked = exported.checked();
-    const described = try describe(storage, scratch, &checked, &exported.derived.?, policy);
+    const described = try describe(storage, temporary, &checked, &exported.derived.?, policy);
     exported.value = described.value;
     exported.schemas = described.schemas;
     return exported;
@@ -1243,13 +1242,13 @@ const Described = struct { value: compiler.SourceBundle, schemas: compiler.Inter
 
 fn describe(
     storage: std.mem.Allocator,
-    scratch: std.mem.Allocator,
+    temporary: *Arena,
     root: *const compiler.CheckedRoot,
     retained: *const artifact.Admitted,
     policy: ValidationPolicy,
 ) !Described {
     const evidence = try decodeEvidenceWithPolicy(storage, retained.content.value.evidence, policy);
-    var validated = try lineageOf(scratch, retained, policy, root);
+    var validated = try lineageOf(temporary, retained, policy, root);
     defer validated.release();
     const original = root.value.selected.module;
     const selected = selectedModule(evidence, original);
