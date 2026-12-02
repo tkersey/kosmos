@@ -350,6 +350,7 @@ fn restoreExecution(
         .guest = guest,
         .selected = selected,
         .root = try lineage_root.of(a, runtime),
+        .ahead = false,
         .outer = .{ .base = try base.Session.restore(
             a,
             runtime.executable(),
