@@ -210,7 +210,8 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
                         else
                             continue :b jump(L, e, &words, op.alternate),
                         .unpack_product => {
-                            _ = e.unpack(s, op, &words, Engine.Stay{}) catch |err|
+                            const unpacked = .{ e, s, op, &words, Engine.Stay{} };
+                            _ = @call(.always_inline, Engine.unpack, unpacked) catch |err|
                                 return exit.stop(err);
                             continue :b label(L, K.edges[op.target].block);
                         },
@@ -220,8 +221,9 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
                                 return exit.stop(err);
                             switch (case) {
                                 inline 0...cases.len - 1 => |t| {
-                                    _ = e.variantCase(s, op, t, &words, Engine.Stay{}) catch |err|
-                                        return exit.stop(err);
+                                    const chosen = .{ e, s, op, t, &words, Engine.Stay{} };
+                                    const taken = @call(.always_inline, Engine.variantCase, chosen);
+                                    _ = taken catch |err| return exit.stop(err);
                                     continue :b label(L, K.edges[cases[t]].block);
                                 },
                                 else => return exit.stop(error.InvalidState),
@@ -230,7 +232,8 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
                         .tail_call => if (comptime op.target == f) {
                             var buffer: [op.operands.len]Word = undefined;
                             const arguments: Engine.Locals = .{ .words = &buffer };
-                            _ = e.replace(s, op, frame, frame, arguments, Engine.Stay{}) catch |err|
+                            const looped = .{ e, s, op, frame, frame, arguments, Engine.Stay{} };
+                            _ = @call(.always_inline, Engine.replace, looped) catch |err|
                                 return exit.stop(err);
                             mark(.local_tail);
                             continue :b label(L, K.functions[f].entry);
@@ -302,12 +305,14 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
                 .call => {
                     store(f, e, words, K.spills[bid]);
                     mark(.call);
-                    _ = try e.invoke(s, op, frame, Engine.Stay{});
+                    const invoked = .{ e, s, op, frame, Engine.Stay{} };
+                    _ = try @call(.always_inline, Engine.invoke, invoked);
                 },
                 .tail_call => {
                     mark(.tail);
                     const into: Engine.Window = .{};
-                    _ = try e.replace(s, op, frame, into, Engine.Arguments{}, Engine.Stay{});
+                    const tail = .{ e, s, op, frame, into, Engine.Arguments{}, Engine.Stay{} };
+                    _ = try @call(.always_inline, Engine.replace, tail);
                 },
                 else => comptime unreachable,
             }
@@ -324,7 +329,8 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
             const ip = comptime K.blocks[bid].terminator();
             switch (op.code) {
                 .return_value => {
-                    const entering = try e.finish(s, op, words, Resumed{}) orelse {
+                    const returned = .{ e, s, op, words, Resumed{} };
+                    const entering = try @call(.always_inline, Engine.finish, returned) orelse {
                         mark(.completed);
                         return .{ .completed = .{ .word = words[op.slot], .schema = op.schema } };
                     };

@@ -990,7 +990,7 @@ pub const Engine = struct {
         };
     }
 
-    pub inline fn variantCase(
+    pub fn variantCase(
         self: *Engine,
         s: anytype,
         op: anytype,
@@ -1050,7 +1050,7 @@ pub const Engine = struct {
         return self.catalog.layouts[schema].children;
     }
 
-    pub inline fn unpack(
+    pub fn unpack(
         self: *Engine,
         s: anytype,
         op: anytype,
@@ -1122,7 +1122,7 @@ pub const Engine = struct {
         return self.enterFunction(s, function, into, arguments);
     }
 
-    pub inline fn invoke(
+    pub fn invoke(
         self: *Engine,
         s: anytype,
         op: anytype,
@@ -1155,7 +1155,7 @@ pub const Engine = struct {
         return self.invoke(Lowered{}, op, Window{}, Enter{});
     }
 
-    pub inline fn replace(
+    pub fn replace(
         self: *Engine,
         s: anytype,
         op: anytype,
@@ -1182,7 +1182,7 @@ pub const Engine = struct {
         return self.replace(Lowered{}, op, Window{}, Window{}, Arguments{}, Enter{});
     }
 
-    pub inline fn finish(
+    pub fn finish(
         self: *Engine,
         s: anytype,
         op: anytype,

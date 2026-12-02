@@ -334,7 +334,7 @@ pub fn main(init: std.process.Init) !void {
         .os = @tagName(builtin.os.tag),
         .optimize = @tagName(builtin.mode),
         .ahead_compiler = &std.fmt.bytesToHex(tier.ahead(tier.digest()), .lower),
-        .nice = libc.getpriority(0, 0),
+        .nice = if (builtin.link_libc) libc.getpriority(0, 0) else 0,
     }, .{}, &out.interface);
     try out.interface.writeByte('\n');
     try out.interface.flush();
