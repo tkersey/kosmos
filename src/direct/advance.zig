@@ -137,7 +137,7 @@ fn scalarBatch(session: *const Session, code: ir.Block, position: usize, allowan
 
 pub fn collect(session: *Session) Error!void {
     try session.store.collectWith(session.roots, &session.frames);
-    try session.offsets.prune(session.store.blob_alive.items);
+    session.offsets.prune(session.store.blob_alive.items);
     session.pending_blob_collection = false;
     if (@sizeOf(usize) > 4) {
         const live = session.store.encoded_sequences.count();

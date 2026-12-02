@@ -206,7 +206,7 @@ pub const Session = struct {
         self.collection_remaining -|= 1;
         if (self.terminal != null or self.status != .active or self.collection_remaining == 0) {
             try self.store.collectWith(self.roots, &self.frames);
-            try self.offsets.prune(self.store.blob_alive.items);
+            self.offsets.prune(self.store.blob_alive.items);
             // Amortize a complete graph/cache scan over its physical extent.
             // Quiescent boundaries still reclaim immediately. This private
             // cadence changes neither logical work nor checkpoint contents.

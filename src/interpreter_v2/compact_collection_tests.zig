@@ -4,6 +4,7 @@ const p = data.program;
 const g = data.graph;
 const Values = @import("values.zig").Values;
 const Store = @import("store.zig").Store;
+const ElementOffsets = @import("element_offsets.zig").ElementOffsets;
 const maximum = std.math.maxInt(u64);
 
 test "encoded sequence cursors avoid rebuilding progressively shorter tails" {
@@ -374,6 +375,86 @@ test "encoded collection slices preserve variable-width elements and their order
     try std.testing.expectEqualSlices(u8, &.{ 1, 1, 'a', 2, 0, 2, 'b', 'c' }, try v.bytes(&front));
     const back = try evaluate(&v, .sequence_pop_last, 7, &.{items});
     try std.testing.expectEqualSlices(u8, &.{ 2, 1, 'a', 0, 1, 2, 'b', 'c' }, try v.bytes(&back));
+}
+
+test "indexed element lookup agrees with a plain scan at every cache allocation failure" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var store: Store = .{ .allocator = std.testing.allocator };
+    defer store.deinit();
+    var plain: Values = .{
+        .allocator = arena.allocator(),
+        .schemas = &.{ .bytes, .{ .seq = 0 } },
+        .store = &store,
+    };
+    var blobs: [16]g.Value = undefined;
+    for (&blobs, 0..) |*blob, id| {
+        var encoded: [257]u8 = undefined;
+        var writer: data.wire.Writer = .{ .output = &encoded };
+        try writer.natural(64);
+        for (0..64) |i| {
+            const payload = [_]u8{ @intCast(i), @intCast(id), 0 };
+            try writer.bytes(payload[0 .. 1 + i % payload.len]);
+        }
+        blob.* = try store.literal(plain.schemas, .{
+            .schema = 1,
+            .bytes = encoded[0..writer.position],
+        });
+    }
+    const count = try checkOffsetFailures(&plain, &blobs, std.math.maxInt(usize));
+    try std.testing.expect(count > 0);
+    for (0..count) |fail_at| _ = try checkOffsetFailures(&plain, &blobs, fail_at);
+}
+
+fn checkOffsetFailures(plain: *Values, blobs: []const g.Value, fail_at: usize) !usize {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = fail_at,
+        .resize_fail_index = 0,
+    });
+    var offsets: ElementOffsets = .{ .allocator = failing.allocator() };
+    defer offsets.deinit();
+    var indexed = plain.*;
+    indexed.offsets = &offsets;
+    for (blobs) |blob| try expectSameElement(plain, &indexed, blob, 1);
+    const tail = try plain.dropped(blobs[0].schema, try plain.collection(blobs[0]), 17);
+    try expectSameElement(plain, &indexed, tail, 7);
+    for ([_]u64{ 31, 60, 7, 39 }) |i| try expectSameElement(plain, &indexed, blobs[0], i);
+    const count = failing.alloc_index;
+    if (fail_at < std.math.maxInt(usize)) try std.testing.expect(failing.has_induced_failure);
+    for (offsets.positions.values()) |list| try std.testing.expect(list.items.len > 0);
+    failing.fail_index = std.math.maxInt(usize);
+    for (blobs) |blob| try expectSameElement(plain, &indexed, blob, 1);
+    for (0..64) |i| try expectSameElement(plain, &indexed, blobs[0], 63 - i);
+    return count;
+}
+
+fn expectSameElement(plain: *Values, indexed: *Values, blob: g.Value, i: u64) !void {
+    const items = try plain.collection(blob);
+    const expected = try plain.get(items, i);
+    const actual = try indexed.get(items, i);
+    try std.testing.expectEqualSlices(u8, try plain.bytes(&expected), try indexed.bytes(&actual));
+}
+
+test "offset pruning removes exactly the dead blobs with all allocations refused" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var offsets: ElementOffsets = .{ .allocator = failing.allocator() };
+    defer offsets.deinit();
+    var alive: [37]bool = undefined;
+    for (&alive, 0..) |*live, i| live.* = i % 3 == 0;
+    for (0..64) |i| {
+        const key: ElementOffsets.Key = .{ .blob = i, .container_offset = 0, .element = 0 };
+        const entry = try offsets.positions.getOrPut(offsets.allocator, key);
+        entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(offsets.allocator, 0);
+    }
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    offsets.prune(&alive);
+    for (0..64) |i| {
+        const key: ElementOffsets.Key = .{ .blob = i, .container_offset = 0, .element = 0 };
+        try std.testing.expectEqual(i < alive.len and alive[i], offsets.positions.contains(key));
+    }
+    try std.testing.expect(!failing.has_induced_failure);
 }
 
 test "sequence get consumes one exact-view bounds proof without rechecking its slice" {
