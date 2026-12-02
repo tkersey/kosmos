@@ -161,7 +161,7 @@ contract and may change in any 9.x release. The laws behind these declarations a
 | `kosmos.Compiler.ValidationPolicy` | struct | `{ work: u64 = 64000000, approved_roots: []const Digest = &.{} }` |
 | `kosmos.Compiler.RootSource` | struct | `{ module: source.ast.Module, roles: []const Compiler.SourceRole, entries: Compiler.SourceEntries, helpers: [4]u64, hooks: semantic.authored_root.Hooks = .{ .control = null, .storage = null } }` |
 | `kosmos.Compiler.Options` | struct | `{ hooks: Instrumentation.Hooks = .{ .control = false, .storage = false }, policy: Compiler.Policy = .{ .work = 8000000, .keys_per_function = 128, .depth = 1024 } }` |
-| `kosmos.Compiler.horos_package` | value | `*const [56:0]u8 = "horos-9.0.0-flclaAlGXwAdqS16S9ij4BcDe7ATSavi_X3JX9EsDEup"` |
+| `kosmos.Compiler.horos_package` | value | `*const [56:0]u8 = "horos-9.0.0-flclaKj_XwDb_3WCXnbI0xGjeKz9bLLktbKPbyreQR4F"` |
 | `kosmos.Compiler.RecordProposal` | struct | `{ selected: source.ast.Module, steps: []const source.relation_record.Step, interfaces: ?Compiler.Interfaces = null }` |
 | `kosmos.Compiler.SourceReferences` | struct | `{ source: Digest, users: []const []const []const source.relation_relocate.Reference }` |
 | `kosmos.Compiler.Interfaces` | struct | `{ roles: []const Compiler.SourceRole, entries: Compiler.SourceEntries, helpers: [4]u64, layout: Compiler.Layout, input: enum (u1) { program_and_initial = 0, initial = 1 } }` |

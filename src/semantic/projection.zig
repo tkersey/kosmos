@@ -4,6 +4,7 @@
 const std = @import("std");
 const data = @import("horos_data");
 const native = data.schema.native;
+const profile = @import("../base/profile.zig");
 const wire = data.wire;
 const source = @import("horos").source;
 
@@ -86,6 +87,13 @@ fn Shape(comptime expected: native.Info) type {
                     value == .text,
                 .enumeration => |T| eql: {
                     const tags = comptime native.enumTags(T);
+                    if (comptime T == native.info(data.program.Opcode).enumeration) {
+                        const supported = tags[0..profile.guest_opcodes];
+                        if (value == .enumeration and value.enumeration.len == supported.len) {
+                            try data.admission.spend(work, supported.len);
+                            break :eql std.mem.eql(u32, value.enumeration, supported);
+                        }
+                    }
                     try data.admission.spend(work, tags.len);
                     break :eql value == .enumeration and std.mem.eql(u32, value.enumeration, &tags);
                 },
@@ -173,6 +181,7 @@ pub fn encodeForFormat(
     selected: Format,
     work: *u64,
 ) ![]u8 {
+    try profile.guestOperations(program.code);
     return switch (selected) {
         .release_9_3 => if (program.hints.len == 0) encode(ReleaseProgram(data), a, .{
             .identity = program.identity,

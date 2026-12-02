@@ -92,8 +92,9 @@ const Route = union(enum) {
     blob: void,
 };
 
-fn slotOf(opcode: data.program.Opcode) Slot {
+fn slotOf(opcode: data.program.Opcode) ?Slot {
     return switch (opcode) {
+        .blob_span => null,
         .integer_add,
         .integer_sub,
         .integer_mul,
@@ -146,10 +147,10 @@ fn slotOf(opcode: data.program.Opcode) Slot {
 
 const route_table = table: {
     const info = @typeInfo(data.program.Opcode).@"enum";
-    var table: [info.field_names.len]Route = undefined;
-    var filled: [info.field_names.len]bool = @splat(false);
+    var table: [@import("../base/profile.zig").guest_opcodes]Route = undefined;
+    var filled: [table.len]bool = @splat(false);
     for (info.field_names, info.field_values) |name, value| {
-        const slot = slotOf(@field(data.program.Opcode, name));
+        const slot = slotOf(@field(data.program.Opcode, name)) orelse continue;
         table[value] = @unionInit(Route, @tagName(slot), {});
         filled[value] = true;
     }

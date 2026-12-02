@@ -19,6 +19,7 @@ pub fn execute(
     values: *Values,
 ) Error!Result {
     return switch (instruction.opcode) {
+        .blob_span => error.InvalidTag,
         .constant => .{ .value = try session.store.literal(
             session.program.schemas,
             session.program.constants[@intCast(instruction.immediate)],
