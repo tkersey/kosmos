@@ -306,7 +306,7 @@ jobs:
         if: matrix.lane == 'portable' && !cancelled()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: kosmos-replay-evidence-${{ github.sha }}
+          name: kosmos-replay-evidence-${{ github.event.pull_request.head.sha || github.sha }}
           path: ${{ runner.temp }}/replay-evidence
           if-no-files-found: error
           retention-days: 14
