@@ -34,7 +34,8 @@ async function flush() {
 }
 
 function reset(random) {
-  Object.assign(control, { random, fenceThrows: false, discardThrows: false, fences: 0, repeat: 0.2, requestRate: 0.4 });
+  Object.assign(control, { random, fenceThrows: false, discardThrows: false, fences: 0,
+    repeat: 0.2, requestRate: 0.4, equalPrints: false });
 }
 
 async function host(capture = ({ drive }) => drive.checkpoint === true) {
@@ -172,6 +173,28 @@ async function descentAcrossRestores(agreeAtRestore = false) {
   assert.equal(await refused(env, first), "WORLD_CERTIFICATION_MISMATCH");
   assert.equal(await refused(env, second), "WORLD_CERTIFICATION_MISMATCH");
   assert.notDeepEqual(first, second);
+}
+
+async function matchingCheckpoints(equalPrints) {
+  reset(Math.random);
+  control.equalPrints = equalPrints;
+  const env = await host();
+  const start = () => env.host.handle({ op: "start", prepared: env.prepared });
+  const restore = state => env.host.handle({ op: "restore", prepared: env.prepared, state });
+  const healthy = await start(), failing = await start();
+  const healthyState = decodeOutcome((await drive(env, healthy, false)).value).state;
+  const turn = await drive(env, failing, false);
+  const failingState = decodeOutcome(turn.value).state;
+  assert.notDeepEqual(healthyState, failingState);
+  const healthyChild = await restore(healthyState);
+  const failingChild = await restore(failingState);
+  assert.equal(env.host.settle(turn.key, verdict("mismatch", turn.key.sequence)), "discarded");
+  assert.equal(await alive(env, healthy), true);
+  assert.equal(await alive(env, failing), false);
+  assert.equal(await alive(env, healthyChild), !equalPrints);
+  assert.equal(await alive(env, failingChild), false);
+  assert.equal(await refused(env, healthyState), equalPrints ? "WORLD_CERTIFICATION_MISMATCH" : null);
+  assert.equal(await refused(env, failingState), "WORLD_CERTIFICATION_MISMATCH");
 }
 
 async function explore(seed, steps) {
@@ -334,7 +357,7 @@ async function explore(seed, steps) {
       const before = env.events.length;
       const result = { state: "pending", released: false, value: null, error: null };
       s.drive = result;
-      handle({ op: "drive", session: id, checkpoint: true })
+      handle({ op: "drive", session: id, checkpoint: rng() < 0.8 })
         .then(value => Object.assign(result, { state: "resolved", value }), error => Object.assign(result, { state: "rejected", error }));
       await flush();
       if (env.events.length > before) {
@@ -390,6 +413,8 @@ await descentAcrossRestores();
 await mismatchAfterClose();
 await mismatchAfterAgreement(true);
 await descentAcrossRestores(true);
+await matchingCheckpoints(false);
+await matchingCheckpoints(true);
 const [first, count, steps] = (process.argv.length > 2 ? process.argv.slice(2) : ["1", "200", "150"]).map(Number);
 for (let seed = first; seed < first + count; seed++) await explore(seed, steps);
-console.log(JSON.stringify({ ancestry: "agrees", scenarios: 7, seeds: count, steps }));
+console.log(JSON.stringify({ ancestry: "agrees", scenarios: 9, seeds: count, steps }));

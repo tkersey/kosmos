@@ -36,6 +36,7 @@ when supplied.
 | world_refusal_ptr | none | i32 |
 | world_refusal_len | none | i64 |
 | world_handle | none | i64 |
+| world_fingerprint | none | i64 |
 | world_working_live | none | i64 |
 | world_working_peak | none | i64 |
 | world_invoke | instance, length:i64 | status |
@@ -104,6 +105,15 @@ preserve it. A full table rejects with `RegistryFull`. A resident retains its
 preparation after `world_release_prepared`. Handles do not enter Program, State
 or application values and are not global uniqueness or distributed ownership
 claims.
+
+`world_fingerprint` returns an unsigned 64-bit fingerprint of the PST3 published
+by the last `world_checkpoint` or `world_take_checkpoint`, included in a
+`world_drive` outcome, or consumed by `world_restore`. Every status-returning
+call clears the previous checkpoint on entry. The result is zero after any
+other command, a drive without a checkpoint, a rejection or a capacity result.
+The accessor hashes the kernel's input or output slice on demand with XXH64,
+seed zero, and maps a zero hash to one. Read it before changing the buffer or
+issuing another command. Accessors preserve it.
 
 Call prepare_input, then reacquire memory.buffer and input_ptr before copying bytes.
 The consuming call must use exactly the prepared length. There are no arbitrary
@@ -279,8 +289,9 @@ Handle IDs are transferable strings scoped to the issuing host.
 | `replay` | prepared, record | budget | 130-byte base replay verdict |
 
 Releasing a preparation preserves live sessions and their runtime and guest
-identities. `restore` accepts any checkpoint the kernel decodes for the
-preparation; the host does not authenticate who produced it. The embedder can
+identities. On restore the kernel decodes the checkpoint for the preparation,
+then the host checks its retained records before returning the session.
+Checkpoint provenance remains the embedder's responsibility. The embedder can
 read working live bytes, peak bytes and reserved linear memory with
 `host.usage()`, and can call `host.fence(pairBytes)` with an authenticated
 96-byte pair. `runtimeInfo` returns the kernel's record unchanged: a preparation
@@ -329,12 +340,12 @@ returns one of five outcomes:
 A mismatch fences the pair it names, once per turn; one for a turn that ran on
 base names none. A mismatch, or the incomplete verdict that fails a held turn, also
 fails everything on this host that descends from the turn: its session if still
-live, each checkpoint taken after the turn, whether by a `checkpoint` request or
-in a drive outcome, each session restored here from such a checkpoint, and their
-later checkpoints and restorations in turn. This holds for every verdict order
-while the turn is unsettled or its session is still live here, so a mismatch after
-agreement fails the live session too. Once a turn has agreed and its session has
-closed, been discarded or been transferred, a mismatch for it fails nothing here.
+attached, each checkpoint it still keeps from that turn onward, whether returned
+by a `checkpoint` request or in a drive outcome, each session restored here from
+such a checkpoint, and their later checkpoints and restorations in turn. This
+holds for every verdict order.
+A mismatch for an agreed turn still fails those retained checkpoints and
+descendants after the session has closed, been discarded or been transferred.
 Failed sessions are discarded, and a held request or delivery pending on one
 rejects with `WORLD_CERTIFICATION_MISMATCH` or `WORLD_CERTIFICATION_INCOMPLETE`.
 Restoring a failed checkpoint here rejects with the same error. The requester
@@ -346,25 +357,28 @@ completes the recorded fences and discards, then proceeds. A failed session neve
 releases its request. Retrying the verdict that threw returns its outcome once,
 and later repeats return `"settled"`.
 
-The host recognizes its own checkpoints by a non-cryptographic fingerprint of
-their length and bytes, taken when it returns the checkpoint. It fingerprints a
-checkpoint, and keeps the fingerprint, while the checkpoint descends from an armed
-turn that is unsettled or whose session is still live here. A failed checkpoint's
-fingerprint stays for the host's lifetime. A live session that has armed a turn
-therefore keeps one fingerprint per checkpoint it returns until it ends, and
-settling every armed turn bounds the rest. Equal bytes always match. Distinct bytes
-that happen to share a fingerprint can only make a restored session descend from
-more turns than it does, so it may be refused or discarded, never spared. A
-session restored from bytes the host does not keep descends from nothing here. The
-host tracks a session while it is live, and afterwards while it keeps the
-fingerprint of a checkpoint the session returned or a session restored from one.
+The kernel computes a non-cryptographic fingerprint from the checkpoint bytes.
+The host records each checkpoint it returns, including one in a drive outcome,
+once the session has armed a turn or while it descends from a checkpoint the
+host keeps. At restore, the new session inherits every kept record that matches
+the bytes the kernel consumed. Equal bytes always match. A false match can add a
+reason to refuse a restore or discard a session. Every genuine match still counts.
 
-The embedder still owns three things. It authenticates the record, guest, KAR and
-replayer verdict. It fences the pair in every other kernel instance or host with
-`fence(pair)`. After `"discarded"` or `"orphaned"`, it treats as failed every
-checkpoint taken after the turn that it restored, or could restore, on another
-host, and after `"orphaned"` for a turn that had agreed, on this host too: it
-discards sessions restored from one and does not restore it again.
+The host keeps a record taken after an armed turn while the session is attached
+here, including while its discard is pending, or while any turn at or before
+that checkpoint remains unsettled. It also keeps a record as long as any of the
+parent records matched at restore is kept. A checkpoint taken before the
+session's first armed turn depends entirely on those parents. Failed records
+stay for the host's lifetime. A restore is refused if any matching record failed.
+
+The embedder authenticates the record, guest, KAR and replayer verdict and
+fences the pair in every other kernel instance or host with `fence(pair)`.
+After `"discarded"` or `"orphaned"`, it treats as failed every checkpoint taken
+after the turn that it restored or could restore on another host. After
+`"orphaned"` for a turn that had agreed, it does the same here for such
+checkpoints this host no longer keeps. The host refuses the ones it keeps.
+The embedder discards sessions restored from a failed checkpoint and rules it
+out for future restores.
 
 A sink failure reaches the requester as `WORLD_CAPTURE_UNDELIVERED` without the
 sink's error. The capture policy receives its own copy of the drive's payload.
@@ -380,7 +394,9 @@ a private WeakMap; copied, released and cross-instance tokens reject.
 `checkpoint(token, { transfer: true })` calls take_checkpoint and `discard(token)`
 calls `world_discard`. `Kernel.metered()` reports `world_remainder` and
 `world_work` of the last operation that reached the kernel, and null when the
-last operation stopped before its kernel call. `Kernel.refusal()` reads the diagnostic text.
+last operation stopped before its kernel call. `Kernel.fingerprint()` reads
+`world_fingerprint` as an unsigned BigInt and returns `0n` when the last
+command supplied no checkpoint. `Kernel.refusal()` reads the diagnostic text.
 Returned bytes are detached copies. Shared mutable input buffers and forged
 Uint8Array brands reject. Invocation codecs retain the schema-directed value rules, including
 zero-size cardinality, bounds and UTF-8. Environmental tool semantics and checkpoint

@@ -381,7 +381,9 @@ async function checkAgreedAfterDiscard(kosmos, kernel, fields, files, peer, repl
   await host.handle({ op: "discard", session });
   assert.equal(host.settle(first.key, first.end), "orphaned");
   await assert.rejects(host.handle({ op: "runtimeInfo", handle: restored }), { code: "WORLD_HANDLE_INVALID" });
+  const working = host.usage().workingLive;
   await assert.rejects(host.handle({ op: "restore", prepared: live, state }), mismatch);
+  assert.equal(host.usage().workingLive, working, "a refused restore retained a resident");
   const agreed = replay.replayBytes(prepared, later.record);
   assert.equal(agreed[0], 0);
   assert.equal(host.settle(later.key, agreed), "settled");

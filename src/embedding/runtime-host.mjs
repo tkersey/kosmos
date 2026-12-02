@@ -1,7 +1,7 @@
 import { Kernel } from "./kernel.mjs";
-import { decodeOutcome, decodeVerdict, outcomeCheckpoint } from "./codec.mjs";
+import { decodeVerdict, outcomeTag } from "./codec.mjs";
 import { kosmosError } from "./errors.mjs";
-import { copyBytes, fingerprint, hex, u64 } from "./wire.mjs";
+import { copyBytes, hex, u64 } from "./wire.mjs";
 
 const operations = {
   prepare: [["guest", "artifact"], []],
@@ -139,9 +139,9 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     if (known.size === 1) lineage.set(record.print, known.values().next().value);
   }
 
-  function remember(entry, state) {
-    if (state === null || !tracking(entry.line)) return;
-    const record = { line: entry.line, mark: entry.line.turns, print: fingerprint(state) };
+  function remember(entry, print) {
+    if (print === 0n) return;
+    const record = { line: entry.line, mark: entry.line.turns, print };
     entry.line.records.push(record);
     const known = lineage.get(record.print);
     if (known === undefined) lineage.set(record.print, record);
@@ -149,14 +149,17 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     else lineage.set(record.print, new Set([known, record]));
   }
 
-  function matching(state) {
-    const known = lineage.get(fingerprint(state));
-    return known === undefined ? [] : known instanceof Set ? [...known] : [known];
+  function matching(print) {
+    const known = lineage.get(print);
+    return known === undefined ? [] : known instanceof Set ? known : [known];
   }
 
-  function published(entry, output, outcome = undefined) {
-    if (tracking(entry.line)) remember(entry, outcome === undefined ? outcomeCheckpoint(output) : outcome.state ?? null);
-    return output;
+  function recorded(entry, operation) {
+    return charged(entry, () => {
+      const output = operation();
+      if (tracking(entry.line)) remember(entry, kernel.fingerprint());
+      return output;
+    });
   }
 
   function attempt(sequence, turn, line, pair) {
@@ -261,19 +264,23 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
   }
 
   function restore(request) {
-    const state = lineage.size === 0 ? request.state : copyBytes(request.state);
-    const records = lineage.size === 0 ? [] : matching(state);
     const { token, identity } = lookup(request.prepared, "prepared");
-    for (const record of records) {
-      if (failed(record)) throw record.line.failure;
-    }
-    const session = kernel.restore(token, state, request);
+    const session = kernel.restore(token, request.state, request);
+    const records = lineage.size === 0 ? [] : matching(kernel.fingerprint());
     const line = descent();
+    const id = retain(session, identity, kernel.metered(), line);
+    for (const record of records) {
+      if (failed(record)) {
+        doomed.add(line.session);
+        finish();
+        throw record.line.failure;
+      }
+    }
     for (const record of records) {
       line.blocked += 1;
       record.line.children.push({ line, mark: record.mark });
     }
-    return retain(session, identity, kernel.metered(), line);
+    return id;
   }
 
   function hold(entry, turn) {
@@ -339,7 +346,7 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     if (turn.record === undefined) turn.record = kernel.evidence(entry.token, turn.key);
     if (turn.record !== null) {
       const event = { ...entry.identity, key: turn.key, pair: turn.pair, record: turn.record.slice() };
-      if (holdRequests && turn.output !== undefined && (turn.outcome ??= decodeOutcome(turn.output)).kind === "requested") {
+      if (holdRequests && turn.output !== undefined && outcomeTag(turn.output) === 1) {
         turn.settlement ??= hold(entry, turn);
         await Promise.all([turn.settlement, sinkDelivery(event)]);
       } else {
@@ -351,7 +358,8 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     }
     entry.pending = null;
     if (turn.error) throw turn.error;
-    return published(entry, turn.output, turn.outcome);
+    remember(entry, turn.print);
+    return turn.output;
   }
 
   async function drive(entry, request) {
@@ -363,7 +371,7 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
       const selected = await capture({ ...entry.identity, drive: Object.freeze({ ...request, value }) });
       finish();
       if (entry.failure) throw entry.failure;
-      if (!selected) return published(entry, charged(entry, () => kernel.drive(entry.token, request)));
+      if (!selected) return recorded(entry, () => kernel.drive(entry.token, request));
       const line = entry.line;
       if (line.turns === turnLimit || (line.id === null && nextLine === lineLimit)) {
         throw kosmosError("WORLD_CAPACITY", "No attempt key is left for this session", { arena: "attempts" });
@@ -382,7 +390,11 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
       line.open.set(line.turns, attempt(key.sequence, line.turns, line, pairText(turn.pair)));
       entry.pending = turn;
       try {
-        turn.output = charged(entry, () => kernel.drive(entry.token, request));
+        turn.output = charged(entry, () => {
+          const output = kernel.drive(entry.token, request);
+          turn.print = kernel.fingerprint();
+          return output;
+        });
       } catch (error) {
         turn.error = error;
       }
@@ -421,8 +433,7 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
       case "drive":
         return drive(entry, request);
       case "checkpoint": {
-        const state = charged(entry, () => kernel.checkpoint(entry.token, request));
-        remember(entry, state);
+        const state = recorded(entry, () => kernel.checkpoint(entry.token, request));
         if (request.transfer) retire(entry);
         return state;
       }

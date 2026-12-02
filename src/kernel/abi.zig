@@ -19,6 +19,7 @@ pub const fixed = [_]Fixed{
     .{ .name = "world_refusal_ptr", .Signature = fn () callconv(.c) u32 },
     .{ .name = "world_refusal_len", .Signature = fn () callconv(.c) u64 },
     .{ .name = "world_handle", .Signature = fn () callconv(.c) u64 },
+    .{ .name = "world_fingerprint", .Signature = fn () callconv(.c) u64 },
     .{ .name = "world_working_live", .Signature = fn () callconv(.c) u64 },
     .{ .name = "world_working_peak", .Signature = fn () callconv(.c) u64 },
     .{ .name = "world_invoke", .Signature = fn (u64, u64) callconv(.c) u32 },

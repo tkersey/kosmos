@@ -127,3 +127,52 @@ test "profile 6 meters calls and certifies a staged runtime through the owner ad
     try std.testing.expectEqual(0, (try describe(host, .resident, @backingInt(later)))[2]);
     try host.discardResident(later);
 }
+
+const receipt = @embedFile("../../test/direct/release-9.3.0/receipt.pst3");
+
+test "only checkpoint fields of published outcomes borrow a checkpoint" {
+    for ([_]?[]const u8{ null, receipt }) |state| {
+        const outcomes = [_]protocol.Outcome{
+            .{ .progressed = state },
+            .{ .requested = .{ .state = state, .request = receipt } },
+            .{ .yielded = state },
+        };
+        for (outcomes) |outcome| {
+            const encoded = try protocol.encodeOwned(protocol.Outcome, a, outcome);
+            defer a.free(encoded);
+            const found = wire.outcomeCheckpoint(encoded);
+            if (state) |expected| {
+                const at = std.mem.indexOf(u8, encoded, expected).?;
+                try std.testing.expectEqual(encoded[at..].ptr, found.?.ptr);
+                try std.testing.expectEqualSlices(u8, expected, found.?);
+            } else try std.testing.expectEqual(null, found);
+        }
+    }
+    const others = [_]protocol.Outcome{
+        .{ .completed = receipt },
+        .{ .failed = .{ .value = receipt } },
+        .{ .cancelled = .{ .reason = .{ .bytes = receipt } } },
+        .{ .needs_capacity = .{ .arena = .working } },
+    };
+    for (others) |outcome| {
+        const encoded = try protocol.encodeOwned(protocol.Outcome, a, outcome);
+        defer a.free(encoded);
+        try std.testing.expectEqual(null, wire.outcomeCheckpoint(encoded));
+    }
+}
+
+test "checkpoint fingerprints distinguish every bit and every prefix of a receipt" {
+    const expected = wire.fingerprint(receipt);
+    try std.testing.expect(expected != 0);
+    try std.testing.expectEqual(@as(u64, 0xef46db3751d8e999), wire.fingerprint(""));
+    var changed = receipt[0..receipt.len].*;
+    for (&changed, 0..) |*byte, index| {
+        try std.testing.expect(wire.fingerprint(receipt[0..index]) != expected);
+        for (0..8) |bit| {
+            const mask = @as(u8, 1) << @intCast(bit);
+            byte.* ^= mask;
+            try std.testing.expect(wire.fingerprint(&changed) != expected);
+            byte.* ^= mask;
+        }
+    }
+}

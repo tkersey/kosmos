@@ -60,13 +60,12 @@ export function frameView(family, bytes) {
   return bytes.subarray(frameHeaderBytes);
 }
 export class Reader {
-  constructor(bytes, borrowed = false) { this.bytes = borrowed ? bytes : copyBytes(bytes); this.position = 0; }
-  take(n) { return this.view(n).slice(); }
-  view(n) {
+  constructor(bytes) { this.bytes = copyBytes(bytes); this.position = 0; }
+  take(n) {
     if (!Number.isSafeInteger(n) || n < 0 || n > this.bytes.length - this.position) throw new Error("Truncated");
     const result = this.bytes.subarray(this.position, this.position + n);
     this.position += n;
-    return result;
+    return result.slice();
   }
   natural() {
     let value = 0n;
@@ -79,31 +78,10 @@ export class Reader {
     throw new Error("InvalidLength");
   }
   byte() { if (this.position >= this.bytes.length) throw new Error("Truncated"); return this.bytes[this.position++]; }
-  field() { return this.fieldView().slice(); }
-  fieldView() { const n = this.natural(); if (n > BigInt(this.bytes.length - this.position)) throw new Error("Truncated"); return this.view(Number(n)); }
+  field() { const n = this.natural(); if (n > BigInt(this.bytes.length - this.position)) throw new Error("Truncated"); return this.take(Number(n)); }
   optional(read) { const tag = this.byte(); if (tag > 1) throw new Error("InvalidTag"); return tag ? read() : null; }
   finish() { if (this.position !== this.bytes.length) throw new Error("NonCanonical"); }
 }
 export async function digest(bytes) { return new Uint8Array(await crypto.subtle.digest("SHA-256", copyBytes(bytes))); }
 export function same(a, b) { return a.length === b.length && a.every((x, i) => x === b[i]); }
-export function fingerprint(bytes) {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const whole = bytes.byteLength - bytes.byteLength % 8;
-  let a = 0x9e3779b1, b = 0x85ebca77, c = 0xc2b2ae3d, d = 0x27d4eb2f;
-  for (let at = 0; at < whole; at += 8) {
-    const x = view.getUint32(at, true), y = view.getUint32(at + 4, true);
-    a = Math.imul(a ^ Math.imul(x, 0x85ebca77), 0x9e3779b1); a ^= a >>> 15;
-    b = Math.imul(b ^ Math.imul(x, 0xcc9e2d51), 0x1b873593); b ^= b >>> 13;
-    c = Math.imul(c ^ Math.imul(y, 0x85ebca77), 0x9e3779b1); c ^= c >>> 15;
-    d = Math.imul(d ^ Math.imul(y, 0xcc9e2d51), 0x1b873593); d ^= d >>> 13;
-  }
-  const rest = new Uint8Array(8);
-  rest.set(bytes.subarray(whole));
-  const tail = new DataView(rest.buffer), x = tail.getUint32(0, true), y = tail.getUint32(4, true);
-  a = Math.imul(a ^ Math.imul(x, 0x85ebca77), 0x9e3779b1); a ^= a >>> 15;
-  b = Math.imul(b ^ Math.imul(x, 0xcc9e2d51), 0x1b873593); b ^= b >>> 13;
-  c = Math.imul(c ^ Math.imul(y, 0x85ebca77), 0x9e3779b1); c ^= c >>> 15;
-  d = Math.imul(d ^ Math.imul(y, 0xcc9e2d51), 0x1b873593); d ^= d >>> 13;
-  return [bytes.byteLength, a >>> 0, b >>> 0, c >>> 0, d >>> 0].join(":");
-}
 export function hex(bytes) { return Array.from(bytes, n => n.toString(16).padStart(2, "0")).join(""); }

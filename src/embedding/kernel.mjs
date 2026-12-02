@@ -172,6 +172,9 @@ export class Kernel {
   metered() {
     return this.#meter;
   }
+  fingerprint() {
+    return BigInt.asUintN(64, this.#guest.world_fingerprint());
+  }
   drive(token, { control = "none", value = empty, quantum = null, checkpoint = false, allowance = null } = {}) {
     const entry = this.#handle(token, "session");
     const tag = KERNEL_CONTROLS.findIndex(([name]) => name === control);

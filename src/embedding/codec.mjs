@@ -46,6 +46,11 @@ function failures(bytes) {
   for (let i = 0n; i < count; i++) result.push(reader.field());
   reader.finish(); return result;
 }
+export function outcomeTag(bytes) {
+  const tag = frameView("ABL_PKO3", bytes)[0];
+  if (!(tag <= 6)) throw new Error("InvalidTag");
+  return tag;
+}
 export function decodeOutcome(bytes) {
   const reader = new Reader(body("ABL_PKO3", bytes));
   const tag = reader.natural();
@@ -72,12 +77,6 @@ export function decodeOutcome(bytes) {
     default: throw new Error("InvalidTag");
   }
   reader.finish(); return result;
-}
-export function outcomeCheckpoint(bytes) {
-  const reader = new Reader(frameView("ABL_PKO3", bytes), true);
-  const tag = reader.natural();
-  if (tag > 6n) throw new Error("InvalidTag");
-  return tag > 2n ? null : reader.optional(() => reader.fieldView());
 }
 export async function decodeRequest(bytes) {
   const encoded = body("ABL_ERQ3", bytes), reader = new Reader(encoded);

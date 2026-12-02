@@ -4,7 +4,7 @@ const pair = { artifact: "aa".repeat(32), compiler: "bb".repeat(32), code: "cc".
 
 export const control = {
   fenceThrows: false, discardThrows: false, fences: 0, nextState: 0, stateSize: 8,
-  repeat: 0.2, requestRate: 0.4, random: Math.random,
+  repeat: 0.2, requestRate: 0.4, random: Math.random, equalPrints: false,
 };
 
 function stateBytes(id) {
@@ -15,27 +15,36 @@ function stateBytes(id) {
 
 export class Kernel {
   #sessions = new Map();
+  #print = 0n;
   static async create() { return new Kernel(); }
-  setLimits() {}
-  attachOwner() {}
+  setLimits() { this.#print = 0n; }
+  attachOwner() { this.#print = 0n; }
   metered() { return null; }
   refusal() { return ""; }
   usage() { return {}; }
-  prepareRuntime() { return { kind: "prepared" }; }
-  releasePrepared() {}
+  fingerprint() { return this.#print; }
+  prepareRuntime() { this.#print = 0n; return { kind: "prepared" }; }
+  releasePrepared() { this.#print = 0n; }
+  #published(result, state) {
+    this.#print = control.equalPrints ? 1n : BigInt.asUintN(64, BigInt(state) + 1n) || 1n;
+    return result;
+  }
   #session(state) {
     const token = { kind: "session" };
     this.#sessions.set(token, { state, live: true, armed: null });
     return token;
   }
   #live(token) {
+    this.#print = 0n;
     const session = this.#sessions.get(token);
     if (!session || !session.live) throw new Error("dead session");
     return session;
   }
-  start() { return this.#session(control.nextState++); }
+  start() { this.#print = 0n; return this.#session(control.nextState++); }
   restore(token, bytes) {
-    return this.#session(Number(new DataView(bytes.buffer, bytes.byteOffset).getBigUint64(20, true)));
+    this.#print = 0n;
+    const id = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(20, true);
+    return this.#published(this.#session(id), id);
   }
   runtimeInfo(token) {
     this.#live(token);
@@ -46,27 +55,29 @@ export class Kernel {
     const session = this.#live(token);
     return session.armed && session.armed.sequence === key.sequence ? Uint8Array.of(1) : null;
   }
-  drive(token) {
+  drive(token, { checkpoint = false } = {}) {
     const session = this.#live(token);
     session.state = control.random() < control.repeat ? session.state : control.nextState++;
-    const state = stateBytes(session.state);
-    if (control.random() < control.requestRate) {
-      const request = frame("ABL_ERQ3", new Uint8Array(1));
-      return frame("ABL_PKO3", concat(natural(1), Uint8Array.of(1), field(state), field(request)));
-    }
-    return frame("ABL_PKO3", concat(natural(0), Uint8Array.of(1), field(state)));
+    const optional = checkpoint ? concat(Uint8Array.of(1), field(stateBytes(session.state))) : Uint8Array.of(0);
+    const requested = control.random() < control.requestRate;
+    const outcome = requested
+      ? frame("ABL_PKO3", concat(natural(1), optional, field(frame("ABL_ERQ3", new Uint8Array(1)))))
+      : frame("ABL_PKO3", concat(natural(0), optional));
+    return checkpoint ? this.#published(outcome, session.state) : outcome;
   }
   checkpoint(token, { transfer = false } = {}) {
     const session = this.#live(token);
     if (transfer) session.live = false;
-    return stateBytes(session.state);
+    return this.#published(stateBytes(session.state), session.state);
   }
   close(token) { this.#live(token).live = false; }
   discard(token) {
+    const session = this.#live(token);
     if (control.discardThrows) throw new Error("discard unavailable");
-    this.#live(token).live = false;
+    session.live = false;
   }
   fence() {
+    this.#print = 0n;
     if (control.fenceThrows) throw new Error("fence unavailable");
     control.fences += 1;
   }

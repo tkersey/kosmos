@@ -35,6 +35,7 @@ var input: []u8 = &.{};
 var input_ready: ?usize = null;
 var owned_output: ?[]u8 = null;
 var output: []const u8 = &.{};
+var checkpoint: ?[]const u8 = null;
 var instance: u64 = 0;
 var host: *Host = undefined;
 var issued: u64 = 0;
@@ -74,6 +75,9 @@ pub fn kosmos_refusal_len() callconv(.c) u64 {
 pub fn kosmos_handle() callconv(.c) u64 {
     return issued;
 }
+pub fn kosmos_fingerprint() callconv(.c) u64 {
+    return wire.fingerprint(checkpoint orelse return 0);
+}
 pub fn kosmos_working_live() callconv(.c) u64 {
     return if (instance == 0) 0 else working_budget.live;
 }
@@ -88,6 +92,7 @@ pub fn kosmos_work() callconv(.c) u64 {
 }
 
 pub fn kosmos_initialize(identity: u64) callconv(.c) u32 {
+    checkpoint = null;
     refusal = "";
     if (instance != 0 or identity == 0) return reject("InvalidInstance");
     heap.cursor = @intFromPtr(&__heap_base);
@@ -117,6 +122,7 @@ fn clearOutput() void {
     issued = 0;
 }
 fn enter(identity: u64) bool {
+    checkpoint = null;
     refusal = "";
     if (busy) {
         _ = reject("Busy");
@@ -227,7 +233,9 @@ fn dispatch(comptime operation: []const u8, values: anytype) u32 {
         .call = &metered,
     })) catch |err| return refused(err);
     const call = @field(wire.Operations, operation);
-    return deliver(@call(.auto, call, arguments) catch |err| return refused(err));
+    const result = @call(.auto, call, arguments) catch |err| return refused(err);
+    checkpoint = metered.checkpoint;
+    return deliver(result);
 }
 fn deliver(result: anytype) u32 {
     const Result = @TypeOf(result);

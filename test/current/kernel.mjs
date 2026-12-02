@@ -56,6 +56,45 @@ async function measureIdleWorking() {
 }
 
 const idleWorking = await measureIdleWorking();
+{
+  const k = await kernel();
+  const prepared = k.prepare(image("resource"));
+  let session = k.start(prepared);
+  assert.equal(k.fingerprint(), 0n);
+  let prior = 0n;
+  let state;
+  for (const [quantum, kind] of [[1, "progressed"], [null, "requested"]]) {
+    const outcome = decodeOutcome(k.drive(session, { quantum, checkpoint: true }));
+    assert.equal(outcome.kind, kind);
+    const print = k.fingerprint();
+    assert.ok(print > 0n && print < 1n << 64n);
+    assert.equal(k.fingerprint(), print);
+    assert.notEqual(print, prior);
+    prior = print;
+    assert.deepEqual(k.checkpoint(session), outcome.state);
+    assert.equal(k.fingerprint(), print);
+    state = k.checkpoint(session, { transfer: true });
+    assert.deepEqual(state, outcome.state);
+    assert.equal(k.fingerprint(), print);
+    session = k.restore(prepared, state);
+    assert.equal(k.fingerprint(), print);
+  }
+  k.runtimeInfo(session);
+  assert.equal(k.fingerprint(), 0n);
+  assert.equal(decodeOutcome(k.drive(session)).state, null);
+  assert.equal(k.fingerprint(), 0n);
+  k.checkpoint(session);
+  assert.throws(() => k.restore(prepared, state.subarray(0, 1)), { code: "WORLD_KERNEL_REJECTED" });
+  assert.equal(k.fingerprint(), 0n);
+  k.discard(session);
+  k.setLimits({ ...limits, output: 0 });
+  session = k.restore(prepared, state);
+  assert.equal(k.fingerprint(), prior);
+  assert.throws(() => k.checkpoint(session), { code: "WORLD_CAPACITY" });
+  assert.equal(k.fingerprint(), 0n);
+  k.discard(session);
+  k.releasePrepared(prepared);
+}
 const replayProgram = image("diagnostic-replay");
 for (const scenario of ["matching", "mismatch"]) {
   const initialArgs = new Uint8Array(execFileSync(fixtureTool, ["replay-input", scenario]));
@@ -305,6 +344,7 @@ assert.equal(reusable.usage().workingLive, idleWorking);
     assert.equal(status, 2);
     assert.equal(diagnostic(x), name);
     assert.equal(x.world_handle(), 0n);
+    assert.equal(x.world_fingerprint(), 0n);
   };
   const none = x => stage(x, x === e ? 11n : 12n, new Uint8Array());
   const program = image("install");
@@ -315,6 +355,8 @@ assert.equal(reusable.usage().workingLive, idleWorking);
   refused(other, other.world_start(13n, foreign, 0n), "InvalidInstance");
   assert.notEqual(foreign >> 16n, prepared[0] >> 16n);
   const states = sessions.map(s => { assert.equal(e.world_checkpoint(11n, s), 0); return out(e); });
+  assert.notEqual(e.world_fingerprint(), 0n);
+  refused(e, e.world_initialize(11n), "InvalidInstance");
   const live = e.world_working_live();
   refused(e, e.world_start(11n, foreign, none(e)));
   refused(other, other.world_start(12n, prepared[0], none(other)));

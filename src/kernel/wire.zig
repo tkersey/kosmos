@@ -3,6 +3,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const kosmos = @import("../root.zig");
 const abi = @import("abi.zig");
+const data = @import("horos_data");
 
 const Host = kosmos.Host;
 const access = @import("../boundary/host.zig").Access(Host);
@@ -27,11 +28,32 @@ pub const info_version = 1;
 pub const info_bytes = 4 + 32 * 4;
 pub const verdict_bytes = 1 + 8 + 8 + 1 + 8 + 8 + 32 * 3;
 
+pub fn outcomeCheckpoint(published: []const u8) ?[]const u8 {
+    const header = data.wire.header_length;
+    assert(published.len > header);
+    const tag: std.meta.Tag(data.invocation.Outcome) = @fromBackingInt(published[header]);
+    switch (tag) {
+        .progressed, .requested, .yielded => {
+            const present = published[header + 1];
+            assert(present <= 1);
+            if (present == 0) return null;
+            var reader: data.wire.Reader = .{ .input = published, .position = header + 2 };
+            return reader.bytes() catch @panic("invalid published checkpoint length");
+        },
+        .completed, .failed, .cancelled, .needs_capacity => return null,
+    }
+}
+
+pub fn fingerprint(bytes: []const u8) u64 {
+    return @max(1, std.hash.XxHash64.hash(0, bytes));
+}
+
 pub const Call = struct {
     objects: std.mem.Allocator,
     allowance: ?u64,
     remaining: ?u64 = null,
     work: u64 = 0,
+    checkpoint: ?[]const u8 = null,
 
     fn take(self: *Call, metered: anytype) @TypeOf(metered.result) {
         self.remaining = metered.remaining;
@@ -126,7 +148,10 @@ pub const Operations = struct {
         call: *Call,
     ) kosmos.Error!kosmos.Resident {
         const producer = kosmos.packaged_root;
-        return call.take(host.restore(prepared, allocator, state, producer, call.allowance));
+        const restored = host.restore(prepared, allocator, state, producer, call.allowance);
+        const resident = try call.take(restored);
+        call.checkpoint = state;
+        return resident;
     }
 
     pub fn checkpoint(
@@ -135,7 +160,9 @@ pub const Operations = struct {
         output: std.mem.Allocator,
         call: *Call,
     ) kosmos.Error![]u8 {
-        return (try call.take(host.checkpoint(resident, output, call.allowance))).state;
+        const published = try call.take(host.checkpoint(resident, output, call.allowance));
+        call.checkpoint = published.state;
+        return published.state;
     }
 
     pub fn takeCheckpoint(
@@ -144,7 +171,9 @@ pub const Operations = struct {
         output: std.mem.Allocator,
         call: *Call,
     ) kosmos.Error![]u8 {
-        return (try call.take(host.takeCheckpoint(resident, output, call.allowance))).state;
+        const published = try call.take(host.takeCheckpoint(resident, output, call.allowance));
+        call.checkpoint = published.state;
+        return published.state;
     }
 
     pub fn drive(
@@ -160,7 +189,9 @@ pub const Operations = struct {
             .checkpoint = if (options.checkpoint) .inline_state else .none,
             .base_transitions = call.allowance,
         }));
-        return published.outcome.encoded;
+        const encoded = published.outcome.encoded;
+        call.checkpoint = outcomeCheckpoint(encoded);
+        return encoded;
     }
 
     pub fn runtimeInfo(

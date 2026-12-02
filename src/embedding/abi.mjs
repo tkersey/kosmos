@@ -13,6 +13,7 @@ export const KERNEL_EXPORTS = Object.freeze([
   ["world_refusal_ptr", [], ["i32"]],
   ["world_refusal_len", [], ["i64"]],
   ["world_handle", [], ["i64"]],
+  ["world_fingerprint", [], ["i64"]],
   ["world_working_live", [], ["i64"]],
   ["world_working_peak", [], ["i64"]],
   ["world_invoke", ["i64", "i64"], ["i32"]],
