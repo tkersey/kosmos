@@ -2,7 +2,7 @@ import { isUint8Array } from "./errors.mjs";
 export const MAX_U64 = (1n << 64n) - 1n;
 export const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const encoder = new TextEncoder();
-export const frameHeaderBytes = 20;
+const frameHeaderBytes = 20;
 const bufferGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "buffer").get;
 const lengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteLength").get;
 const sharedLength = typeof SharedArrayBuffer === "undefined" ? null : Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get;

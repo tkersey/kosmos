@@ -1,13 +1,9 @@
-import { Reader, UTF8, body, frame, frameHeaderBytes, field, concat, natural, copyBytes, digest, same } from "./wire.mjs";
+import { Reader, UTF8, body, frame, field, concat, natural, copyBytes, digest, same } from "./wire.mjs";
 import { decodeSchema, validateValue } from "./values.mjs";
 import { kosmosError } from "./errors.mjs";
 export { validateValue } from "./values.mjs";
 const encoder = new TextEncoder();
 const empty = new Uint8Array();
-const requestedTag = 1;
-export function kernelRequested(outcome) {
-  return outcome[frameHeaderBytes] === requestedTag;
-}
 export function recordContract(record) {
   return UTF8.decode(new Reader(record).field());
 }
@@ -57,7 +53,7 @@ export function decodeOutcome(bytes) {
   const checkpoint = () => reader.optional(() => { const state = reader.field(); body("ABL_PST3", state); return state; });
   switch (tag) {
     case 0n: result = { kind: "progressed", state: checkpoint() }; break;
-    case BigInt(requestedTag): result = { kind: "requested", state: checkpoint(), request: reader.field() }; body("ABL_ERQ3", result.request); break;
+    case 1n: result = { kind: "requested", state: checkpoint(), request: reader.field() }; body("ABL_ERQ3", result.request); break;
     case 2n: result = { kind: "yielded", state: checkpoint() }; break;
     case 3n: result = { kind: "completed", value: reader.field() }; break;
     case 4n: result = { kind: "failed", value: reader.field(), cleanupFailures: failures(reader.field()), cancellation: reader.optional(() => reason(reader)) }; break;
