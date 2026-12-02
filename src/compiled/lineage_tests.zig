@@ -563,6 +563,35 @@ fn forged(fx: *const Fixture, bytes: []const u8, forgery: Forgery) ![]u8 {
     return changed;
 }
 
+fn fillLineages(shared: *checks.Checks, parent: []const u8) !void {
+    const host = try hostOf(shared);
+    defer destroyHost(host);
+    const slots = @import("../semantic/shared_storage.zig").Storage.lineage_slots;
+    const existing: usize = @intCast(statistics(shared).records);
+    for (existing..slots) |index| {
+        const policy: ValidationPolicy = .{ .work = (ValidationPolicy{}).work + index };
+        try expectOutcome(.{}, try standalone(host, parent, policy));
+    }
+    try std.testing.expectEqual(slots, statistics(shared).records);
+    try std.testing.expectEqual(0, statistics(shared).evictions);
+}
+
+fn expectKeptAfterRefusal(
+    shared: *checks.Checks,
+    child: []const u8,
+    policy: ValidationPolicy,
+    before: checks.Statistics,
+) !void {
+    const owner = checks.ledger(shared);
+    const checked = functions.shared(policy, owner);
+    var lease = owner.retained().?.find(artifact.digest(child), checked) orelse
+        return error.MissingChildLineage;
+    defer lease.release();
+    const after = checks.statistics(shared);
+    try std.testing.expectEqual(before.lineages.?.evictions + 1, after.lineages.?.evictions);
+    try std.testing.expectEqual(before.records, after.records);
+}
+
 fn expectForgery(
     fx: *const Fixture,
     link: Link,
@@ -576,13 +605,20 @@ fn expectForgery(
     const alone = try privately(standalone, .{ bytes, policy });
     errdefer std.debug.print("{t}: {any} {any}\n", .{ forgery, expected, alone });
     try std.testing.expect(expected.failure.len != 0);
-    const shared = try checks.Checks.create();
+    const shared = if (forgery == .prefix)
+        checks.handle(try checks.Ledger.sharingBounded(a, std.math.maxInt(usize)))
+    else
+        try checks.Checks.create();
     defer shared.release();
     if (link.grandparent) |known| try retain(shared, link.parent, known, policy);
-    for (0..2) |_| {
+    if (forgery == .prefix) try fillLineages(shared, parent);
+    for (0..2) |attempt| {
         const host = try hostOf(shared);
         defer destroyHost(host);
+        const before = checks.statistics(shared);
         try expectOutcome(expected, try ancestry(host, bytes, parent, policy));
+        if (forgery == .prefix and attempt == 0)
+            try expectKeptAfterRefusal(shared, bytes, policy, before);
         try expectOutcome(alone, try standalone(host, bytes, policy));
     }
     return alone;

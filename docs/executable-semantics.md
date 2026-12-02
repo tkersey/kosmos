@@ -77,7 +77,9 @@ Shared checks also keep checked lineages. A derived runtime is checked as its ro
 evidence followed by one fold over its relation steps; after it passes, the fold's
 state, interface mapping, guest scope, per-step decode charges and step records are
 kept as one compact block keyed by the runtime identity, the checker's source identity
-and every policy field. Checking, deriving from or exporting a runtime whose parent is
+and every policy field. A refused ancestry check can still keep the candidate's checked lineage,
+as a standalone check would. It records no acceptance.
+Checking, deriving from or exporting a runtime whose parent is
 kept resumes that fold over the steps the parent does not hold and replays the parent's
 decode charges in their original order; a kept runtime is not checked again. A
 candidate whose root bytes, guest, step records or terminal module differ from its kept
