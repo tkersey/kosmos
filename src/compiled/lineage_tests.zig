@@ -860,65 +860,100 @@ fn expectAncestorLimited(fx: *const Fixture, host: *Host) !void {
     try std.testing.expectEqual(0, failing.allocations);
 }
 
-const publications_max = 16;
+const publications_max = 256;
+const OutcomeTag = std.meta.Tag(data.invocation.Outcome);
 
-fn transcript(host: *Host, bytes: []const u8, guest: []const u8, input: []const u8) ![32]u8 {
-    const runtime = try host.admitRuntime(a, bytes, artifact.digest(bytes));
-    defer host.releaseRuntime(runtime) catch @panic("lost driven runtime");
-    const prepared = try host.prepareWithRuntime(a, guest, runtime, .{});
-    defer host.releasePrepared(prepared) catch @panic("lost driven preparation");
-    var hash = Sha256.init(.{});
-    const started = host.start(prepared, a, input, null);
-    hash.update(std.mem.asBytes(&started.work));
-    const resident = started.result catch |err| {
-        hash.update(@errorName(err));
-        return hash.finalResult();
-    };
-    defer host.discardResident(resident) catch @panic("lost driven resident");
-    for (0..publications_max) |_| {
-        const published = host.publish(resident, .{ .encoded = a }, .none, .{
-            .quantum = 1,
-            .checkpoint = .receipt,
-        });
-        hash.update(std.mem.asBytes(&published.work));
-        const publication = published.result catch |err| {
-            hash.update(@errorName(err));
-            break;
+const Driven = struct {
+    host: *Host,
+    runtime: boundary.RuntimeArtifact,
+    prepared: boundary.Prepared,
+
+    fn init(host: *Host, link: Link, guest: []const u8) !Driven {
+        const runtime = try host.admitRuntime(a, link.child, artifact.digest(link.child));
+        errdefer host.releaseRuntime(runtime) catch @panic("lost driven runtime");
+        return .{
+            .host = host,
+            .runtime = runtime,
+            .prepared = try host.prepareWithRuntime(a, guest, runtime, .{}),
         };
-        defer a.free(publication.outcome.encoded);
-        hash.update(publication.outcome.encoded);
-        hash.update(std.mem.asBytes(&publication.guest_work));
-        const receipt = publication.checkpoint orelse continue;
-        defer a.free(receipt.state);
-        hash.update(receipt.state);
     }
-    return hash.finalResult();
+
+    fn deinit(self: Driven) void {
+        self.host.releasePrepared(self.prepared) catch @panic("lost driven preparation");
+        self.host.releaseRuntime(self.runtime) catch @panic("lost driven runtime");
+    }
+};
+
+fn releasePublication(publication: boundary.Publication) void {
+    a.free(publication.outcome.encoded);
+    if (publication.checkpoint) |receipt| a.free(receipt.state);
 }
 
-test "children checked fully and from a retained parent drive through identical cuts" {
-    const fx = try fixture();
-    const inputs = [_][8]u8{
-        std.mem.toBytes(@as(u64, 37)),
-        std.mem.toBytes(@as(u64, std.math.maxInt(u64) - 3)),
-    };
-    for (fx.chain, 0..) |child, index| {
-        const reference = try hostOf(null);
-        defer destroyHost(reference);
-        try expectOutcome(.{}, try ancestry(reference, child, fx.parent(index), .{}));
-        const shared = try checks.Checks.create();
-        defer shared.release();
-        try retainParent(shared, fx, index, .{});
-        const worker = try hostOf(shared);
-        defer destroyHost(worker);
-        try expectOutcome(.{}, try ancestry(worker, child, fx.parent(index), .{}));
-        const execution = try hostOf(shared);
-        defer destroyHost(execution);
-        for (inputs) |input| {
-            const expected = try transcript(reference, child, fx.guest, &input);
-            const actual = try transcript(execution, child, fx.guest, &input);
-            try std.testing.expectEqualSlices(u8, &expected, &actual);
-        }
+fn drive(reference: Driven, resumed: Driven, input: u64, terminal: OutcomeTag) !void {
+    const bytes = std.mem.toBytes(std.mem.nativeToLittle(u64, input));
+    const first = reference.host.start(reference.prepared, a, &bytes, null);
+    const left = try first.result;
+    defer reference.host.discardResident(left) catch @panic("lost reference resident");
+    const second = resumed.host.start(resumed.prepared, a, &bytes, null);
+    const right = try second.result;
+    defer resumed.host.discardResident(right) catch @panic("lost resumed resident");
+    try std.testing.expectEqual(first.work, second.work);
+    const options: boundary.Publish = .{ .quantum = 1, .checkpoint = .receipt };
+    for (0..publications_max) |_| {
+        const from_root = reference.host.publish(left, .{ .encoded = a }, .none, options);
+        const expected = try from_root.result;
+        defer releasePublication(expected);
+        const from_parent = resumed.host.publish(right, .{ .encoded = a }, .none, options);
+        const actual = try from_parent.result;
+        defer releasePublication(actual);
+        try std.testing.expectEqual(from_root.work, from_parent.work);
+        try std.testing.expectEqual(expected.guest_work, actual.guest_work);
+        try std.testing.expectEqualSlices(u8, expected.outcome.encoded, actual.outcome.encoded);
+        const checkpoint = expected.checkpoint orelse return error.MissingCheckpoint;
+        const observed = actual.checkpoint orelse return error.MissingCheckpoint;
+        try std.testing.expectEqualSlices(u8, checkpoint.state, observed.state);
+        const protocol = data.invocation;
+        var decoded = try protocol.decode(protocol.Outcome, a, expected.outcome.encoded);
+        defer decoded.deinit();
+        if (decoded.value == .progressed) continue;
+        try std.testing.expectEqual(terminal, std.meta.activeTag(decoded.value));
+        return;
     }
+    return error.TooManyPublications;
+}
+
+fn driveChecked(fx: *const Fixture, link: Link) !void {
+    const reference = try hostOf(null);
+    defer destroyHost(reference);
+    try std.testing.expect(boundary.Access(Host).state(reference).ledger.retained() == null);
+    try expectOutcome(.{}, try standalone(reference, link.child, .{}));
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    const worker = try hostOf(shared);
+    defer destroyHost(worker);
+    if (link.grandparent != null) {
+        try expectOutcome(.{}, try standalone(worker, link.parent, .{}));
+    } else {
+        _ = try exportedDigest(fx.root, shared);
+    }
+    const before = checks.statistics(shared);
+    try expectOutcome(.{}, try ancestry(worker, link.child, link.parent, .{}));
+    const after = checks.statistics(shared);
+    const resumes: u64 = @intFromBool(link.grandparent != null);
+    try std.testing.expectEqual(before.lineages.?.resumes + resumes, after.lineages.?.resumes);
+    try std.testing.expect(after.exports.?.hits > before.exports.?.hits);
+    const expected = try Driven.init(reference, link, fx.guest);
+    defer expected.deinit();
+    const actual = try Driven.init(worker, link, fx.guest);
+    defer actual.deinit();
+    try drive(expected, actual, 37, .completed);
+    try drive(expected, actual, std.math.maxInt(u64) - 3, .failed);
+}
+
+test "standalone and resumed children publish identical cuts through completion or guest failure" {
+    const fx = try fixture();
+    for (0..kinds.len) |index| try driveChecked(fx, fx.link(index));
+    try driveChecked(fx, fx.afterSpecialization());
 }
 
 fn ancestryWith(
