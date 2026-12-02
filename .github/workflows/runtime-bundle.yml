@@ -255,6 +255,9 @@ jobs:
         run: |
           npm ci --ignore-scripts --prefix test/current/browser-tools
           node test/current/browser-tools/node_modules/playwright-core/cli.js install chromium firefox
+      - name: Keep the portable lane's replay evidence
+        if: matrix.lane == 'portable'
+        run: printf 'KOSMOS_REPLAY_EVIDENCE=%s\n' "$RUNNER_TEMP/replay-evidence" | tee -a "$GITHUB_ENV"
       - name: Qualify the lane
         if: matrix.build
         env:
@@ -299,6 +302,14 @@ jobs:
             -Dtarget="$KOSMOS_HOST_TARGET" -Dcpu="$KOSMOS_HOST_CPU" \
             -Dhost-target="$KOSMOS_HOST_TARGET" -Dhost-cpu="$KOSMOS_HOST_CPU" \
             -Doptimize=safe -Dimage="$PWD/zig-out/native-consumer.bpi3" --summary all
+      - name: Retain the replay evidence
+        if: matrix.lane == 'portable' && !cancelled()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: kosmos-replay-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/replay-evidence
+          if-no-files-found: error
+          retention-days: 14
       - name: Package the tested ordinary JS consumer
         if: matrix.lane == 'portable'
         working-directory: zig-out/runtime
