@@ -426,12 +426,13 @@ fn changedHelpers(root: *const trusted.Artifact) !trusted.Artifact {
 }
 
 test "a shared root export serves only its own root, policy and checker" {
-    var exports = root_exports.Exports.init(a);
-    defer exports.deinit();
+    const ledger = try checks.Ledger.sharing(a);
+    defer ledger.release();
+    const exports = ledger.shared().?;
     var root = try facade.builtin(a);
     defer root.deinit();
     const policy: compiler.ValidationPolicy = .{ .horos_package = packaged.horos_package };
-    for (0..2) |_| try expectOutcome(.{}, try leaseOutcome(&exports, &root, policy));
+    for (0..2) |_| try expectOutcome(.{}, try leaseOutcome(exports, &root, policy));
     try std.testing.expectEqual(1, exports.statistics().misses);
     try std.testing.expectEqual(1, exports.statistics().hits);
     const identity = [_]artifact.Digest{try root.identity()};
@@ -440,18 +441,18 @@ test "a shared root export serves only its own root, policy and checker" {
         .{ .horos_package = packaged.horos_package, .approved_roots = &identity },
         .{},
     }, 2..) |changed, misses| {
-        try expectOutcome(.{}, try leaseOutcome(&exports, &root, changed));
+        try expectOutcome(.{}, try leaseOutcome(exports, &root, changed));
         try std.testing.expectEqual(misses, exports.statistics().misses);
     }
     var foreign = exports.checker;
     foreign[0] ^= 1;
     exports.checker = foreign;
-    try expectOutcome(.{}, try leaseOutcome(&exports, &root, policy));
+    try expectOutcome(.{}, try leaseOutcome(exports, &root, policy));
     try std.testing.expectEqual(5, exports.statistics().misses);
     var helper = try changedHelpers(&root);
     defer helper.deinit();
     for (6..8) |misses| {
-        const outcome = try leaseOutcome(&exports, &helper, policy);
+        const outcome = try leaseOutcome(exports, &helper, policy);
         try std.testing.expect(outcome.failure.len != 0);
         try std.testing.expectEqual(misses, exports.statistics().misses);
     }
@@ -831,20 +832,22 @@ test "a rewrite of a rewrite reuses the retained root once its carried bytes mat
     try std.testing.expect(forged.failure.len != 0);
 }
 
-test "a retained root export holds one compact block and frees it on eviction" {
-    var exports = root_exports.Exports.init(a);
-    defer exports.deinit();
+test "a leased root export stays indexed when an idle export can supply the slot" {
+    const ledger = try checks.Ledger.sharing(a);
+    defer ledger.release();
+    const exports = ledger.shared().?;
     var root = try facade.builtin(a);
     defer root.deinit();
     const admitted = (try trusted.view(&root)).borrow();
-    const policy: compiler.ValidationPolicy = .{ .exports = &exports };
+    const policy: compiler.ValidationPolicy = .{ .exports = exports };
     var exported = try @import("../semantic/compiler.zig").exportRoot(a, &admitted, .{});
     defer exported.deinit();
     var leased = try root_exports.lease(a, &admitted, policy);
     leased.release();
     const kept = exports.statistics().retained_bytes;
     const compact = @import("../semantic/compact_source.zig");
-    try std.testing.expectEqual(try compact.measure(a, exported.value), kept);
+    const overhead = @import("../semantic/shared_storage.zig").Block.overhead(.exports);
+    try std.testing.expectEqual(overhead + try compact.measure(a, exported.value), kept);
     try std.testing.expect(kept * 4 < exported.arena.queryCapacity());
     leased = try root_exports.lease(a, &admitted, policy);
     try std.testing.expect(leased.shared());
@@ -862,7 +865,8 @@ test "a retained root export holds one compact block and frees it on eviction" {
         other.release();
     }
     try std.testing.expectEqual(1, exports.statistics().evictions);
-    try std.testing.expectEqual(kept * (capacity + 1), exports.statistics().retained_bytes);
+    try std.testing.expectEqual(kept * capacity, exports.statistics().retained_bytes);
+    try std.testing.expect(root_exports.holds(&admitted, policy));
     leased.release();
     try std.testing.expectEqual(kept * capacity, exports.statistics().retained_bytes);
 }

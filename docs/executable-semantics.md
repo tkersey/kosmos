@@ -82,10 +82,15 @@ and every policy field. Checking, deriving from or exporting a runtime whose par
 kept resumes that fold over the steps the parent does not hold and replays the parent's
 decode charges in their original order; a kept runtime is not checked again. A
 candidate whose root bytes, guest, step records or terminal module differ from its kept
-parent is checked from its root. Kept lineages are bounded by
-`Lineages.held_bytes_default` bytes and evicted least recently used first, and a block
-is freed only when its last reader finishes. Every check applies the policy's work
-limit to the evidence length before decoding it.
+parent is checked from its root. Every check applies the policy's work limit to
+the evidence length before decoding it.
+
+Shared checks reserve space before allocating and spend at most 64 MiB by default
+on exports, lineages, their headers and temporary copy storage, including blocks
+that readers still hold after eviction. The test `one byte budget bounds shared
+checks while readers hold evicted exports and lineages` measures that bound above
+the fixed Ledger size as writers reclaim the least recently used idle entries
+across both tables or decline to keep a copy.
 
 `Checks.create` takes its memory from the operating system's page allocator, which any
 thread may use, so no Host allocator is ever reached from another Host's thread. The

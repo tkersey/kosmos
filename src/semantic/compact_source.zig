@@ -10,32 +10,56 @@ pub const alignment: std.mem.Alignment = .@"16";
 pub const Block = []align(alignment.toByteUnits()) u8;
 
 const Task = struct {
-    address: *anyopaque,
+    address: [*]u8,
+    remaining: usize,
+    stride: usize,
     apply: *const fn (*Walker, *anyopaque) Allocator.Error!void,
 };
 
+const local_tasks = 32;
+
 const Walker = struct {
     work: Allocator,
-    pending: std.ArrayList(Task) = .empty,
+    pending: []Task,
+    count: usize = 0,
     used: usize = 0,
     block: ?Block,
 
-    fn deinit(self: *Walker) void {
-        self.pending.deinit(self.work);
-        self.* = undefined;
+    fn grow(self: *Walker) Allocator.Error!void {
+        const capacity = std.math.mul(usize, self.pending.len, 2) catch return error.OutOfMemory;
+        const fresh = try self.work.alloc(Task, capacity);
+        @memcpy(fresh[0..self.count], self.pending);
+        if (self.pending.len > local_tasks) self.work.free(self.pending);
+        self.pending = fresh;
     }
 
     fn enqueue(self: *Walker, comptime T: type, address: *const T) Allocator.Error!void {
+        try self.range(T, @ptrCast(address), 1);
+    }
+
+    fn range(
+        self: *Walker,
+        comptime T: type,
+        first: [*]const T,
+        length: usize,
+    ) Allocator.Error!void {
         if (comptime !owned(T)) return;
-        try self.pending.append(self.work, .{
-            .address = @ptrCast(@constCast(address)),
+        if (length == 0) return;
+        if (self.count == self.pending.len) try self.grow();
+        self.pending[self.count] = .{
+            .address = @ptrCast(@constCast(first)),
+            .remaining = length,
+            .stride = @sizeOf(T),
             .apply = Visit(T).apply,
-        });
+        };
+        self.count += 1;
     }
 
     fn place(self: *Walker, comptime T: type, count: usize) Allocator.Error!?[]T {
         comptime assert(@alignOf(T) <= alignment.toByteUnits());
-        const start = std.mem.alignForward(usize, self.used, @alignOf(T));
+        const rounded = std.math.add(usize, self.used, @alignOf(T) - 1) catch
+            return error.OutOfMemory;
+        const start = std.mem.alignBackward(usize, rounded, @alignOf(T));
         const bytes = std.math.mul(usize, @sizeOf(T), count) catch return error.OutOfMemory;
         self.used = std.math.add(usize, start, bytes) catch return error.OutOfMemory;
         const block = self.block orelse return null;
@@ -45,7 +69,17 @@ const Walker = struct {
     }
 
     fn run(self: *Walker) Allocator.Error!void {
-        while (self.pending.pop()) |task| try task.apply(self, task.address);
+        while (self.count != 0) {
+            const cursor = &self.pending[self.count - 1];
+            const task = cursor.*;
+            if (task.remaining == 1) {
+                self.count -= 1;
+            } else {
+                cursor.remaining -= 1;
+                cursor.address += task.stride;
+            }
+            try task.apply(self, task.address);
+        }
     }
 };
 
@@ -102,7 +136,7 @@ fn Visit(comptime T: type) type {
                 .optional => |optional| if (value.*) |*present| {
                     try walker.enqueue(optional.child, present);
                 },
-                .array => |array| for (value) |*element| try walker.enqueue(array.child, element),
+                .array => |array| try walker.range(array.child, value, array.len),
                 else => comptime unreachable,
             }
         }
@@ -113,8 +147,7 @@ fn Visit(comptime T: type) type {
                 @memcpy(elements, value.*);
                 value.* = elements;
             }
-            if (comptime owned(Element))
-                for (value.*) |*element| try walker.enqueue(Element, element);
+            try walker.range(Element, value.ptr, value.len);
         }
     };
 }
@@ -188,21 +221,13 @@ fn restore(value: *Bundle, shares: Shares) void {
 pub fn measure(work: Allocator, value: Bundle) Allocator.Error!usize {
     var shallow = value;
     _ = share(&shallow);
-    var walker: Walker = .{ .work = work, .block = null };
-    defer walker.deinit();
-    try walker.enqueue(Bundle, &shallow);
-    try walker.run();
-    return walker.used;
+    return measureValue(Bundle, work, shallow);
 }
 
 pub fn copy(work: Allocator, value: Bundle, block: Block) Allocator.Error!Bundle {
     var output = value;
     const shares = share(&output);
-    var walker: Walker = .{ .work = work, .block = block };
-    defer walker.deinit();
-    try walker.enqueue(Bundle, &output);
-    try walker.run();
-    assert(walker.used == block.len);
+    output = try copyValue(Bundle, work, output, block);
     restore(&output, shares);
     return output;
 }
@@ -214,21 +239,23 @@ pub fn owning(a: Allocator, value: Bundle) Allocator.Error!Bundle {
     return copy(a, value, block);
 }
 
-pub fn measureValue(comptime T: type, work: Allocator, value: T) Allocator.Error!usize {
-    var shallow = value;
-    var walker: Walker = .{ .work = work, .block = null };
-    defer walker.deinit();
-    try walker.enqueue(T, &shallow);
+fn walk(comptime T: type, work: Allocator, value: *T, block: ?Block) Allocator.Error!usize {
+    var stack: [local_tasks]Task = undefined;
+    var walker: Walker = .{ .work = work, .pending = &stack, .block = block };
+    defer if (walker.pending.len > local_tasks) work.free(walker.pending);
+    try walker.enqueue(T, value);
     try walker.run();
     return walker.used;
 }
 
+pub fn measureValue(comptime T: type, work: Allocator, value: T) Allocator.Error!usize {
+    var shallow = value;
+    return walk(T, work, &shallow, null);
+}
+
 pub fn copyValue(comptime T: type, work: Allocator, value: T, block: Block) Allocator.Error!T {
     var output = value;
-    var walker: Walker = .{ .work = work, .block = block };
-    defer walker.deinit();
-    try walker.enqueue(T, &output);
-    try walker.run();
-    assert(walker.used == block.len);
+    const size = try walk(T, work, &output, block);
+    assert(size == block.len);
     return output;
 }

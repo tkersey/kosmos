@@ -43,15 +43,15 @@ pub fn statistics(checks: *Checks) Statistics {
     return ledger(checks).observe();
 }
 
+const Storage = @import("../semantic/shared_storage.zig").Storage;
 const Exports = root_exports.Exports;
-const Kept = struct { table: Exports, drop: *const fn (*Exports) void };
 const Lineages = lineage_checks.Lineages;
-const Retained = struct { table: Lineages, drop: *const fn (*Lineages) void };
 
 pub const Ledger = struct {
     allocator: Allocator,
-    exports: ?Kept,
-    lineages: ?Retained,
+    storage: Storage,
+    exports: ?Exports = null,
+    lineages: ?Lineages = null,
     references: std.atomic.Value(usize) = .init(1),
     lock: root_exports.Lock = .{},
     bindings: [capacity]Digest = undefined,
@@ -66,23 +66,25 @@ pub const Ledger = struct {
 
     pub fn create(allocator: Allocator) Allocator.Error!*Ledger {
         const self = try allocator.create(Ledger);
-        self.* = .{ .allocator = allocator, .exports = null, .lineages = null };
+        self.* = .{
+            .allocator = allocator,
+            .storage = .{ .allocator = allocator, .bytes_max = 0 },
+        };
         return self;
     }
 
     pub fn sharing(allocator: Allocator) Allocator.Error!*Ledger {
-        return sharingBounded(allocator, Lineages.held_bytes_default);
+        return sharingBounded(allocator, Storage.bytes_default);
     }
 
-    pub fn sharingBounded(allocator: Allocator, held_bytes_max: usize) Allocator.Error!*Ledger {
+    pub fn sharingBounded(allocator: Allocator, bytes_max: usize) Allocator.Error!*Ledger {
         const self = try allocator.create(Ledger);
+        const checker = root_exports.checker();
         self.* = .{
             .allocator = allocator,
-            .exports = .{ .table = .init(allocator), .drop = Exports.deinit },
-            .lineages = .{
-                .table = .init(allocator, held_bytes_max),
-                .drop = Lineages.deinit,
-            },
+            .storage = .{ .allocator = allocator, .bytes_max = bytes_max },
+            .exports = .{ .storage = &self.storage, .checker = checker },
+            .lineages = .{ .storage = &self.storage, .checker = checker },
         };
         return self;
     }
@@ -102,19 +104,18 @@ pub const Ledger = struct {
     }
 
     pub fn shared(self: *Ledger) ?*Exports {
-        return if (self.exports) |*exports| &exports.table else null;
+        return if (self.exports) |*exports| exports else null;
     }
 
     pub fn retained(self: *Ledger) ?*Lineages {
-        return if (self.lineages) |*lineages| &lineages.table else null;
+        return if (self.lineages) |*lineages| lineages else null;
     }
 
     pub fn release(self: *Ledger) void {
         const prior = self.references.fetchSub(1, .acq_rel);
         assert(prior != 0);
         if (prior != 1) return;
-        if (self.lineages) |*lineages| lineages.drop(&lineages.table);
-        if (self.exports) |*exports| exports.drop(&exports.table);
+        if (self.exports != null) self.storage.clear();
         self.allocator.destroy(self);
     }
 
@@ -150,8 +151,8 @@ pub const Ledger = struct {
             .misses = self.misses.load(.monotonic),
             .records = self.records.load(.monotonic),
             .contended = self.contended.load(.monotonic),
-            .exports = if (self.exports) |*exports| exports.table.statistics() else null,
-            .lineages = if (self.lineages) |*lineages| lineages.table.statistics() else null,
+            .exports = if (self.exports) |*exports| exports.statistics() else null,
+            .lineages = if (self.lineages) |*lineages| lineages.statistics() else null,
         };
     }
 };

@@ -185,7 +185,6 @@ const Reader = struct {
     shared: *checks.Checks,
     storage: *Trace,
     guard: ?exports.Lease,
-    source: *const compiler.ExportedSource,
     held: bool = false,
 
     fn observe(ctx: *anyopaque) void {
@@ -194,11 +193,7 @@ const Reader = struct {
         const entry = guard.entry.?;
         if (entry.references.load(.acquire) != 3) return;
         const roles = std.mem.sliceAsBytes(guard.root().value.selected_roles);
-        var policy = functions.shared(.{}, checks.ledger(self.shared));
-        for (0..exports.Exports.capacity) |_| {
-            policy.work += 1;
-            exports.retain(policy, guard.root().identity, self.source);
-        }
+        checks.ledger(self.shared).storage.clear();
         if (entry.references.load(.acquire) != 2) return;
         guard.release();
         self.guard = null;
@@ -227,7 +222,6 @@ test "zero-step lineage holds a shared root while recording" {
         .shared = shared,
         .storage = &storage,
         .guard = try exports.lease(a, &root, policy),
-        .source = &source,
     };
     defer if (reader.guard) |*guard| guard.release();
     try std.testing.expect(reader.guard.?.shared());

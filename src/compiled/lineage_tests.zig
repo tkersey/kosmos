@@ -697,43 +697,151 @@ fn checkChain(shared: *checks.Checks, fx: *const Fixture) !void {
     }
 }
 
-fn largestEntry(fx: *const Fixture) !usize {
-    var largest: usize = 0;
-    for (fx.chain) |child| {
-        const shared = try checks.Checks.create();
-        defer shared.release();
-        const host = try hostOf(shared);
-        defer destroyHost(host);
-        try expectOutcome(.{}, try standalone(host, child, .{}));
-        largest = @max(largest, statistics(shared).retained_bytes);
-    }
-    return largest;
+const BudgetMeter = @import("../interpreter_v2/allocation_budget.zig").Budget;
+const RootExports = @import("../semantic/root_exports.zig");
+const Sizes = struct { root: usize, ordinary: usize, specialized: usize };
+
+fn checkWith(shared: *checks.Checks, child: []const u8, policy: ValidationPolicy) !void {
+    const expected = try privately(standalone, .{ child, policy });
+    const host = try hostOf(shared);
+    defer destroyHost(host);
+    try expectOutcome(expected, try standalone(host, child, policy));
 }
 
-test "a bounded table evicts least recently used lineages and never frees a leased one" {
-    const fx = try fixture();
-    const bound = try largestEntry(fx);
-    const shared = checks.handle(try checks.Ledger.sharingBounded(a, bound));
+fn measuredEntries(fx: *const Fixture) !Sizes {
+    const shared = try checks.Checks.create();
     defer shared.release();
-    try retainParent(shared, fx, 2, .{});
-    const table = checks.ledger(shared).retained().?;
-    const policy = functions.shared(.{}, checks.ledger(shared));
-    var leased: ?@import("../semantic/lineage_checks.zig").Lease =
-        table.find(artifact.digest(fx.chain[1]), policy) orelse return error.MissingWitness;
-    defer if (leased) |*held| held.release();
-    const terminal = try a.dupe(u8, leased.?.state().terminal);
+    try checkWith(shared, fx.chain[0], .{});
+    const ordinary: usize = @intCast(statistics(shared).indexed_bytes);
+    const root: usize = @intCast(checks.statistics(shared).exports.?.indexed_bytes);
+    checks.ledger(shared).storage.clear();
+    try checkWith(shared, fx.chain[kinds.len - 1], .{});
+    const specialized_size: usize = @intCast(statistics(shared).indexed_bytes);
+    try std.testing.expect(root > 0 and ordinary > 0 and specialized_size > ordinary);
+    return .{ .root = root, .ordinary = ordinary, .specialized = specialized_size };
+}
+
+fn expectBytes(shared: *checks.Checks, meter: *const BudgetMeter) !void {
+    const ledger = checks.ledger(shared);
+    const observed = checks.statistics(shared);
+    const bytes = observed.lineages.?.retained_bytes + observed.exports.?.retained_bytes;
+    try std.testing.expectEqual(@sizeOf(checks.Ledger) + bytes, meter.live);
+    try std.testing.expectEqual(bytes, ledger.storage.charged.load(.acquire));
+    try std.testing.expect(meter.peak <= @sizeOf(checks.Ledger) + ledger.storage.bytes_max);
+}
+
+fn writeWithReaders(
+    shared: *checks.Checks,
+    fx: *const Fixture,
+    meter: *const BudgetMeter,
+) !void {
+    const ledger = checks.ledger(shared);
+    const policy = functions.shared(.{}, ledger);
+    const root_digest = artifact.digest(fx.root);
+    var root = RootExports.carried(policy, root_digest, fx.root, .probing) orelse
+        return error.MissingRoot;
+    defer root.release();
+    var lineage = ledger.retained().?.find(artifact.digest(fx.chain[0]), policy) orelse
+        return error.MissingLineage;
+    defer lineage.release();
+    const terminal = try a.dupe(u8, lineage.state().terminal);
     defer a.free(terminal);
-    try checkChain(shared, fx);
-    const observed = statistics(shared);
-    errdefer std.debug.print("bound {d} held {d}: {any}\n", .{ bound, table.held_bytes, observed });
-    try std.testing.expect(observed.evictions >= fx.chain.len - 1);
-    try std.testing.expect(table.held_bytes <= bound);
-    try std.testing.expectEqualSlices(u8, terminal, leased.?.state().terminal);
-    try std.testing.expect(observed.retained_bytes > table.held_bytes);
-    leased.?.release();
-    leased = null;
-    try std.testing.expectEqual(table.held_bytes, statistics(shared).retained_bytes);
-    try checkChain(shared, fx);
+    ledger.storage.clear();
+    try std.testing.expectEqual(0, statistics(shared).indexed_bytes);
+    try std.testing.expectEqual(0, checks.statistics(shared).exports.?.indexed_bytes);
+    try expectBytes(shared, meter);
+    for (fx.chain, 1..) |child, offset| {
+        const work = (ValidationPolicy{}).work + offset;
+        try checkWith(shared, child, .{ .work = work });
+        try expectBytes(shared, meter);
+    }
+    try std.testing.expectEqualSlices(u8, terminal, lineage.state().terminal);
+    try std.testing.expectEqual(root_digest, root.root().identity);
+    try std.testing.expect(checks.statistics(shared).exports.?.indexed_bytes != 0);
+    try std.testing.expect(statistics(shared).refusals > 0);
+}
+
+test "one byte budget bounds shared checks while readers hold evicted exports and lineages" {
+    const fx = try fixture();
+    const sizes = try measuredEntries(fx);
+    const bound = sizes.root * 2 + sizes.ordinary;
+    var meter: BudgetMeter = .{ .parent = a, .limit = std.math.maxInt(usize) };
+    const ledger = try checks.Ledger.sharingBounded(meter.allocator(), bound);
+    const shared = checks.handle(ledger);
+    defer shared.release();
+    try checkWith(shared, fx.chain[0], .{});
+    try writeWithReaders(shared, fx, &meter);
+    try expectBytes(shared, &meter);
+    const observed = checks.statistics(shared);
+    const indexed = observed.lineages.?.indexed_bytes + observed.exports.?.indexed_bytes;
+    try std.testing.expectEqual(@sizeOf(checks.Ledger) + indexed, meter.live);
+    try std.testing.expectEqual(bound + @sizeOf(checks.Ledger), meter.peak);
+    const measurement = "root {d}, ordinary {d}, specialized {d}, budget {d}, " ++
+        "ledger {d}, peak {d}\n";
+    std.debug.print(measurement, .{
+        sizes.root, sizes.ordinary, sizes.specialized, bound, @sizeOf(checks.Ledger), meter.peak,
+    });
+}
+
+test "the shared byte budget includes overflow cursors for recursively nested values" {
+    const Node = struct { children: []const @This() = &.{} };
+    const compact = @import("../semantic/compact_source.zig");
+    var levels: [128][2]Node = @splat(@splat(.{}));
+    for (levels[0 .. levels.len - 1], levels[1..]) |*level, *next| level[0].children = next;
+    const tree = Node{ .children = &levels[0] };
+    var meter: BudgetMeter = .{ .parent = a, .limit = std.math.maxInt(usize) };
+    const generous = try checks.Ledger.sharing(meter.allocator());
+    defer generous.release();
+    const work = generous.storage.work(.lineages);
+    const size = try compact.measureValue(Node, work, tree);
+    const needed = meter.peak - @sizeOf(checks.Ledger);
+    try std.testing.expect(needed > 0);
+    try std.testing.expectEqual(@sizeOf(checks.Ledger), meter.live);
+    const block = try a.alignedAlloc(u8, compact.alignment, size);
+    defer a.free(block);
+    const copied = try compact.copyValue(Node, work, tree, block);
+    var cursor = copied;
+    for (levels) |level| {
+        try std.testing.expectEqual(level.len, cursor.children.len);
+        cursor = cursor.children[0];
+    }
+    try std.testing.expectEqual(0, cursor.children.len);
+    var tight: BudgetMeter = .{ .parent = a, .limit = std.math.maxInt(usize) };
+    const bounded = try checks.Ledger.sharingBounded(tight.allocator(), needed - 1);
+    defer bounded.release();
+    const limited = bounded.storage.work(.lineages);
+    try std.testing.expectError(error.OutOfMemory, compact.measureValue(Node, limited, tree));
+    try std.testing.expectError(error.OutOfMemory, compact.copyValue(Node, limited, tree, block));
+    try std.testing.expectEqual(@sizeOf(checks.Ledger), tight.live);
+    try std.testing.expect(tight.peak <= @sizeOf(checks.Ledger) + needed - 1);
+}
+
+test "byte pressure evicts the least recently used idle entry across both tables" {
+    const fx = try fixture();
+    const sizes = try measuredEntries(fx);
+    const ledger = try checks.Ledger.sharingBounded(a, sizes.root + sizes.ordinary);
+    defer ledger.release();
+    const shared = checks.handle(ledger);
+    try checkWith(shared, fx.chain[0], .{});
+    const policy = functions.shared(.{}, ledger);
+    const child = artifact.digest(fx.chain[0]);
+    var latest = ledger.retained().?.find(child, policy) orelse return error.MissingLineage;
+    latest.release();
+    const identity = artifact.digest(fx.root);
+    var root = try artifact.Admitted.init(a, fx.root, identity);
+    defer root.deinit();
+    var exported = try source_compiler.exportRoot(a, &root, .{});
+    defer exported.deinit();
+    var changed = policy;
+    changed.work += 1;
+    RootExports.retain(changed, identity, &exported);
+    try std.testing.expect(!RootExports.holds(&root, policy));
+    try std.testing.expectEqual(sizes.ordinary, statistics(shared).indexed_bytes);
+    try std.testing.expect(RootExports.holds(&root, changed));
+    changed.work += 1;
+    RootExports.retain(changed, identity, &exported);
+    try std.testing.expect(ledger.retained().?.find(child, policy) == null);
+    try std.testing.expect(RootExports.holds(&root, changed));
 }
 
 test "restarted Hosts keep retained lineages and released checks rebuild them" {
@@ -924,8 +1032,8 @@ fn retainedWith(
     defer destroyHost(host);
     try expectOutcome(expected[0], try ancestry(host, child, fx.parent(index), .{}));
     try expectOutcome(expected[1], try standalone(host, child, .{}));
-    const table = checks.ledger(shared).retained().?;
-    try std.testing.expectEqual(table.held_bytes, statistics(shared).retained_bytes);
+    const observed = statistics(shared);
+    try std.testing.expectEqual(observed.indexed_bytes, observed.retained_bytes);
     return .{ .allocations = exhausted.allocations, .induced = exhausted.has_induced_failure };
 }
 

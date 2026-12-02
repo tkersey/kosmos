@@ -7,16 +7,16 @@ const compact = @import("compact_source.zig");
 const Allocator = std.mem.Allocator;
 const Digest = artifact.Digest;
 const Sha256 = std.crypto.hash.sha2.Sha256;
-const Counter = std.atomic.Value(u64);
-const Bytes = std.atomic.Value(usize);
+const storage_types = @import("shared_storage.zig");
 const Policy = construction.ValidationPolicy;
-const assert = std.debug.assert;
 
 pub const Statistics = struct {
     hits: u64,
     misses: u64,
     evictions: u64,
+    refusals: u64,
     contended: u64,
+    indexed_bytes: u64,
     retained_bytes: u64,
 };
 
@@ -74,55 +74,8 @@ pub fn keyed(domain: []const u8, checked_by: Digest, identity: Digest, policy: P
     return hash.finalResult();
 }
 
-const Entry = struct {
-    allocator: Allocator,
-    retained: *Bytes,
-    key: Digest,
-    references: std.atomic.Value(usize) = .init(1),
-    root: compiler.CheckedRoot,
-    block: compact.Block,
-
-    fn create(
-        allocator: Allocator,
-        retained: *Bytes,
-        wanted: Digest,
-        root: compiler.CheckedRoot,
-    ) Allocator.Error!*Entry {
-        const entry = try allocator.create(Entry);
-        errdefer allocator.destroy(entry);
-        const size = try compact.measure(allocator, root.value);
-        const block = try allocator.alignedAlloc(u8, compact.alignment, size);
-        errdefer allocator.free(block);
-        var kept = root;
-        kept.value = try compact.copy(allocator, root.value, block);
-        entry.* = .{
-            .allocator = allocator,
-            .retained = retained,
-            .key = wanted,
-            .root = kept,
-            .block = block,
-        };
-        _ = retained.fetchAdd(block.len, .monotonic);
-        return entry;
-    }
-
-    fn retain(self: *Entry) void {
-        const prior = self.references.fetchAdd(1, .monotonic);
-        assert(prior != 0 and prior != std.math.maxInt(usize));
-    }
-
-    fn release(self: *Entry) void {
-        const prior = self.references.fetchSub(1, .acq_rel);
-        assert(prior != 0);
-        if (prior != 1) return;
-        _ = self.retained.fetchSub(self.block.len, .monotonic);
-        self.allocator.free(self.block);
-        self.allocator.destroy(self);
-    }
-};
-
 pub const Lease = struct {
-    entry: ?*Entry,
+    entry: ?*storage_types.Block,
     owned: ?compiler.ExportedSource,
     view: compiler.CheckedRoot,
 
@@ -141,106 +94,50 @@ pub const Lease = struct {
     }
 };
 
-pub const Lock = struct {
-    state: std.atomic.Mutex = .unlocked,
-
-    pub fn acquire(self: *Lock, contended: *Counter) void {
-        if (self.state.tryLock()) return;
-        _ = contended.fetchAdd(1, .monotonic);
-        while (!self.state.tryLock()) std.atomic.spinLoopHint(); // tiger: event-loop
-    }
-
-    pub fn release(self: *Lock) void {
-        self.state.unlock();
-    }
-};
+pub const Lock = storage_types.Lock;
 
 pub const Lookup = enum { deciding, probing };
 
 pub const Exports = struct {
-    allocator: Allocator,
+    storage: *storage_types.Storage,
     checker: Digest,
-    lock: Lock = .{},
-    entries: [capacity]?*Entry = @splat(null),
-    next: usize = 0,
-    hits: Counter = .init(0),
-    misses: Counter = .init(0),
-    evictions: Counter = .init(0),
-    contended: Counter = .init(0),
-    retained: Bytes = .init(0),
 
-    pub const capacity = 4;
-
-    pub fn init(allocator: Allocator) Exports {
-        return .{ .allocator = allocator, .checker = checker() };
-    }
-
-    pub fn deinit(self: *Exports) void {
-        for (&self.entries) |*held| {
-            const entry = held.* orelse continue;
-            held.* = null;
-            entry.release();
-        }
-        self.* = undefined;
-    }
+    pub const capacity = storage_types.Storage.export_slots;
 
     pub fn statistics(self: *const Exports) Statistics {
+        const counts = self.storage.counters(.exports);
         return .{
-            .hits = self.hits.load(.monotonic),
-            .misses = self.misses.load(.monotonic),
-            .evictions = self.evictions.load(.monotonic),
-            .contended = self.contended.load(.monotonic),
-            .retained_bytes = self.retained.load(.monotonic),
+            .hits = counts.hits.load(.monotonic),
+            .misses = counts.misses.load(.monotonic),
+            .evictions = counts.evictions.load(.monotonic),
+            .refusals = counts.refusals.load(.monotonic),
+            .contended = counts.contended.load(.monotonic),
+            .indexed_bytes = counts.indexed.load(.monotonic),
+            .retained_bytes = counts.retained.load(.monotonic),
         };
     }
 
-    fn slot(self: *const Exports, wanted: Digest) ?usize {
-        for (self.entries, 0..) |candidate, index| {
-            const entry = candidate orelse continue;
-            if (std.mem.eql(u8, &entry.key, &wanted)) return index;
-        }
-        return null;
-    }
-
-    fn find(self: *Exports, wanted: Digest, lookup: Lookup) ?*Entry {
-        self.lock.acquire(&self.contended);
-        defer self.lock.release();
-        const index = self.slot(wanted) orelse {
-            if (lookup == .deciding) _ = self.misses.fetchAdd(1, .monotonic);
-            return null;
-        };
-        const entry = self.entries[index].?;
-        entry.retain();
-        _ = self.hits.fetchAdd(1, .monotonic);
-        return entry;
-    }
-
-    fn holds(self: *Exports, wanted: Digest) bool {
-        self.lock.acquire(&self.contended);
-        defer self.lock.release();
-        return self.slot(wanted) != null;
-    }
-
-    fn insert(self: *Exports, entry: *Entry) ?*Entry {
-        self.lock.acquire(&self.contended);
-        defer self.lock.release();
-        if (self.slot(entry.key) != null) return entry;
-        const evicted = self.entries[self.next];
-        self.entries[self.next] = entry;
-        self.next = (self.next + 1) % capacity;
-        if (evicted != null) _ = self.evictions.fetchAdd(1, .monotonic);
-        return evicted;
+    fn find(self: *Exports, wanted: Digest, lookup: Lookup) ?*storage_types.Block {
+        return self.storage.find(.exports, wanted, lookup == .deciding);
     }
 
     fn keep(self: *Exports, wanted: Digest, root: compiler.CheckedRoot) void {
-        if (self.holds(wanted)) return;
-        const entry = Entry.create(self.allocator, &self.retained, wanted, root) catch return;
-        if (self.insert(entry)) |dropped| dropped.release();
+        if (self.storage.holds(.exports, wanted)) return;
+        const work = self.storage.work(.exports);
+        const size = compact.measure(work, root.value) catch return self.storage.refuse(.exports);
+        const block = self.storage.allocate(.exports, wanted, size) orelse return;
+        const kept = block.value(.exports);
+        kept.* = root;
+        kept.value = compact.copy(work, root.value, block.payload(.exports)) catch {
+            self.storage.refuse(.exports);
+            return block.release();
+        };
+        self.storage.publish(block);
     }
 };
 
-fn borrowed(entry: *Entry) Lease {
-    return .{ .entry = entry, .owned = null, .view = entry.root };
+fn borrowed(entry: *storage_types.Block) Lease {
+    return .{ .entry = entry, .owned = null, .view = entry.value(.exports).* };
 }
 
 pub fn lease(scratch: Allocator, root: *const artifact.Admitted, policy: Policy) !Lease {
@@ -281,7 +178,7 @@ pub fn copied(
     const wanted = key(exports.checker, root.identity, policy);
     const entry = exports.find(wanted, .deciding) orelse return null;
     defer entry.release();
-    return try compact.owning(a, entry.root.value);
+    return try compact.owning(a, entry.value(.exports).value);
 }
 
 pub const copy = compact.owning;
