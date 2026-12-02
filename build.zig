@@ -46,7 +46,7 @@ pub fn build(b: *std.Build) void {
         host_modules,
         runtime_modules,
     );
-    const baseline = configureBaseline(b, host_modules);
+    const baseline = configureBaseline(b, options, host_modules);
     configureEconomy(b, options, host_modules, runtime_modules, baseline);
     const sessions = configureSessions(b, options, dependencies, host_modules, publication);
     const driver = configureDriver(b, host_modules, runtime_modules, baseline);
@@ -537,6 +537,7 @@ fn authenticatedSource(
     declareEnvironment(b, admission, &fetch_environment);
     admission.setEnvironmentVariable("ZIG_GLOBAL_CACHE_DIR", ".");
     admission.expectStdOutEqual(package.hash ++ "\n");
+    _ = admission.captureStdErr(.{});
     admission.has_side_effects = true;
     const snapshot = b.addSystemCommand(&.{ "tar", "-xzf" });
     // Hash only extraction inputs, not caller run IDs or unrelated credentials.
@@ -928,7 +929,7 @@ const Baseline = struct {
     native_baseline: *std.Build.Module,
 };
 
-fn configureBaseline(b: *std.Build, host_modules: HostModules) Baseline {
+fn configureBaseline(b: *std.Build, options: Options, host_modules: HostModules) Baseline {
     const baseline_hash = "kosmos-8.0.0-vcJNB7_PDwCsxCmIN8VIVZsi9fW8qHX7Y5xesXeS6Kn5";
     const revision = "62279bce8e916e7fe613fe4575b3bc12e530596f";
     const baseline_fetch = b.addSystemCommand(&.{
@@ -962,12 +963,18 @@ fn configureBaseline(b: *std.Build, host_modules: HostModules) Baseline {
     baseline_unpack.addFileArg2(verified.path(b, "p/" ++ baseline_hash ++ ".tar.gz"), .{});
     baseline_unpack.addArgs(&.{ "--strip-components=1", "--no-same-owner", "-C" });
     const baseline_source = baseline_unpack.addOutputDirectoryArg2("native-baseline", .{});
+    const historical = authenticatedSource(b, null, options.package.horos_historical);
+    const historical_data = b.createModule(.{
+        .root_source_file = historical.path(b, "src/data/root.zig"),
+        .target = host_modules.target,
+        .optimize = host_modules.host_mode,
+    });
     const native_baseline = b.createModule(.{ .root_source_file = baseline_source.path(
         b,
         "src/interpreter_v2/stable_session.zig",
     ), .target = host_modules.target, .optimize = host_modules.host_mode, .imports = &.{.{
         .name = "horos_data",
-        .module = host_modules.source_data,
+        .module = historical_data,
     }} });
 
     return .{ .native_baseline = native_baseline };

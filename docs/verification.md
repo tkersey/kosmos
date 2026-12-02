@@ -379,8 +379,12 @@ the generic evaluator's complete allocation history.
 
 The build fetches the hash-pinned Kosmos `62279bce8e916e7fe613fe4575b3bc12e530596f`
 archive only as the independent evaluator for differential comparisons and
-benchmarks. Both use the selected Horos admission/codec module; the historical
-guest evaluator and its storage/lifecycle code are immutable. The build does not
+benchmarks. The historical guest evaluator, its storage and lifecycle code are
+immutable, and it compiles against its own pinned Horos data module
+(`horos_historical` in `build.zig.zon`, Horos `d79310b`), whose opcode set ends
+at 47. A newer Horos therefore never has to be patched into it. Comparisons pass
+images, arguments, responses and checkpoints as bytes; the one typed value that
+crosses, a cancellation reason, is rebuilt by tag in `lifecycle_tests.zig`. The build does not
 import the historical test root. Passing reference-engine tests would not qualify
 the new engine. The table witnesses build one image for both evaluators and retain both execution
 paths, all boundary inputs and restore assertions.

@@ -7,6 +7,10 @@
         .url = "https://github.com/tkersey/horos/archive/d79310bb9a75f6693828ca2a4af0b6bacac8475a.tar.gz",
         .hash = "horos-9.0.0-flclaAlGXwAdqS16S9ij4BcDe7ATSavi_X3JX9EsDEup",
     },
+    .horos_historical = .{
+        .url = "https://github.com/tkersey/horos/archive/d79310bb9a75f6693828ca2a4af0b6bacac8475a.tar.gz",
+        .hash = "horos-9.0.0-flclaAlGXwAdqS16S9ij4BcDe7ATSavi_X3JX9EsDEup",
+    },
     .dependencies = .{
         .horos = .{
             .url = "https://github.com/tkersey/horos/archive/d79310bb9a75f6693828ca2a4af0b6bacac8475a.tar.gz",

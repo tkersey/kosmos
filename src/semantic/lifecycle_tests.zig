@@ -8,6 +8,13 @@ const base = @import("../base/session.zig");
 const native = @import("native_baseline");
 const a = std.testing.allocator;
 const support = @import("test_support.zig");
+const HistoricalReason = @typeInfo(@TypeOf(native.Session.cancel)).@"fn".param_types[1].?;
+
+fn historical(reason: data.invocation.Reason) HistoricalReason {
+    return switch (reason) {
+        inline else => |payload, tag| @unionInit(HistoricalReason, @tagName(tag), payload),
+    };
+}
 const Command = union(enum) {
     initialize: []const u8,
     step,
@@ -88,7 +95,7 @@ fn compare(
         .initialize => {},
         .step => try guest.step(),
         .resume_yield => try guest.resumeYield(),
-        .cancel => |reason| try guest.cancel(reason),
+        .cancel => |reason| try guest.cancel(historical(reason)),
         .answer => |value| {
             var pending = try guest.pendingRequest(a);
             defer pending.deinit();
