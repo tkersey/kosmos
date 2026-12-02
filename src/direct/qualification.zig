@@ -7,7 +7,7 @@ pub const artifact_sha256 = hex(
     "330818900ade50de582a25a712c6df4653565cec094422e9b9da1e21f8d6fa6d",
 );
 pub const test_artifact_sha256 = hex(
-    "1f66818e955d0a9a28809a1a7018954918a5a4037870a10161059985665ed0a8",
+    "92ca98c1b3eef27530938c72cc726f9ab6feeae512a8392f60e76c5f7109b1bd",
 );
 
 fn hex(comptime value: []const u8) artifact.Digest {
