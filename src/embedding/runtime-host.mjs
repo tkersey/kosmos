@@ -63,14 +63,19 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
   if (limits !== undefined) kernel.setLimits(limits);
   if (issuer !== null) kernel.attachOwner(issuer);
   const handles = new Map();
-  const holds = new Map();
+  const attempts = new Map();
   let sequence = 0n;
   let admitting = Promise.resolve();
 
   function retain(token, identity, meter = null) {
     const id = crypto.randomUUID();
-    handles.set(id, { token, identity, meter, busy: false, pending: null });
+    handles.set(id, { token, identity, meter, busy: false, pending: null, attempts: new Set(), hold: null, failure: null });
     return id;
+  }
+
+  function retire(id, entry) {
+    handles.delete(id);
+    for (const attempt of entry.attempts) attempts.delete(attempt);
   }
 
   function lookup(id, kind) {
@@ -118,10 +123,10 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     return admitted;
   }
 
-  function hold(session, entry, turn) {
+  function hold(entry, turn) {
     const gate = Promise.withResolvers();
     gate.promise.catch(() => undefined);
-    holds.set(turn.key.sequence, { session, entry, pair: pairText(turn.pair), gate });
+    entry.hold = { attempt: turn.key.sequence, gate };
     return gate.promise;
   }
 
@@ -132,24 +137,29 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     if (issuer === null || u64(key.issuer) !== issuer || attempt === 0n || attempt > sequence || !named) {
       throw kosmosError("WORLD_SETTLEMENT_INVALID", "Verdict does not name an attempt of this host");
     }
-    const held = holds.get(attempt);
-    if (!held) return "settled";
+    const issued = attempts.get(attempt);
+    if (!issued) return "settled";
     if (verdict.verdict === "suspended" || (verdict.verdict === "incomplete" && verdict.detail === origin)) return "held";
-    if (verdict.verdict !== "incomplete" && (verdict.pair && hex(verdict.pair)) !== held.pair) {
+    if (verdict.verdict !== "incomplete" && (verdict.pair && hex(verdict.pair)) !== issued.pair) {
       throw kosmosError("WORLD_SETTLEMENT_INVALID", "Verdict names another executing pair");
     }
-    if (verdict.verdict === "agreement") {
-      holds.delete(attempt);
+    const { session, entry } = issued;
+    const held = entry.hold?.attempt === attempt ? entry.hold : null;
+    if (verdict.verdict === "agreement" || (verdict.verdict === "incomplete" && held === null)) {
+      attempts.delete(attempt);
+      entry.attempts.delete(attempt);
+      if (held === null) return "settled";
+      entry.hold = null;
       held.gate.resolve();
       return "released";
     }
     if (verdict.pair) kernel.fence(verdict.pair);
-    kernel.discard(held.entry.token);
-    holds.delete(attempt);
-    handles.delete(held.session);
-    held.gate.reject(verdict.verdict === "mismatch"
+    kernel.discard(entry.token);
+    entry.failure = verdict.verdict === "mismatch"
       ? kosmosError("WORLD_CERTIFICATION_MISMATCH", "Replay disagreed; restore from a retained checkpoint")
-      : kosmosError("WORLD_CERTIFICATION_INCOMPLETE", "Replay cannot verify this turn; restore from a retained checkpoint"));
+      : kosmosError("WORLD_CERTIFICATION_INCOMPLETE", "Replay cannot verify this turn; restore from a retained checkpoint");
+    retire(session, entry);
+    entry.hold?.gate.reject(entry.failure);
     return "discarded";
   }
 
@@ -161,17 +171,18 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     }
   }
 
-  async function deliver(session, entry) {
+  async function deliver(entry) {
     const turn = entry.pending;
     if (turn.record === undefined) turn.record = kernel.evidence(entry.token, turn.key);
     if (turn.record !== null) {
       const event = { ...entry.identity, key: turn.key, pair: turn.pair, record: turn.record.slice() };
       if (holdRequests && turn.output !== undefined && decodeOutcome(turn.output).kind === "requested") {
-        turn.settlement ??= hold(session, entry, turn);
+        turn.settlement ??= hold(entry, turn);
         await Promise.all([turn.settlement, sinkDelivery(event)]);
       } else {
         await sinkDelivery(event);
       }
+      if (entry.failure) throw entry.failure;
     } else if (!turn.error) {
       throw kosmosError("WORLD_CAPTURE_MISSING", "Armed drive produced no evidence");
     }
@@ -187,18 +198,21 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     try {
       const value = request.value === undefined || typeof request.value === "string" ? request.value : copyBytes(request.value);
       const selected = await capture({ ...entry.identity, drive: Object.freeze({ ...request, value }) });
+      if (entry.failure) throw entry.failure;
       if (!selected) return charged(entry, () => kernel.drive(entry.token, request));
       const info = kernel.runtimeInfo(entry.token);
       const key = Object.freeze({ issuer, sequence: ++sequence });
       kernel.arm(entry.token, key);
       const turn = { key, pair: info.fenced ? null : info.pair };
+      attempts.set(key.sequence, { session, entry, pair: pairText(turn.pair) });
+      entry.attempts.add(key.sequence);
       entry.pending = turn;
       try {
         turn.output = charged(entry, () => kernel.drive(entry.token, request));
       } catch (error) {
         turn.error = error;
       }
-      return await deliver(session, entry);
+      return await deliver(entry);
     } finally {
       entry.busy = false;
     }
@@ -235,13 +249,13 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
         return drive(request.session, entry, request);
       case "checkpoint": {
         const state = charged(entry, () => kernel.checkpoint(entry.token, request));
-        if (request.transfer) handles.delete(request.session);
+        if (request.transfer) retire(request.session, entry);
         return state;
       }
       case "close":
       case "discard":
         kernel[request.op](entry.token);
-        handles.delete(request.session);
+        retire(request.session, entry);
         return;
     }
     throw invalidRequest();
@@ -253,7 +267,7 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     entry.busy = true;
     try {
       if (limits !== undefined) kernel.setLimits(limits);
-      return await deliver(session, entry);
+      return await deliver(entry);
     } finally {
       entry.busy = false;
     }

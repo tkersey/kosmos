@@ -297,22 +297,27 @@ record, guest, KAR and replayer verdict in the embedder.
 
 With `holdRequests`, an armed drive that publishes an external request keeps its
 output private until the sink accepts the record and the embedder calls
-`host.settle(key, verdictBytes)` with a matching agreement. Supply the 130 bytes
+`host.settle(key, verdictBytes)` with that turn's agreement. Supply the 130 bytes
 from replaying the record under the event's guest and runtime, natively or with
-a `replay` request. An exhausted verdict, or an incomplete verdict for origin
-(the replay ran an interpreter other than the record's pair), returns `"held"`.
-Agreement requires the issuer, sequence and full producing pair and returns
-`"released"`. A mismatch naming the same pair, or naming none for a turn that
-ran on base, fences a named pair, discards the session and returns
-`"discarded"`; the waiting drive rejects with `WORLD_CERTIFICATION_MISMATCH`.
-Every other incomplete verdict means the record can never agree: the session is
-discarded without a fence, `"discarded"` is returned and the drive rejects with
-`WORLD_CERTIFICATION_INCOMPLETE`. Either way the requester restores from a
-checkpoint it retained. If the fence or the discard throws, the hold and the
-session remain and the same settlement can be repeated. Settling an issued key
-that is no longer held returns `"settled"` and changes nothing, so a retried
-delivery cannot publish twice.
-Only the embedder has the settlement method. Unarmed requests return directly.
+a `replay` request. Settle every armed turn, held or not: a verdict for any issued
+attempt of a live session counts. It must name the attempt's issuer and sequence,
+and any pair it names must be the turn's full producing pair. An exhausted
+verdict, or an incomplete verdict for origin (the replay ran an interpreter other
+than the record's), returns `"held"` and leaves the attempt open. Agreement on the
+held turn returns `"released"` without waiting for verdicts on earlier turns. A
+mismatch on any turn of the session, naming its pair or none for a turn that ran
+on base, fences a named pair, discards the session and returns `"discarded"`; a
+held request or delivery still pending on it rejects with
+`WORLD_CERTIFICATION_MISMATCH`. Any other incomplete verdict on the held turn means
+it can never agree: the session is discarded without a fence, `"discarded"` is
+returned and the drive rejects with `WORLD_CERTIFICATION_INCOMPLETE`. Either way
+the requester restores from a checkpoint it retained. The same incomplete verdict
+on a turn that is not held ends that attempt and returns `"settled"`. If the fence
+or the discard throws, the session, its attempts and any hold remain, and the same
+settlement can be repeated. Settling an attempt already decided, or one whose
+session was closed, discarded or transferred, returns `"settled"` and changes
+nothing, so a retried delivery cannot publish twice. Only the embedder has the
+settlement method. Unarmed requests return directly.
 Other armed outputs return after sink acceptance. A sink failure reaches the
 requester as `WORLD_CAPTURE_UNDELIVERED` without the sink's error. The capture
 policy receives its own copy of the drive's payload. While capture, sink
