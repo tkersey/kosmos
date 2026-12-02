@@ -12,6 +12,7 @@ const read = @import("../interpreter_v2/operands.zig").read;
 const profile = @import("profile.zig");
 const ops = @import("ops.zig");
 const Values = @import("../interpreter_v2/values.zig").Values;
+const ElementOffsets = @import("../interpreter_v2/element_offsets.zig").ElementOffsets;
 const LiteralLease = @import("../interpreter_v2/literal.zig").Lease;
 const projection = @import("../interpreter_v2/value_projection.zig");
 const protocol = data.invocation;
@@ -69,6 +70,7 @@ pub const Session = struct {
     uses: data.traits.Facts,
     value_facts: data.admission.SchemaFacts,
     store: heap.Store,
+    offsets: ElementOffsets,
     frames: bindings.Frames,
     roots: g.Roots = .{},
     status: g.Status = .active,
@@ -103,6 +105,7 @@ pub const Session = struct {
         }
         pub fn rollback(self: *Transaction) void {
             const session = self.issuer;
+            session.offsets.clear();
             session.frames.rollback(session.store.nodes.items.len);
             session.store.rollback();
             session.roots = self.roots;
@@ -203,6 +206,7 @@ pub const Session = struct {
         self.collection_remaining -|= 1;
         if (self.terminal != null or self.status != .active or self.collection_remaining == 0) {
             try self.store.collectWith(self.roots, &self.frames);
+            try self.offsets.prune(self.store.blob_alive.items);
             // Amortize a complete graph/cache scan over its physical extent.
             // Quiescent boundaries still reclaim immediately. This private
             // cadence changes neither logical work nor checkpoint contents.
@@ -267,6 +271,7 @@ pub const Session = struct {
             .facts = self.value_facts,
             .traits = self.uses,
             .aggregate_storage = .structured,
+            .offsets = &self.offsets,
         };
     }
 
@@ -478,6 +483,7 @@ pub const Session = struct {
             .value_facts = core.admitted().schemaFacts(),
             .frames = frames,
             .store = .{ .allocator = allocator },
+            .offsets = .{ .allocator = allocator },
         };
     }
 
@@ -550,6 +556,7 @@ pub const Session = struct {
         var temporary = self.step_scratch.promote(self.allocator);
         temporary.deinit();
         self.edge_values.deinit(self.allocator);
+        self.offsets.deinit();
         self.frames.deinit();
         self.store.deinit();
         self.flow.deinit();
