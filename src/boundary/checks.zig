@@ -50,6 +50,7 @@ const Lineages = lineage_checks.Lineages;
 pub const Ledger = struct {
     allocator: Allocator,
     storage: Storage,
+    drop: ?*const fn (*Storage) void = null,
     exports: ?Exports = null,
     lineages: ?Lineages = null,
     references: std.atomic.Value(usize) = .init(1),
@@ -83,6 +84,7 @@ pub const Ledger = struct {
         self.* = .{
             .allocator = allocator,
             .storage = .{ .allocator = allocator, .bytes_max = bytes_max },
+            .drop = Storage.clear,
             .exports = .{ .storage = &self.storage, .checker = checker },
             .lineages = .{ .storage = &self.storage, .checker = checker },
         };
@@ -115,7 +117,7 @@ pub const Ledger = struct {
         const prior = self.references.fetchSub(1, .acq_rel);
         assert(prior != 0);
         if (prior != 1) return;
-        if (self.exports != null) self.storage.clear();
+        if (self.drop) |drop| drop(&self.storage);
         self.allocator.destroy(self);
     }
 
