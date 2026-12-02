@@ -299,30 +299,65 @@ With `holdRequests`, an armed drive that publishes an external request keeps its
 output private until the sink accepts the record and the embedder calls
 `host.settle(key, verdictBytes)` with that turn's agreement. Supply the 130 bytes
 from replaying the record under the event's guest and runtime, natively or with
-a `replay` request. Settle every armed turn, held or not: a verdict for any issued
-attempt of a live session counts. It must name the attempt's issuer and sequence,
-and any pair it names must be the turn's full producing pair. An exhausted
-verdict, or an incomplete verdict for origin (the replay ran an interpreter other
-than the record's), returns `"held"` and leaves the attempt open. Agreement on the
-held turn returns `"released"` without waiting for verdicts on earlier turns. A
-mismatch on any turn of the session, naming its pair or none for a turn that ran
-on base, fences a named pair, discards the session and returns `"discarded"`; a
-held request or delivery still pending on it rejects with
-`WORLD_CERTIFICATION_MISMATCH`. Any other incomplete verdict on the held turn means
-it can never agree: the session is discarded without a fence, `"discarded"` is
-returned and the drive rejects with `WORLD_CERTIFICATION_INCOMPLETE`. Either way
-the requester restores from a checkpoint it retained. The same incomplete verdict
-on a turn that is not held ends that attempt and returns `"settled"`. If the fence
-or the discard throws, the session, its attempts and any hold remain, and the same
-settlement can be repeated. Settling an attempt already decided, or one whose
-session was closed, discarded or transferred, returns `"settled"` and changes
-nothing, so a retried delivery cannot publish twice. Only the embedder has the
-settlement method. Unarmed requests return directly.
-Other armed outputs return after sink acceptance. A sink failure reaches the
-requester as `WORLD_CAPTURE_UNDELIVERED` without the sink's error. The capture
-policy receives its own copy of the drive's payload. While capture, sink
-delivery or settlement is pending, further session mutations reject with
-`WORLD_CAPTURE_PENDING`. After an extraction or sink failure the embedder can call
+a `replay` request. Settle every armed turn, held or not. A verdict must name the
+attempt's issuer and sequence, and any pair it names must be the turn's full
+producing pair. Only the embedder has the settlement method. Unarmed requests
+return directly, and other armed outputs return after sink acceptance. `settle`
+returns one of five outcomes:
+
+- `"held"`: an exhausted verdict, an incomplete verdict for origin (the replay ran
+  an interpreter other than the record's), or any incomplete verdict on a turn
+  that is not held, while the turn's session is live or a checkpoint or session
+  here descends from the turn. The attempt stays open, so a later verdict for it
+  still counts.
+- `"released"`: agreement on the held turn. It does not wait for verdicts on
+  earlier turns.
+- `"discarded"`: a mismatch on a turn whose session is live here, or any other
+  incomplete verdict on the held turn, which can never agree.
+- `"orphaned"`: a mismatch on a turn whose session is no longer live here because
+  it was closed, discarded or transferred, or on a turn that already agreed.
+- `"settled"`: nothing changed. This covers agreement on a turn that is not held,
+  an incomplete or exhausted verdict on a turn nothing here descends from, and
+  every repeat of a verdict that already returned an outcome, so a retried
+  delivery cannot publish twice.
+
+A mismatch fences the pair it names; one for a turn that ran on base names none.
+A mismatch, or the incomplete verdict that fails a held turn, also fails everything
+on this host that descends from the turn: its session if still live, each
+checkpoint taken after the turn, whether by a `checkpoint` request or in a drive
+outcome, each session restored here from such a checkpoint, and their later
+checkpoints and restorations in turn. Failed sessions are discarded, and a held
+request or delivery pending on one rejects with `WORLD_CERTIFICATION_MISMATCH` or
+`WORLD_CERTIFICATION_INCOMPLETE`. Restoring a failed checkpoint here rejects with
+the same error. The requester restores from a checkpoint taken before the turn.
+
+The host records a failure before it fences or discards anything. If a fence or a
+discard throws, `settle` throws, and the next settlement or request first
+completes the recorded fences and discards, then proceeds. A failed session never
+releases its request. Retrying the verdict that threw returns its outcome once,
+and later repeats return `"settled"`.
+
+The host recognizes its own checkpoints by a non-cryptographic fingerprint of
+their length and bytes, taken when it returns the checkpoint. It fingerprints a
+checkpoint only while an armed turn that the checkpoint descends from is
+unsettled, and drops the fingerprint once those turns agree. A failed
+checkpoint's fingerprint stays for the host's lifetime. Equal bytes always match.
+Distinct bytes that happen to share a fingerprint can only make a restored session
+descend from more turns than it does, so it may be refused or discarded, never
+spared. A turn left open keeps the fingerprints of the checkpoints after it, so
+settling every armed turn bounds them. A session restored from bytes the host
+never fingerprinted descends from nothing here.
+
+The embedder still owns three things. It authenticates the record, guest, KAR and
+replayer verdict. It fences the pair in every other kernel instance or host with
+`fence(pair)`. After `"discarded"` or `"orphaned"`, it treats as failed every
+checkpoint taken after the turn that it restored, or could restore, on another
+host: it discards sessions restored from one there and does not restore it again.
+
+A sink failure reaches the requester as `WORLD_CAPTURE_UNDELIVERED` without the
+sink's error. The capture policy receives its own copy of the drive's payload.
+While capture, sink delivery or settlement is pending, further session mutations
+reject with `WORLD_CAPTURE_PENDING`. After an extraction or sink failure the embedder can call
 `host.retryCapture(session, limits?)` to finish the same delivery and obtain
 the original drive result. Updated limits allow retrying an output-capacity
 failure. Sequences start at one per host. A sink can deduplicate by attempt key

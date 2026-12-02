@@ -1,4 +1,4 @@
-import { Reader, UTF8, body, frame, field, concat, natural, copyBytes, digest, same } from "./wire.mjs";
+import { Reader, UTF8, body, frame, frameView, field, concat, natural, copyBytes, digest, same } from "./wire.mjs";
 import { decodeSchema, validateValue } from "./values.mjs";
 import { kosmosError } from "./errors.mjs";
 export { validateValue } from "./values.mjs";
@@ -72,6 +72,12 @@ export function decodeOutcome(bytes) {
     default: throw new Error("InvalidTag");
   }
   reader.finish(); return result;
+}
+export function outcomeCheckpoint(bytes) {
+  const reader = new Reader(frameView("ABL_PKO3", bytes), true);
+  const tag = reader.natural();
+  if (tag > 6n) throw new Error("InvalidTag");
+  return tag > 2n ? null : reader.optional(() => reader.fieldView());
 }
 export async function decodeRequest(bytes) {
   const encoded = body("ABL_ERQ3", bytes), reader = new Reader(encoded);

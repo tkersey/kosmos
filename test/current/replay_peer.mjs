@@ -117,10 +117,22 @@ async function prepareHost(kosmos, kernel, fields, state) {
   return { host, prepared, session, next };
 }
 
+async function expectFenced(host, fields, live) {
+  const later = await host.handle({ op: "prepare", ...fields });
+  const info = await host.handle({ op: "runtimeInfo", handle: later });
+  assert.deepEqual([info.executor, info.fenced], ["base", true]);
+  for (const prepared of [live, later]) await host.handle({ op: "release", prepared });
+}
+
+function altered(files, peer, replay, prepared, label, event, path, mutation) {
+  const record = files.mutate(mutation, path);
+  return peer.compare(label + "-" + mutation, { ...event, record }, replay.replayBytes(prepared, record)).native;
+}
+
 async function exerciseRequests(kosmos, kernel, fields, files, peer, replay, prepared, packaged, leaf) {
   const { host, session, prepared: live, next } = await prepareHost(kosmos, kernel, fields);
   const names = ["example/resource-acquire", "example/resource-use", "example/resource-release"];
-  let executions = 0, options = {}, prior, recovery, compiled = 0n;
+  let executions = 0, options = {}, prior, recovery, final, compiled = 0n;
   async function receive(bytes) {
     const outcome = kosmos.decodeOutcome(bytes);
     if (outcome.kind === "requested") {
@@ -141,6 +153,7 @@ async function exerciseRequests(kosmos, kernel, fields, files, peer, replay, pre
       const done = await driving.result;
       assert.equal(done.kind, "completed");
       assert.deepEqual(done.value, Uint8Array.of(42, 0, 0, 0, 0, 0, 0, 0));
+      final = { event, path };
       break;
     }
     await held(host, session, () => executions, index);
@@ -180,7 +193,11 @@ async function exerciseRequests(kosmos, kernel, fields, files, peer, replay, pre
   assert.ok(compiled > 0n);
   assert.equal(executions, 3);
   await host.handle({ op: "close", session });
-  await host.handle({ op: "release", prepared: live });
+  const closed = altered(files, peer, replay, prepared, "closed", final.event, final.path, "end");
+  assert.deepEqual([closed[0], closed[17]], [1, 7]);
+  assert.equal(host.settle(final.event.key, closed), "orphaned");
+  assert.equal(host.settle(final.event.key, closed), "settled");
+  await expectFenced(host, fields, live);
   return recovery;
 }
 
@@ -199,16 +216,6 @@ async function checkMutation(kosmos, kernel, fields, files, peer, replay, prepar
   assert.equal(native[0], 1);
   assert.equal(native[17], { end: 7, outcome: 2, reply: 2 }[mutation], mutation + " mismatch field");
   await held(host, session, () => executions, 0);
-  for (const operation of ["fence", "discard"]) {
-    const original = kosmos.Kernel.prototype[operation];
-    kosmos.Kernel.prototype[operation] = () => { throw new Error(operation + " unavailable"); };
-    try {
-      assert.throws(() => host.settle(event.key, native), { message: operation + " unavailable" });
-    } finally {
-      kosmos.Kernel.prototype[operation] = original;
-    }
-    await held(host, session, () => executions, 0);
-  }
   const rejected = assert.rejects(driving.result, mismatch);
   assert.equal(host.settle(event.key, native), "discarded");
   await rejected;
@@ -269,39 +276,106 @@ async function checkLost(kosmos, kernel, fields, files, peer, replay, prepared, 
   for (const prepared of [live, later]) await host.handle({ op: "release", prepared });
 }
 
-async function checkEarlierTurns(kosmos, kernel, fields, files, peer, replay, prepared) {
+async function checkEarlierTurns(kosmos, kernel, fields, files, peer, replay, prepared, failing) {
   const { host, session, prepared: live, next } = await prepareHost(kosmos, kernel, fields);
-  const earlier = [];
-  for (const label of ["lost", "end"]) {
-    const driving = next({ quantum: 1 }, bytes => kosmos.decodeOutcome(bytes).kind);
-    const event = await driving.event;
-    assert.equal(await driving.result, "progressed");
-    const { path } = peer.compare("earlier-" + label, event, replay.replayBytes(prepared, event.record));
-    const record = files.mutate(label, path);
-    const { native } = peer.compare("earlier-" + label + "-altered", { ...event, record }, replay.replayBytes(prepared, record));
-    earlier.push({ key: event.key, native });
+  const label = "earlier-" + (failing ?? "open");
+  const first = next({ quantum: 1 }, bytes => kosmos.decodeOutcome(bytes).kind);
+  const earlier = await first.event;
+  assert.equal(await first.result, "progressed");
+  const { path } = peer.compare(label, earlier, replay.replayBytes(prepared, earlier.record));
+  const lost = altered(files, peer, replay, prepared, label, earlier, path, "lost");
+  const end = altered(files, peer, replay, prepared, label, earlier, path, "end");
+  assert.deepEqual([lost[0], lost[17], end[0], end[17]], [2, 2, 1, 7]);
+  const other = failing === null ? null : await host.handle({ op: "start", prepared: live });
+  let second = null;
+  if (other !== null) {
+    const turn = next({ quantum: 1 }, bytes => kosmos.decodeOutcome(bytes).kind, other);
+    const event = await turn.event;
+    assert.equal(await turn.result, "progressed");
+    const { path } = peer.compare(label + "-other", event, replay.replayBytes(prepared, event.record));
+    second = { key: event.key, end: altered(files, peer, replay, prepared, label + "-other", event, path, "end") };
   }
-  const [lost, altered] = earlier;
-  assert.deepEqual([lost.native[0], lost.native[17]], [2, 2]);
-  assert.deepEqual([altered.native[0], altered.native[17]], [1, 7]);
   let executions = 0;
   const driving = next({}, () => executions++);
   const event = await driving.event;
-  const { native } = peer.compare("earlier-held", event, replay.replayBytes(prepared, event.record));
+  const { native } = peer.compare(label + "-held", event, replay.replayBytes(prepared, event.record));
   assert.equal(native[0], 0);
   await held(host, session, () => executions, 0);
-  assert.equal(host.settle(lost.key, lost.native), "settled");
-  await held(host, session, () => executions, 0);
   const rejected = assert.rejects(driving.result, mismatch);
-  assert.equal(host.settle(altered.key, altered.native), "discarded");
+  if (failing === null) {
+    assert.equal(host.settle(earlier.key, lost), "held");
+    await held(host, session, () => executions, 0);
+    assert.equal(host.settle(earlier.key, end), "discarded");
+  } else {
+    const original = kosmos.Kernel.prototype[failing];
+    kosmos.Kernel.prototype[failing] = () => { throw new Error(failing + " unavailable"); };
+    try {
+      assert.throws(() => host.settle(earlier.key, end), { message: failing + " unavailable" });
+      assert.throws(() => host.settle(second.key, second.end), { message: failing + " unavailable" });
+    } finally {
+      kosmos.Kernel.prototype[failing] = original;
+    }
+    await setImmediate();
+    assert.equal(executions, 0, "a failed " + failing + " released the held request");
+    assert.equal(host.settle(event.key, native), "settled");
+    await rejected;
+    await assert.rejects(host.handle({ op: "runtimeInfo", handle: other }), { code: "WORLD_HANDLE_INVALID" });
+    assert.equal(host.settle(earlier.key, end), "discarded");
+    assert.equal(host.settle(second.key, second.end), "discarded");
+    assert.equal(host.settle(second.key, second.end), "settled");
+  }
   await rejected;
+  assert.equal(host.settle(earlier.key, end), "settled");
+  assert.equal(host.settle(earlier.key, lost), "settled");
   assert.equal(host.settle(event.key, native), "settled");
   assert.equal(executions, 0);
   await assert.rejects(host.handle({ op: "runtimeInfo", handle: session }), { code: "WORLD_HANDLE_INVALID" });
-  const later = await host.handle({ op: "prepare", ...fields });
-  const info = await host.handle({ op: "runtimeInfo", handle: later });
-  assert.deepEqual([info.executor, info.fenced], ["base", true]);
-  for (const prepared of [live, later]) await host.handle({ op: "release", prepared });
+  await expectFenced(host, fields, live);
+}
+
+async function checkDiscarded(kosmos, kernel, fields, files, peer, replay, prepared) {
+  const { host, session, prepared: live, next } = await prepareHost(kosmos, kernel, fields);
+  const turn = next({ quantum: 1 }, bytes => kosmos.decodeOutcome(bytes));
+  const event = await turn.event;
+  const outcome = await turn.result;
+  assert.equal(outcome.kind, "progressed");
+  const { path } = peer.compare("discarded", event, replay.replayBytes(prepared, event.record));
+  const end = altered(files, peer, replay, prepared, "discarded", event, path, "end");
+  await host.handle({ op: "discard", session });
+  assert.equal(host.settle(event.key, end), "orphaned");
+  assert.equal(host.settle(event.key, end), "settled");
+  await assert.rejects(host.handle({ op: "restore", prepared: live, state: outcome.state }), mismatch);
+  await expectFenced(host, fields, live);
+}
+
+async function checkTransferred(kosmos, kernel, fields, files, peer, replay, prepared) {
+  const { host, session, prepared: live, next } = await prepareHost(kosmos, kernel, fields);
+  const before = await host.handle({ op: "checkpoint", session });
+  const turn = next({ quantum: 1 }, bytes => kosmos.decodeOutcome(bytes).kind);
+  const event = await turn.event;
+  assert.equal(await turn.result, "progressed");
+  const { path } = peer.compare("transferred", event, replay.replayBytes(prepared, event.record));
+  const end = altered(files, peer, replay, prepared, "transferred", event, path, "end");
+  const after = await host.handle({ op: "checkpoint", session, transfer: true });
+  const restored = await host.handle({ op: "restore", prepared: live, state: after });
+  let executions = 0;
+  const driving = next({}, () => executions++, restored);
+  const continued = await driving.event;
+  const { native } = peer.compare("transferred-held", continued, replay.replayBytes(prepared, continued.record));
+  assert.equal(native[0], 0);
+  await held(host, restored, () => executions, 0);
+  const rejected = assert.rejects(driving.result, mismatch);
+  assert.equal(host.settle(event.key, end), "orphaned");
+  assert.equal(host.settle(continued.key, native), "settled");
+  await rejected;
+  assert.equal(host.settle(event.key, end), "settled");
+  assert.equal(executions, 0);
+  await assert.rejects(host.handle({ op: "runtimeInfo", handle: restored }), { code: "WORLD_HANDLE_INVALID" });
+  await assert.rejects(host.handle({ op: "restore", prepared: live, state: after }), mismatch);
+  const retained = await host.handle({ op: "restore", prepared: live, state: before });
+  assert.equal((await host.handle({ op: "runtimeInfo", handle: retained })).executor, "base");
+  await host.handle({ op: "discard", session: retained });
+  await expectFenced(host, fields, live);
 }
 
 async function checkSlices(kosmos, fields, files, peer, replay, prepared) {
@@ -350,7 +424,10 @@ export async function checkResourceReplay(kosmos, kernel, fields, files, runtime
   writeFileSync(packaged, runtime);
   const recovery = await exerciseRequests(kosmos, kernel, fields, files, peer, replay, prepared, packaged, leaf);
   await checkLost(kosmos, kernel, fields, files, peer, replay, prepared, recovery);
-  await checkEarlierTurns(kosmos, kernel, fields, files, peer, replay, prepared);
+  for (const failing of [null, "fence", "discard"])
+    await checkEarlierTurns(kosmos, kernel, fields, files, peer, replay, prepared, failing);
+  await checkDiscarded(kosmos, kernel, fields, files, peer, replay, prepared);
+  await checkTransferred(kosmos, kernel, fields, files, peer, replay, prepared);
   for (const field of ["end", "outcome", "reply"])
     await checkMutation(kosmos, kernel, fields, files, peer, replay, prepared, packaged, recovery, field);
   await checkSlices(kosmos, fields, files, peer, replay, prepared);

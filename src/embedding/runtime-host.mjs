@@ -1,7 +1,7 @@
 import { Kernel } from "./kernel.mjs";
-import { decodeOutcome, decodeVerdict } from "./codec.mjs";
+import { decodeOutcome, decodeVerdict, outcomeCheckpoint } from "./codec.mjs";
 import { kosmosError } from "./errors.mjs";
-import { copyBytes, hex, u64 } from "./wire.mjs";
+import { copyBytes, fingerprint, hex, u64 } from "./wire.mjs";
 
 const operations = {
   prepare: [["guest", "artifact"], []],
@@ -64,18 +64,140 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
   if (issuer !== null) kernel.attachOwner(issuer);
   const handles = new Map();
   const attempts = new Map();
+  const lineage = new Map();
+  const fences = new Map();
+  const doomed = new Set();
   let sequence = 0n;
   let admitting = Promise.resolve();
 
-  function retain(token, identity, meter = null) {
+  function descent() {
+    return { session: null, open: new Set(), blocked: 0, children: [], records: [], head: 0, failedAt: null, failure: null };
+  }
+
+  function retain(token, identity, meter = null, line = descent()) {
     const id = crypto.randomUUID();
-    handles.set(id, { token, identity, meter, busy: false, pending: null, attempts: new Set(), hold: null, failure: null });
+    const entry = { id, token, identity, meter, busy: false, pending: null, line, hold: null, failure: null };
+    line.session = entry;
+    handles.set(id, entry);
     return id;
   }
 
-  function retire(id, entry) {
-    handles.delete(id);
-    for (const attempt of entry.attempts) attempts.delete(attempt);
+  function retire(entry) {
+    handles.delete(entry.id);
+    entry.line.session = null;
+    progress(entry.line);
+  }
+
+  function unsettled(line) {
+    return line.open.size !== 0 || line.blocked !== 0;
+  }
+
+  function failed(record) {
+    return record.line.failedAt !== null && record.line.failedAt <= record.mark;
+  }
+
+  function progress(line) {
+    if (line.session === null && line.head === line.records.length && line.children.length === 0) {
+      for (const attempt of line.open) attempts.delete(attempt.sequence);
+      line.open.clear();
+    }
+    if (line.blocked !== 0) return;
+    const floor = line.open.size === 0 ? sequence + 1n : line.open.values().next().value.sequence;
+    const limit = line.failedAt !== null && line.failedAt < floor ? line.failedAt : floor;
+    while (line.head < line.records.length && line.records[line.head].mark < limit) {
+      forget(line.records[line.head]);
+      line.records[line.head] = null;
+      line.head += 1;
+    }
+    if (line.head * 2 > line.records.length) {
+      line.records = line.records.slice(line.head);
+      line.head = 0;
+    }
+    const released = line.children.filter(link => link.mark < limit);
+    if (released.length === 0) return;
+    line.children = line.children.filter(link => link.mark >= limit);
+    for (const link of released) {
+      link.line.blocked -= 1;
+      progress(link.line);
+    }
+  }
+
+  function issue(sequence, line, pair) {
+    const attempt = { sequence, line, pair, failure: null, outcome: null };
+    line.open.add(attempt);
+    attempts.set(sequence, attempt);
+  }
+
+  function forget(record) {
+    const records = lineage.get(record.print);
+    records.delete(record);
+    if (records.size === 0) lineage.delete(record.print);
+  }
+
+  function remember(entry, state) {
+    if (state === null || !unsettled(entry.line)) return;
+    const record = { line: entry.line, mark: sequence, print: fingerprint(state) };
+    entry.line.records.push(record);
+    const records = lineage.get(record.print) ?? new Set();
+    records.add(record);
+    lineage.set(record.print, records);
+  }
+
+  function published(entry, output, outcome = undefined) {
+    if (unsettled(entry.line)) remember(entry, outcome === undefined ? outcomeCheckpoint(output) : outcome.state ?? null);
+    return output;
+  }
+
+  function agree(attempt) {
+    attempts.delete(attempt.sequence);
+    attempt.line.open.delete(attempt);
+    progress(attempt.line);
+  }
+
+  function doom(line, at, failure) {
+    if (line.failedAt !== null && line.failedAt <= at) return;
+    line.failedAt = at;
+    line.failure ??= failure;
+    if (line.session !== null) {
+      line.session.failure ??= failure;
+      doomed.add(line.session);
+    }
+    for (const link of line.children) {
+      if (link.mark >= at) doom(link.line, 0n, failure);
+    }
+  }
+
+  function fail(attempt, verdict) {
+    const mismatch = verdict.verdict === "mismatch";
+    attempt.failure = mismatch
+      ? kosmosError("WORLD_CERTIFICATION_MISMATCH", "Replay disagreed; restore from a retained checkpoint")
+      : kosmosError("WORLD_CERTIFICATION_INCOMPLETE", "Replay cannot verify this turn; restore from a retained checkpoint");
+    attempt.outcome = attempt.line?.session ? "discarded" : "orphaned";
+    if (mismatch && verdict.pair) fences.set(hex(verdict.pair), verdict.pair);
+    attempts.set(attempt.sequence, attempt);
+    if (attempt.line === null) return;
+    attempt.line.open.delete(attempt);
+    doom(attempt.line, attempt.sequence, attempt.failure);
+    progress(attempt.line);
+  }
+
+  function finish() {
+    for (const [text, pair] of fences) {
+      kernel.fence(pair);
+      fences.delete(text);
+    }
+    for (const session of doomed) {
+      kernel.discard(session.token);
+      doomed.delete(session);
+      retire(session);
+      session.hold?.gate.reject(session.failure);
+    }
+  }
+
+  function reported(attempt) {
+    const outcome = attempt.outcome;
+    attempt.outcome = "settled";
+    return outcome;
   }
 
   function lookup(id, kind) {
@@ -108,6 +230,7 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     if (approved !== runtimeSha256) {
       throw kosmosError("WORLD_RUNTIME_UNAPPROVED", "Policy did not approve this runtime");
     }
+    finish();
     try {
       const token = kernel.prepareRuntime({ guest, artifact, expectedSha256: approved, approvedRoots: [approved] });
       return retain(token, identity);
@@ -121,6 +244,22 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     const admitted = admitting.then(() => admit(request));
     admitting = admitted.catch(() => undefined);
     return admitted;
+  }
+
+  function restore(request) {
+    const state = lineage.size === 0 ? request.state : copyBytes(request.state);
+    const records = lineage.size === 0 ? undefined : lineage.get(fingerprint(state));
+    const { token, identity } = lookup(request.prepared, "prepared");
+    for (const record of records ?? []) {
+      if (failed(record)) throw record.line.failure;
+    }
+    const session = kernel.restore(token, state, request);
+    const line = descent();
+    for (const record of records ?? []) {
+      line.blocked += 1;
+      record.line.children.push({ line, mark: record.mark });
+    }
+    return retain(session, identity, kernel.metered(), line);
   }
 
   function hold(entry, turn) {
@@ -138,29 +277,31 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
       throw kosmosError("WORLD_SETTLEMENT_INVALID", "Verdict does not name an attempt of this host");
     }
     const issued = attempts.get(attempt);
-    if (!issued) return "settled";
-    if (verdict.verdict === "suspended" || (verdict.verdict === "incomplete" && verdict.detail === origin)) return "held";
-    if (verdict.verdict !== "incomplete" && (verdict.pair && hex(verdict.pair)) !== issued.pair) {
+    if (issued?.failure) {
+      finish();
+      return reported(issued);
+    }
+    const open = verdict.verdict === "suspended" || (verdict.verdict === "incomplete" && verdict.detail === origin);
+    if (issued && !open && verdict.verdict !== "incomplete" && (verdict.pair && hex(verdict.pair)) !== issued.pair) {
       throw kosmosError("WORLD_SETTLEMENT_INVALID", "Verdict names another executing pair");
     }
-    const { session, entry } = issued;
-    const held = entry.hold?.attempt === attempt ? entry.hold : null;
-    if (verdict.verdict === "agreement" || (verdict.verdict === "incomplete" && held === null)) {
-      attempts.delete(attempt);
-      entry.attempts.delete(attempt);
-      if (held === null) return "settled";
-      entry.hold = null;
-      held.gate.resolve();
-      return "released";
+    const holding = issued?.line?.session?.hold?.attempt === attempt;
+    if (verdict.verdict === "mismatch" || (verdict.verdict === "incomplete" && !open && holding)) {
+      const failing = issued ?? { sequence: attempt, line: null, pair: null, failure: null, outcome: null };
+      fail(failing, verdict);
+      finish();
+      return reported(failing);
     }
-    if (verdict.pair) kernel.fence(verdict.pair);
-    kernel.discard(entry.token);
-    entry.failure = verdict.verdict === "mismatch"
-      ? kosmosError("WORLD_CERTIFICATION_MISMATCH", "Replay disagreed; restore from a retained checkpoint")
-      : kosmosError("WORLD_CERTIFICATION_INCOMPLETE", "Replay cannot verify this turn; restore from a retained checkpoint");
-    retire(session, entry);
-    entry.hold?.gate.reject(entry.failure);
-    return "discarded";
+    finish();
+    const current = attempts.get(attempt);
+    if (verdict.verdict !== "agreement") return current ? "held" : "settled";
+    const session = current?.line.session ?? null;
+    const held = session?.hold?.attempt === attempt ? session.hold : null;
+    if (current) agree(current);
+    if (held === null) return "settled";
+    session.hold = null;
+    held.gate.resolve();
+    return "released";
   }
 
   async function sinkDelivery(event) {
@@ -176,7 +317,7 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     if (turn.record === undefined) turn.record = kernel.evidence(entry.token, turn.key);
     if (turn.record !== null) {
       const event = { ...entry.identity, key: turn.key, pair: turn.pair, record: turn.record.slice() };
-      if (holdRequests && turn.output !== undefined && decodeOutcome(turn.output).kind === "requested") {
+      if (holdRequests && turn.output !== undefined && (turn.outcome ??= decodeOutcome(turn.output)).kind === "requested") {
         turn.settlement ??= hold(entry, turn);
         await Promise.all([turn.settlement, sinkDelivery(event)]);
       } else {
@@ -188,24 +329,24 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     }
     entry.pending = null;
     if (turn.error) throw turn.error;
-    return turn.output;
+    return published(entry, turn.output, turn.outcome);
   }
 
-  async function drive(session, entry, request) {
+  async function drive(entry, request) {
     if (!capture) return charged(entry, () => kernel.drive(entry.token, request));
     if (request.value !== undefined && typeof request.value !== "string") request.value = copyBytes(request.value);
     entry.busy = true;
     try {
       const value = request.value === undefined || typeof request.value === "string" ? request.value : copyBytes(request.value);
       const selected = await capture({ ...entry.identity, drive: Object.freeze({ ...request, value }) });
+      finish();
       if (entry.failure) throw entry.failure;
-      if (!selected) return charged(entry, () => kernel.drive(entry.token, request));
+      if (!selected) return published(entry, charged(entry, () => kernel.drive(entry.token, request)));
       const info = kernel.runtimeInfo(entry.token);
       const key = Object.freeze({ issuer, sequence: ++sequence });
       kernel.arm(entry.token, key);
       const turn = { key, pair: info.fenced ? null : info.pair };
-      attempts.set(key.sequence, { session, entry, pair: pairText(turn.pair) });
-      entry.attempts.add(key.sequence);
+      issue(key.sequence, entry.line, pairText(turn.pair));
       entry.pending = turn;
       try {
         turn.output = charged(entry, () => kernel.drive(entry.token, request));
@@ -220,6 +361,7 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
 
   async function handle(message) {
     const request = readRequest(message);
+    finish();
     switch (request.op) {
       case "prepare":
         return prepare(request);
@@ -229,14 +371,12 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
         return lookup(request.session, "session").meter;
       case "replay":
         return kernel.replayBytes(lookup(request.prepared, "prepared").token, request.record, request.budget);
-      case "start":
-      case "restore": {
+      case "start": {
         const { token, identity } = lookup(request.prepared, "prepared");
-        const session = request.op === "start"
-          ? kernel.start(token, request.initialArgs, request)
-          : kernel.restore(token, request.state, request);
-        return retain(session, identity, kernel.metered());
+        return retain(kernel.start(token, request.initialArgs, request), identity, kernel.metered());
       }
+      case "restore":
+        return restore(request);
       case "release":
         kernel.releasePrepared(lookup(request.prepared, "prepared").token);
         handles.delete(request.prepared);
@@ -246,22 +386,24 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     if (entry.busy || entry.pending) throw kosmosError("WORLD_CAPTURE_PENDING", "Session has a capture in progress");
     switch (request.op) {
       case "drive":
-        return drive(request.session, entry, request);
+        return drive(entry, request);
       case "checkpoint": {
         const state = charged(entry, () => kernel.checkpoint(entry.token, request));
-        if (request.transfer) retire(request.session, entry);
+        remember(entry, state);
+        if (request.transfer) retire(entry);
         return state;
       }
       case "close":
       case "discard":
         kernel[request.op](entry.token);
-        retire(request.session, entry);
+        retire(entry);
         return;
     }
     throw invalidRequest();
   }
 
   async function retryCapture(session, limits) {
+    finish();
     const entry = lookup(session, "session");
     if (entry.busy || !entry.pending) throw kosmosError("WORLD_CAPTURE_UNAVAILABLE", "No failed capture to retry");
     entry.busy = true;

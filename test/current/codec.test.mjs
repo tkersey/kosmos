@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { runInNewContext } from "node:vm";
 import { createHash } from "node:crypto";
-import { copyBytes, natural, concat, field, frame, body, Reader } from "../../src/embedding/wire.mjs";
-import { decodeRequest, encodeResult, decodeOutcome, validateValue } from "../../src/embedding/codec.mjs";
+import { copyBytes, natural, concat, field, frame, body, Reader, fingerprint } from "../../src/embedding/wire.mjs";
+import { decodeRequest, encodeResult, decodeOutcome, validateValue, outcomeCheckpoint } from "../../src/embedding/codec.mjs";
 
 test("byte ownership uses intrinsic brands and rejects shared mutable backing", () => {
   const foreign = runInNewContext("new Uint8Array([1, 2, 3])");
@@ -23,6 +23,32 @@ function request() {
   const digest = createHash("sha256").update("boundary.effect-request/v3\0").update(binding).digest();
   return frame("ABL_ERQ3", concat(binding, digest));
 }
+test("outcome checkpoints are read in place and fingerprints separate every byte and length", () => {
+  const state = frame("ABL_PST3", Uint8Array.of(1, 2, 3, 4, 5));
+  for (const [tag, rest] of [[0, []], [1, [field(request())]], [2, []]]) {
+    const published = frame("ABL_PKO3", concat(natural(tag), Uint8Array.of(1), field(state), ...rest));
+    const view = outcomeCheckpoint(published);
+    assert.deepEqual(view, decodeOutcome(published).state);
+    assert.equal(view.buffer, published.buffer);
+    const shifted = concat(Uint8Array.of(9, 9, 9), published).subarray(3);
+    assert.deepEqual(outcomeCheckpoint(shifted), view);
+    assert.equal(outcomeCheckpoint(frame("ABL_PKO3", concat(natural(tag), Uint8Array.of(0), ...rest))), null);
+  }
+  assert.equal(outcomeCheckpoint(frame("ABL_PKO3", concat(natural(3), field(Uint8Array.of(7))))), null);
+  assert.throws(() => outcomeCheckpoint(frame("ABL_PKO3", natural(7))), /InvalidTag/);
+  const base = new Uint8Array(67).map((_, i) => i * 7);
+  const prints = new Set([fingerprint(base)]);
+  for (let at = 0; at < base.length; at++) {
+    for (let bit = 0; bit < 8; bit++) {
+      const flipped = base.slice();
+      flipped[at] ^= 1 << bit;
+      prints.add(fingerprint(flipped));
+    }
+  }
+  for (let length = 0; length < base.length; length++) prints.add(fingerprint(base.subarray(0, length)));
+  assert.equal(prints.size, 1 + base.length * 9);
+  assert.equal(fingerprint(base.subarray(3)), fingerprint(base.slice(3)));
+});
 test("request hashes and typed replies survive caller mutation across async hashing", async () => {
   const bytes = request(), pending = decodeRequest(bytes);
   bytes.fill(255);
