@@ -153,6 +153,7 @@ certifier, keyed by pair.
 - `finite W6 publication and projection grants meter exactly under ahead-of-time code` (`ahead_tests.zig`)
 - `the compiled fuzz corpus agrees with base under ahead-of-time code and covers each exit`,
   `every exit leaves T's validated live rows in the window under ahead-of-time code` (`ahead_corpus_tests.zig`)
+- `an unapproved root with compiled-in code is refused exactly as without it` (`ahead_admission_tests.zig`)
 - `the ahead-of-time compiler identity frames the tier identity, Zig version and mode` (`ahead_tests.zig`)
 - `no compiled-path source loads code or maps memory executable` (`ahead_tests.zig`)
 - `the ahead-of-time pair differs from T's and each certifies W6 agreement on its own pair`,
@@ -176,8 +177,9 @@ certifier, keyed by pair.
   which fills every dead window slot at each exit, records the rolling (block,
   transitions) trace on both tiers, and runs `src/compiled/ahead_tests.zig` and
   `src/compiled/ahead_certification_tests.zig`. `zig build check-ahead-corpus`
-  compiles the fuzz corpus's tables in trapped form with no root and runs
-  `src/compiled/ahead_corpus_tests.zig`. Each runs in its own lane, and
+  compiles the fuzz corpus's tables and the unapproved Kosmos 9.3.0 core in trapped
+  form and runs `src/compiled/ahead_corpus_tests.zig` and
+  `src/compiled/ahead_admission_tests.zig`. Each runs in its own lane, and
   `zig build check-ahead` runs both.
 - `zig build ahead-bench` installs the selected root's ahead-of-time replay and
   benchmark (`screen-replay`, `screen-sample`; forms `base`, `t`, `t2`, `a`).
