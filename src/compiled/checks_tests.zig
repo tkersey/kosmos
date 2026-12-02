@@ -668,6 +668,7 @@ fn expectColdEqualsPrivate(trial: *const Trial, operation: Operation) !void {
 }
 
 test "a cold shared check fails at the same caller allocation as a private check" {
+    if (!@import("lineage_sweeps").enabled) return error.SkipZigTest;
     var trial: Trial = undefined;
     try trial.init();
     defer trial.deinit();

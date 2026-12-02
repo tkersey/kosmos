@@ -8,6 +8,8 @@ const compiler = @import("../semantic/runtime_compiler.zig");
 const construction = @import("../semantic/construction.zig");
 const artifact = @import("../semantic/artifact.zig");
 const trusted = @import("../semantic/trusted.zig");
+const root_exports = @import("../semantic/root_exports.zig");
+const source_compiler = @import("../semantic/compiler.zig");
 const a = std.testing.allocator;
 const ValidationPolicy = functions.ValidationPolicy;
 const Shared = checks.Checks;
@@ -151,6 +153,40 @@ pub fn scratchLimits(root: []const u8, link: suite.Link) !void {
     while (index <= counting.allocations) : (index = suite.following(index, counting.allocations)) {
         errdefer std.debug.print("private allocation {d}/{d}\n", .{ index, counting.allocations });
         try expectLimited(root, link, shared, index, ample);
+    }
+}
+
+fn evictExport(shared: *Shared, root: *const artifact.Admitted, exported: anytype) !void {
+    const policy = functions.shared(.{}, checks.ledger(shared));
+    try std.testing.expect(root_exports.holds(root, policy));
+    for (0..root_exports.Exports.capacity) |index| {
+        var changed = policy;
+        changed.work += index + 1;
+        root_exports.retain(changed, root.identity, exported);
+    }
+    try std.testing.expect(!root_exports.holds(root, policy));
+}
+
+pub fn evictedExportAncestry(root: []const u8, link: suite.Link) !void {
+    var counting = failing(std.math.maxInt(usize));
+    const ample = try check(null, link, .against, counting.allocator(), .{});
+    try suite.expectOutcome(.{}, ample);
+    var admitted = try artifact.Admitted.init(a, root, artifact.digest(root));
+    defer admitted.deinit();
+    var exported = try source_compiler.exportRoot(a, &admitted, .{});
+    defer exported.deinit();
+    var index: usize = 0;
+    while (index <= counting.allocations) : (index = suite.following(index, counting.allocations)) {
+        errdefer std.debug.print("ancestry allocation {d}/{d}\n", .{ index, counting.allocations });
+        var isolated = failing(index);
+        const private = try check(null, link, .against, isolated.allocator(), .{});
+        const shared = try Shared.create();
+        defer shared.release();
+        try std.testing.expect(try warmParent(shared, root, link, .{}));
+        try evictExport(shared, &admitted, &exported);
+        var limited = failing(index);
+        const scratch = limited.allocator();
+        _ = try expectWarm(shared, link, .against, scratch, .{}, private, ample, true);
     }
 }
 

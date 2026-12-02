@@ -1413,9 +1413,19 @@ fn configureCompiled(
     wasm_modules: WasmModules,
 ) void {
     configureCompiledBenchmark(b, options, dependencies, runtime_modules);
-    const tests = b.addTest(.{ .root_module = publication.sources(b, "test_compiled.zig") });
+    const tests = b.addTest(.{ .root_module = sweptTests(b, publication, false) });
     const run = b.addRunArtifact(tests);
     run.has_side_effects = true;
+    const sweeps = b.addTest(.{
+        .root_module = sweptTests(b, publication, true),
+        .filters = &lineage_sweeps,
+    });
+    const run_sweeps = b.addRunArtifact(sweeps);
+    run_sweeps.has_side_effects = true;
+    b.step(
+        "check-lineage-sweeps",
+        "Sweep private and shared lineage checks over scratch, work and step limits",
+    ).dependOn(&run_sweeps.step);
     const check = b.step("check-compiled", "Check the compiled base executor against the base");
     check.dependOn(&run.step);
     check.dependOn(meteredPublicationWasm(b, options, dependencies, wasm_modules, publication));
@@ -1427,6 +1437,22 @@ fn configureCompiled(
         "check-compiled-lockstep",
         "Check core, compiled and direct in three-way lockstep on the packaged core",
     ).dependOn(&run_lockstep.step);
+}
+
+const lineage_sweeps = [_][]const u8{
+    "shared checks agree with fresh private checks at scratch limits",
+    "private and shared checks agree at every lineage work unit boundary",
+    "a cold shared check fails at the same caller allocation as a private check",
+    "shared ancestry with an evicted root export agrees with private ancestry at scratch limits",
+    "a lineage of 257 identity steps passes a ceiling of 257 steps",
+};
+
+fn sweptTests(b: *std.Build, publication: Publication, enabled: bool) *std.Build.Module {
+    const module = publication.sources(b, "test_compiled.zig");
+    const selection = b.addOptions();
+    selection.addOption(bool, "enabled", enabled);
+    module.addOptions("lineage_sweeps", selection);
+    return module;
 }
 
 fn meteredPublicationWasm(

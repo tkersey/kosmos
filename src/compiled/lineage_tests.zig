@@ -21,6 +21,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const ValidationPolicy = functions.ValidationPolicy;
 const a = std.testing.allocator;
 const lasting = std.heap.page_allocator;
+const sweeps = @import("lineage_sweeps").enabled;
 
 const Backend = struct {
     pub const name = "lineage";
@@ -463,6 +464,7 @@ test "a source export of a retained runtime matches the private export byte for 
 const agreement = @import("shared_validation_tests.zig");
 
 test "shared checks agree with fresh private checks at scratch limits" {
+    if (!sweeps) return error.SkipZigTest;
     const fx = try fixture();
     const links = [_]Link{
         fx.link(0), fx.link(1), fx.link(kinds.len - 1), fx.afterSpecialization(),
@@ -479,6 +481,7 @@ fn budgetLinks(fx: *const Fixture) [kinds.len + specialized_kinds.len]Link {
 }
 
 test "private and shared checks agree at every lineage work unit boundary" {
+    if (!sweeps) return error.SkipZigTest;
     const fx = try fixture();
     for (budgetLinks(fx)) |link| try agreement.workLimits(fx.root, link);
 }
@@ -493,7 +496,7 @@ fn cumulative(costs: construction.UnitCosts) struct { decode: u64, fold: u64 } {
     return .{ .decode = decode, .fold = fold };
 }
 
-test "every lineage accepted at its cumulative work threshold still passes" {
+test "every lineage within the step ceiling accepted at its cumulative work threshold still passes" {
     const thresholds = [_]u64{
         6_971_019, 10_963_670, 14_401_671, 50_852_435, 39_607_028, 56_874_896,
     };
@@ -1377,4 +1380,108 @@ test "a cheap prefix lends no work to a guest specialization" {
     });
     try expectLastUnit(link, below, .{ .failure = "Limit", .reason = "RelationLimit" });
     try expectLastUnit(link, largest, .{});
+}
+
+test "shared ancestry with an evicted root export agrees with private ancestry at scratch limits" {
+    if (!sweeps) return error.SkipZigTest;
+    const fx = try fixture();
+    const links = [_]Link{ fx.link(1), fx.link(kinds.len - 1), fx.afterSpecialization() };
+    for (links) |link| try agreement.evictedExportAncestry(fx.root, link);
+}
+
+fn deriveWithPolicy(
+    output: std.mem.Allocator,
+    parent: []const u8,
+    guest: []const u8,
+    proposal: compiler.RecordProposal,
+    shared: ?*checks.Checks,
+    policy: ValidationPolicy,
+) ![]u8 {
+    const host = try hostOf(shared);
+    defer destroyHost(host);
+    const ancestor = try host.admitRuntime(a, parent, artifact.digest(parent));
+    defer host.releaseRuntime(ancestor) catch @panic("lost ceiling ancestor");
+    return host.deriveRecord(ancestor, output, guest, proposal, policy);
+}
+
+fn nextProposal(arena: std.mem.Allocator, fx: *const Fixture, index: usize) !compiler.RecordProposal {
+    const parent = fx.chain[index];
+    var held = try trusted.Artifact.init(lasting, parent, artifact.digest(parent));
+    defer held.deinit();
+    const guest = try data.program_image.Admitted.decode(lasting, fx.guest);
+    defer guest.deinit();
+    return proposalOf(arena, kinds[index + 1], &held, guest);
+}
+
+test "derivation refuses a rewrite that would pass the step ceiling" {
+    const fx = try fixture();
+    const policy: ValidationPolicy = .{ .steps = 2 };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const within = try nextProposal(arena.allocator(), fx, 0);
+    const child = try deriveWithPolicy(a, fx.chain[0], fx.guest, within, null, policy);
+    defer a.free(child);
+    try expectOutcome(.{}, try privately(standalone, .{ child, policy }));
+    const beyond = try nextProposal(arena.allocator(), fx, 1);
+    for ([_]bool{ false, true }) |sharing| {
+        const shared = if (sharing) try checks.Checks.create() else null;
+        defer if (shared) |held| held.release();
+        const result = deriveWithPolicy(a, fx.chain[1], fx.guest, beyond, shared, policy);
+        try std.testing.expectError(error.Limit, result);
+        try std.testing.expectEqualStrings("RelationLimit", errors.refusal());
+    }
+}
+
+const identity_depth = 257;
+const identity_batch = 16;
+var identities: ?[]const u8 = null;
+
+fn identityLineage() ![]const u8 {
+    if (identities) |bytes| return bytes;
+    const fx = try fixture();
+    var root = try trusted.Artifact.init(lasting, fx.root, artifact.digest(fx.root));
+    defer root.deinit();
+    var exported = try compiler.exportSource(lasting, &root);
+    defer exported.deinit();
+    const module = exported.value.selected.module;
+    const batch: [identity_batch]relation.RecordStep = @splat(.{
+        .successor = module,
+        .rule = .identity,
+    });
+    const policy: ValidationPolicy = .{ .steps = identity_depth };
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    var parent: []const u8 = fx.root;
+    var depth: usize = 0;
+    while (depth < identity_depth) {
+        const count = @min(identity_batch, identity_depth - depth);
+        const proposal: compiler.RecordProposal = .{ .selected = module, .steps = batch[0..count] };
+        const child = try deriveWithPolicy(lasting, parent, fx.guest, proposal, shared, policy);
+        if (depth != 0) lasting.free(parent);
+        parent = child;
+        depth += count;
+    }
+    identities = parent;
+    return parent;
+}
+
+test "a lineage of 257 identity steps is refused at the default step ceiling" {
+    const bytes = try identityLineage();
+    const limited: Outcome = .{ .failure = "Limit", .reason = "RelationLimit" };
+    try expectOutcome(limited, try privately(standalone, .{ bytes, ValidationPolicy{} }));
+    const shared = try checks.Checks.create();
+    defer shared.release();
+    const host = try hostOf(shared);
+    defer destroyHost(host);
+    try expectOutcome(limited, try standalone(host, bytes, .{}));
+}
+
+test "a lineage of 257 identity steps passes a ceiling of 257 steps" {
+    if (!sweeps) return error.SkipZigTest;
+    const bytes = try identityLineage();
+    const policy: ValidationPolicy = .{ .steps = identity_depth };
+    try expectOutcome(.{}, try privately(standalone, .{ bytes, policy }));
+    const below: ValidationPolicy = .{ .steps = identity_depth - 1 };
+    const limited: Outcome = .{ .failure = "Limit", .reason = "RelationLimit" };
+    try expectOutcome(limited, try privately(standalone, .{ bytes, below }));
 }

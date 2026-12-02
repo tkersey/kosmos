@@ -93,7 +93,10 @@ fold gets a fresh allowance, as does checking each step from first to last.
 The first unit that fails determines the refusal. A cheap step gives no credit
 to another step.
 
-By default, `work` is 64,000,000 and `steps` is 256. A cold check spends at most
+By default, `work` is 64,000,000 and `steps` is 256. `derive` refuses with
+`RelationLimit` a rewrite that would take its lineage past `steps`, before it
+builds anything. A lineage accepted under the earlier cumulative work budget still
+passes, for lineages within `steps`. A cold check spends at most
 `(steps + 1) × 2 × work` metered units. Its scratch grows linearly with depth
 for steps of bounded size because all decoded steps stay live in one arena.
 

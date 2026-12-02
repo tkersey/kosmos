@@ -377,6 +377,15 @@ Full-program result, effect-order and checkpoint fixtures remain separate from
 those failure sweeps; former native optimizer paths do not each require replaying
 the generic evaluator's complete allocation history.
 
+`check-lineage-sweeps` is a diagnostic step outside `check-compiled` and every CI
+lane. It runs the slowest lineage sweeps: shared against private checks at every
+sampled scratch limit, at every lineage work unit boundary, a cold shared check
+against a private one at every sampled caller allocation, shared ancestry with the
+parent kept and the root export evicted against private ancestry at every sampled
+scratch limit, and a 257-step identity lineage accepted with `steps = 257`.
+`check-compiled` keeps the cheap half of the ceiling test: the same lineage is
+refused with `RelationLimit` at the default.
+
 The build fetches the hash-pinned Kosmos `62279bce8e916e7fe613fe4575b3bc12e530596f`
 archive only as the independent evaluator for differential comparisons and
 benchmarks. The historical guest evaluator, its storage and lifecycle code are
