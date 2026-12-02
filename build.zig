@@ -2054,9 +2054,14 @@ fn configureForeignChecks(
     plan_probe.addDirectoryArg2(fixtures.rewrites, .{ .make_absolute = true });
     plan_probe.has_side_effects = true;
     plan_probe.expectStdOutMatch("five altered roles refused in wasm");
+    const ancestry = b.addSystemCommand(&.{"node"});
+    ancestry.addFileArg2(b.path("test/current/ancestry_model.mjs"), .{});
+    ancestry.has_side_effects = true;
+    ancestry.expectStdOutMatch("{\"ancestry\":\"agrees\"");
     const check_kernel = b.step("check-kernel", "Check ABI 6 and current native/Node transfer");
     check_kernel.dependOn(&current_check.step);
     check_kernel.dependOn(&plan_probe.step);
+    check_kernel.dependOn(&ancestry.step);
 
     return .{ .current_package_check = current_package_check, .current_check = current_check };
 }
