@@ -195,6 +195,8 @@ const reviewed = [_]Reviewed{
     .{ .file = "activation_slots.zig", .function = "packedGrowthFailure" },
     .{ .file = "frame_layouts.zig", .function = "allocationAttempt" },
     .{ .file = "frame_layouts.zig", .function = "pairAllocationAttempt" },
+    .{ .file = "shared_storage.zig", .function = "work" },
+    .{ .file = "shared_storage.zig", .function = "Workspace" },
 };
 
 fn exempt(unit: *const Unit, token: Ast.TokenIndex) bool {
