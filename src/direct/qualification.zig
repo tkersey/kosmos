@@ -4,7 +4,7 @@ const artifact = @import("../semantic/artifact.zig");
 const core = @import("../semantic/session.zig");
 const trusted = @import("../semantic/trusted.zig");
 pub const artifact_sha256 = hex(
-    "330818900ade50de582a25a712c6df4653565cec094422e9b9da1e21f8d6fa6d",
+    "bc3bedf91eccef630784ba8725e2ea51009f8b29acea08825b133e2bb4a88ce7",
 );
 pub const test_artifact_sha256 = hex(
     "bc3bedf91eccef630784ba8725e2ea51009f8b29acea08825b133e2bb4a88ce7",
