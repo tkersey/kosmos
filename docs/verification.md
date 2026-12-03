@@ -2,16 +2,18 @@
 
 [TigerStyle](https://github.com/tkersey/kosmos/blob/main/docs/tiger-style.md) adds a concurrent development-source gate. Its native
 auditor self-tests and full-source audit of the committed candidate must pass
-along with all existing runtime qualification lanes. `Complete qualification` requires both results.
-Runtime qualification retains its 600-second workflow budget; TigerStyle is
-exempt from that budget and has an independent 10-minute job timeout.
+along with all existing runtime qualification lanes. `Complete qualification` requires both results
+and the `Compiled exhaustive mutation` job.
+Runtime qualification retains its 600-second workflow budget; TigerStyle and the
+exhaustive mutation job are exempt from that budget and have independent 10- and
+30-minute job timeouts.
 
 The native roots preserve the evaluator and language contracts:
 
 - `check-compiled` checks the native compiled executor, including instruction
   refusals against base prefixes. `check-compiled-lockstep` checks the three-way
-  comparison. `check-compiled-exhaustive` is a diagnostic that mutates every
-  record field of the W6 guest's KCI. The [compiled executor checks](compiled-base.md)
+  comparison. `check-compiled-exhaustive` mutates every record field of the W6
+  guest's KCI in its own CI job outside the 600-second budget. The [compiled executor checks](compiled-base.md)
   give the allocation, fuel and mutation coverage.
 - `check-ahead-root`, `check-ahead-corpus` and `check-ahead-approval`: the [ahead-of-time form](compiled-base.md#ahead-of-time-form) of the packaged root against T, of the compiled fuzz corpus against base and T, and of an unapproved and an approved root in the shipped plain form.
 - `check-storage`: current base storage and allocation contracts.
@@ -898,8 +900,8 @@ did not run again under the new attempt's number but with its original start tim
 which precedes the attempt's start. The gate therefore fails, telling the maintainer to
 re-run all jobs, when any `Qualify / ` job started before its attempt or none is listed;
 otherwise it checks elapsed time from the attempt's start against 600 seconds without
-waiting for TigerStyle. The terminal gate requires both the bounded runtime
-qualification and the exempt TigerStyle job to succeed. The 600-second gate is the
+waiting for TigerStyle or the exhaustive mutation job. The terminal gate requires the
+bounded runtime qualification and both exempt jobs to succeed. The 600-second gate is the
 only pass/fail time gate; no cache limit decides qualification. The 20 s limits
 `tools/zig-cache.sh` sets on its own steps and `stop()`'s deadline end only cache work:
 after either fires, no later step in that job saves a compiler cache. The one-minute

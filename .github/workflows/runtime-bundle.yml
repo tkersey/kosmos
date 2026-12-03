@@ -37,6 +37,29 @@ jobs:
         run: bash tools/test-tiger-style.sh
       - name: Verify compiler cache admission
         run: TMPDIR="$RUNNER_TEMP" bash tools/test-zig-cache.sh
+  compiled-exhaustive:
+    name: Compiled exhaustive mutation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      KOSMOS_HOST_TARGET: x86_64-linux.5.10...7.2-gnu.2.31
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: '0.17.1'
+          mirror: https://zigmirror.com
+          use-cache: false
+          use-tool-cache: true
+      - name: Mutate every record field and table extent of the W6 guest KCI
+        run: |
+          zig build check-compiled-exhaustive \
+            -Dtarget="$KOSMOS_HOST_TARGET" -Dcpu=baseline \
+            -Dhost-target="$KOSMOS_HOST_TARGET" -Dhost-cpu=baseline \
+            -Doptimize=safe -Dpackaged-runtime=true --summary all
   qualify:
     name: Qualify / ${{ matrix.lane }}
     strategy:
@@ -370,18 +393,20 @@ jobs:
           test "$elapsed" -le 600
   complete:
     name: Complete qualification
-    needs: [tiger-style, runtime-complete]
+    needs: [tiger-style, runtime-complete, compiled-exhaustive]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require TigerStyle and bounded runtime qualification
+      - name: Require TigerStyle, bounded runtime qualification and the exhaustive mutation
         env:
           TIGER_STYLE: ${{ needs.tiger-style.result }}
           QUALIFICATION: ${{ needs.runtime-complete.result }}
+          EXHAUSTIVE: ${{ needs.compiled-exhaustive.result }}
         run: |
           test "$TIGER_STYLE" = success
           test "$QUALIFICATION" = success
+          test "$EXHAUSTIVE" = success
   cache-retention:
     name: Keep one compiler cache per lane and CPU
     needs: qualify
