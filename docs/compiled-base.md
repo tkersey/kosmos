@@ -123,7 +123,9 @@ An operator compiles approved roots into the product with
 `-Dahead=<absolute directory>` of `<sha256>.kar` files. Configuration refuses any
 other name and the generator refuses a file whose SHA-256 differs from its name.
 Nothing loads code at run time: the registry is a compile-time list of ZON tables,
-keyed by artifact identity and plan digest. `Code.create` binds after lowering and
+keyed by artifact identity and plan digest. The plan digest omits native
+bindings, which the code digest adds: compiled-in code reaches natives through the
+shared arrival as T does. `Code.create` binds after lowering and
 validation, and binds both roles only if every compiled-in table of both roles, the
 layouts and the exit rows equal the local plan; otherwise both roles run on T. The
 comparison walks the validated facts once, with the same walk the generator builds

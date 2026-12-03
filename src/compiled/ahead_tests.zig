@@ -369,7 +369,7 @@ test "a changed lowered element, artifact or plan digest declines both roles to 
     const code = shared.plan.?.code.?;
     const artifact_id = code.artifact.?;
     const projector = code.roleImage(.projector).?;
-    const digest = code.code_digest;
+    const digest = code.plan_digest;
     try std.testing.expect(ahead.bind(artifact_id, digest, code.main, projector) != null);
     const ops = @constCast(code.main.image.ops);
     ops[ops.len - 1].immediate +%= 1;

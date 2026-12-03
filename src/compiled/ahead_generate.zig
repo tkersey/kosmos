@@ -49,7 +49,7 @@ pub fn emit(allocator: std.mem.Allocator, bytes: []const u8, out: *std.Io.Writer
     const helper = try Role.init(allocator, projector);
     const entry: tables.Entry = .{
         .artifact = code.artifact orelse return error.InvalidTranslation,
-        .plan = code.code_digest,
+        .plan = code.plan_digest,
         .main = primary.of(code.main),
         .projector = helper.of(projector),
     };

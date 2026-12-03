@@ -6,6 +6,8 @@ const natives = @import("natives.zig");
 const Role = @import("role_contracts.zig").Role;
 const Digest = [32]u8;
 
+pub const Sealed = struct { plan: Digest, code: Digest };
+
 const Stream = struct {
     hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
     pending: [buffer_size]u8 = undefined,
@@ -92,7 +94,7 @@ pub fn image(
     identity: Digest,
     admitted_bytes: []const u8,
     compiled: *const lower.Compiled,
-) Digest {
+) Sealed {
     var out: Stream = .{};
     out.frame(@tagName(role));
     out.frame(&identity);
@@ -114,18 +116,22 @@ pub fn image(
             out.rows(@typeInfo(@TypeOf(field)).pointer.child, field);
         } else out.number(@TypeOf(field), field);
     }
-    if (natives.seam and compiled.natives.bindings.len != 0) {
-        const bindings = compiled.natives.bindings;
-        out.frame("natives");
-        out.number(u64, bindings.len);
-        for (bindings) |binding| {
-            out.number(u32, binding.function);
-            out.number(u8, @backingInt(binding.kind));
-            for (binding.cost) |cost| out.number(u64, cost);
-            for (binding.parameters) |parameter| out.number(u32, parameter);
-        }
+    if (!natives.seam or compiled.natives.bindings.len == 0) {
+        const digest = out.finish();
+        return .{ .plan = digest, .code = digest };
     }
-    return out.finish();
+    var planned = out;
+    const plan = planned.finish();
+    const bindings = compiled.natives.bindings;
+    out.frame("natives");
+    out.number(u64, bindings.len);
+    for (bindings) |binding| {
+        out.number(u32, binding.function);
+        out.number(u8, @backingInt(binding.kind));
+        for (binding.cost) |cost| out.number(u64, cost);
+        for (binding.parameters) |parameter| out.number(u32, parameter);
+    }
+    return .{ .plan = plan, .code = out.finish() };
 }
 
 pub fn artifact(identity: Digest, images: [5]Digest) Digest {

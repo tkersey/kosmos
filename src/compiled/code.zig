@@ -75,6 +75,7 @@ pub const Code = struct {
     main: *lower.Compiled,
     helpers: ?[4]*lower.Compiled = null,
     reports: [5]verify.Report = @splat(.{ .functions = 0, .blocks = 0, .ops = 0 }),
+    plan_digest: [32]u8 = @splat(0),
     code_digest: [32]u8 = @splat(0),
     literal_bytes: usize = 0,
     retained_bytes: usize = 0,
@@ -139,7 +140,7 @@ pub const Code = struct {
         if (builtin.is_test and !Test.bind_ahead) return null;
         const identity = self.artifact orelse return null;
         const projector = self.roleImage(.projector) orelse return null;
-        return ahead.bind(identity, self.code_digest, self.main, projector);
+        return ahead.bind(identity, self.plan_digest, self.main, projector);
     }
 
     pub fn runners(self: *const Code, eligible: bool) ?ahead.Pair {
@@ -194,7 +195,8 @@ pub const Code = struct {
         var helpers: [4]*lower.Compiled = undefined;
         var count: usize = 0;
         errdefer for (helpers[0..count]) |helper| helper.deinit();
-        var digests: [5][32]u8 = undefined;
+        var plans: [5][32]u8 = undefined;
+        var codes: [5][32]u8 = undefined;
         for (std.enums.values(Role), 0..) |role, i| {
             const admitted = contracts.image(core, role);
             attempt.image = role;
@@ -205,12 +207,18 @@ pub const Code = struct {
                 break :helper next;
             };
             const encoded = contracts.encoded(core.content.value, role);
-            digests[i] = seal.image(role, admitted.identity(), encoded, compiled);
+            const sealed = seal.image(role, admitted.identity(), encoded, compiled);
+            plans[i] = sealed.plan;
+            codes[i] = sealed.code;
         }
         self.projected.store(@intCast(try contracts.machineSchema(core)), .monotonic);
         self.helpers = helpers;
         self.artifact = core.identity;
-        self.code_digest = seal.artifact(core.identity, digests);
+        self.plan_digest = seal.artifact(core.identity, plans);
+        self.code_digest = if (natives.seam)
+            seal.artifact(core.identity, codes)
+        else
+            self.plan_digest;
         self.literal_bytes = @intCast(attempt.extent.bytes);
         self.retained_bytes = owned.budget.live;
         self.peak_bytes = owned.budget.peak;
