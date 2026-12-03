@@ -11,7 +11,20 @@ const Hash = std.crypto.hash.sha2.Sha256;
 const Host = w6.Public.Host;
 const Diagnostics = w6.Public.Diagnostics;
 
-const Workload = enum { w6, chain };
+const Workload = enum {
+    w6,
+    chain,
+    rw6,
+    rchain,
+
+    fn agent(self: Workload) bool {
+        return self == .w6 or self == .rw6;
+    }
+
+    fn rewritten(self: Workload) bool {
+        return self == .rw6 or self == .rchain;
+    }
+};
 const Form = enum { base, t, t2, a };
 const w6_work = [_]u64{ 256, 256, 95, 13, 256, 252, 256, 256, 256, 256, 168 };
 const chain_work = [_]u64{97};
@@ -22,23 +35,53 @@ const Guest = struct {
     kind: Workload,
     image: []const u8,
     initial: []const u8,
+    runtime: ?[]const u8,
 
-    fn load(kind: Workload, arena: std.mem.Allocator) !Guest {
-        return switch (kind) {
-            .w6 => .{ .kind = kind, .image = w6.image, .initial = w6.state },
-            .chain => .{
-                .kind = kind,
-                .image = try workloads.image(arena, .scalar_chain),
-                .initial = try workloads.arguments(arena, .scalar_chain, 0),
-            },
+    fn load(kind: Workload, arena: std.mem.Allocator, runtime: ?[]const u8) !Guest {
+        if (kind.rewritten() != (runtime != null)) return error.Usage;
+        if (kind.agent()) return .{
+            .kind = kind,
+            .image = w6.image,
+            .initial = w6.state,
+            .runtime = runtime,
+        };
+        return .{
+            .kind = kind,
+            .image = try workloads.image(arena, .scalar_chain),
+            .initial = try workloads.arguments(arena, .scalar_chain, 0),
+            .runtime = runtime,
         };
     }
 
     fn work(self: Guest) []const u64 {
+        return if (self.kind.agent()) &w6_work else &chain_work;
+    }
+
+    fn pinned(self: Guest) ?*const [64]u8 {
         return switch (self.kind) {
-            .w6 => &w6_work,
-            .chain => &chain_work,
+            .w6 => w6_hash,
+            .chain => chain_hash,
+            .rw6, .rchain => null,
         };
+    }
+
+    fn prepare(
+        self: Guest,
+        host: *Host,
+        a: std.mem.Allocator,
+        lane: w6.Lane,
+    ) !boundary.Prepared {
+        const kar = self.runtime orelse return w6.prepareLane(host, a, self.image, lane);
+        if (lane == .direct) return error.Usage;
+        if (lane == .compiled) try Diagnostics.Certification.attach(host, 1);
+        var digest: [32]u8 = undefined;
+        Hash.hash(kar, &digest, .{});
+        const runtime = try host.admitRuntime(a, kar, digest);
+        defer host.releaseRuntime(runtime) catch |err| std.debug.panic("runtime: {t}", .{err});
+        const prepared = try host.prepareWithRuntime(a, self.image, runtime, .{});
+        if (lane != .base) return prepared;
+        defer host.releasePrepared(prepared) catch |err| std.debug.panic("{t}", .{err});
+        return Diagnostics.deriveBase(host, prepared);
     }
 };
 
@@ -79,14 +122,14 @@ const Transcript = struct {
         const checkpoint = hex(receipt.state);
         self.hash.update(tag);
         switch (kind) {
-            .w6 => {
+            .w6, .rw6 => {
                 self.hash.update(":");
                 self.hash.update(&checkpoint);
                 self.hash.update(":");
                 self.hash.update(&outcome);
                 self.hash.update(";");
             },
-            .chain => {
+            .chain, .rchain => {
                 var bytes: [8]u8 = undefined;
                 std.mem.writeInt(u64, &bytes, publication.guest_work, .little);
                 self.hash.update(&bytes);
@@ -117,7 +160,7 @@ const Driver = struct {
             .progressed, .completed => .none,
             .yielded => .resume_yield,
             .requested => |pending| reply: {
-                if (self.guest.kind != .w6 or self.next_reply >= w6.replies.len)
+                if (!self.guest.kind.agent() or self.next_reply >= w6.replies.len)
                     return error.UnexpectedRequest;
                 var request = try protocol.decode(protocol.Request, self.a, pending.request);
                 defer request.deinit();
@@ -135,16 +178,14 @@ const Driver = struct {
     }
 
     fn open(self: *Driver) !boundary.Resident {
-        return switch (self.guest.kind) {
-            .w6 => try self.host.restore(
-                self.prepared,
-                self.a,
-                self.guest.initial,
-                boundary.packaged_root,
-                null,
-            ).result,
-            .chain => try self.host.start(self.prepared, self.a, self.guest.initial, null).result,
-        };
+        if (self.guest.kind.agent()) return try self.host.restore(
+            self.prepared,
+            self.a,
+            self.guest.initial,
+            boundary.packaged_root,
+            null,
+        ).result;
+        return try self.host.start(self.prepared, self.a, self.guest.initial, null).result;
     }
 
     fn drive(self: *Driver, comptime timed: bool, sink: *Transcript) !Timing {
@@ -192,11 +233,13 @@ const Driver = struct {
         try self.checkPhysical(resident);
         live = false;
         try self.host.close(resident);
-        if (self.guest.kind == .w6 and self.next_reply != w6.replies.len) return error.UnusedReply;
-        const pinned = if (self.guest.kind == .w6) w6_hash else chain_hash;
+        if (self.guest.kind.agent() and self.next_reply != w6.replies.len)
+            return error.UnusedReply;
         const digest = std.fmt.bytesToHex(sink.hash.finalResult(), .lower);
-        if (!std.mem.eql(u8, &digest, pinned)) return error.ReferenceTranscriptMismatch;
-        return .{ .elapsed = elapsed, .first = first };
+        if (self.guest.pinned()) |pinned| {
+            if (!std.mem.eql(u8, &digest, pinned)) return error.ReferenceTranscriptMismatch;
+        }
+        return .{ .elapsed = elapsed, .first = first, .transcript = digest };
     }
 
     fn checkPhysical(self: *Driver, resident: boundary.Resident) !void {
@@ -239,10 +282,11 @@ const Driver = struct {
     }
 };
 
-const Timing = struct { elapsed: u64, first: u64 };
+const Timing = struct { elapsed: u64, first: u64, transcript: [64]u8 };
 
 const Report = struct {
     digest: [64]u8,
+    transcript: [64]u8,
     elapsed: ?u64 = null,
     first: ?u64 = null,
 };
@@ -258,20 +302,30 @@ fn drive(driver: *Driver, mode: Mode, path: []const u8, batch: usize) !Report {
         defer driver.a.free(expected);
         var elapsed: u64 = 0;
         var first: u64 = 0;
-        for (0..3) |_| _ = try driver.check(false, expected);
+        var transcript = (try driver.check(false, expected)).transcript;
+        for (0..2) |_| {
+            const warm = try driver.check(false, expected);
+            if (!std.mem.eql(u8, &warm.transcript, &transcript)) return error.ByteMismatch;
+        }
         for (0..batch) |_| {
             const timing = try driver.check(true, expected);
+            if (!std.mem.eql(u8, &timing.transcript, &transcript)) return error.ByteMismatch;
             elapsed += timing.elapsed;
             first += timing.first;
         }
-        return .{ .digest = hex(expected), .elapsed = elapsed, .first = first };
+        return .{
+            .digest = hex(expected),
+            .transcript = transcript,
+            .elapsed = elapsed,
+            .first = first,
+        };
     }
     var transcript: Transcript = .{ .raw = .init(driver.a) };
     defer transcript.raw.deinit();
-    _ = try driver.drive(false, &transcript);
+    const timing = try driver.drive(false, &transcript);
     const bytes = transcript.raw.written();
     try std.Io.Dir.cwd().writeFile(driver.io, .{ .sub_path = path, .data = bytes });
-    return .{ .digest = hex(bytes) };
+    return .{ .digest = hex(bytes), .transcript = timing.transcript };
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -282,20 +336,21 @@ pub fn main(init: std.process.Init) !void {
     if (!std.mem.startsWith(u8, args[1], prefix)) return error.Usage;
     const mode = std.meta.stringToEnum(Mode, args[1][prefix.len..]) orelse return error.Usage;
     const timed = mode == .sample;
-    const runtime_sha256 = hex(@import("packaged_runtime").bytes);
-    if (args.len != @as(usize, if (timed) 6 else 5)) return error.Usage;
+    if (args.len < 3) return error.Usage;
     const form = std.meta.stringToEnum(Form, args[3]) orelse return error.Usage;
     const kind = std.meta.stringToEnum(Workload, args[2]) orelse return error.Usage;
-    const guest = try Guest.load(kind, arena);
+    const arity: usize = @as(usize, if (timed) 6 else 5) + @intFromBool(kind.rewritten());
+    if (args.len != arity) return error.Usage;
+    const runtime = try loadRuntime(init.io, arena, kind, args[arity - 1]);
+    const runtime_sha256 = hex(runtime orelse @import("packaged_runtime").bytes);
+    const guest = try Guest.load(kind, arena, runtime);
     var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     const a = safe.allocator();
-    const host = try Host.create(a, .{ .prepared = 2, .resident = 1, .runtime = 0 });
+    const runtimes = @intFromBool(kind.rewritten());
+    const host = try Host.create(a, .{ .prepared = 2, .resident = 1, .runtime = runtimes });
     defer host.destroy() catch @panic("busy host");
-    const lane: w6.Lane = switch (form) {
-        .base => .base,
-        .t, .t2, .a => .compiled,
-    };
-    const prepared = try w6.prepareLane(host, a, guest.image, lane);
+    const lane: w6.Lane = if (form == .base) .base else .compiled;
+    const prepared = try guest.prepare(host, a, lane);
     defer host.releasePrepared(prepared) catch |err| std.debug.panic("release: {t}", .{err});
     if (lane == .compiled and form != .a) try fenceAhead(host, prepared);
     var driver: Driver = .{
@@ -312,7 +367,7 @@ pub fn main(init: std.process.Init) !void {
     if (batch == 0) return error.EmptyBatch;
     var buffer: [16 * 1024]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
-    const report = try drive(&driver, mode, args[args.len - 1], batch);
+    const report = try drive(&driver, mode, args[@as(usize, if (timed) 5 else 4)], batch);
     try std.json.Stringify.value(.{
         .kind = @tagName(mode),
         .workload = args[2],
@@ -325,7 +380,7 @@ pub fn main(init: std.process.Init) !void {
             guest.work().len + 1
         else
             0],
-        .transcript_sha256 = if (kind == .w6) w6_hash else chain_hash,
+        .transcript_sha256 = &report.transcript,
         .raw_sha256 = &report.digest,
         .image_sha256 = &hex(guest.image),
         .runtime_sha256 = &runtime_sha256,
@@ -343,6 +398,16 @@ pub fn main(init: std.process.Init) !void {
 const libc = struct {
     extern "c" fn getpriority(which: c_int, who: c_uint) c_int;
 };
+
+fn loadRuntime(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    kind: Workload,
+    path: []const u8,
+) !?[]const u8 {
+    if (!kind.rewritten()) return null;
+    return try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 28));
+}
 
 fn fenceAhead(host: *Host, prepared: boundary.Prepared) !void {
     const described = try Diagnostics.Certification.describePrepared(host, prepared);
@@ -374,7 +439,7 @@ fn checkHandlers(kind: Workload, rewritten: bool) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = std.testing.allocator;
-    const guest = try Guest.load(kind, arena.allocator());
+    const guest = try Guest.load(kind, arena.allocator(), null);
     const host = try Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 1 });
     defer host.destroy() catch @panic("benchmark host");
     const prepared = if (rewritten)

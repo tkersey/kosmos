@@ -3195,6 +3195,8 @@ fn configureAhead(
         .path = runtime_modules.runtime_source.dirname().path(b, "semantic-core.kar"),
         .name = "-",
     }};
+    const benched = std.mem.concat(b.allocator, AheadRoot, &.{ packaged, roots orelse &.{} }) catch
+        @panic("OOM");
     const bench = b.addExecutable(.{ .name = "ahead-bench", .root_module = b.createModule(.{
         .root_source_file = b.path("bench_ahead.zig"),
         .target = options.target,
@@ -3208,12 +3210,12 @@ fn configureAhead(
                 .target = options.target,
                 .optimize = options.optimize,
             }) },
-            .{ .name = "ahead_registry", .module = aheadRegistry(b, generator, packaged, false) },
+            .{ .name = "ahead_registry", .module = aheadRegistry(b, generator, benched, false) },
         },
     }) });
     bench.root_module.addOptions("compiler_options", dependencies.compiler.ordinary);
     bench.root_module.addOptions("kosmos_selection", dependencies.selection);
-    b.step("ahead-bench", "Install the packaged root's ahead-of-time replay and benchmark")
+    b.step("ahead-bench", "Install the ahead-of-time benchmark for the packaged and -Dahead roots")
         .dependOn(&b.addInstallArtifact(bench, .{}).step);
     configureAheadChecks(b, generator, publication, packaged, roots, options.ahead_symbols);
 }
