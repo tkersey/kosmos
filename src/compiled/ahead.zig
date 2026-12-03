@@ -224,37 +224,20 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
                                 else => return exit.stop(error.InvalidState),
                             }
                         },
-                        .tail_call => if (comptime op.target == f) {
-                            var buffer: [op.operands.len]Word = undefined;
-                            const arguments: Engine.Locals = .{ .words = &buffer };
-                            const looped = .{ e, s, op, frame, frame, arguments, Engine.Stay{} };
-                            const arrival = @call(.always_inline, Engine.replace, looped) catch |err|
+                        .tail_call, .call => {
+                            if (comptime op.code == .tail_call and op.target == f) {
+                                var buffer: [op.operands.len]Word = undefined;
+                                const staged: Engine.Locals = .{ .words = &buffer };
+                                const looped = .{ e, s, op, frame, frame, staged, Engine.Stay{} };
+                                const replaced = @call(.always_inline, Engine.replace, looped);
+                                const arrival = replaced catch |err| return exit.stop(err);
+                                mark(.local_tail);
+                                if (comptime engine.seam) if (!landed(e, exit, arrival)) return;
+                                continue :b label(L, K.functions[f].entry);
+                            }
+                            const arrival = leave(f, e, &words, bid, op) catch |err|
                                 return exit.stop(err);
-                            mark(.local_tail);
-                            if (comptime Engine.seam) switch (e.land(arrival)) {
-                                .callee => {},
-                                .caller => return,
-                                .finished => return exit.stop(.{ .completed = e.returned }),
-                            };
-                            continue :b label(L, K.functions[f].entry);
-                        } else {
-                            const landing = leave(f, e, &words, bid, op) catch |err|
-                                return exit.stop(err);
-                            if (comptime Engine.seam) switch (landing) {
-                                .callee => {},
-                                .caller => return,
-                                .finished => return exit.stop(.{ .completed = e.returned }),
-                            };
-                            return @call(.always_tail, comptime locals[op.target].?, .{ e, exit });
-                        },
-                        .call => {
-                            const landing = leave(f, e, &words, bid, op) catch |err|
-                                return exit.stop(err);
-                            if (comptime Engine.seam) switch (landing) {
-                                .callee => {},
-                                .caller => return,
-                                .finished => return exit.stop(.{ .completed = e.returned }),
-                            };
+                            if (!landed(e, exit, arrival)) return;
                             return @call(.always_tail, comptime locals[op.target].?, .{ e, exit });
                         },
                         else => {
@@ -311,9 +294,9 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
             words: *[width(f)]Word,
             comptime bid: u32,
             comptime op: kci.Op,
-        ) Error!Engine.Landing {
+        ) Error!engine.Arrival {
             const frame: Engine.Locals = .{ .words = words };
-            const arrival = switch (op.code) {
+            return switch (op.code) {
                 .call => arrival: {
                     store(f, e, words, K.spills[bid]);
                     mark(.call);
@@ -328,9 +311,21 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
                 },
                 else => comptime unreachable,
             };
-            if (comptime Engine.seam) return e.land(arrival);
-            e.entering = K.functions[op.target].entry;
-            return .callee;
+        }
+
+        inline fn landed(e: *Engine, exit: *Exit, arrival: engine.Arrival) bool {
+            if (comptime !engine.seam) {
+                e.entering = arrival;
+                return true;
+            }
+            switch (e.land(arrival)) {
+                .callee => return true,
+                .caller => return false,
+                .finished => {
+                    exit.stop(.{ .completed = e.returned });
+                    return false;
+                },
+            }
         }
 
         inline fn stop(
