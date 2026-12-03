@@ -254,16 +254,11 @@ const State = struct {
     builtin_allocator: std.mem.Allocator,
     objects: Objects,
     builtin: ?trusted.Artifact = null,
-    plans: std.ArrayList(Entry) = .empty,
-    plans_max: usize,
-    next_plan: usize = 0,
     certifier: ?u64 = null,
     ledger: *functions.Ledger,
     fences: [fence_capacity]residents.Pair = undefined,
     fence_count: usize = 0,
     saturated: bool = false,
-
-    const Entry = struct { identity: Digest, plan: *session.Plan };
 
     fn permits(self: *const State) code_types.Permits {
         return .{
@@ -311,17 +306,22 @@ const State = struct {
         self: *const State,
         prepared: *const session.Prepared,
     ) session.Error!session.Prepared {
-        if (prepared.realization == .core and try self.admits(prepared)) _ = try prepared.code();
+        const admitted = prepared.realization == .core and try self.admits(prepared);
+        if (admitted) _ = try prepared.code();
         var selected = prepared.*;
         const decided = self.decide(prepared);
         selected.runner = decided.runner();
-        if (decided == .base) selected.force_base = true;
+        if (decided == .base) {
+            selected.force_base = true;
+            selected.pending = admitted and prepared.selection() == .pending;
+        }
         return selected;
     }
 
     fn select(self: *const State, prepared: *session.Prepared) session.Error!void {
         if (prepared.realization != .core) return;
         if (try self.admits(prepared)) return prepared.selectCompiled(self.registry_allocator);
+        if (self.ledger.plans.isolated and prepared.root != .authored) try prepared.construct();
         try prepared.prepareLiterals();
     }
 
@@ -330,27 +330,10 @@ const State = struct {
     }
 
     fn sharePlan(self: *State, prepared: *session.Prepared) !void {
-        assert(self.objects.busy and self.plans_max != 0);
-        const identity = try prepared.runtime.identity();
-        for (self.plans.items) |entry| {
-            if (!std.mem.eql(u8, &entry.identity, &identity)) continue;
-            prepared.plan.?.release();
-            prepared.plan = entry.plan.retain();
-            return;
-        }
-        const plan = try session.Plan.create(self.registry_allocator);
-        errdefer plan.release();
-        const entry: Entry = .{ .identity = identity, .plan = plan };
-        if (self.plans.items.len < self.plans_max) {
-            try self.plans.append(self.registry_allocator, entry);
-        } else {
-            const evicted = &self.plans.items[self.next_plan];
-            evicted.plan.release();
-            evicted.* = entry;
-            self.next_plan = (self.next_plan + 1) % self.plans_max;
-        }
+        assert(self.objects.busy);
+        const plan = try self.ledger.plans.adopt(try trusted.view(&prepared.runtime));
         prepared.plan.?.release();
-        prepared.plan = plan.retain();
+        prepared.plan = plan;
     }
 
     fn prepare(
@@ -413,7 +396,7 @@ pub fn createHost(
     capacities: Capacities,
     replay_capacity: u16,
 ) std.mem.Allocator.Error!*Host {
-    const ledger = try functions.Ledger.create(registry_allocator);
+    const ledger = try functions.Ledger.create(registry_allocator, capacities.prepared);
     errdefer ledger.release();
     return hostWith(
         Host,
@@ -448,7 +431,6 @@ fn hostWith(
     const owner = try registry_allocator.create(State);
     errdefer registry_allocator.destroy(owner);
     owner.* = .{
-        .plans_max = capacities.prepared,
         .registry_allocator = registry_allocator,
         .builtin_allocator = builtin_allocator,
         .ledger = ledger,
@@ -496,8 +478,6 @@ pub fn HostOf(comptime compiler: type) type {
             const owner = self.ownerState();
             const allocator = owner.registry_allocator;
             try owner.objects.deinit(allocator);
-            for (owner.plans.items) |entry| entry.plan.release();
-            owner.plans.deinit(allocator);
             if (owner.builtin) |*runtime| runtime.deinit();
             owner.ledger.release();
             allocator.destroy(owner);
@@ -1042,12 +1022,14 @@ pub fn HostOf(comptime compiler: type) type {
             const selected = try table.resolve(trusted.Artifact, target);
             const resident_held = &held.object.resident;
             try self.authorize(self.ownerState().registry_allocator, selected, policy);
+            const owner = self.ownerState();
             return held.run(resident_held.realizeWithFuel(
                 expected,
                 selected,
                 provenance,
                 publisher,
-                self.ownerState().permits(),
+                owner.permits(),
+                &owner.ledger.plans,
                 fuel,
             ));
         }

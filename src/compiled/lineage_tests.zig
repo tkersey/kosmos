@@ -376,7 +376,7 @@ fn expectResumedChecks(link: Link) !void {
     const expected = try privately(ancestry, .{ link.child, link.parent, ValidationPolicy{} });
     try expectOutcome(.{}, expected);
     const served: u64 = @intFromBool(link.grandparent != null);
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     if (link.grandparent) |known| try retain(shared, link.parent, known, .{});
     const before = statistics(shared);
@@ -387,7 +387,7 @@ fn expectResumedChecks(link: Link) !void {
     try std.testing.expectEqual(before.hits + served, after.hits);
     try std.testing.expectEqual(before.resumes + served, after.resumes);
     try std.testing.expectEqual(before.declines, after.declines);
-    const lone = try checks.Checks.create();
+    const lone = try checks.Checks.create(.{ .plans = 4 });
     defer lone.release();
     if (link.grandparent) |known| try retain(lone, link.parent, known, .{});
     const other = try hostOf(lone);
@@ -412,7 +412,7 @@ fn expectDerivation(kind: Kind, link: Link, guest_bytes: []const u8) !void {
     var held = try trusted.Artifact.init(a, link.parent, artifact.digest(link.parent));
     defer held.deinit();
     const proposal = try proposalOf(arena.allocator(), kind, &held, guest);
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     const cold = try deriveRecord(a, link.parent, guest_bytes, proposal, shared);
     defer a.free(cold);
@@ -449,7 +449,7 @@ fn exportedDigest(bytes: []const u8, shared: ?*checks.Checks) ![32]u8 {
 
 test "a source export of a retained runtime matches the private export byte for byte" {
     const fx = try fixture();
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     for (fx.chain, 0..) |child, index| {
         const expected = try exportedDigest(child, null);
@@ -549,7 +549,7 @@ test "a retained lineage carries no meter into a resumed rewrite" {
     defer a.free(costs.steps);
     const policy: ValidationPolicy = .{ .work = agreement.widest(costs) };
     try std.testing.expect(policy.work < cumulative(costs).fold);
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     const host = try hostOf(shared);
     defer destroyHost(host);
@@ -697,9 +697,9 @@ fn expectForgery(
     errdefer std.debug.print("{t}: {any} {any}\n", .{ forgery, expected, alone });
     try std.testing.expect(expected.failure.len != 0);
     const shared = if (forgery == .prefix)
-        checks.handle(try checks.Ledger.sharingBounded(a, std.math.maxInt(usize)))
+        checks.handle(try checks.Ledger.sharingBounded(a, std.math.maxInt(usize), .{ .plans = 0 }))
     else
-        try checks.Checks.create();
+        try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     if (link.grandparent) |known| try retain(shared, link.parent, known, policy);
     if (forgery == .prefix) try fillLineages(shared, parent);
@@ -755,7 +755,7 @@ test "the step ceiling refuses a lineage before its malformed last delta is read
         const private = try hostOf(null);
         defer destroyHost(private);
         try expectDepthRefusal(private, link, bytes, policy, expected);
-        const shared = try checks.Checks.create();
+        const shared = try checks.Checks.create(.{ .plans = 4 });
         defer shared.release();
         const host = try hostOf(shared);
         defer destroyHost(host);
@@ -779,7 +779,7 @@ test "a retained parent serves only its own policy" {
     };
     for (policies) |policy| {
         const expected = try privately(ancestry, .{ child, parent, policy });
-        const shared = try checks.Checks.create();
+        const shared = try checks.Checks.create(.{ .plans = 4 });
         defer shared.release();
         try retainParent(shared, fx, index, .{});
         const host = try hostOf(shared);
@@ -787,7 +787,7 @@ test "a retained parent serves only its own policy" {
         const hits = statistics(shared).hits;
         try expectOutcome(expected, try ancestry(host, child, parent, policy));
         try std.testing.expectEqual(hits, statistics(shared).hits);
-        const fresh = try checks.Checks.create();
+        const fresh = try checks.Checks.create(.{ .plans = 4 });
         defer fresh.release();
         try retainParent(fresh, fx, index, .{});
         const other = try hostOf(fresh);
@@ -801,7 +801,7 @@ test "a retained parent serves only its own policy" {
 
 test "a lineage keyed by another checker is not served" {
     const fx = try fixture();
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     try retainParent(shared, fx, 2, .{});
     checks.ledger(shared).retained().?.checker[0] ^= 1;
@@ -833,7 +833,7 @@ fn checkWith(shared: *checks.Checks, child: []const u8, policy: ValidationPolicy
 }
 
 fn measuredEntries(fx: *const Fixture) !Sizes {
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     try checkWith(shared, fx.chain[0], .{});
     const ordinary: usize = @intCast(statistics(shared).indexed_bytes);
@@ -890,7 +890,7 @@ test "one byte budget bounds shared checks while readers hold evicted exports an
     const sizes = try measuredEntries(fx);
     const bound = sizes.root * 2 + sizes.ordinary;
     var meter: BudgetMeter = .{ .parent = a, .limit = std.math.maxInt(usize) };
-    const ledger = try checks.Ledger.sharingBounded(meter.allocator(), bound);
+    const ledger = try checks.Ledger.sharingBounded(meter.allocator(), bound, .{ .plans = 0 });
     const shared = checks.handle(ledger);
     defer shared.release();
     try checkWith(shared, fx.chain[0], .{});
@@ -914,7 +914,7 @@ test "the shared byte budget includes overflow cursors for recursively nested va
     for (levels[0 .. levels.len - 1], levels[1..]) |*level, *next| level[0].children = next;
     const tree = Node{ .children = &levels[0] };
     var meter: BudgetMeter = .{ .parent = a, .limit = std.math.maxInt(usize) };
-    const generous = try checks.Ledger.sharing(meter.allocator());
+    const generous = try checks.Ledger.sharing(meter.allocator(), .{ .plans = 0 });
     defer generous.release();
     const work = generous.storage.work(.lineages);
     const size = try compact.measureValue(Node, work, tree);
@@ -931,7 +931,8 @@ test "the shared byte budget includes overflow cursors for recursively nested va
     }
     try std.testing.expectEqual(0, cursor.children.len);
     var tight: BudgetMeter = .{ .parent = a, .limit = std.math.maxInt(usize) };
-    const bounded = try checks.Ledger.sharingBounded(tight.allocator(), needed - 1);
+    const none: checks.Checks.Capacities = .{ .plans = 0 };
+    const bounded = try checks.Ledger.sharingBounded(tight.allocator(), needed - 1, none);
     defer bounded.release();
     const limited = bounded.storage.work(.lineages);
     try std.testing.expectError(error.OutOfMemory, compact.measureValue(Node, limited, tree));
@@ -943,7 +944,8 @@ test "the shared byte budget includes overflow cursors for recursively nested va
 test "byte pressure evicts the least recently used idle entry across both tables" {
     const fx = try fixture();
     const sizes = try measuredEntries(fx);
-    const ledger = try checks.Ledger.sharingBounded(a, sizes.root + sizes.ordinary);
+    const none: checks.Checks.Capacities = .{ .plans = 0 };
+    const ledger = try checks.Ledger.sharingBounded(a, sizes.root + sizes.ordinary, none);
     defer ledger.release();
     const shared = checks.handle(ledger);
     try checkWith(shared, fx.chain[0], .{});
@@ -970,7 +972,7 @@ test "byte pressure evicts the least recently used idle entry across both tables
 
 test "restarted Hosts keep retained lineages and released checks rebuild them" {
     const fx = try fixture();
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     try checkChain(shared, fx);
     const records = statistics(shared).records;
     try std.testing.expectEqual(fx.chain.len, records);
@@ -981,7 +983,7 @@ test "restarted Hosts keep retained lineages and released checks rebuild them" {
         try std.testing.expectEqual(records, statistics(shared).records);
     }
     shared.release();
-    const restarted = try checks.Checks.create();
+    const restarted = try checks.Checks.create(.{ .plans = 4 });
     defer restarted.release();
     try checkChain(restarted, fx);
     try std.testing.expectEqual(records, statistics(restarted).records);
@@ -994,7 +996,7 @@ test "a cold lookup refuses evidence longer than the work limit before decoding 
     defer held.deinit();
     const length = (try held.bundle()).evidence.len;
     const policy: ValidationPolicy = .{ .work = length - 1 };
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     const host = try hostOf(shared);
     defer destroyHost(host);
@@ -1095,7 +1097,7 @@ fn driveChecked(fx: *const Fixture, link: Link) !void {
     defer destroyHost(reference);
     try std.testing.expect(boundary.Access(Host).state(reference).ledger.retained() == null);
     try expectOutcome(.{}, try standalone(reference, link.child, .{}));
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     const worker = try hostOf(shared);
     defer destroyHost(worker);
@@ -1155,13 +1157,13 @@ test "allocation failures in a resumed check retain nothing and decide like a fu
     const index = 2;
     const child = fx.chain[index];
     const parent = fx.parent(index);
-    const counted = try checks.Checks.create();
+    const counted = try checks.Checks.create(.{ .plans = 4 });
     defer counted.release();
     try retainParent(counted, fx, index, .{});
     var counting = relocating(std.math.maxInt(usize));
     try expectOutcome(.{}, try ancestryWith(counted, child, parent, counting.allocator()));
     const total = counting.allocations;
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     try retainParent(shared, fx, index, .{});
     const records = statistics(shared).records;
@@ -1188,7 +1190,7 @@ fn retainedWith(
 ) !Retention {
     const child = fx.chain[index];
     var exhausted = relocating(fail_index);
-    const shared = checks.handle(try checks.Ledger.sharing(exhausted.allocator()));
+    const shared = checks.handle(try checks.Ledger.sharing(exhausted.allocator(), .{ .plans = 0 }));
     defer shared.release();
     try retainParent(shared, fx, index, .{});
     const host = try hostOf(shared);
@@ -1270,7 +1272,7 @@ fn buildDeepFixture(fx: *const Fixture) !DeepFixture {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     const host = try hostOf(shared);
     defer destroyHost(host);
@@ -1317,7 +1319,7 @@ fn guestAfterIdentities(fx: *const Fixture, output: std.mem.Allocator) !Link {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     const host = try hostOf(shared);
     defer destroyHost(host);
@@ -1345,7 +1347,7 @@ fn guestAfterIdentities(fx: *const Fixture, output: std.mem.Allocator) !Link {
 fn expectLastUnit(link: Link, work: u64, expected: Outcome) !void {
     const policy: ValidationPolicy = .{ .work = work };
     try expectOutcome(expected, try privately(standalone, .{ link.child, policy }));
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     const host = try hostOf(shared);
     defer destroyHost(host);
@@ -1432,7 +1434,7 @@ test "derivation refuses a rewrite that would pass the step ceiling" {
     try expectOutcome(.{}, try privately(standalone, .{ child, policy }));
     const beyond = try nextProposal(arena.allocator(), fx, 1);
     for ([_]bool{ false, true }) |sharing| {
-        const shared = if (sharing) try checks.Checks.create() else null;
+        const shared = if (sharing) try checks.Checks.create(.{ .plans = 4 }) else null;
         defer if (shared) |held| held.release();
         const result = deriveWithPolicy(a, fx.chain[1], fx.guest, beyond, shared, policy);
         try std.testing.expectError(error.Limit, result);
@@ -1457,7 +1459,7 @@ fn identityLineage() ![]const u8 {
         .rule = .identity,
     });
     const policy: ValidationPolicy = .{ .steps = identity_depth };
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     var parent: []const u8 = fx.root;
     var depth: usize = 0;
@@ -1477,7 +1479,7 @@ test "a lineage of 257 identity steps is refused at the default step ceiling" {
     const bytes = try identityLineage();
     const limited: Outcome = .{ .failure = "Limit", .reason = "RelationLimit" };
     try expectOutcome(limited, try privately(standalone, .{ bytes, ValidationPolicy{} }));
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     const host = try hostOf(shared);
     defer destroyHost(host);

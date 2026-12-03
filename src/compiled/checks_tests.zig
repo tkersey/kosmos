@@ -152,7 +152,7 @@ fn expectOutcome(expected: Outcome, actual: Outcome) !void {
 test "a Host sharing checks prepares a candidate another Host checked without checking again" {
     var fixtures = try Fixtures.init();
     defer fixtures.deinit();
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     const worker = try hostOf(.first, shared);
     defer destroyHost(worker);
@@ -176,7 +176,7 @@ test "a Host sharing checks prepares a candidate another Host checked without ch
 test "a shared verdict serves only its own policy, checker and artifact identity" {
     var fixtures = try Fixtures.init();
     defer fixtures.deinit();
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     const worker = try hostOf(.first, shared);
     defer destroyHost(worker);
@@ -210,7 +210,7 @@ test "a shared verdict serves only its own policy, checker and artifact identity
 test "a failed ancestry check records no verdict for another Host" {
     var fixtures = try Fixtures.init();
     defer fixtures.deinit();
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     const worker = try hostOf(.first, shared);
     defer destroyHost(worker);
@@ -239,7 +239,7 @@ test "every fixture prepares identically with and without a shared earlier check
         const isolated = try hostOf(.first, null);
         defer destroyHost(isolated);
         const expected = try prepared(isolated, bytes, policy);
-        const shared = try checks.Checks.create();
+        const shared = try checks.Checks.create(.{ .plans = 4 });
         defer shared.release();
         const worker = try hostOf(.first, shared);
         defer destroyHost(worker);
@@ -252,7 +252,7 @@ test "every fixture prepares identically with and without a shared earlier check
 }
 
 test "the shared ledger evicts its oldest verdict at capacity and counts every lookup" {
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     const ledger = checks.ledger(shared);
     var bindings: [checks.Ledger.capacity + 1][32]u8 = undefined;
@@ -271,7 +271,7 @@ test "the shared ledger evicts its oldest verdict at capacity and counts every l
 }
 
 test "Hosts keep shared checks alive after the embedder releases its reference" {
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     const first = try hostOf(.first, try shared.retain());
     shared.release();
     const second = try hostOf(.first, shared);
@@ -321,7 +321,7 @@ test "one rewrite through Hosts sharing checks builds and checks the root once" 
     var root = try facade.builtin(a);
     defer root.deinit();
     const proposal = try proposalFor(arena.allocator(), &root);
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     const deriver = try hostOf(.first, shared);
     defer destroyHost(deriver);
@@ -374,7 +374,7 @@ test "rewrites and checks agree byte for byte with and without a shared root exp
     defer destroyHost(isolated);
     var expected = try Chain.init(&fixtures, isolated);
     defer expected.deinit();
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     const warm = try hostOf(.first, shared);
     defer destroyHost(warm);
@@ -426,7 +426,7 @@ fn changedHelpers(root: *const trusted.Artifact) !trusted.Artifact {
 }
 
 test "a shared root export serves only its own root, policy and checker" {
-    const ledger = try checks.Ledger.sharing(a);
+    const ledger = try checks.Ledger.sharing(a, .{ .plans = 0 });
     defer ledger.release();
     const exports = ledger.shared().?;
     var root = try facade.builtin(a);
@@ -467,7 +467,7 @@ test "a shared root export that cannot be stored leaves every result as without 
     defer root.deinit();
     const proposal = try proposalFor(arena.allocator(), &root);
     var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
-    const shared = checks.handle(try checks.Ledger.sharing(exhausted.allocator()));
+    const shared = checks.handle(try checks.Ledger.sharing(exhausted.allocator(), .{ .plans = 0 }));
     defer shared.release();
     const host = try boundary.HostOf(First).createWithChecks(a, capacities, shared);
     defer destroyHost(host);
@@ -653,13 +653,13 @@ fn expectColdEqualsPrivate(trial: *const Trial, operation: Operation) !void {
     var index: usize = 0;
     while (index <= complete.allocations) : (index = following(index, complete.allocations)) {
         const private = try swept(trial, operation, null, index);
-        const shared = try checks.Checks.create();
+        const shared = try checks.Checks.create(.{ .plans = 4 });
         defer shared.release();
         const cold = try swept(trial, operation, shared, index);
         errdefer std.debug.print("{t} at {d}: {any} {any}\n", .{ operation, index, private, cold });
         try private.expectEqual(cold);
     }
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     try complete.expectEqual(try swept(trial, operation, shared, std.math.maxInt(usize)));
     const warm = try swept(trial, operation, shared, std.math.maxInt(usize));
@@ -687,7 +687,7 @@ const Kept = struct {
 
 fn keptBytes(trial: *const Trial, op: Operation, index: usize) !Kept {
     var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
-    const shared = checks.handle(try checks.Ledger.sharing(exhausted.allocator()));
+    const shared = checks.handle(try checks.Ledger.sharing(exhausted.allocator(), .{ .plans = 0 }));
     defer shared.release();
     const actual = try swept(trial, op, shared, std.math.maxInt(usize));
     const observed = checks.statistics(shared);
@@ -760,7 +760,7 @@ test "Hosts on several threads share one checks object and agree with a private 
     const derived = try perform(&trial, .derivation, isolated, null, a);
     const descendant = try perform(&trial, .descendant, isolated, null, a);
     const source_digest = try perform(&trial, .descendant_source, isolated, null, a);
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     var start: std.atomic.Value(bool) = .init(false);
     var sharers: [4]Sharer = @splat(.{ .trial = &trial, .shared = shared, .start = &start });
@@ -792,7 +792,7 @@ test "a source export served from shared checks matches the private export byte 
     var trial: Trial = undefined;
     try trial.init();
     defer trial.deinit();
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     const host = try hostOf(.first, null);
     defer destroyHost(host);
@@ -812,7 +812,7 @@ test "a rewrite of a rewrite reuses the retained root once its carried bytes mat
     var trial: Trial = undefined;
     try trial.init();
     defer trial.deinit();
-    const shared = try checks.Checks.create();
+    const shared = try checks.Checks.create(.{ .plans = 4 });
     defer shared.release();
     const host = try hostOf(.first, shared);
     defer destroyHost(host);
@@ -834,7 +834,7 @@ test "a rewrite of a rewrite reuses the retained root once its carried bytes mat
 }
 
 test "a leased root export stays indexed when an idle export can supply the slot" {
-    const ledger = try checks.Ledger.sharing(a);
+    const ledger = try checks.Ledger.sharing(a, .{ .plans = 0 });
     defer ledger.release();
     const exports = ledger.shared().?;
     var root = try facade.builtin(a);

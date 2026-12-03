@@ -117,10 +117,12 @@ of each work boundary. When the parent passes, they also compare shared ancestry
 with both private ancestry and private standalone validation. When the parent fails, ancestry can report its
 refusal before a standalone check reaches the child's first failing unit.
 
-`Checks.create` takes its memory from the operating system's page allocator, which any
-thread may use, so no Host allocator is ever reached from another Host's thread. The
-checks serialize their own lookups and insertions, release a kept export when its last
-reader finishes, and may be shared by Hosts on different threads. Two Hosts that miss
+`Checks.create(.{ .plans = n })` takes its memory from the operating system's page
+allocator, which any thread may use, so no Host allocator is ever reached from another
+Host's thread. The checks also keep the tier T plans of up to `n` artifacts for every
+Host that shares them. The checks serialize their own lookups and insertions, release a
+kept export when its last reader finishes, and may be shared by Hosts on different
+threads. Two Hosts that miss
 the same root together each build it once on their own scratch; the first copy kept
 serves both afterwards. A Host retains its checks until it is destroyed, and
 `Checks.retain` refuses with `Capacity` rather than overflow its count.
@@ -456,11 +458,24 @@ the selection; `Host.residentRealization` reports a lockstep resident as
 `kernel-realization` build option selects the realization of the ABI 7 kernel and
 the native fixture peer.
 
-Tier T compiles only for a core preparation that can run it: the Host has an attached
-publication owner and the (artifact, compiler) pair is unfenced. Preparing or deriving such a
+A plan is the tier T code and base literals of one (artifact, compiler) pair. A Host
+keeps its plans in a table of `Host.Capacities.prepared` entries; Hosts made by
+`Host.createWithChecks` share the table of their `kosmos.Checks`, which holds
+`Checks.Capacities.plans` entries. A full table replaces its oldest entry, and the replaced
+artifact is built again on its next use. A shared plan is built from a copy of the
+artifact admitted into the checks' memory and holds nothing from any Host's allocator, so
+it serves other Hosts after the Host that built it is destroyed. A Host on shared checks
+builds the plan when it prepares or derives a core preparation whose root is not
+authored, whatever its owner and fences, which decide only whether its own residents run
+the plan. A Host with private plans compiles only for a preparation it can run: the Host
+has an attached publication owner and the pair is unfenced. Preparing or deriving such a
 preparation compiles the bound runtime’s five roles; otherwise its first eligible start or
-restore does. A core preparation without an owner allocates no tier T code. Preparations of
-one artifact on a Host share one plan. A refused translation leaves the base available.
+restore does, and a core preparation without an owner allocates no tier T code. A
+resident that starts on the base only because another thread was still building its plan
+runs the plan from its first settled turn after the build, when the Host's owner and
+fences then admit the pair; a resident started on the base for any other reason stays on
+it. Realizing a resident onto another artifact takes that artifact's plan from the same
+table. A refused translation leaves the base available.
 `Diagnostics.deriveBase` selects the base reference, `Diagnostics.selection` reads the
 preparation’s decision and `Diagnostics.physical` reads the resident’s executor and counters.
 A finite outer pump advances within the supplied base-transition budget.

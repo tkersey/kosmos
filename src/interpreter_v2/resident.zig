@@ -778,7 +778,7 @@ pub const Resident = struct {
         publisher: capsules.SwitchOwner,
     ) !capsules.SwitchDecision {
         var fuel: Fuel = .unbounded;
-        return self.realizeWithFuel(expected, target, provenance, publisher, .{}, &fuel);
+        return self.realizeWithFuel(expected, target, provenance, publisher, .{}, null, &fuel);
     }
     pub fn realizeWithFuel(
         self: *Resident,
@@ -787,6 +787,7 @@ pub const Resident = struct {
         provenance: capsules.Provenance,
         publisher: capsules.SwitchOwner,
         permits: code_types.Permits,
+        plans: ?*runtime.Plans,
         fuel: *Fuel,
     ) !capsules.SwitchDecision {
         const state = try self.enter();
@@ -798,7 +799,7 @@ pub const Resident = struct {
             return error.StaleRuntimeBinding;
         const generation = try std.math.add(u64, state.generation, 1);
         const a = state.session.allocator;
-        var candidate = try current.rehydrateWithFuel(target, permits, fuel);
+        var candidate = try current.rehydrateWithFuel(target, permits, plans, fuel);
         errdefer candidate.deinit();
         const source = try capsules.publishWithFuel(
             a,
@@ -1181,6 +1182,11 @@ pub const Resident = struct {
         const state = try self.enterFor(.reselect);
         defer self.leave();
         const session = state.session.currentCore() orelse return;
+        if (state.switching == null) if (try session.adopt(permits)) |adopted| {
+            session.deinit();
+            session.* = adopted;
+            state.dropBoundary();
+        };
         const outer = &session.driver.outer;
         const code = outer.code() orelse return;
         const before = outer.executing();

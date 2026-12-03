@@ -6,6 +6,7 @@ const Digest = [32]u8;
 const Counter = std.atomic.Value(u64);
 const root_exports = @import("../semantic/root_exports.zig");
 const lineage_checks = @import("../semantic/lineage_checks.zig");
+const plan_table = @import("../semantic/plans.zig");
 
 pub const Statistics = struct {
     hits: u64,
@@ -14,11 +15,14 @@ pub const Statistics = struct {
     contended: u64,
     exports: ?root_exports.Statistics,
     lineages: ?lineage_checks.Statistics,
+    plans: plan_table.Statistics,
 };
 
 pub const Checks = opaque {
-    pub fn create() Allocator.Error!*Checks {
-        return handle(try Ledger.sharing(std.heap.page_allocator));
+    pub const Capacities = struct { plans: u16 };
+
+    pub fn create(capacities: Capacities) Allocator.Error!*Checks {
+        return handle(try Ledger.sharing(std.heap.page_allocator, capacities));
     }
 
     pub fn retain(self: *Checks) error{Capacity}!*Checks {
@@ -53,6 +57,7 @@ pub const Ledger = struct {
     drop: ?*const fn (*Storage) void = null,
     exports: ?Exports = null,
     lineages: ?Lineages = null,
+    plans: plan_table.Plans,
     references: std.atomic.Value(usize) = .init(1),
     lock: root_exports.Lock = .{},
     bindings: [capacity]Digest = undefined,
@@ -65,21 +70,28 @@ pub const Ledger = struct {
 
     pub const capacity = 64;
 
-    pub fn create(allocator: Allocator) Allocator.Error!*Ledger {
+    pub fn create(allocator: Allocator, plans: u16) Allocator.Error!*Ledger {
         const self = try allocator.create(Ledger);
+        errdefer allocator.destroy(self);
         self.* = .{
             .allocator = allocator,
             .storage = .{ .allocator = allocator, .bytes_max = 0 },
+            .plans = try .init(allocator, plans, false),
         };
         return self;
     }
 
-    pub fn sharing(allocator: Allocator) Allocator.Error!*Ledger {
-        return sharingBounded(allocator, Storage.bytes_default);
+    pub fn sharing(allocator: Allocator, capacities: Checks.Capacities) Allocator.Error!*Ledger {
+        return sharingBounded(allocator, Storage.bytes_default, capacities);
     }
 
-    pub fn sharingBounded(allocator: Allocator, bytes_max: usize) Allocator.Error!*Ledger {
+    pub fn sharingBounded(
+        allocator: Allocator,
+        bytes_max: usize,
+        capacities: Checks.Capacities,
+    ) Allocator.Error!*Ledger {
         const self = try allocator.create(Ledger);
+        errdefer allocator.destroy(self);
         const checker = root_exports.checker();
         self.* = .{
             .allocator = allocator,
@@ -87,6 +99,7 @@ pub const Ledger = struct {
             .drop = Storage.clear,
             .exports = .{ .storage = &self.storage, .checker = checker },
             .lineages = .{ .storage = &self.storage, .checker = checker },
+            .plans = try .init(allocator, capacities.plans, true),
         };
         return self;
     }
@@ -117,6 +130,7 @@ pub const Ledger = struct {
         const prior = self.references.fetchSub(1, .acq_rel);
         assert(prior != 0);
         if (prior != 1) return;
+        self.plans.deinit();
         if (self.drop) |drop| drop(&self.storage);
         self.allocator.destroy(self);
     }
@@ -155,6 +169,7 @@ pub const Ledger = struct {
             .contended = self.contended.load(.monotonic),
             .exports = if (self.exports) |*exports| exports.statistics() else null,
             .lineages = if (self.lineages) |*lineages| lineages.statistics() else null,
+            .plans = self.plans.statistics(),
         };
     }
 };

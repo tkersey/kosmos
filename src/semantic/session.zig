@@ -11,6 +11,7 @@ const realization = @import("realization.zig");
 const repr = @import("../compiled/repr.zig");
 const g = data.graph;
 const GuestPrepared = @import("../interpreter_v2/prepared.zig").Prepared;
+pub const Plans = @import("plans.zig").Plans;
 const lineage_root = @import("lineage_root.zig");
 pub const Root = lineage_root.Root;
 pub const Fuel = lineage_root.Fuel;
@@ -56,9 +57,11 @@ pub const Plan = struct {
     busy: std.atomic.Value(bool) = .init(false),
     published: std.atomic.Value(bool) = .init(false),
     based: std.atomic.Value(bool) = .init(false),
+    isolated: bool = false,
+    builds: ?*std.atomic.Value(usize) = null,
+    core: ?*artifact.Core = null,
     code: ?*driver.CompiledCode = null,
     refusal: ?code_types.Refusal = null,
-    base_core: ?*artifact.Core = null,
     base_entries: [5][]const base_literal.Literal = @splat(&.{}),
 
     pub fn create(a: std.mem.Allocator) !*Plan {
@@ -76,7 +79,7 @@ pub const Plan = struct {
     pub fn release(self: *Plan) void {
         if (self.references.fetchSub(1, .acq_rel) != 1) return;
         if (self.code) |code| code.release();
-        if (self.base_core) |core| core.release();
+        if (self.core) |core| core.release();
         for (self.base_entries) |entries| self.allocator.free(entries);
         self.allocator.destroy(self);
     }
@@ -88,15 +91,49 @@ pub const Plan = struct {
             if (self.settled()) self.published.store(true, .release);
             self.busy.store(false, .release);
         }
-        if (!self.settled()) {
-            const args = .{ a, selected.core, &self.refusal };
-            switch (try repr.decide(.selection, driver.CompiledCode.create, args)) {
-                .done => |code| self.code = code,
-                .refused => self.refusal = .allocation,
-            }
+        if (!self.settled()) try self.build(if (self.isolated) self.allocator else a, selected);
+        if (self.code == null and self.settled()) {
+            if (self.core) |core| try self.prepareBase(core);
         }
-        if (self.code == null and self.settled()) try self.prepareBase(selected);
         return self.code;
+    }
+
+    fn build(self: *Plan, a: std.mem.Allocator, selected: trusted.View) !void {
+        if (self.builds) |count| _ = count.fetchAdd(1, .monotonic);
+        const core = self.source(selected) catch |err| {
+            self.refusal = switch (err) {
+                error.OutOfMemory => .allocation,
+                error.Overflow => .reference_limit,
+                else => return err,
+            };
+            return;
+        };
+        const args = .{ a, core, &self.refusal };
+        switch (try repr.decide(.selection, driver.CompiledCode.create, args)) {
+            .done => |code| self.code = code,
+            .refused => self.refusal = .allocation,
+        }
+    }
+
+    fn source(self: *Plan, selected: trusted.View) !*artifact.Core {
+        if (self.core) |core| {
+            std.debug.assert(std.mem.eql(u8, &core.identity, &selected.identity()));
+            return core;
+        }
+        const core = if (self.isolated) try self.admit(selected) else retained: {
+            try selected.core.retain();
+            break :retained selected.core;
+        };
+        self.core = core;
+        return core;
+    }
+
+    fn admit(self: *Plan, selected: trusted.View) !*artifact.Core {
+        const bytes = try selected.encode(self.allocator);
+        defer self.allocator.free(bytes);
+        var owned = try trusted.Artifact.init(self.allocator, bytes, selected.identity());
+        errdefer owned.deinit();
+        return (try trusted.view(&owned)).core;
     }
 
     fn settled(self: *const Plan) bool {
@@ -110,13 +147,16 @@ pub const Plan = struct {
         if (self.published.load(.acquire) and self.code != null) return;
         if (self.busy.swap(true, .acquire)) return;
         defer self.busy.store(false, .release);
-        try self.prepareBase(selected);
+        const core = self.source(selected) catch |err| switch (err) {
+            error.Overflow => return,
+            else => return err,
+        };
+        try self.prepareBase(core);
     }
 
-    fn prepareBase(self: *Plan, selected: trusted.View) !void {
-        if (self.base_core != null) return;
-        selected.core.retain() catch return;
-        errdefer selected.core.release();
+    fn prepareBase(self: *Plan, core: *artifact.Core) !void {
+        if (self.based.load(.acquire)) return;
+        const selected: trusted.View = .{ .core = core };
         var count: usize = 0;
         errdefer for (self.base_entries[0..count]) |*entries| {
             self.allocator.free(entries.*);
@@ -127,7 +167,6 @@ pub const Plan = struct {
             entries.* = try literal_source.prepareBase(self.allocator, admitted);
             count += 1;
         }
-        self.base_core = selected.core;
         self.based.store(true, .release);
     }
 
@@ -144,9 +183,8 @@ pub const Plan = struct {
     pub fn baseLiterals(self: *Plan) ?base_literal.Lease {
         if (self.published.load(.acquire)) if (self.code) |code| return code.literalLease();
         if (!self.based.load(.acquire)) return null;
-        const core = self.base_core.?;
         return .{
-            .artifact_id = core.identity,
+            .artifact_id = self.core.?.identity,
             .roles = self.base_entries,
             .context = self,
             .retain_fn = keepBase,
@@ -178,6 +216,7 @@ pub const Prepared = struct {
     plan: ?*Plan = null,
     binding: ?*Binding = null,
     force_base: bool = true,
+    pending: bool = false,
     runner: ?code_types.Runner = null,
     pub fn init(a: std.mem.Allocator, image: []const u8) Error!Prepared {
         return initRealization(a, image, runtime_types.default_realization);
@@ -256,6 +295,7 @@ pub const Prepared = struct {
             .realization = self.realization,
             .plan = if (self.plan) |plan| plan.retain() else null,
             .force_base = self.force_base,
+            .pending = self.pending,
             .runner = self.runner,
             .binding = if (self.binding) |owned| owned.retain() else null,
         };
@@ -272,6 +312,10 @@ pub const Prepared = struct {
         const plan = self.plan orelse return error.InvalidState;
         _ = try self.selectGuest(try plan.select(a, try trusted.view(&self.runtime)));
         self.force_base = false;
+    }
+    pub fn construct(self: *Prepared) Error!void {
+        const plan = self.plan orelse return error.InvalidState;
+        _ = try plan.select(plan.allocator, try trusted.view(&self.runtime));
     }
     pub fn prepareLiterals(self: *Prepared) !void {
         const plan = self.plan orelse return error.InvalidState;
@@ -443,6 +487,7 @@ pub const Session = struct {
     program_identity: [32]u8,
     driver: driver.Driver,
     plan: ?*Plan = null,
+    pending: ?*Plan = null,
     view: ?View = null,
     transitions: u64 = 0,
     statistics: ?*@import("../interpreter_v2/runtime_types.zig").Statistics = null,
@@ -542,19 +587,58 @@ pub const Session = struct {
     }
     pub fn fromPreparedDriver(execution: driver.Driver, prepared: *const Prepared) Error!Session {
         var session = try fromDriver(execution);
+        const plan = prepared.plan orelse return session;
         if (!prepared.force_base) {
-            session.plan = if (prepared.plan) |plan| plan.retain() else null;
-        }
+            session.plan = plan.retain();
+        } else if (prepared.pending) session.pending = plan.retain();
         return session;
+    }
+    pub fn adopt(self: *Session, permits: code_types.Permits) !?Session {
+        const plan = self.pending orelse return null;
+        if (!plan.published.load(.acquire)) return null;
+        const code = plan.code orelse return self.abandon();
+        const executor = code_types.decide(code, permits);
+        if (executor.runner() == null) return self.abandon();
+        const outer = &self.driver;
+        if (outer.operation != null or outer.closed or outer.transaction_active) return null;
+        var fuel: Fuel = .unbounded;
+        const capsule = @import("capsule.zig");
+        const target = &outer.selected;
+        const rehydrated = capsule.rehydrateWithCodeAndFuel(
+            self.allocator,
+            outer,
+            target,
+            code,
+            executor,
+            &fuel,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return null,
+            else => return err,
+        };
+        var adopted = try fromDriver(rehydrated);
+        adopted.plan = plan;
+        self.pending = null;
+        adopted.view = self.view;
+        self.view = null;
+        adopted.transitions = self.transitions;
+        adopted.setStatistics(self.statistics);
+        return adopted;
+    }
+    fn abandon(self: *Session) ?Session {
+        const plan = self.pending orelse return null;
+        self.pending = null;
+        plan.release();
+        return null;
     }
     pub fn rehydrate(self: *Session, target: *const trusted.Artifact) !Session {
         var fuel: Fuel = .unbounded;
-        return self.rehydrateWithFuel(target, .{}, &fuel);
+        return self.rehydrateWithFuel(target, .{}, null, &fuel);
     }
     pub fn rehydrateWithFuel(
         self: *Session,
         target: *const trusted.Artifact,
         permits: code_types.Permits,
+        plans: ?*Plans,
         fuel: *Fuel,
     ) !Session {
         const capsule = @import("capsule.zig");
@@ -571,6 +655,8 @@ pub const Session = struct {
         const current = try driver.runtime(&self.driver);
         const plan = if (selected.same(current))
             source_plan.retain()
+        else if (plans) |table|
+            try table.adopt(selected)
         else
             try Plan.create(source_plan.allocator);
         errdefer plan.release();
@@ -642,6 +728,7 @@ pub const Session = struct {
         self.clearView();
         self.driver.deinit();
         if (self.plan) |plan| plan.release();
+        if (self.pending) |plan| plan.release();
         self.* = undefined;
     }
     pub fn setStatistics(self: *Session, statistics: ?*@import(

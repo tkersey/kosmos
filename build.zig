@@ -1550,6 +1550,7 @@ const compiled_parts = [_]CompiledPart{
     .{ .groups = &.{.third}, .prefix = "src.compiled.guest_tests." },
     .{ .groups = &.{.fourth}, .prefix = "src.compiled.checks_tests." },
     .{ .groups = &.{.fourth}, .prefix = "src.compiled.plan_tests." },
+    .{ .groups = &.{.fourth}, .prefix = "src.compiled.shared_plan_tests." },
 };
 
 /// The group that also runs check-compiled's typings, metered wasm and natives checks.

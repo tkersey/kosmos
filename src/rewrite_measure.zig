@@ -59,13 +59,12 @@ fn measured(io: std.Io, phase: []const u8, value: Measurement) !void {
 }
 
 fn validateFreshHost(host: *Host, a: Allocator, bytes: []const u8, digest: [32]u8) !void {
-    const owner = boundary.Access(Host).state(host);
-    std.debug.assert(owner.plans.items.len == 0 and owner.authorized.count == 0);
+    const ledger = boundary.Access(Host).state(host).ledger;
+    std.debug.assert(ledger.plans.count == 0 and ledger.count == 0);
     var admitted = try trusted.Artifact.init(a, bytes, digest);
     defer admitted.deinit();
-    try functions.authorize(compiler, a, &admitted, .{}, &owner.authorized);
-    if (owner.authorized.count != 1 or owner.plans.items.len != 0)
-        return error.ExpectedValidationOnly;
+    try functions.authorize(compiler, a, &admitted, .{}, ledger);
+    if (ledger.count != 1 or ledger.plans.count != 0) return error.ExpectedValidationOnly;
 }
 
 const Preparation = struct {
@@ -79,8 +78,13 @@ const Preparation = struct {
         input: anytype,
         bytes: []const u8,
         recorded: bool,
+        checks: ?*functions.Checks,
     ) !Preparation {
-        const host = try Host.create(a, .{ .runtime = 1, .prepared = 1, .resident = 1 });
+        const capacities: Host.Capacities = .{ .runtime = 1, .prepared = 1, .resident = 1 };
+        const host = if (checks) |shared|
+            try Host.createWithChecks(a, capacities, shared)
+        else
+            try Host.create(a, capacities);
         errdefer host.destroy() catch @panic("busy benchmark host");
         try Certification.attach(host, input.issuer);
         const digest = @import("semantic/artifact.zig").digest(bytes);
@@ -236,11 +240,11 @@ const Run = struct {
 
 pub fn sample(a: Allocator, io: std.Io, input: anytype, kar: []const u8) !void {
     {
-        const miss = try Preparation.create(a, io, input, kar, false);
+        const miss = try Preparation.create(a, io, input, kar, false, null);
         defer miss.deinit();
         try Run.init(a, io, input, miss).cold("cold-miss", miss.ns);
     }
-    const recorded = try Preparation.create(a, io, input, kar, true);
+    const recorded = try Preparation.create(a, io, input, kar, true, null);
     defer recorded.deinit();
     const run = Run.init(a, io, input, recorded);
     try run.cold("cold-recorded", recorded.ns);
@@ -254,6 +258,20 @@ pub fn sample(a: Allocator, io: std.Io, input: anytype, kar: []const u8) !void {
     try measured(io, "warm", warm);
     try measured(io, "armed-minus-warm", .{ .ns = armed.ns - warm.ns, .segments = armed.segments });
     try measured(io, "restore-first", try run.drive(checkpoint, false));
+    try secondHost(a, io, input, kar);
+}
+
+fn secondHost(a: Allocator, io: std.Io, input: anytype, kar: []const u8) !void {
+    const checks = try functions.Checks.create(.{ .plans = 1 });
+    defer checks.release();
+    const builder = try Preparation.create(a, io, input, kar, false, checks);
+    defer builder.deinit();
+    try measured(io, "shared-cold-prepare", .{ .ns = builder.ns, .segments = 0 });
+    const adopter = try Preparation.create(a, io, input, kar, false, checks);
+    defer adopter.deinit();
+    try measured(io, "shared-warm-prepare", .{ .ns = adopter.ns, .segments = 0 });
+    const run = Run.init(a, io, input, adopter);
+    try measured(io, "shared-warm-first-drive", try run.drive(null, false));
 }
 
 fn checkRecordedCut(a: Allocator, bytes: []const u8, quantum: u64, guest_work: u64) !void {
@@ -268,7 +286,7 @@ fn checkRecordedCut(a: Allocator, bytes: []const u8, quantum: u64, guest_work: u
 }
 
 pub fn replay(a: Allocator, io: std.Io, input: anytype, kar: []const u8, path: []const u8) !void {
-    const preparation = try Preparation.create(a, io, input, kar, false);
+    const preparation = try Preparation.create(a, io, input, kar, false, null);
     defer preparation.deinit();
     var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
     defer dir.close(io);

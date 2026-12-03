@@ -119,7 +119,7 @@ fn expectLimited(
     var isolated = failing(index);
     const private = try check(null, link, .standalone, isolated.allocator(), .{});
     for (std.enums.values(Operation)) |operation| {
-        const parents = try Shared.create();
+        const parents = try Shared.create(.{ .plans = 4 });
         defer parents.release();
         try std.testing.expect(try warmParent(parents, root, link, .{}));
         for ([_]*Shared{ parents, accepted }) |shared| {
@@ -140,7 +140,7 @@ pub fn scratchLimits(root: []const u8, link: suite.Link) !void {
     const ample = try check(null, link, .standalone, counting.allocator(), .{});
     try suite.expectOutcome(.{}, ample);
     try std.testing.expect(counting.allocations > 0);
-    const shared = try Shared.create();
+    const shared = try Shared.create(.{ .plans = 4 });
     defer shared.release();
     try std.testing.expect(try warmParent(shared, root, link, .{}));
     try suite.expectOutcome(ample, try check(shared, link, .standalone, a, .{}));
@@ -180,7 +180,7 @@ pub fn evictedExportAncestry(root: []const u8, link: suite.Link) !void {
         errdefer std.debug.print("ancestry allocation {d}/{d}\n", .{ index, counting.allocations });
         var isolated = failing(index);
         const private = try check(null, link, .against, isolated.allocator(), .{});
-        const shared = try Shared.create();
+        const shared = try Shared.create(.{ .plans = 4 });
         defer shared.release();
         try std.testing.expect(try warmParent(shared, root, link, .{}));
         try evictExport(shared, &admitted, &exported);
@@ -236,7 +236,7 @@ pub fn workLimits(root: []const u8, link: suite.Link) !void {
         const expected = try check(null, link, .standalone, a, policy);
         errdefer std.debug.print("work {d}, widest unit {d}\n", .{ work, threshold });
         try std.testing.expectEqual(work >= threshold, expected.failure.len == 0);
-        const shared = try Shared.create();
+        const shared = try Shared.create(.{ .plans = 4 });
         defer shared.release();
         const ready = try warmParent(shared, root, link, policy);
         errdefer std.debug.print("policy work {d}, parent accepted {}\n", .{ work, ready });
@@ -263,7 +263,7 @@ pub fn workLimits(root: []const u8, link: suite.Link) !void {
 }
 
 pub fn declinedScratch(link: suite.Link, valid: bool) !void {
-    const seed = try Shared.create();
+    const seed = try Shared.create(.{ .plans = 4 });
     defer seed.release();
     const host = try suite.hostOf(seed);
     defer suite.destroyHost(host);
@@ -280,7 +280,7 @@ pub fn declinedScratch(link: suite.Link, valid: bool) !void {
     const total = counting.allocations;
     for (0..total + 1) |offset| {
         const index = total - offset;
-        const shared = try Shared.create();
+        const shared = try Shared.create(.{ .plans = 4 });
         defer shared.release();
         const ledger = checks.ledger(shared);
         const policy = functions.shared(.{}, ledger);
