@@ -1218,6 +1218,9 @@ test "a lineage the shared checks cannot keep leaves every result as without sha
 
 test {
     _ = @import("lineage_lifetime_tests.zig");
+    _ = @import("lineage_poison_tests.zig");
+    _ = @import("lineage_corpus_tests.zig");
+    _ = @import("lineage_depth_tests.zig");
 }
 
 fn declinedScratch(forgery: Forgery) !void {
@@ -1263,7 +1266,7 @@ fn deriveFixture(
     return host.deriveRecord(ancestor, output, fx.guest, proposal, .{});
 }
 
-fn deepFixture(fx: *const Fixture) !*const DeepFixture {
+pub fn deepFixture(fx: *const Fixture) !*const DeepFixture {
     if (deep_cached == null) deep_cached = try buildDeepFixture(fx);
     return &deep_cached.?;
 }
@@ -1494,4 +1497,5 @@ test "a lineage of 257 identity steps passes a ceiling of 257 steps" {
     const below: ValidationPolicy = .{ .steps = identity_depth - 1 };
     const limited: Outcome = .{ .failure = "Limit", .reason = "RelationLimit" };
     try expectOutcome(limited, try privately(standalone, .{ bytes, below }));
+    try @import("lineage_corpus_tests.zig").expectIdentityLineage(identity_depth, bytes);
 }

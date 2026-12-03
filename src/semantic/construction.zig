@@ -910,7 +910,7 @@ fn checkLineage(
     errdefer if (leased) |*held| held.release();
     const root = given orelse leased.?.root();
     const held: Held = .{
-        .state = try checkDecoded(scratch, candidate, root, decoded, policy, null),
+        .state = try checkDecoded(arena, candidate, root, decoded, policy, null),
         .root = leased,
         .lease = null,
     };
@@ -929,14 +929,101 @@ fn rootPolicy(a: std.mem.Allocator, initial: Mapping, policy: ValidationPolicy) 
     };
 }
 
+const RecycledArena = struct {
+    arena: Arena,
+    journal: Journal = .{},
+
+    const Allocator = std.mem.Allocator;
+    const is_test = @import("builtin").is_test;
+
+    const Journal = if (@import("builtin").is_test) struct {
+        const Allocation = struct { bytes: []u8, recorded_prefix: usize = 0 };
+        const Alignment = std.mem.Alignment;
+        const metadata = std.heap.page_allocator;
+        slices: std.ArrayList(Allocation) = .empty,
+
+        fn allocator(owner: *RecycledArena) Allocator {
+            return .{ .ptr = owner, .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            } };
+        }
+
+        fn poison(self: *@This()) void {
+            for (self.slices.items) |slice| @memset(slice.bytes[slice.recorded_prefix..], 0xaa);
+            self.slices.clearRetainingCapacity();
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
+            const owner: *RecycledArena = @ptrCast(@alignCast(ctx));
+            const slices = &owner.journal.slices;
+            slices.ensureUnusedCapacity(metadata, 1) catch return null;
+            const ptr = owner.arena.allocator().rawAlloc(len, alignment, ra) orelse return null;
+            slices.appendAssumeCapacity(.{ .bytes = ptr[0..len] });
+            return ptr;
+        }
+
+        fn resize(ctx: *anyopaque, bytes: []u8, alignment: Alignment, len: usize, ra: usize) bool {
+            return remap(ctx, bytes, alignment, len, ra) != null;
+        }
+
+        fn remap(
+            ctx: *anyopaque,
+            bytes: []u8,
+            alignment: Alignment,
+            len: usize,
+            ra: usize,
+        ) ?[*]u8 {
+            const owner: *RecycledArena = @ptrCast(@alignCast(ctx));
+            const slices = &owner.journal.slices;
+            slices.ensureUnusedCapacity(metadata, 1) catch return null;
+            if (!owner.arena.allocator().rawResize(bytes, alignment, len, ra)) return null;
+            slices.appendAssumeCapacity(.{
+                .bytes = bytes.ptr[0..len],
+                .recorded_prefix = @min(bytes.len, len),
+            });
+            return bytes.ptr;
+        }
+
+        fn free(ctx: *anyopaque, bytes: []u8, alignment: Alignment, ra: usize) void {
+            const owner: *RecycledArena = @ptrCast(@alignCast(ctx));
+            owner.arena.allocator().rawFree(bytes, alignment, ra);
+        }
+    } else struct {};
+
+    fn init(backing: Allocator) RecycledArena {
+        return .{ .arena = Arena.init(backing) };
+    }
+
+    fn allocator(self: *RecycledArena) Allocator {
+        return if (is_test) Journal.allocator(self) else self.arena.allocator();
+    }
+
+    fn recycle(self: *RecycledArena) void {
+        if (is_test) self.journal.poison();
+        _ = self.arena.reset(.retain_capacity);
+    }
+
+    fn deinit(self: *RecycledArena) void {
+        if (is_test) {
+            self.journal.poison();
+            self.journal.slices.deinit(Journal.metadata);
+        }
+        self.arena.deinit();
+    }
+};
+
 fn checkDecoded(
-    scratch: std.mem.Allocator,
+    arena: *Arena,
     candidate: *const artifact.Admitted,
     root: *const compiler.CheckedRoot,
     decoded: Decoded,
     policy: ValidationPolicy,
     costs: ?*UnitCosts,
 ) !Lineage {
+    const scratch = arena.allocator();
     const stored = decoded.stored;
     const parent = decoded.parent;
     const guest = try data.program_image.Admitted.decode(scratch, stored.guest);
@@ -950,18 +1037,23 @@ fn checkDecoded(
     const original = root.value.selected.module;
     const base = if (parent) |known| known.fold.before else original;
     const scopes = try staticScopes(scratch, root, initial, guest, base, &scope, decoded.fresh);
+    var temporary = RecycledArena.init(arena.child_allocator);
+    defer temporary.deinit();
+    const step_storage = temporary.allocator();
     var fold = if (parent) |known| known.fold else try relation.Fold.begin(
-        scratch,
+        step_storage,
         scratch,
         original,
         try rootPolicy(scratch, initial, policy),
     );
+    temporary.recycle();
     fold.policy.static_scopes = try std.mem.concat(scratch, relation.StaticScope, &.{
         fold.policy.static_scopes,
         scopes,
     });
     for (decoded.fresh, stored.steps.len - decoded.fresh.len..) |step, index| {
-        const spent = try fold.advance(scratch, scratch, step);
+        const spent = try fold.advance(step_storage, scratch, step);
+        temporary.recycle();
         if (costs) |units| units.steps[index].fold = spent;
     }
     try fold.finish(stored.selected);
@@ -1050,7 +1142,7 @@ pub fn unitCosts(
     var lease = try rootOf(&arena, candidate, decoded.stored.root, policy);
     defer lease.release();
     const root = lease.root();
-    _ = try checkDecoded(scratch, candidate, root, decoded, policy, &costs);
+    _ = try checkDecoded(&arena, candidate, root, decoded, policy, &costs);
     costs.begin = try beginCost(a, root.value.selected.module, policy.work);
     costs.steps = try a.dupe(StepCost, costs.steps);
     return costs;

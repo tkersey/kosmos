@@ -39,6 +39,16 @@ const Unit = struct {
             };
             switch (unit.tree.nodeTag(node)) {
                 .test_decl => try unit.tests.append(a, range),
+                .if_simple, .@"if" => {
+                    const branch = unit.tree.fullIf(node).?.ast;
+                    const condition = unit.tree.getNodeSource(branch.cond_expr);
+                    if (std.mem.eql(u8, condition, "@import(\"builtin\").is_test")) {
+                        try unit.tests.append(a, .{
+                            .first = unit.tree.firstToken(branch.then_expr),
+                            .last = unit.tree.lastToken(branch.then_expr),
+                        });
+                    }
+                },
                 .fn_decl => {
                     var buffer: [1]Ast.Node.Index = undefined;
                     const proto = unit.tree.fullFnProto(&buffer, node) orelse
@@ -320,6 +330,13 @@ test "capacity token fixtures outside their permitted owners are rejected" {
 }
 
 test "the listed allocator spellings are rejected in session functions" {
+    const test_branch = "const Journal = if (@import(\"builtin\").is_test) ";
+    const journal = "struct { const metadata = std.heap.page_allocator; }";
+    try check("session.zig", test_branch ++ journal ++ " else struct {};");
+    try std.testing.expectError(error.AmbientAllocator, check(
+        "session.zig",
+        test_branch ++ "struct {} else " ++ journal ++ ";",
+    ));
     for ([_][:0]const u8{
         "pub fn f() void { heap.backing = std.heap.page_allocator; }",
         "pub fn f() void { var g = std.heap.DebugAllocator(.{}){}; _ = &g; }",
