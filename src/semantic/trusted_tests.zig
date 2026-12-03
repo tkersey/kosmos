@@ -76,6 +76,15 @@ test "an artifact handle reads identity, bundle and program from the executing c
     );
 }
 
+test "an admitted bundle reserves about its encoded bytes rather than geometric arena slack" {
+    const bytes = @import("packaged_runtime").bytes;
+    var content = try artifact.decode(a, bytes);
+    defer content.deinit();
+    const reserved = content.arena.queryCapacity();
+    std.debug.print("admitted bundle bytes={d} reserved={d}\n", .{ bytes.len, reserved });
+    try std.testing.expect(reserved <= bytes.len + bytes.len / 8);
+}
+
 fn refusesEveryAccessor(handle: *const trusted.Artifact) !usize {
     var checked: usize = 0;
     inline for (comptime declNames(trusted.Artifact)) |name| {

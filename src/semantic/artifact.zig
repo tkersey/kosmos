@@ -119,9 +119,10 @@ pub fn encode(a: std.mem.Allocator, bundle: Bundle) ![]u8 {
 pub fn decode(a: std.mem.Allocator, bytes: []const u8) !projection.Owned(Bundle) {
     var reader: data.wire.Reader = .{ .input = bytes };
     const contract = try reader.bytes();
-    if (std.mem.eql(u8, contract, derived_identity)) return projection.decode(Bundle, a, bytes);
+    if (std.mem.eql(u8, contract, derived_identity))
+        return projection.decodeCompact(Bundle, a, bytes);
     if (!std.mem.eql(u8, contract, identity)) return error.UnsupportedArtifact;
-    const legacy = try projection.decode(LegacyBundle, a, bytes);
+    const legacy = try projection.decodeCompact(LegacyBundle, a, bytes);
     var bundle: Bundle = undefined;
     inline for (comptime std.meta.fieldNames(LegacyBundle)) |name| {
         if (comptime std.mem.eql(u8, name, "recovery")) {

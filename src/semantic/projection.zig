@@ -977,6 +977,50 @@ fn decodeFrom(comptime T: type, a: std.mem.Allocator, input: *wire.Reader) Error
     return .{ .arena = arena, .value = value };
 }
 
+pub fn decodeCompact(comptime T: type, a: std.mem.Allocator, bytes: []const u8) Error!Owned(T) {
+    const limit = std.mem.alignForward(usize, try requestedBytes(T, a, bytes), 2);
+    var arena = std.heap.ArenaAllocator.init(a);
+    errdefer arena.deinit();
+    if (limit != 0) {
+        _ = try arena.allocator().alloc(u8, limit);
+        _ = arena.reset(.{ .retain_with_limit = limit });
+    }
+    var input: wire.Reader = .{ .input = bytes };
+    const value = try Reader(T).read(arena.allocator(), &input);
+    try input.finish();
+    return .{ .arena = arena, .value = value };
+}
+
+fn requestedBytes(comptime T: type, a: std.mem.Allocator, bytes: []const u8) Error!usize {
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var requested: Requested = .{ .parent = scratch.allocator() };
+    var input: wire.Reader = .{ .input = bytes };
+    _ = try Reader(T).read(requested.allocator(), &input);
+    try input.finish();
+    return requested.bytes;
+}
+
+const Requested = struct {
+    parent: std.mem.Allocator,
+    bytes: usize = 0,
+
+    fn allocator(self: *Requested) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = std.mem.Allocator.noFree,
+        } };
+    }
+
+    fn alloc(context: *anyopaque, length: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Requested = @ptrCast(@alignCast(context));
+        self.bytes +|= length +| (alignment.toByteUnits() - 1);
+        return self.parent.rawAlloc(length, alignment, ra);
+    }
+};
+
 // This is the existing schema-directed value encoding, with no new envelope.
 // Reflection follows record fields, so record additions cannot be silently lost.
 fn Writer(comptime T: type) type {
