@@ -5,9 +5,11 @@ auditor self-tests and full-source audit of the committed candidate must pass
 along with all existing runtime qualification lanes. `Complete qualification` requires both results,
 the `Compiled exhaustive mutation` job and every `Qualify outside the budget / ` lane.
 
-Runtime qualification retains its single 600-second workflow budget: `Runtime
-qualification budget` requires every `Qualify / ` lane to have succeeded within 600
-seconds of the run attempt's start. These jobs are required but outside that budget:
+Runtime qualification has a single workflow budget, temporarily 1,200 seconds: `Runtime
+qualification budget` requires every `Qualify / ` lane to have succeeded within 1,200
+seconds of the run attempt's start. The budget returns to 600 seconds once the five
+`compiled` parts share one test build instead of each compiling the 240-test binary;
+until then a warm run takes 740 to 863 s. These jobs are required but outside that budget:
 
 | Job | Runs | Time limit |
 | --- | --- | --- |

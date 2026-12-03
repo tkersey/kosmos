@@ -406,8 +406,8 @@ jobs:
             exit 1
           fi
           elapsed=$(( $(date +%s) - $(date -d "$started" +%s) ))
-          echo "Runtime qualification before budget gate: ${elapsed}s (maximum 600s; TigerStyle exempt)" | tee -a "$GITHUB_STEP_SUMMARY"
-          test "$elapsed" -le 600
+          echo "Runtime qualification before budget gate: ${elapsed}s (maximum 1200s; TigerStyle exempt)" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$elapsed" -le 1200
   complete:
     name: Complete qualification
     needs: [tiger-style, runtime-complete, compiled-exhaustive, qualify-unbudgeted]
