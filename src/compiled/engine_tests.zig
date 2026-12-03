@@ -438,108 +438,8 @@ test "sampled scalar results and errors agree with the Horos oracle" {
     }
 }
 
-const SequenceElement = enum {
-    plain,
-    counted,
-    repeated,
-
-    fn shape(element: SequenceElement) data.program.Schema {
-        return switch (element) {
-            .plain => .u8,
-            .counted => .bytes,
-            .repeated => .{ .product = &.{0} },
-        };
-    }
-
-    fn image(element: SequenceElement, comptime split: bool) ![]u8 {
-        var program: data.activation.Program = .{
-            .roots = .{ .entry = 0, .result = 6, .failure = 0 },
-            .schemas = &.{
-                .unit,
-                element.shape(),
-                .{ .seq = 1 },
-                .u64,
-                .{ .sum = &.{ 0, 1 } },
-                .{ .sum = &.{ 3, 4 } },
-                .{ .product = &.{ 2, 4, 4, 5, 5, 3 } },
-            },
-            .constants = if (element == .repeated) &.{.{ .schema = 2, .bytes = &.{3} }} else &.{},
-            .effects = &.{},
-            .functions = &.{.{
-                .entry = 0,
-                .inputs = &.{ 0, 1 },
-                .layout = .{ .slots = &.{ 2, 3, 3, 4, 5, 5, 6 } },
-                .result = 6,
-            }},
-            .blocks = &.{.{
-                .function = 0,
-                .instructions = &.{
-                    .{ .opcode = .sequence_length, .destination = 2, .operands = &.{0} },
-                    .{ .opcode = .sequence_get, .destination = 3, .operands = &.{ 0, 1 } },
-                    .{ .opcode = .variant, .destination = 4, .operands = &.{3}, .immediate = 1 },
-                    .{ .opcode = .variant, .destination = 5, .operands = &.{2} },
-                    .{ .opcode = .product, .destination = 6, .operands = &.{ 0, 3, 3, 4, 5, 2 } },
-                },
-                .terminator = .{ .return_value = 6 },
-            }},
-        };
-        var blocks: [6]data.activation.Block = undefined;
-        if (split) {
-            const block = program.blocks[0];
-            for (blocks[0..5], 0..) |*target, i| target.* = .{
-                .function = 0,
-                .instructions = block.instructions[i..][0..1],
-                .terminator = .{ .jump = .{ .block = i + 1 } },
-            };
-            blocks[5] = .{ .function = 0, .instructions = &.{}, .terminator = block.terminator };
-            program.blocks = &blocks;
-        }
-        return data.program_image.encodeAlloc(a, .unhinted(program));
-    }
-
-    fn popImage(element: SequenceElement, opcode: data.program.Opcode) ![]u8 {
-        const result: u64 = if (opcode == .sequence_pop) 6 else 7;
-        const program: data.activation.Program = .{
-            .roots = .{ .entry = 0, .result = result, .failure = 0 },
-            .schemas = &.{
-                .unit,
-                element.shape(),
-                .{ .seq = 1 },
-                .u64,
-                .{ .sum = &.{ 0, 1 } },
-                .{ .product = &.{ 1, 2 } },
-                .{ .sum = &.{ 0, 5 } },
-                .{ .product = &.{ 2, 4 } },
-            },
-            .constants = if (element == .repeated) &.{.{ .schema = 2, .bytes = &.{3} }} else &.{},
-            .effects = &.{},
-            .functions = &.{.{
-                .entry = 0,
-                .inputs = &.{ 0, 1 },
-                .layout = .{ .slots = &.{ 2, 3, 3, result } },
-                .result = result,
-            }},
-            .blocks = &.{ .{
-                .function = 0,
-                .instructions = &.{.{
-                    .opcode = .sequence_length,
-                    .destination = 2,
-                    .operands = &.{0},
-                }},
-                .terminator = .{ .jump = .{ .block = 1 } },
-            }, .{
-                .function = 0,
-                .instructions = &.{.{ .opcode = opcode, .destination = 3, .operands = &.{0} }},
-                .terminator = .{ .jump = .{ .block = 2 } },
-            }, .{
-                .function = 0,
-                .instructions = &.{},
-                .terminator = .{ .return_value = 3 },
-            } },
-        };
-        return data.program_image.encodeAlloc(a, .unhinted(program));
-    }
-};
+const corpus = @import("ahead_corpus.zig");
+const SequenceElement = corpus.Element;
 
 const SequenceRead = struct {
     element: SequenceElement,
@@ -547,7 +447,7 @@ const SequenceRead = struct {
     index: u64,
 
     fn compare(case: SequenceRead) !void {
-        const image = try case.element.image(false);
+        const image = try corpus.readImage(a, .{ .element = case.element, .split = false });
         defer a.free(image);
         const admitted = try data.program_image.Admitted.decode(a, image);
         defer admitted.deinit();
@@ -881,9 +781,12 @@ test "generic and classified sequence pops agree with base at every result cell 
         .{ .element = .counted, .items = &.{0}, .index = 0 },
         .{ .element = .repeated, .items = &.{3}, .index = 0 },
     }) |case| for ([_]data.program.Opcode{ .sequence_pop, .sequence_pop_last }) |opcode| {
-        const image = try case.element.popImage(opcode);
-        defer a.free(image);
-        try CellTrial.compare(case, image);
+        for ([_]bool{ false, true }) |kept| {
+            const pop: corpus.Pop = .{ .element = case.element, .opcode = opcode, .kept = kept };
+            const image = try corpus.popImage(a, pop);
+            defer a.free(image);
+            try CellTrial.compare(case, image);
+        }
     };
 }
 
@@ -899,7 +802,7 @@ test "sequence reads and aggregate ownership agree with base and exhaust at each
         .{ .element = .repeated, .items = &.{3}, .index = 3 },
     }) |case| {
         try case.compare();
-        const image = try case.element.image(true);
+        const image = try corpus.readImage(a, .{ .element = case.element, .split = true });
         defer a.free(image);
         try CellTrial.compare(case, image);
     }
@@ -976,11 +879,7 @@ const PayloadCase = struct {
     }
 
     fn encodeImage(case: PayloadCase, code: []const data.activation.Instruction, cut: usize) ![]u8 {
-        const element: data.program.Schema = switch (case.read.element) {
-            .plain => .u8,
-            .counted => .bytes,
-            .repeated => .{ .product = &.{0} },
-        };
+        const element = case.read.element.shape();
         const result: data.program.Id = if (case.use == .absent_tag) 0 else 1;
         const member = if (case.use == .dead_payload) 3 else result;
         const literals = [_]data.program.Literal{

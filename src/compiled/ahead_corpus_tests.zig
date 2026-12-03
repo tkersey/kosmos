@@ -16,8 +16,9 @@ const cases: fixtures.Cases = @import("ahead_corpus");
 const corpus = cases.seeds;
 
 test "both generated payload handlers return the element and fault at the second record" {
-    inline for (&cases.payloads, 0..) |*fixed, element| {
-        const counted = element == 1;
+    inline for (&cases.fixtures, fixtures.images) |*fixed, fixture| {
+        if (comptime fixture != .payload) continue;
+        const counted = fixture.payload;
         const image = try fixtures.payloadImage(a, counted);
         defer a.free(image);
         const admitted = try data.program_image.Admitted.decode(a, image);
@@ -410,3 +411,122 @@ test "an ahead-of-time fuel stop at any block resumes to T's outcome and transit
     std.debug.print("resumed fuel stops: {d}\n", .{resumes});
     try std.testing.expect(resumes > 0);
 }
+
+test "get and pop fixtures refuse every forced allocation cut under ahead-of-time code as T does" {
+    inline for (&cases.fixtures, fixtures.images) |*fixed, fixture| {
+        const image = try fixture.encode(a);
+        defer a.free(image);
+        const admitted = try data.program_image.Admitted.decode(a, image);
+        defer admitted.deinit();
+        const compiled = try lower.compile(a, admitted, .{});
+        defer compiled.deinit();
+        try std.testing.expect(plan.matches(fixed, compiled));
+        const runs = [_]engine.Engine.Ahead{
+            ahead.Skeleton(fixed, .plain).run, ahead.Skeleton(fixed, .trapped).run,
+        };
+        var refusals: u64 = 0;
+        for (Cut.inputs(fixture.element())) |items| for (Cut.indexes) |index| {
+            const cut: Cut = .{
+                .compiled = compiled,
+                .element = fixture.element(),
+                .items = items,
+                .index = index,
+            };
+            refusals += try cut.sweep(&runs);
+        };
+        try std.testing.expect(refusals > 0);
+    }
+}
+
+const Cut = struct {
+    compiled: *const lower.Compiled,
+    element: fixtures.Element,
+    items: []const u8,
+    index: u64,
+
+    const indexes = [_]u64{ 0, 1, std.math.maxInt(u64) };
+
+    const Seen = struct {
+        refused: ?repr.Cause,
+        exit: ?std.meta.Tag(engine.Outcome),
+        transitions: u64,
+        ip: u32,
+        failed_at: u32,
+        allocations: u64,
+        live_cells: u64,
+        live_words: u64,
+        digest: u64,
+    };
+
+    fn inputs(element: fixtures.Element) []const []const u8 {
+        return switch (element) {
+            .plain => &.{ &.{ 2, 65, 66 }, &.{ 1, 65 }, &.{0} },
+            .counted => &.{ &.{ 2, 1, 65, 1, 66 }, &.{ 1, 1, 65 }, &.{0} },
+            .repeated => &.{&.{3}},
+        };
+    }
+
+    fn sweep(cut: Cut, runs: []const engine.Engine.Ahead) !u64 {
+        const full = try cut.run(null, std.math.maxInt(u64), null);
+        try std.testing.expect(full.refused == null);
+        var refusals: u64 = 0;
+        const transitions: usize = @intCast(full.transitions);
+        const allocations: usize = @intCast(full.allocations);
+        for (1..transitions + 2) |fuel| for (0..allocations + 1) |ordinal| {
+            const at: ?u64 = if (ordinal == allocations) null else ordinal;
+            const expected = try cut.run(null, fuel, at);
+            if (at != null and fuel >= full.transitions)
+                try std.testing.expectEqual(repr.Cause.allocation, expected.refused.?);
+            if (expected.refused == .allocation) refusals += 1;
+            for (runs) |generated| {
+                try std.testing.expectEqualDeep(expected, try cut.run(generated, fuel, at));
+            }
+        };
+        return refusals;
+    }
+
+    fn run(cut: Cut, generated: ?engine.Engine.Ahead, fuel: u64, at: ?u64) !Seen {
+        var heap: repr.Heap = .{ .backing = a };
+        defer heap.deinit();
+        var machine = try engine.Engine.init(a, cut.compiled, &heap, .{});
+        defer machine.deinit();
+        machine.ahead = generated;
+        var decoder: codec.Codec = .{ .catalog = &cut.compiled.catalog, .heap = &heap };
+        defer decoder.deinit();
+        const sequence = if (cut.element == .repeated)
+            machine.values.literal(0)
+        else
+            try decoder.decode(2, cut.items);
+        try machine.start(cut.compiled.image.entry, &.{
+            .{ .word = sequence, .schema = 2 }, .{ .word = cut.index, .schema = 3 },
+        });
+        const before = heap.statistics.allocations;
+        if (at) |ordinal| heap.refuse_allocation = before + ordinal;
+        const result = try repr.decide(.segment, engine.Engine.run, .{ &machine, fuel });
+        var seen: Seen = .{
+            .refused = if (result == .refused) result.refused else null,
+            .exit = if (result == .done) std.meta.activeTag(result.done) else null,
+            .transitions = machine.transitions,
+            .ip = if (result == .refused) machine.ip else 0,
+            .failed_at = machine.failed_at,
+            .allocations = heap.statistics.allocations - before,
+            .live_cells = heap.live_cells,
+            .live_words = heap.live_words,
+            .digest = 0,
+        };
+        if (result == .done) {
+            const value = switch (result.done) {
+                .completed, .failed => |value| value,
+                .requested, .yielded => return error.UnexpectedExit,
+            };
+            var encoder: codec.Encoder = .{ .catalog = &cut.compiled.catalog, .allocator = a };
+            defer encoder.deinit();
+            const encoded = try encoder.encodeAlloc(value.schema, value.word, a);
+            defer a.free(encoded);
+            seen.digest = std.hash.Wyhash.hash(0, encoded);
+            machine.values.release(value);
+            try std.testing.expectEqual(0, heap.live_cells);
+        }
+        return seen;
+    }
+};
