@@ -217,31 +217,16 @@ const Pair = struct {
             "heap before instruction {?d}: {t}",
             .{ probe.audit.ip, err },
         );
-        if (self.sweep) |sweep| try sweep.count(self.heap.statistics.allocations);
+        if (self.sweep) |sweep| {
+            if (self.machine.ahead == null) {
+                try sweep.count(self.heap.statistics.allocations);
+            } else sweep.shadow(self.machine, fuel, arguments) catch |err|
+                return self.fail(event, "T shadow of the ahead-of-time segment: {t}", .{err});
+        }
         const actual: Actual = if (run) |decided| switch (decided) {
             .done => |outcome| .{ .outcome = outcome },
             .refused => |cause| {
-                if (self.sweep) |sweep| {
-                    const cut = try sweep.reference(reference, self.machine.transitions);
-                    if (cut != .progressed) return error.Mismatch;
-                }
-                if (self.machine.ahead == null or cause == .fuel) try refusal_check.check(
-                    self.allocator,
-                    self.machine,
-                    self.reference,
-                    cause,
-                    start,
-                    fuel,
-                );
-                if (self.machine.ahead == null and cause != .fuel)
-                    try probe.audit.unchanged(self.machine);
-                try self.sweepCuts(event, fuel);
-                if (cause == .fuel) {
-                    self.machine.discardCut();
-                    try self.expectEmpty();
-                    self.tally.fuel_cuts += 1;
-                }
-                self.tally.deferred += 1;
+                try self.refused(.{ .event = event, .fuel = fuel, .start = start }, cause, &probe);
                 return false;
             },
         } else |err| .{ .failure = err };
@@ -266,6 +251,41 @@ const Pair = struct {
                 self.machine.transitions,
             });
         return self.compare(event, expected.observation, actual.outcome);
+    }
+
+    const Segment = struct { event: usize, fuel: u64, start: u64 };
+
+    fn refused(
+        self: *Pair,
+        segment: Segment,
+        cause: repr.Cause,
+        probe: *refusal_sweep.Probe,
+    ) !void {
+        if (self.sweep) |sweep| {
+            const reference: Reference = .{
+                .session = self.reference,
+                .slices = &self.tally.coverage.slices,
+            };
+            const cut = try sweep.reference(reference, self.machine.transitions);
+            if (cut != .progressed) return error.Mismatch;
+        }
+        if (self.machine.ahead == null or cause == .fuel) try refusal_check.check(
+            self.allocator,
+            self.machine,
+            self.reference,
+            cause,
+            segment.start,
+            segment.fuel,
+        );
+        if (self.machine.ahead == null and cause != .fuel)
+            try probe.audit.unchanged(self.machine);
+        try self.sweepCuts(segment.event, segment.fuel);
+        if (cause == .fuel) {
+            self.machine.discardCut();
+            try self.expectEmpty();
+            self.tally.fuel_cuts += 1;
+        }
+        self.tally.deferred += 1;
     }
 
     fn sweepCuts(self: *Pair, event: usize, fuel: u64) !void {
@@ -484,7 +504,7 @@ pub fn differential(
     var sweep: refusal_sweep.Sweep = .{ .allocator = allocator, .input = case.arguments };
     defer sweep.deinit();
     var pair: Pair = .{
-        .sweep = if (builtin.is_test and machine.ahead == null) &sweep else null,
+        .sweep = if (builtin.is_test) &sweep else null,
         .allocator = allocator,
         .seed = seed,
         .random = prng.random(),

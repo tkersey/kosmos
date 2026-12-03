@@ -104,6 +104,51 @@ pub const Sweep = struct {
 
     const Target = struct { ordinal: u64, point: u64, cause: repr.Cause, budget: u64 };
 
+    pub fn shadow(
+        self: *Sweep,
+        baseline: *engine.Engine,
+        fuel: u64,
+        comptime arguments: anytype,
+    ) !void {
+        std.debug.assert(baseline.ahead != null);
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var heap: repr.Heap = .{ .backing = allocator, .limit_words = baseline.heap.limit_words };
+        defer heap.deinit();
+        var machine = try self.replayed(allocator, baseline, &heap, null, fuel, arguments);
+        defer machine.deinit();
+        var probe: Probe = .{ .audit = check.Observer.init(allocator), .sweep = self };
+        defer probe.audit.deinit();
+        _ = try repr.decide(.segment, engine.Engine.runObserved, .{ &machine, fuel, &probe });
+        if (probe.audit.failure) |err| return err;
+        try self.count(heap.statistics.allocations);
+        if (machine.transitions != baseline.transitions or
+            heap.statistics.allocations != baseline.heap.statistics.allocations or
+            heap.live_cells != baseline.heap.live_cells) return error.Mismatch;
+    }
+
+    fn replayed(
+        self: *Sweep,
+        allocator: std.mem.Allocator,
+        baseline: *engine.Engine,
+        heap: *repr.Heap,
+        ahead: ?engine.Engine.Ahead,
+        fuel: u64,
+        comptime arguments: anytype,
+    ) !engine.Engine {
+        var machine = try engine.Engine.init(allocator, baseline.compiled, heap, baseline.limits);
+        errdefer machine.deinit();
+        machine.ahead = ahead;
+        var inputs: [8]repr.Native = undefined;
+        const decoded = try arguments(baseline.compiled, heap, self.input, &inputs);
+        try machine.start(machine.image.entry, decoded);
+        for (self.history.items) |event| try replayEvent(&machine, event, fuel);
+        if (heap.statistics.allocations != self.first or machine.transitions != self.start)
+            return error.Mismatch;
+        return machine;
+    }
+
     fn trial(
         self: *Sweep,
         allocator: std.mem.Allocator,
@@ -114,14 +159,8 @@ pub const Sweep = struct {
     ) !void {
         var heap: repr.Heap = .{ .backing = allocator, .limit_words = baseline.heap.limit_words };
         defer heap.deinit();
-        var machine = try engine.Engine.init(allocator, baseline.compiled, &heap, baseline.limits);
+        var machine = try self.replayed(allocator, baseline, &heap, null, fuel, arguments);
         defer machine.deinit();
-        var inputs: [8]repr.Native = undefined;
-        const decoded = try arguments(baseline.compiled, &heap, self.input, &inputs);
-        try machine.start(machine.image.entry, decoded);
-        for (self.history.items) |event| try replayEvent(&machine, event, fuel);
-        if (heap.statistics.allocations != self.first or machine.transitions != self.start)
-            return error.Mismatch;
         heap.refuse_allocation = target.ordinal;
         var probe: TargetProbe = .{
             .before_cut = check.Observer.init(allocator),
@@ -136,6 +175,34 @@ pub const Sweep = struct {
         const point = self.points.items[@intCast(target.point)];
         try check.checkPoint(allocator, &machine, point, target.cause, self.start, target.budget);
         if (target.cause == .allocation) try probe.before_cut.unchanged(&machine);
+        const generated = baseline.ahead orelse return;
+        try self.aheadTrial(allocator, baseline, generated, target, fuel, &machine, arguments);
+    }
+
+    fn aheadTrial(
+        self: *Sweep,
+        allocator: std.mem.Allocator,
+        baseline: *engine.Engine,
+        generated: engine.Engine.Ahead,
+        target: Target,
+        fuel: u64,
+        expected: *const engine.Engine,
+        comptime arguments: anytype,
+    ) !void {
+        var heap: repr.Heap = .{ .backing = allocator, .limit_words = baseline.heap.limit_words };
+        defer heap.deinit();
+        var machine = try self.replayed(allocator, baseline, &heap, generated, fuel, arguments);
+        defer machine.deinit();
+        heap.refuse_allocation = target.ordinal;
+        const result = try repr.decide(.segment, engine.Engine.run, .{ &machine, target.budget });
+        if (result != .refused or result.refused != target.cause or
+            machine.transitions != expected.transitions or machine.ip != expected.ip or
+            heap.live_cells != expected.heap.live_cells or
+            heap.live_words != expected.heap.live_words) return error.Mismatch;
+        if (target.cause == .fuel) {
+            const point = self.points.items[@intCast(target.point)];
+            try check.checkPoint(allocator, &machine, point, .fuel, self.start, target.budget);
+        }
     }
 
     fn replayEvent(machine: *engine.Engine, event: Event, fuel: u64) !void {
