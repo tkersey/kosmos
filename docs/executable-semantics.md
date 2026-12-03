@@ -414,6 +414,31 @@ Exact outer checkpoints remain bound to their own realization; transfers between
 realizations still use canonical guest cuts and the existing approval and custody
 contracts.
 
+Base, tier T and the direct realization share Horos's blob kernel for
+`blob_span` and the `blob_slice` re-typings of Horos 9.0.0: `blobSpan` and
+`blobSlice` in `src/base/ops.zig`, which all three run, call
+`horos_data.blob.span` and `horos_data.blob.sliceAs`, so the window, bound,
+array-length and UTF-8 decisions and their order are Horos's. Tier T keeps a
+`[N]u8` value as one word per element, so `Repr.byteView` copies its bytes into
+a temporary heap blob cell for the call and `Repr.endByteView` releases that
+cell; a byte string is read in place.
+
+The core's `blob_span` clause is one host `blob_span`. Its `blob_slice`
+re-typing is a second definition, written as core code: `sliceChecked` in
+`semantic/blob_instructions.zig` and the predicate in `semantic/utf8.zig`. The
+core cannot ask the host `blob_slice` for the verdict, because a host
+instruction fault ends the core rather than the guest. It decides window, bound
+and array length by compares in Horos's order, then UTF-8: from text by the
+code-point boundary test, and from bytes or `[N]u8` by an authored total
+predicate that skips each ASCII run with one host `blob_span` and decodes the
+other bytes one sequence at a time. That path costs base transitions in
+proportion to the non-ASCII bytes. Tests tie this definition to Zig's standard
+validator, `std.unicode.utf8ValidateSlice`: `utf8_tests.zig` compares the
+predicate with it on every string of up to four bytes over a 25-byte alphabet of
+UTF-8 class boundaries, and `check-typings`
+compares every executor, the core included, with expected outcomes computed by
+that validator in Horos's order (`src/compiled/typing_cases.zig`).
+
 ## Direct realization
 
 A preparation's realization is `core` or `direct`, and, outside the stable
@@ -530,6 +555,10 @@ produces a new packaged artifact. A Protean 9.2.0 outer capsule identifies the
 Kosmos 9.3.0 artifact (`07f2541d…`) and requires that exact origin to resume.
 Restoring it on the changed core fails before the verifier claims custody. The
 unaffected loop guest checkpoint retains its PST3 bytes across the change.
+The archived 9.3.0 core reads programs whose opcode enumeration ends at
+`select` (47). Kosmos recognizes that program format by a frozen copy of those
+48 tags, not by the current Horos `Opcode`, and refuses to project a guest that
+uses a later opcode, such as `blob_span`, for it.
 
 Native tests and builds with `-Dqualify-candidate=true` exercise direct and
 lockstep on the candidate digest. Updating the production direct pin requires
@@ -690,7 +719,7 @@ root of both public modules: `kosmos` and, built over the checked compiler,
 `kosmos_recovery`, whose differences the
 [host API reference](host-api.md#kosmos_recovery) lists. The package also exports its shared Horos modules,
 `horos` and `horos_data`.
-Kosmos 9.4.x binds Horos 8.1.0 by hash. Kosmos 9.x changes the pin only when
+Kosmos 9.4.x binds Horos 9.0.0 (commit `444e628`) by hash. Kosmos 9.x changes the pin only when
 the [Horos declarations reachable from stable positions](host-api.md#horos-declarations-in-stable-positions) stay unchanged.
 The reference names every declaration with its exact type, field
 defaults and errors, and `check-host-api` fails when it differs from the

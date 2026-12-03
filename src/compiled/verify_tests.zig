@@ -705,3 +705,99 @@ test "straightness agrees for four registers and up to three nonduplicating move
         }
     };
 }
+
+const Primitive = struct {
+    code: kci.Code,
+    opcode: data.program.Opcode,
+    layout: []const data.program.Id,
+    failures: []const data.program.InstructionFailure,
+};
+
+const primitive_schemas = [_]data.program.Schema{
+    .unit,
+    .u8,
+    .u64,
+    .bytes,
+    .text,
+    .{ .array = .{ .element = 1, .length = 4 } },
+};
+
+const primitive_constants = [_]data.program.Literal{
+    .{ .schema = 1, .bytes = &.{0} },
+    .{ .schema = 1, .bytes = &.{1} },
+};
+
+const primitives = [_]Primitive{
+    .{ .code = .blob_span, .opcode = .blob_span, .layout = &.{ 3, 2, 2, 3, 2 }, .failures = &.{} },
+    .{ .code = .blob_slice, .opcode = .blob_slice, .layout = &.{ 5, 2, 2, 4 }, .failures = &.{
+        .{ .kind = .capacity_exceeded, .value = 0 },
+        .{ .kind = .invalid_utf8, .value = 1 },
+    } },
+};
+
+fn primitiveImage(primitive: Primitive) ![]u8 {
+    const inputs = [_]data.program.Id{ 0, 1, 2, 3 };
+    const arity = primitive.layout.len - 1;
+    const instructions = [_]data.activation.Instruction{.{
+        .destination = arity,
+        .opcode = primitive.opcode,
+        .operands = inputs[0..arity],
+        .failures = primitive.failures,
+    }};
+    const result = primitive.layout[arity];
+    const program: data.activation.Program = .{
+        .roots = .{ .entry = 0, .result = result, .failure = 1 },
+        .schemas = &primitive_schemas,
+        .constants = &primitive_constants,
+        .effects = &.{},
+        .functions = &.{.{
+            .entry = 0,
+            .inputs = inputs[0..arity],
+            .layout = .{ .slots = primitive.layout },
+            .result = result,
+        }},
+        .blocks = &.{.{
+            .function = 0,
+            .instructions = &instructions,
+            .terminator = .{ .return_value = arity },
+        }},
+    };
+    return data.program_image.encodeAlloc(a, data.program_image.Image.unhinted(program));
+}
+
+test "validation refuses misencoded blob_span and blob_slice re-typings" {
+    for (primitives) |primitive| {
+        const image = try primitiveImage(primitive);
+        defer a.free(image);
+        const admitted = try data.program_image.Admitted.decode(a, image);
+        defer admitted.deinit();
+        const compiled = try lower.compile(a, admitted, .{});
+        defer compiled.deinit();
+        var mutable = try mutate.Mutable.init(a, compiled);
+        defer mutable.deinit();
+        var image_view = mutable.image();
+        var subject: verify.Subject = .of(compiled);
+        subject.image = &image_view;
+        var diagnostic: verify.Diagnostic = .{};
+        _ = try verify.validate(a, subject, &diagnostic);
+        const index = for (mutable.ops, 0..) |op, position| {
+            if (op.code == primitive.code) break position;
+        } else return error.TestUnexpectedResult;
+        const original = mutable.ops[index];
+        mutable.ops[index].code = if (primitive.code == .blob_span) .blob_slice else .blob_span;
+        try std.testing.expect(try rejected(compiled, &mutable, .code));
+        mutable.ops[index] = original;
+        mutable.ops[index].refund += 1;
+        try std.testing.expect(try rejected(compiled, &mutable, .refund));
+        mutable.ops[index] = original;
+        mutable.ops[index].class = .u64;
+        try std.testing.expect(try rejected(compiled, &mutable, .class));
+        mutable.ops[index] = original;
+        const operands = mutable.operands[original.operands.start..][0..original.operands.len];
+        std.mem.swap(kci.Operand, &operands[1], &operands[2]);
+        try std.testing.expect(try rejected(compiled, &mutable, .operand));
+        std.mem.swap(kci.Operand, &operands[1], &operands[2]);
+        std.mem.swap(kci.Operand, &operands[0], &operands[operands.len - 1]);
+        try std.testing.expect(try rejected(compiled, &mutable, .operand));
+    }
+}

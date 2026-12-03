@@ -930,5 +930,36 @@ pub fn Representation(comptime tier: Tier) type {
         pub fn blob(self: *Self, schema: p.Id, parts: []const []const u8) Error!Native {
             return .{ .word = try self.heap.filled(parts), .schema = schema };
         }
+
+        pub const ByteView = struct { bytes: []const u8, cell: Word = 0 };
+
+        pub fn byteView(self: *Self, value: Native) Error!ByteView {
+            if (self.catalog.kind(value.schema) == .blob) return .{ .bytes = bytes(value.word) };
+            if (self.catalog.kind(value.schema) != .sequence) return error.InvalidState;
+            const count = length(value.word);
+            if (count == 0) return .{ .bytes = &.{} };
+            const cell = try self.heap.blob(count);
+            errdefer self.heap.release(cell, blobWords(count));
+            const out = octets(cell)[0..count];
+            const source = if (repeated(value.word)) storage(value.word) else elements(value.word);
+            for (out, 0..) |*byte, index| {
+                const element = source[if (repeated(value.word)) 0 else index];
+                byte.* = std.math.cast(u8, element) orelse return error.InvalidState;
+            }
+            return .{ .bytes = out, .cell = cell };
+        }
+
+        pub fn endByteView(self: *Self, view: ByteView) void {
+            if (view.cell != 0) self.heap.release(view.cell, blobWords(view.bytes.len));
+        }
+
+        pub fn byteValue(self: *Self, schema: p.Id, window: []const u8) Error!Native {
+            if (self.catalog.kind(schema) == .blob) return self.blob(schema, &.{window});
+            if (self.catalog.kind(schema) != .sequence) return error.InvalidState;
+            if (window.len == 0) return .{ .word = 0, .schema = schema };
+            const cell = try self.heap.sequence(window.len, window.len);
+            for (window, elements(cell)[0..window.len]) |byte, *element| element.* = byte;
+            return .{ .word = cell, .schema = schema };
+        }
     };
 }

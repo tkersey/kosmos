@@ -76,6 +76,7 @@ pub fn operate(
         .text_scalar,
         .text_integer,
         .blob_from_byte,
+        .blob_span,
         => blobOperands(opcode, r, result, slots, operands),
         else => if (comptime within(&unary_scalars, opcode))
             unaryOperand(opcode, r, result, slots, operands)
@@ -122,8 +123,32 @@ fn binaryOperands(
             binary,
             .{ opcode, r, result, @unionInit(p.Schema, @tagName(tag), {}), left, right },
         ),
+        .array => |shape| if (comptime opcode == .equal)
+            arrayEqual(r, result, left, right)
+        else
+            binary(opcode, r, result, .{ .array = shape }, left, right),
         else => |shape| binary(opcode, r, result, shape, left, right),
     };
+}
+
+fn arrayEqual(
+    r: anytype,
+    result: p.Id,
+    left: anytype,
+    right: @TypeOf(left),
+) !Produced(@TypeOf(r)) {
+    const a = try r.collection(left);
+    const b = try r.collection(right);
+    if (a.count != b.count or a.element != b.element) return error.InvalidState;
+    const element = r.schemas[@intCast(a.element)];
+    var same = true;
+    var at: u64 = 0;
+    while (same and at < a.count) : (at += 1) {
+        const x = try r.checkedBits(element, try r.get(a, at));
+        const y = try r.checkedBits(element, try r.get(b, at));
+        same = std.mem.eql(u8, &x, &y);
+    }
+    return produced(natural(r, result, @intFromBool(same)));
 }
 
 fn binary(
@@ -343,10 +368,17 @@ fn blobOperands(
         .blob_slice => blobSlice(
             r,
             result,
-            try r.blobBytes(left),
+            left,
             try position(r, slots, operands[1]),
             try position(r, slots, operands[2]),
         ),
+        .blob_span => produced(natural(r, result, try blobSpan(
+            r,
+            left,
+            try position(r, slots, operands[1]),
+            try position(r, slots, operands[2]),
+            try read(slots, operands[3]),
+        ))),
         else => @compileError("not a blob operation: " ++ @tagName(opcode)),
     };
 }
@@ -582,14 +614,26 @@ pub fn blobByte(r: anytype, result: p.Id, a: []const u8, at: u64) !Produced(@Typ
 pub fn blobSlice(
     r: anytype,
     result: p.Id,
-    a: []const u8,
+    source: std.meta.Child(@TypeOf(r)).Value,
     start: u64,
     end: u64,
 ) !Produced(@TypeOf(r)) {
-    if (start > end or end > a.len) return .{ .fault = .capacity_exceeded };
-    const bytes = a[@intCast(start)..@intCast(end)];
-    if (blobFault(r.schemas[@intCast(result)], bytes)) |fault| return .{ .fault = fault };
-    return blob(r, result, &.{bytes});
+    const view = try r.byteView(source);
+    defer r.endByteView(view);
+    return switch (data.blob.sliceAs(r.schemas[@intCast(result)], view.bytes, start, end)) {
+        .fault => |fault| .{ .fault = fault },
+        .bytes => |window| produced(try r.byteValue(result, window)),
+    };
+}
+
+pub fn blobSpan(
+    r: anytype,
+    source: std.meta.Child(@TypeOf(r)).Value,
+    start: u64,
+    limit: u64,
+    class: @TypeOf(source),
+) !u64 {
+    return data.blob.span(try r.blobBytes(source), start, limit, try r.blobBytes(class));
 }
 
 pub fn blobFault(shape: p.Schema, bytes: []const u8) ?p.Fault {

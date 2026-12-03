@@ -5,9 +5,10 @@ import { createServer } from "node:http";
 import { resolve, extname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { nodeSessions, rewriteCases } from "./rewrite_cases.mjs";
+import { typingCases, runTypingCases } from "./typing_run.mjs";
 import { chromium, firefox } from "./browser-tools/node_modules/playwright-core/index.mjs";
 import { Kernel, encodeInput, decodeOutcome, decodeRequest, encodeResult } from "../../src/embedding/index.mjs";
-const [kernelPath, fixtureTool, rewrites] = process.argv.slice(2);
+const [kernelPath, fixtureTool, rewrites, typingPath] = process.argv.slice(2);
 const kernel = await readFile(kernelPath);
 const { family, cases } = await rewriteCases(kernel, fixtureTool, rewrites);
 const sha256 = family.kernel;
@@ -16,6 +17,9 @@ const meter = await Kernel.create({ bytes: kernel, expectedSha256: sha256 });
 meter.releasePrepared(meter.prepare(image));
 const idleWorking = String(meter.usage().workingLive);
 assert.ok(BigInt(idleWorking) > 0n);
+const typingRecords = await readFile(typingPath);
+const typing = await runTypingCases(meter, typingCases(new Uint8Array(typingRecords)));
+assert.equal(typing.mismatched, 0);
 const root = resolve(import.meta.dirname, "../..");
 const server = createServer(async (request, response) => {
   try {
@@ -23,7 +27,8 @@ const server = createServer(async (request, response) => {
     if (path === "/") { response.end("<!doctype html><title>Kosmos Worker conformance</title>"); return; }
     if (path === "/kernel.wasm") { response.setHeader("Content-Type", "application/wasm"); response.end(kernel); return; }
     if (path === "/runtime-family.json") { response.end(JSON.stringify(family)); return; }
-    const file = ["/worker.mjs", "/runtime_worker.mjs", "/rewrite_sessions.mjs"].includes(path) ? resolve(import.meta.dirname, path.slice(1)) :
+    if (path === "/typing-cases.bin") { response.end(typingRecords); return; }
+    const file = ["/worker.mjs", "/runtime_worker.mjs", "/rewrite_sessions.mjs", "/typing_run.mjs"].includes(path) ? resolve(import.meta.dirname, path.slice(1)) :
       /^\/src\/embedding\/[a-z-]+\.mjs$/.test(path) ? resolve(root, path.slice(1)) : null;
     if (!file) { response.writeHead(404); response.end(); return; }
     response.setHeader("Content-Type", extname(file) === ".mjs" ? "text/javascript" : "application/octet-stream");
@@ -135,8 +140,11 @@ try {
       assert.deepEqual(new Uint8Array(continued.result.output), expectedReplay);
       assert.equal(continued.result.workingLive, idleWorking);
       await terminate(continued.id);
-      results.push({ engine, version: browser.version(), workersDestroyed: 13, rewritten,
-        retainedScopedComputations: 2, restoredDiagnosticReplays: 1 });
+      const typed = await start({ op: "typing", sha256 });
+      assert.deepEqual(typed.result, typing);
+      await terminate(typed.id);
+      results.push({ engine, version: browser.version(), workersDestroyed: 14, rewritten,
+        retainedScopedComputations: 2, restoredDiagnosticReplays: 1, typing });
     } finally { await browser?.close(); }
   }
 } finally { await new Promise(resolve => server.close(resolve)); }

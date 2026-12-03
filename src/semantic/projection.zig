@@ -4,7 +4,6 @@
 const std = @import("std");
 const data = @import("horos_data");
 const native = data.schema.native;
-const profile = @import("../base/profile.zig");
 const wire = data.wire;
 const source = @import("horos").source;
 
@@ -111,6 +110,15 @@ pub fn bytesForSchema(
 
 pub const Format = enum { release_9_3, public, planned };
 
+const release_9_3_opcodes: [48]u32 = std.simd.iota(u32, 48);
+
+fn releaseOpcodes(code: data.activation.Program) bool {
+    for (code.blocks) |block| for (block.instructions) |instruction| {
+        if (@backingInt(instruction.opcode) >= release_9_3_opcodes.len) return false;
+    };
+    return true;
+}
+
 pub fn format(schemas: anytype, root: u64, work: ?*u64) !Format {
     @setEvalBranchQuota(100_000);
     if (root >= schemas.len) return error.InvalidValue;
@@ -118,15 +126,16 @@ pub fn format(schemas: anytype, root: u64, work: ?*u64) !Format {
     if (record != .product) return error.InvalidValue;
     const Release = ReleaseProgram(data);
     if (record.product.len == @typeInfo(Release).@"struct".field_names.len and
-        try Shape(native.info(Release)).matches(schemas, root, work)) return .release_9_3;
+        try Shape(native.info(Release), &release_9_3_opcodes).matches(schemas, root, work))
+        return .release_9_3;
     if (record.product.len == @typeInfo(Program).@"struct".field_names.len and
-        try Shape(native.info(Program)).matches(schemas, root, work)) return .public;
+        try Shape(native.info(Program), null).matches(schemas, root, work)) return .public;
     if (record.product.len == @typeInfo(PlannedProgram).@"struct".field_names.len and
-        try Shape(native.info(PlannedProgram)).matches(schemas, root, work)) return .planned;
+        try Shape(native.info(PlannedProgram), null).matches(schemas, root, work)) return .planned;
     return error.InvalidValue;
 }
 
-fn Shape(comptime expected: native.Info) type {
+fn Shape(comptime expected: native.Info, comptime opcodes: ?[]const u32) type {
     return struct {
         fn matches(schemas: anytype, root: u64, work: ?*u64) error{RelationLimit}!bool {
             if (root >= schemas.len) return false;
@@ -146,19 +155,18 @@ fn Shape(comptime expected: native.Info) type {
                 else
                     value == .text,
                 .enumeration => |T| eql: {
-                    const tags = comptime native.enumTags(T);
-                    if (comptime T == native.info(data.program.Opcode).enumeration) {
-                        const supported = tags[0..profile.guest_opcodes];
-                        if (value == .enumeration and value.enumeration.len == supported.len) {
-                            try data.admission.spend(work, supported.len);
-                            break :eql std.mem.eql(u32, value.enumeration, supported);
-                        }
-                    }
+                    const frozen = opcodes != null and
+                        T == native.info(data.program.Opcode).enumeration;
+                    const tags = comptime if (frozen) opcodes.? else &native.enumTags(T);
                     try data.admission.spend(work, tags.len);
-                    break :eql value == .enumeration and std.mem.eql(u32, value.enumeration, &tags);
+                    break :eql value == .enumeration and std.mem.eql(u32, value.enumeration, tags);
                 },
                 .array => |array| value == .array and value.array.length == array.length and
-                    try Shape(array.element.contract).matches(schemas, value.array.element, work),
+                    try Shape(array.element.contract, opcodes).matches(
+                        schemas,
+                        value.array.element,
+                        work,
+                    ),
                 .sequence => |seq| eql: {
                     const child = if (seq.maximum) |max| blk: {
                         if (value != .vector or value.vector.maximum != max) return false;
@@ -167,7 +175,8 @@ fn Shape(comptime expected: native.Info) type {
                         if (value != .seq) return false;
                         break :blk value.seq;
                     };
-                    break :eql try Shape(seq.element.contract).matches(schemas, child, work);
+                    const Element = Shape(seq.element.contract, opcodes);
+                    break :eql try Element.matches(schemas, child, work);
                 },
                 .product, .sum => |Children, tag| eql: {
                     if (value != @field(Tag, @tagName(tag))) return false;
@@ -175,7 +184,7 @@ fn Shape(comptime expected: native.Info) type {
                     const fields = @typeInfo(Children).@"struct".field_types;
                     if (parts.len != fields.len) return false;
                     inline for (fields, 0..) |Child, i| {
-                        if (!try Shape(Child.contract).matches(schemas, parts[i], work))
+                        if (!try Shape(Child.contract, opcodes).matches(schemas, parts[i], work))
                             return false;
                     }
                     break :eql true;
@@ -251,15 +260,17 @@ pub fn encodeForFormat(
     selected: Format,
     work: *u64,
 ) ![]u8 {
-    try profile.guestOperations(program.code);
     return switch (selected) {
-        .release_9_3 => if (program.hints.len == 0) encode(ReleaseProgram(data), a, .{
-            .identity = program.identity,
-            .code = program.code,
-            .schemas = program.schemas,
-            .uses = program.uses,
-            .live = program.live,
-        }) else error.InvalidValue,
+        .release_9_3 => if (program.hints.len == 0 and releaseOpcodes(program.code))
+            encode(ReleaseProgram(data), a, .{
+                .identity = program.identity,
+                .code = program.code,
+                .schemas = program.schemas,
+                .uses = program.uses,
+                .live = program.live,
+            })
+        else
+            error.InvalidValue,
         .public => encode(Program, a, program),
         .planned => encode(PlannedProgram, a, try plan(scratch, program, work)),
     };

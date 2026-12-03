@@ -27,7 +27,10 @@ pub const Settings = struct {
     helpers_max: u32 = 3,
     depth_mask: u64 = 7,
     sequence_max: u32 = 4,
+    blob_kernel: bool = false,
 };
+
+pub const differential: Settings = .{ .blob_kernel = true };
 
 const sequence_count_max = 6;
 
@@ -308,6 +311,21 @@ const Universe = struct {
         if (text) return if (bounded) self.bounded_text else self.text;
         return if (bounded) self.bounded_bytes else self.bytes;
     }
+
+    fn byteString(self: *const Universe, random: std.Random) Id {
+        const kinds = [_]Id{
+            self.bytes,
+            self.text,
+            self.bounded_bytes,
+            self.bounded_text,
+            self.array,
+        };
+        return kinds[random.uintLessThan(usize, kinds.len)];
+    }
+
+    fn isText(self: *const Universe, schema: Id) bool {
+        return schema == self.text or schema == self.bounded_text;
+    }
 };
 
 pub const Binding = struct { variable: Id, schema: Id };
@@ -429,7 +447,7 @@ const instruction_opcodes = [_]p.Opcode{
     .integer_bit_xor, .integer_convert,   .enum_tag,        .blob_length,
     .blob_concat,     .blob_slice,        .blob_compare,    .blob_byte,
     .text_scalar,     .text_integer,      .sequence_set,    .sequence_take,
-    .blob_from_byte,  .sequence_pop_last, .select,
+    .blob_from_byte,  .sequence_pop_last, .select,          .blob_span,
 };
 
 const total_opcodes = [_]p.Opcode{
@@ -440,7 +458,7 @@ const total_opcodes = [_]p.Opcode{
     .sequence_pop,    .integer_bit_not,   .integer_bit_and, .integer_bit_or,
     .integer_bit_xor, .enum_tag,          .blob_length,     .blob_concat,
     .blob_compare,    .blob_byte,         .text_integer,    .sequence_take,
-    .blob_from_byte,  .sequence_pop_last, .select,
+    .blob_from_byte,  .sequence_pop_last, .select,          .blob_span,
 };
 
 fn arithmeticFaults(opcode: p.Opcode) []const p.Fault {
@@ -714,11 +732,13 @@ const Instructions = struct {
                 ) };
             },
             .blob_slice => {
-                const operand = try g.operand(t);
+                const retyped = g.settings.blob_kernel;
+                const origin = if (retyped) u.byteString(g.random) else t;
+                const operand = try g.operand(origin);
                 const start = try g.small();
                 const end = try g.small();
-                const result = u.blobType(g.random, text);
-                const kinds: []const p.Fault = if (text)
+                const result = if (retyped) u.byteString(g.random) else u.blobType(g.random, text);
+                const kinds: []const p.Fault = if (u.isText(result))
                     &.{ .capacity_exceeded, .invalid_utf8 }
                 else
                     &.{.capacity_exceeded};
@@ -726,6 +746,20 @@ const Instructions = struct {
                     .schema = result,
                     .value = try g.primitive(result, opcode, &.{ operand, start, end }, 0, kinds),
                 };
+            },
+            .blob_span => {
+                const operand = try g.operand(t);
+                const start = try g.small();
+                const limit = try g.small();
+                const class = try g.operand(u.blobType(g.random, false));
+                const result = u.integers[7];
+                return .{ .schema = result, .value = try g.primitive(
+                    result,
+                    opcode,
+                    &.{ operand, start, limit, class },
+                    0,
+                    &.{},
+                ) };
             },
             else => return blobAccess(g, opcode, t, text),
         }
@@ -783,7 +817,8 @@ const Instructions = struct {
 
     fn any(g: *Generator) !Produced {
         const pool: []const p.Opcode = if (g.chance(1, 4)) &instruction_opcodes else &total_opcodes;
-        const opcode = pool[g.random.uintLessThan(usize, pool.len)];
+        const offered = pool.len - @intFromBool(!g.settings.blob_kernel);
+        const opcode = pool[g.random.uintLessThan(usize, offered)];
         switch (opcode) {
             .constant => {
                 const t = g.u.any(g.random);
@@ -816,6 +851,7 @@ const Instructions = struct {
             .text_scalar,
             .text_integer,
             .blob_from_byte,
+            .blob_span,
             => return blobs(g, opcode),
             else => return scalar(g, opcode),
         }

@@ -21,15 +21,108 @@ pub const Limits = struct {
     ahead: ?engine.Engine.Ahead = null,
 };
 
+pub const SliceKind = enum {
+    bytes,
+    text,
+    bounded_bytes,
+    bounded_text,
+    array,
+
+    fn of(schema: p.Schema) SliceKind {
+        return switch (schema) {
+            .bytes => .bytes,
+            .text => .text,
+            .bounded_bytes => .bounded_bytes,
+            .bounded_text => .bounded_text,
+            .array => .array,
+            else => unreachable,
+        };
+    }
+
+    pub fn pair(origin: SliceKind, target: SliceKind) usize {
+        return @as(usize, @backingInt(origin)) * slice_kinds + @backingInt(target);
+    }
+};
+
+pub const slice_kinds = std.meta.tags(SliceKind).len;
+pub const slice_pairs = slice_kinds * slice_kinds;
+
+pub const Slices = struct {
+    completed: [slice_pairs]u64 = @splat(0),
+    faulted: [slice_pairs]u64 = @splat(0),
+
+    pub fn covered(
+        self: *const Slices,
+        outcome: enum { executed, completed, faulted },
+    ) std.StaticBitSet(slice_pairs) {
+        var seen: std.StaticBitSet(slice_pairs) = .empty;
+        for (&self.completed, &self.faulted, 0..) |completed, faulted, pair| {
+            const present = switch (outcome) {
+                .executed => completed != 0 or faulted != 0,
+                .completed => completed != 0,
+                .faulted => faulted != 0,
+            };
+            if (present) seen.set(pair);
+        }
+        return seen;
+    }
+};
+
 pub const Coverage = struct {
     opcodes: std.EnumSet(p.Opcode) = .empty,
     terminators: std.EnumSet(p.TerminatorTag) = .empty,
     schemas: std.EnumSet(p.SchemaTag) = .empty,
+    slices: Slices = .{},
 
-    fn add(self: *Coverage, report: profile.Report) void {
+    fn record(
+        self: *Coverage,
+        admitted: *const data.program_image.Admitted,
+        bridge: profile.Bridge,
+    ) !void {
+        const report = try profile.check(admitted, bridge);
         self.opcodes.setUnion(report.opcodes);
         self.terminators.setUnion(report.terminators);
         self.schemas.setUnion(report.schemas);
+    }
+};
+
+const Reference = struct {
+    session: *base.Session,
+    slices: ?*Slices = null,
+
+    fn run(self: Reference, quantum: ?u64) base.Error!base.Observation {
+        const session = self.session;
+        const slices = self.slices orelse return session.run(quantum);
+        if (session.poisoned) return error.InvalidState;
+        var steps: u64 = 0;
+        while (session.terminal == null and
+            session.status == .active and (quantum == null or steps < quantum.?)) : (steps +|= 1)
+        {
+            const pair = self.nextSlice();
+            try session.step();
+            if (pair) |index| {
+                if (session.terminal == null) {
+                    slices.completed[index] += 1;
+                } else slices.faulted[index] += 1;
+            }
+        }
+        return session.observe();
+    }
+
+    fn nextSlice(self: Reference) ?usize {
+        const session = self.session;
+        const current = session.roots.current orelse return null;
+        const control = (session.store.get(current) catch return null).control;
+        const block = session.program.blocks[@intCast(control.block)];
+        const frame = session.frames.get(current.id) catch return null;
+        if (frame.position >= block.instructions.len) return null;
+        const instruction = block.instructions[frame.position];
+        if (instruction.opcode != .blob_slice) return null;
+        const slots = session.program.functions[@intCast(block.function)].layout.slots;
+        const origin = slots[@intCast(instruction.operands[0])];
+        const target = slots[@intCast(instruction.destination)];
+        const schemas = session.program.schemas;
+        return SliceKind.of(schemas[@intCast(origin)]).pair(.of(schemas[@intCast(target)]));
     }
 };
 
@@ -40,6 +133,7 @@ pub const Tally = struct {
     requests: u64 = 0,
     yields: u64 = 0,
     deferred: u64 = 0,
+    fuel_cuts: u64 = 0,
     errors: u64 = 0,
     transitions: u64 = 0,
     in_place: u64 = 0,
@@ -92,14 +186,23 @@ const Pair = struct {
     }
 
     fn step(self: *Pair, event: usize, fuel: u64) !bool {
-        const expected: Expected = if (self.reference.run(null)) |observation|
+        const reference: Reference = .{
+            .session = self.reference,
+            .slices = &self.tally.coverage.slices,
+        };
+        const expected: Expected = if (reference.run(null)) |observation|
             .{ .observation = observation }
         else |err|
             .{ .failure = err };
         const run = repr.decide(.segment, engine.Engine.run, .{ self.machine, fuel });
         const actual: Actual = if (run) |decided| switch (decided) {
             .done => |outcome| .{ .outcome = outcome },
-            .refused => {
+            .refused => |cause| {
+                if (cause == .fuel) {
+                    self.machine.discardCut();
+                    try self.expectEmpty();
+                    self.tally.fuel_cuts += 1;
+                }
                 self.tally.deferred += 1;
                 return false;
             },
@@ -164,13 +267,7 @@ const Pair = struct {
                     actual.completed.schema,
                     actual.completed.word,
                 );
-                if (self.heap.live_cells != 0) {
-                    std.debug.print(
-                        "compiled fuzz seed {d}: {d} cells leaked\n",
-                        .{ self.seed, self.heap.live_cells },
-                    );
-                    return error.Leak;
-                }
+                try self.expectEmpty();
                 return false;
             },
             .failed => |failure| {
@@ -185,6 +282,14 @@ const Pair = struct {
             },
             .progressed => return self.fail(event, "base stopped without an observation", .{}),
         }
+    }
+
+    fn expectEmpty(self: *const Pair) error{Leak}!void {
+        if (self.heap.live_words == 0) return;
+        std.debug.print("compiled fuzz seed {d}: {d} words leaked\n", .{
+            self.seed, self.heap.live_words,
+        });
+        return error.Leak;
     }
 
     fn answer(self: *Pair, effect: p.Id) !bool {
@@ -248,6 +353,12 @@ pub fn constrained(seed: u64, limits: Limits) Limits {
     return result;
 }
 
+fn withBlobKernel(settings: generate.Settings) generate.Settings {
+    var widened = settings;
+    widened.blob_kernel = true;
+    return widened;
+}
+
 pub fn differential(
     allocator: std.mem.Allocator,
     seed: u64,
@@ -257,12 +368,12 @@ pub fn differential(
 ) !void {
     const limits = constrained(seed, unconstrained);
     var prng = std.Random.DefaultPrng.init(seed);
-    var case = try generate.case(allocator, prng.random(), settings);
+    var case = try generate.case(allocator, prng.random(), withBlobKernel(settings));
     defer case.deinit(allocator);
     const admitted = try data.program_image.Admitted.decode(allocator, case.image);
     defer admitted.deinit();
     const bridge: profile.Bridge = .{ .effects = admitted.program().effects };
-    tally.coverage.add(try profile.check(admitted, bridge));
+    try tally.coverage.record(admitted, bridge);
     var reference = try base.Session.initImage(allocator, case.image, case.arguments, bridge);
     defer reference.deinit();
     const lowered = try lower.compile(allocator, admitted, .{});
@@ -319,6 +430,7 @@ const Code = @import("code.zig").Code;
 const compiled_session = @import("session.zig");
 
 pub const Law = enum {
+    balance,
     containment,
     capacity,
     deference,
@@ -331,6 +443,7 @@ pub const Law = enum {
 
     pub fn clause(self: Law) []const u8 {
         return switch (self) {
+            .balance => "a completed run outside a transaction holds no heap words",
             .containment => "O2'(1) containment",
             .capacity => "O2'(2) no semantic effect",
             .deference => "O2'(3) compiled limits defer to the base",
@@ -469,6 +582,7 @@ pub const Ratio = struct {
 
 pub const Sessions = struct {
     sessions: u64 = 0,
+    slices: Slices = .{},
     refused: u64 = 0,
     replies_refused: u64 = 0,
     events: u64 = 0,
@@ -489,6 +603,7 @@ pub const Sessions = struct {
     reopt_bounded: u64 = 0,
     reopt_unbounded: u64 = 0,
     reopt_kept: u64 = 0,
+    balanced: u64 = 0,
     ratio: Ratio = .{},
     later: Later = .{},
 };
@@ -966,7 +1081,7 @@ const Drive = struct {
             var twin = try self.reopen(meter.allocator());
             defer twin.deinit();
             meter.fail_at = meter.requests + index;
-            const settled = settle(&twin, self.chosen.quantum);
+            const settled = settle(Reference{ .session = &twin }, self.chosen.quantum);
             if (meter.failures == 0) return null;
             if (settled == .failure and twin.poisoned) return self.refusals(&twin);
         }
@@ -989,7 +1104,11 @@ const Drive = struct {
             error.Accepted
         else |err|
             err;
-        const run: anyerror = if (session.run(self.chosen.quantum)) |_|
+        const runner = if (@TypeOf(session) == *base.Session)
+            Reference{ .session = session }
+        else
+            session;
+        const run: anyerror = if (runner.run(self.chosen.quantum)) |_|
             error.Accepted
         else |err|
             err;
@@ -1070,7 +1189,8 @@ const Drive = struct {
         try self.contained(event);
         self.lift();
         self.reference_meter.metered = true;
-        const expected = settle(self.reference, self.chosen.quantum);
+        const reference: Reference = .{ .session = self.reference, .slices = &self.tally.slices };
+        const expected = settle(reference, self.chosen.quantum);
         self.reference_meter.metered = false;
         const requested = try self.agree(event, expected, actual);
         if (!requested) return false;
@@ -1178,7 +1298,7 @@ const Drive = struct {
         defer twin.deinit();
         self.twin.clearRetainingCapacity();
         meter.trace = &self.twin;
-        _ = settle(&twin, self.chosen.quantum);
+        _ = settle(Reference{ .session = &twin }, self.chosen.quantum);
         meter.trace = null;
         if (self.meter.lost or meter.lost) return error.OutOfMemory;
         const expected = self.twin.items;
@@ -1235,7 +1355,20 @@ const Drive = struct {
                 self.candidate.transitions,
             });
         try self.values(event, left, right);
+        if (right == .completed) try self.balanced(event);
         return left == .requested;
+    }
+
+    fn balanced(self: *Drive, event: usize) !void {
+        if (self.candidate.pinned != null) return;
+        const executor = self.candidate.executor orelse return;
+        if (executor.heap.live_words != 0) return self.fail(
+            event,
+            .balance,
+            "{d} heap words in {d} cells stay live",
+            .{ executor.heap.live_words, executor.heap.live_cells },
+        );
+        self.tally.balanced += 1;
     }
 
     fn values(self: *Drive, event: usize, left: base.Observation, right: base.Observation) !void {

@@ -93,21 +93,6 @@ fn evaluatePayload(
                 .fields = &.{child},
             }) };
         },
-        .blob_slice => {
-            const start = std.mem.readInt(u64, right.body.scalar[0..8], .little);
-            const end = std.mem.readInt(
-                u64,
-                (try read(slots, op.operands[2])).body.scalar[0..8],
-                .little,
-            );
-            if (start > end or end > a.len) return .{ .fault = .capacity_exceeded };
-            const shape = values.schemas[@intCast(result)];
-            const bytes = a[@intCast(start)..@intCast(end)];
-            if (bytes.len > maximum(shape)) return .{ .fault = .capacity_exceeded };
-            if ((shape == .text or shape == .bounded_text) and
-                !std.unicode.utf8ValidateSlice(bytes)) return .{ .fault = .invalid_utf8 };
-            return blob(values, result, &.{bytes});
-        },
         else => return error.UnsupportedTransition,
     }
 }

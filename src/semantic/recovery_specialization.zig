@@ -489,7 +489,6 @@ fn checkGuest(
     }, work);
     defer checked.deinit();
     if (!std.mem.eql(u8, &checked.identity, &guest)) return error.InvalidRealization;
-    try runtime.profile.guestOperations(value.code);
     try checkSchemaFacts(a, value.code.schemas, value.schemas, value.uses, work);
     try checkLive(a, checked.facts.pool, checked.facts.live, value.live, work);
     if (!@hasField(T, "kill")) return;

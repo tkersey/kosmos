@@ -29,35 +29,6 @@ pub const Report = struct {
     functions: usize = 0,
 };
 
-pub const guest_opcodes = @backingInt(p.Opcode.blob_span);
-
-pub fn guestOperations(program: ir.Program) error{ InvalidTag, InvalidProgram, TypeMismatch }!void {
-    for (program.blocks) |block| for (block.instructions) |op| {
-        switch (op.opcode) {
-            .blob_span => return error.InvalidTag,
-            .blob_slice => try checkSlice(program, block.function, op),
-            else => {},
-        }
-    };
-}
-
-fn checkSlice(program: ir.Program, function: p.Id, op: ir.Instruction) !void {
-    if (op.operands.len != 3 or function >= program.functions.len) return error.InvalidProgram;
-    const slots = program.functions[@intCast(function)].layout.slots;
-    const operand = op.operands[0];
-    if (operand >= slots.len or op.destination >= slots.len) return error.InvalidProgram;
-    const input = slots[@intCast(operand)];
-    const output = slots[@intCast(op.destination)];
-    if (input >= program.schemas.len or output >= program.schemas.len) return error.InvalidProgram;
-    const result = program.schemas[@intCast(output)];
-    const fits = switch (program.schemas[@intCast(input)]) {
-        .bytes, .bounded_bytes => result == .bytes or result == .bounded_bytes,
-        .text, .bounded_text => result == .text or result == .bounded_text,
-        else => false,
-    };
-    if (!fits) return error.TypeMismatch;
-}
-
 pub fn check(admitted: *const data.program_image.Admitted, bridge: Bridge) Error!Report {
     return scan(admitted.program(), bridge);
 }
@@ -105,6 +76,7 @@ pub fn permitsOpcode(op: p.Opcode) bool {
         .blob_from_byte,
         .sequence_pop_last,
         .select,
+        .blob_span,
         => true,
         .computation,
         .cell_new,
@@ -115,7 +87,6 @@ pub fn permitsOpcode(op: p.Opcode) bool {
         .unpack,
         .resource_pack,
         .resource_unpack,
-        .blob_span,
         => false,
     };
 }
@@ -205,9 +176,6 @@ fn scan(program: ir.Program, bridge: Bridge) Error!Report {
         ) catch return error.Capacity;
         for (block.instructions) |instruction| {
             if (!permitsOpcode(instruction.opcode)) return error.UnsupportedBaseOperation;
-            if (instruction.opcode == .blob_slice)
-                checkSlice(program, block.function, instruction) catch
-                    return error.UnsupportedBaseOperation;
             report.opcodes.insert(instruction.opcode);
         }
         const tag = std.meta.activeTag(block.terminator);
@@ -254,12 +222,7 @@ test "base profile scans prohibited operations in every helper block" {
     // exercise the scanner, not a claim that each synthetic operation is typed.
     inline for (std.meta.tags(p.Opcode)) |opcode| {
         var program = fixture;
-        program.schemas = &.{ .unit, .bytes };
-        const instructions = [_]ir.Instruction{.{
-            .destination = 0,
-            .opcode = opcode,
-            .operands = if (opcode == .blob_slice) &.{ 0, 0, 0 } else &.{},
-        }};
+        const instructions = [_]ir.Instruction{.{ .destination = 0, .opcode = opcode }};
         const blocks = [_]ir.Block{
             fixture.blocks[0],
             .{ .function = 0, .instructions = &instructions, .terminator = .{ .return_value = 0 } },

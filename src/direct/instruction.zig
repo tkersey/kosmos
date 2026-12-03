@@ -8,6 +8,7 @@ const Values = @import("../interpreter_v2/values.zig").Values;
 const Session = @import("session.zig").Session;
 const Error = @import("session.zig").Error;
 const valueRef = @import("control.zig").valueRef;
+const ops = @import("../base/ops.zig");
 pub const Result = union(enum) { value: g.Value, failed: g.Value };
 const zero: [8]u8 = @splat(0);
 
@@ -19,7 +20,6 @@ pub fn execute(
     values: *Values,
 ) Error!Result {
     return switch (instruction.opcode) {
-        .blob_span => error.InvalidTag,
         .constant => .{ .value = try session.store.literal(
             session.program.schemas,
             session.program.constants[@intCast(instruction.immediate)],
@@ -36,9 +36,18 @@ pub fn execute(
             value[0] = 1 - (try session.bytes(&(try read(slots, instruction.operands[0]))))[0];
             break :blk .{ .value = .{ .schema = result_type, .body = .{ .scalar = value } } };
         },
+        inline .blob_slice, .blob_span => |opcode| switch (try ops.operate(
+            opcode,
+            values,
+            instruction,
+            result_type,
+            slots,
+        )) {
+            .value => |value| .{ .value = value },
+            .fault => |fault| .{ .failed = try session.instructionFailure(instruction, fault) },
+        },
         .blob_length,
         .blob_concat,
-        .blob_slice,
         .blob_compare,
         .blob_byte,
         .text_scalar,

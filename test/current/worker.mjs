@@ -2,6 +2,15 @@ import { Kernel } from "/src/embedding/index.mjs";
 let kernel, session;
 self.onmessage = async ({ data }) => {
   try {
+    if (data.op === "typing") {
+      const bytes = new Uint8Array(await (await fetch("/kernel.wasm")).arrayBuffer());
+      const host = await Kernel.create({ bytes, expectedSha256: data.sha256 });
+      host.setLimits({ input: 1 << 20, working: 64 << 20, output: 1 << 20 });
+      const { typingCases, runTypingCases } = await import("/typing_run.mjs");
+      const records = new Uint8Array(await (await fetch("/typing-cases.bin")).arrayBuffer());
+      self.postMessage(await runTypingCases(host, typingCases(records)));
+      return;
+    }
     if (data.op === "start" || data.op === "restore") {
       const bytes = new Uint8Array(await (await fetch(data.kernelPath ?? "/kernel.wasm")).arrayBuffer());
       kernel = await Kernel.create({ bytes, expectedSha256: data.sha256 });

@@ -16,7 +16,7 @@ pub fn corpus(
     var entries: std.ArrayList(tables.Corpus) = .empty;
     for (first..first + count) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
-        var case = try generate.case(allocator, prng.random(), .{});
+        var case = try generate.case(allocator, prng.random(), generate.differential);
         const admitted = try data.program_image.Admitted.decode(allocator, case.image);
         const lowered = try lower.compile(allocator, admitted, .{});
         const role = try emitter.Role.init(allocator, lowered);

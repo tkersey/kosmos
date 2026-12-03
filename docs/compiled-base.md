@@ -55,8 +55,17 @@ strict-decision setting and build script are outside that identity.
 - `applied and rejected mutation counts match in each seeded class` (`verify_tests.zig`)
 - `consuming the forwarded scrutinee in the pinned fixture reports a released read` (`verify_tests.zig`)
 - `straightness agrees for four registers and up to three nonduplicating moves` (`verify_tests.zig`)
+- `validation refuses misencoded blob_span and blob_slice re-typings` (`verify_tests.zig`)
 - `countdown from 300 completes with zero and the base transition count` (`engine_tests.zig`)
-- `4096 differential seeds cover the permitted opcodes, terminators and schema tags` (`fuzz_tests.zig`)
+- `4096 differential seeds cover the permitted opcodes, terminators and schema tags`
+  (`fuzz_tests.zig`). The reference runs `blob_slice` for all 25 source and target
+  pairs. Slices faulted for all 25 pairs and completed for 16 in these seeds.
+  The test counts both outcomes per pair. The differential generator enables
+  `blob_span` and `blob_slice` re-typings with `generate.Settings.blob_kernel`.
+  The original session seeds keep their programs. A separate test enables the
+  blob kernel for seeds 0 through 4095 and 11 more seeds that reach rare pairs.
+  All 25 pairs fault in those sessions, and 24 complete. The missing completion
+  is bounded bytes to `[2]u8`.
 - `1024 differential seeds agree with instruction classes forced generic` (`fuzz_tests.zig`)
 - `4096 differential seeds agree with straight edge transfers disabled` (`fuzz_tests.zig`)
 - `sampled scalar results and errors agree with the Horos oracle` (`engine_tests.zig`)
@@ -72,7 +81,9 @@ strict-decision setting and build script are outside that identity.
 
 ### Session
 
-- `1024 session seeds exercise refusal, capacity, rollback and reoptimization` (`fuzz_tests.zig`), with the pinned seeds listed there
+- `1024 session seeds exercise refusal, capacity, rollback and reoptimization` (`fuzz_tests.zig`), with the pinned seeds listed there.
+  A completed run outside a transaction must leave the compiled heap empty
+  (`fuzz.Law.balance`); the differential checks the same after every completion
 - `seven argument defects each have a matching start refusal in 64 seeds` (`fuzz_tests.zig`)
 - `start allocation refusals leave fallback checkpoints equal to the base start` (`session_tests.zig`)
 - `768 paired session drives agree and exercise all three deopt causes and reoptimization` (`session_tests.zig`)
@@ -182,7 +193,30 @@ certifier, keyed by pair.
 
 ## Checks
 
-- `zig build check-compiled` runs `src/compiled/tests.zig`.
+- `zig build check-compiled` runs `src/compiled/tests.zig` and `check-typings`.
+- `zig build check-typings` enumerates one-instruction typings over a fixed schema
+  catalog, keeps those Horos admission accepts, and runs each on base, tier T,
+  direct, core over base and core over tier T (`typing_sweep_tests.zig`). A
+  second test runs every admitted `blob_span` and `blob_slice` typing (25
+  source/target kinds, 17 of them new in Horos 9.0.0) on crafted inputs: blob
+  lengths 0, 1, 7, 8, 9, 64 and 16,384, class lengths 0, 1, 16, 31, 32 and 33,
+  surrogate, overlong, out-of-range, truncated and lone-continuation UTF-8, and
+  windows that are too long and invalid at once. Each result is also compared
+  with the outcome `typing_cases.zig` computes in Horos's order (window, bound,
+  array length, then UTF-8 by `std.unicode.utf8ValidateSlice`). A third test
+  builds Horos's `byte-array-kinds` and `byte-text-kinds` fixtures from the
+  pinned source (`test/v2/blob_fixtures.zig`) and runs the source oracle's cases
+  on every lane. Each crafted case and fixture case runs one step at a time on
+  base and the guest lanes, and at every tier T budget from zero through one
+  past its uncut work. Tier T charges fuel on block entry.
+- The sweep and differential fuzzer require an empty tier T heap after dropping
+  a completed result or a fuel-cut state. For a faulting one-instruction typing,
+  the sweep drops the failure value and the inputs before checking the heap.
+  A faulting differential run has no empty-heap check: an operation can release
+  an owned operand before it faults (`sequence_set` on an owned empty sequence),
+  so the faulting frame's live set overstates what it holds. Failing fixtures
+  and depth or allocation refusals have no empty-heap check either. Requests and yields can
+  still own live values.
 - `zig build check-compiled-lockstep` runs `src/compiled/lockstep_tests.zig`.
 - `zig build check-natives` runs `src/compiled/natives_tests.zig`, which
   requires a fresh qualification of every native kind on its test image to
@@ -192,9 +226,13 @@ certifier, keyed by pair.
   that qualification.
 - `zig build compiled-fuzz` installs `compiled-fuzz FIRST COUNT`, which runs
   `fuzz.differential` and `fuzz.sessions` over the seed range. Seeds divisible by
-  16 also run the scratch and forced-generic differentials. JSON tallies report
-  these extra runs separately. `-Dcompiled-fuzz-strict` (default true) keeps `decide`'s witness
-  checks. No CI lane runs it.
+  16 also run the scratch and forced-generic differentials and one session with
+  the blob kernel enabled. The JSON reports the extra program and session counts
+  separately. Both `slices` and `retyping_slices` contain a count array for each
+  outcome, completed or faulted, from the reference runs. Each array lists
+  targets within sources, both in the order bytes, text, bounded bytes, bounded
+  text, and `[2]u8`. `-Dcompiled-fuzz-strict` (default true) keeps `decide`'s
+  witness checks. No CI lane runs the CLI.
 - `zig build compiled-bench` installs the W6 replay and benchmark. No check
   enforces a speed limit.
 - `zig build check-ahead-root` compiles the packaged root's tables in trapped form,
@@ -242,6 +280,21 @@ certifier, keyed by pair.
   and `boolean_not` run on the generic path. Tail calls gather arguments through scratch.
 - A compiled session cannot snapshot or checkpoint a yielded state; the Driver
   treats outer yields as a runtime failure.
+- An instruction fault leaves the values live in its frame and its callers on
+  the executor's heap. One run can retain as many words as were live at the fault,
+  up to its heap peak. All runs on that heap share `Limits.heap_words`, which
+  defaults to 2²⁷ eight-byte words (1 GiB). It counts the headers and contents
+  of live cells in the heap shared by the main engine and the projector.
+  The separate guest-program heap, registers and unused allocator space cost extra.
+- Dropping the executor releases these words. That happens at session end, on
+  fallback, or when rollback restores an initial or serialized state. A rollback
+  to a native request keeps the executor and marks it for compaction. The next
+  `begin` normally stores the request and drops the old executor. For a tainted
+  finished state, compaction drops it directly. A retry before the next
+  `begin` can leave two failed runs on the same heap. If compaction runs out
+  of memory and pinning succeeds, further retries can retain more failed runs
+  within the same word limit. The test “failed tier T runs share the heap limit
+  until compaction or executor release” checks both paths.
 - The compiler roots contribute their relative `.zig` import closure. The
   runtime walk adds a file outside `src/compiled/` only if one of its own
   direct relative imports resolves under `src/compiled/`.

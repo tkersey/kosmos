@@ -903,40 +903,34 @@ fn blobProgram(opcode: data.program.Opcode, from: u64, to: u64) ![]u8 {
     return data.program_image.encodeAlloc(a, data.program_image.Image.unhinted(program));
 }
 
-test "guest preparation, base admission and projections preserve the Kosmos blob operations" {
+test "guest preparation, base admission and projections accept blob_span and blob re-typings" {
     const Prepared = @import("../interpreter_v2/prepared.zig").Prepared;
     const profile = @import("../base/profile.zig");
-    const Case = struct { opcode: data.program.Opcode, from: u64, to: u64, refusal: ?anyerror };
+    const Case = struct { opcode: data.program.Opcode, from: u64, to: u64 };
     for ([_]Case{
-        .{ .opcode = .blob_span, .from = 3, .to = 1, .refusal = error.InvalidTag },
-        .{ .opcode = .blob_slice, .from = 2, .to = 3, .refusal = error.TypeMismatch },
-        .{ .opcode = .blob_slice, .from = 6, .to = 3, .refusal = error.TypeMismatch },
-        .{ .opcode = .blob_slice, .from = 3, .to = 6, .refusal = error.TypeMismatch },
-        .{ .opcode = .blob_slice, .from = 3, .to = 4, .refusal = null },
+        .{ .opcode = .blob_span, .from = 3, .to = 1 },
+        .{ .opcode = .blob_slice, .from = 2, .to = 3 },
+        .{ .opcode = .blob_slice, .from = 6, .to = 3 },
+        .{ .opcode = .blob_slice, .from = 3, .to = 6 },
+        .{ .opcode = .blob_slice, .from = 3, .to = 4 },
     }) |case| {
         const image = try blobProgram(case.opcode, case.from, case.to);
         defer a.free(image);
         const program = try data.program_image.Admitted.decode(a, image);
         defer program.deinit();
-        if (case.refusal) |err| {
-            try std.testing.expectError(err, Prepared.init(a, image));
-            const base_check = profile.check(program, .{});
-            try std.testing.expectError(error.UnsupportedBaseOperation, base_check);
-            for (std.enums.values(projection.Format)) |format|
-                try std.testing.expectError(err, projection.encodeProgram(a, program, format));
-        } else {
-            var guest = try Prepared.init(a, image);
-            defer guest.deinit();
-            _ = try profile.check(program, .{});
-            for (std.enums.values(projection.Format)) |format| {
-                const bytes = try projection.encodeProgram(a, program, format);
-                a.free(bytes);
-            }
+        var guest = try Prepared.init(a, image);
+        defer guest.deinit();
+        _ = try profile.check(program, .{});
+        for (std.enums.values(projection.Format)) |format| {
+            const encoded = projection.encodeProgram(a, program, format);
+            if (format == .release_9_3 and case.opcode == .blob_span) {
+                try std.testing.expectError(error.InvalidValue, encoded);
+            } else a.free(try encoded);
         }
     }
 }
 
-test "old and current opcode catalogs identify all three guest projection formats" {
+test "the 9.3 projection takes only the 9.3 opcode catalog and the current ones only the current" {
     var builder = source.Builder.init(a);
     defer builder.deinit();
     const formats = [_]projection.Format{ .release_9_3, .public, .planned };
@@ -946,7 +940,8 @@ test "old and current opcode catalogs identify all three guest projection format
         try projection.schema(projection.PlannedProgram, &builder),
     };
     const schemas = builder.schemas.items;
-    for (roots, formats) |root, format|
+    try std.testing.expectError(error.InvalidValue, projection.format(schemas, roots[0], null));
+    for (roots[1..], formats[1..]) |root, format|
         try std.testing.expectEqual(format, try projection.format(schemas, root, null));
     const current = comptime data.schema.native.enumTags(data.program.Opcode);
     var replaced = false;
@@ -957,6 +952,7 @@ test "old and current opcode catalogs identify all three guest projection format
         }
     }
     try std.testing.expect(replaced);
-    for (roots, formats) |root, format|
-        try std.testing.expectEqual(format, try projection.format(schemas, root, null));
+    try std.testing.expectEqual(.release_9_3, try projection.format(schemas, roots[0], null));
+    for (roots[1..]) |root|
+        try std.testing.expectError(error.InvalidValue, projection.format(schemas, root, null));
 }

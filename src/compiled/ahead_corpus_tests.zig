@@ -15,7 +15,7 @@ const corpus: []const tables.Corpus = @import("ahead_corpus");
 
 fn bound(comptime entry: *const tables.Corpus) !void {
     var prng = std.Random.DefaultPrng.init(entry.seed);
-    var case = try generate.case(a, prng.random(), .{});
+    var case = try generate.case(a, prng.random(), generate.differential);
     defer case.deinit(a);
     const admitted = try data.program_image.Admitted.decode(a, case.image);
     defer admitted.deinit();
@@ -177,7 +177,7 @@ const Exits = struct { departures: std.EnumSet(ahead.Departure) = .empty, slots:
 
 fn walked(seed: u64, run: engine.Engine.Ahead, budget: u64, exits: *Exits) !void {
     var prng = std.Random.DefaultPrng.init(seed);
-    var case = try generate.case(a, prng.random(), .{});
+    var case = try generate.case(a, prng.random(), generate.differential);
     defer case.deinit(a);
     const admitted = try data.program_image.Admitted.decode(a, case.image);
     defer admitted.deinit();
@@ -311,7 +311,7 @@ const Resumed = struct {
 
 fn resumedFrom(seed: u64, run: engine.Engine.Ahead, budget: u64) !u64 {
     var prng = std.Random.DefaultPrng.init(seed);
-    var case = try generate.case(a, prng.random(), .{});
+    var case = try generate.case(a, prng.random(), generate.differential);
     defer case.deinit(a);
     const admitted = try data.program_image.Admitted.decode(a, case.image);
     defer admitted.deinit();

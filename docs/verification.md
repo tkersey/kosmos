@@ -458,8 +458,10 @@ representable sizes; this does not expand the JS/WASM physical input domain.
 The optional foreign-environment roots have distinct consumers:
 
 - `check-source`: the independent Horos higher-order interpreter versus actual
-  compiled native/WASM execution for 70 source examples, including all 42
-  historical examples and 23 typed hyperfunction fixtures. Captured Need cases
+  compiled native/WASM execution for 74 source examples, including all 42
+  historical examples, 23 typed hyperfunction fixtures and Horos's
+  `byte-array-kinds` and `byte-text-kinds` re-typing fixtures, whose cases also
+  equal the source oracle's hand-written expectations. Captured Need cases
   exercise distinct entry arguments, completion effects, repeated requests and
   disposal, and a completion using a cell allocated inside its task through
   resident execution and every restored quantum-one cut.
@@ -472,6 +474,10 @@ The optional foreign-environment roots have distinct consumers:
   naming that role, the child prepares and runs on base with no pair, its
   outcomes equal the native bytes and its replay covers no compiled segment.
   The hook exists only in test builds, so the shipped kernel is unchanged.
+  `typing_cases.mjs` runs every crafted `blob_slice` and `blob_span` typing case
+  of `check-typings` in the kernel and in the native peer and requires both to
+  equal the expected outcome byte for byte. `check-lockstep-portable` runs it
+  again with the lockstep kernel and peer in its first source group.
 - `check-capacity`: guest buffer bounds, physical memory growth and unchanged retry
   input; the fixed-memory case changes only the real module's memory declaration.
   Its existing large-request fixture uses Horos named functions and nested
@@ -481,7 +487,10 @@ The optional foreign-environment roots have distinct consumers:
 - `check-codecs`: JS byte/value ownership, cross-realm inputs, ABI admission,
   regular-file reads, and existing v1 bundle acquisition/verification.
 - `check-browser`: actual Chromium and Firefox Worker → native → fresh Worker transfers,
-  including retained scoped computations and explicit handle cleanup.
+  including retained scoped computations and explicit handle cleanup. One Worker
+  per browser also runs every crafted `blob_slice` and `blob_span` typing case and
+  must report the same counts, with no outcome differing from its expected
+  bytes, as the same kernel in Node.
 - `check-package`: the extracted npm consumer and small public CLI, not source imports.
 
 `check` composes these existing roots. Node/browser dependencies stop at these

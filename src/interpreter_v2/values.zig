@@ -612,6 +612,22 @@ pub const Values = struct {
         return content;
     }
 
+    pub const ByteView = struct { bytes: []const u8 };
+
+    pub fn byteView(self: *Values, value: g.Value) Error!ByteView {
+        if (self.schemas[@intCast(value.schema)] == .array)
+            return .{ .bytes = try self.bytes(&value) };
+        return .{ .bytes = try self.blobBytes(value) };
+    }
+
+    pub fn endByteView(_: *Values, _: ByteView) void {}
+
+    pub fn byteValue(self: *Values, schema: p.Id, window: []const u8) Error!g.Value {
+        if (self.schemas[@intCast(schema)] == .array)
+            return self.store.literal(self.schemas, .{ .schema = schema, .bytes = window });
+        return self.blob(schema, &.{window});
+    }
+
     pub fn blob(self: *Values, schema: p.Id, parts: []const []const u8) Error!g.Value {
         var size: usize = 0;
         for (parts) |part|

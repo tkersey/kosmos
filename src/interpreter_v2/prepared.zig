@@ -74,7 +74,6 @@ pub const Prepared = struct {
         const decoded = try data.program_image.Admitted.decode(allocator, image);
         errdefer decoded.deinit();
         const program = decoded.program();
-        try @import("../base/profile.zig").guestOperations(program);
         var layouts = try Layouts.init(allocator, program.functions);
         errdefer layouts.deinit();
         var arena = std.heap.ArenaAllocator.init(allocator);

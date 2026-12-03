@@ -13,6 +13,7 @@ const visitedSources = new Set(), visitedImages = new Set();
 requiredExamples.push("stateful-service", "swapped-service-replies", "paired-services");
 requiredExamples.push(...hyperExamples);
 requiredExamples.push("integer-array-equality", "empty-integer-array-equality");
+requiredExamples.push("byte-array-kinds", "byte-text-kinds");
 async function readFile(file, ...options) {
   const match = String(file).match(/\/source-([^/]+)\.(json|bpi3)$/);
   if (match) (match[2] === "json" ? visitedSources : visitedImages).add(match[1]);
@@ -275,6 +276,47 @@ const cleanup = JSON.parse(await readFile(new URL("./cleanup-expectations.json",
       assert.equal(afterReturn.kind, "Completed");
       assert.deepEqual(afterReturn.value, Uint8Array.of(expected));
       assert.deepEqual((await compare("run", { image, initialArgs })).bytes, afterReturn.bytes);
+    }
+  }
+  {
+    const word = value => Array.from({ length: 8 }, (_, i) => Number((BigInt(value) >> BigInt(8 * i)) & 255n));
+    const sized = data => [data.length, ...data];
+    const completed = value => ({ kind: "Completed", value, trace: [] });
+    const failed = value => ({ kind: "Failed", value: [value], trace: [], cleanupFailures: [] });
+    const abcd = [0x61, 0x62, 0x63, 0x64], emoji = [0xf0, 0x9f, 0x98, 0x80, 0x61];
+    const kinds = [["byte-array-kinds", data => data, [
+      [abcd, 0, 4, completed(abcd)],
+      [emoji.slice(0, 4), 0, 4, completed(emoji.slice(0, 4))],
+      [[0xc3, 0xa9, 0xe2, 0x82], 0, 4, failed(5)],
+      [[0xed, 0xa0, 0x80, 0x61], 0, 4, failed(5)],
+      [[0xc0, 0x80, 0x61, 0x62], 0, 4, failed(5)],
+      [abcd, 0, 3, failed(1)], [abcd, 1, 4, failed(1)], [abcd, 3, 2, failed(1)], [abcd, 0, 5, failed(1)],
+    ]], ["byte-text-kinds", sized, [
+      [[0x61, 0xc3, 0xa9], 0, 3, completed(sized([0x61, 0xc3, 0xa9]))],
+      [emoji, 0, 4, completed(sized(emoji.slice(0, 4)))],
+      [emoji, 0, 5, failed(3)],
+      [[], 0, 0, completed(sized([]))],
+      [[0x61, 0xc3, 0xa9], 0, 2, failed(2)],
+      [[0xed, 0xa0, 0x80], 0, 3, failed(2)],
+      [[0xc0, 0x80], 0, 2, failed(2)],
+      [[0xf4, 0x90, 0x80, 0x80], 0, 4, failed(2)],
+      [[0x61], 2, 1, failed(1)], [[0x61], 0, 2, failed(1)],
+    ]]];
+    for (const [name, encode, cases] of kinds) {
+      if (!selected(name)) continue;
+      const source = JSON.parse(await readFile(join(fixtures, `source-${name}.json`), "utf8"));
+      const image = new Uint8Array(await readFile(join(fixtures, `source-${name}.bpi3`)));
+      for (const [data, start, end, expected] of cases) {
+        const input = [...encode(data), ...word(start), ...word(end)];
+        assert.deepEqual(execute(source, input), expected, `${name} oracle ${data} ${start} ${end}`);
+        const initialArgs = Uint8Array.from(input);
+        const run = await compare("run", { image, initialArgs });
+        assert.equal(run.kind, expected.kind, `${name} ${data} ${start} ${end}`);
+        assert.deepEqual(run.value, Uint8Array.from(expected.value));
+        let step = await compare("advance", { image, initialArgs });
+        while (step.kind === "Progressed") step = await compare("advance", { image, state: step.state });
+        assert.deepEqual(step.bytes, run.bytes);
+      }
     }
   }
   if (selected("scalar-contracts")) {

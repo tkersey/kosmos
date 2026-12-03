@@ -12,6 +12,7 @@ test {
     _ = @import("semantic/table_tests.zig");
     _ = @import("semantic/state_storage_tests.zig");
     _ = @import("semantic/scalar_tests.zig");
+    _ = @import("semantic/utf8_tests.zig");
     _ = @import("semantic/map_tests.zig");
     _ = @import("semantic/frame_tests.zig");
     _ = @import("semantic/step_tests.zig");

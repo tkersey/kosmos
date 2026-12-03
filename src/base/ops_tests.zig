@@ -174,7 +174,7 @@ test "base operations reject every opcode outside the execution profile" {
         try std.testing.expectError(error.UnsupportedTransition, f.run(opcode, 0, 0, &.{}));
         rejected += 1;
     };
-    try std.testing.expectEqual(@as(usize, 10), rejected);
+    try std.testing.expectEqual(@as(usize, 9), rejected);
 }
 
 test "base terminator decisions select branch edges, tail calls and continuations" {

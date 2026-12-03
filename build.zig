@@ -1439,6 +1439,19 @@ fn configureCompiled(
     ).dependOn(&run_sweeps.step);
     const check = b.step("check-compiled", "Check the compiled base executor against the base");
     check.dependOn(&run.step);
+    const typings = b.addTest(.{ .root_module = publication.sources(b, "test_typings.zig") });
+    typings.root_module.addAnonymousImport("horos_blob_fixtures", .{
+        .root_source_file = dependencies.source.path(b, "test/v2/blob_fixtures.zig"),
+        .imports = &.{.{ .name = "horos", .module = publication.horos }},
+    });
+    const run_typings = b.addRunArtifact(typings);
+    run_typings.has_side_effects = true;
+    const check_typings = b.step(
+        "check-typings",
+        "Run admitted one-instruction typings on base, compiled, direct and core lanes",
+    );
+    check_typings.dependOn(&run_typings.step);
+    check.dependOn(check_typings);
     check.dependOn(meteredPublicationWasm(b, options, dependencies, wasm_modules, publication));
     const triple = publication.sources(b, "test_compiled_lockstep.zig");
     const lockstep = b.addTest(.{ .root_module = triple });
@@ -2018,6 +2031,7 @@ const Fixtures = struct {
     rewrites: std.Build.LazyPath,
     eviction: std.Build.LazyPath,
     rewrite_tool: std.Build.LazyPath,
+    typing_cases: std.Build.LazyPath,
 };
 
 fn configureFixtures(
@@ -2081,6 +2095,7 @@ fn configureFixtures(
         .rewrites = rewrites,
         .eviction = eviction,
         .rewrite_tool = tool.getEmittedBin(),
+        .typing_cases = configureTypingCases(b, publication),
     };
 }
 
@@ -2134,6 +2149,30 @@ fn configureHostApi(
     driver.native_checks.dependOn(check);
 }
 
+fn configureTypingCases(b: *std.Build, publication: Publication) std.Build.LazyPath {
+    const emitter = b.addExecutable(.{
+        .name = "typing-cases",
+        .root_module = publication.sources(b, "emit_typing_cases.zig"),
+    });
+    return b.addRunArtifact(emitter).captureStdOut(.{});
+}
+
+fn typingCaseCheck(
+    b: *std.Build,
+    kernel: std.Build.LazyPath,
+    native: std.Build.LazyPath,
+    cases: std.Build.LazyPath,
+) *std.Build.Step {
+    const run = b.addSystemCommand(&.{"node"});
+    run.addFileArg2(b.path("test/current/typing_cases.mjs"), .{});
+    run.addFileArg2(kernel, .{});
+    run.addFileArg2(native, .{ .make_absolute = true });
+    run.addFileArg2(cases, .{ .make_absolute = true });
+    run.has_side_effects = true;
+    run.expectStdOutMatch("crafted blob typings agree in wasm, native and the oracle");
+    return &run.step;
+}
+
 fn configureForeignChecks(
     b: *std.Build,
     kernel: Kernel,
@@ -2181,6 +2220,8 @@ fn configureForeignChecks(
     check_kernel.dependOn(&current_check.step);
     check_kernel.dependOn(&plan_probe.step);
     check_kernel.dependOn(&ancestry.step);
+    const native = fixtures.fixture.getEmittedBin();
+    check_kernel.dependOn(typingCaseCheck(b, kernel.bin, native, fixtures.typing_cases));
 
     return .{ .current_package_check = current_package_check, .current_check = current_check };
 }
@@ -2188,6 +2229,7 @@ fn configureForeignChecks(
 const SourceChecks = struct {
     source_agreement: *std.Build.Step.Run,
     source_examples: *std.Build.Step.Run,
+    typing_cases: std.Build.LazyPath,
 };
 
 fn configureSourceChecks(
@@ -2235,7 +2277,11 @@ fn configureSourceChecks(
     )
         .dependOn(&source_agreement.step);
 
-    return .{ .source_agreement = source_agreement, .source_examples = source_examples };
+    return .{
+        .source_agreement = source_agreement,
+        .source_examples = source_examples,
+        .typing_cases = fixtures.typing_cases,
+    };
 }
 
 const LockstepInputs = struct {
@@ -2294,6 +2340,9 @@ fn configureLockstep(b: *std.Build, inputs: LockstepInputs) void {
     );
     portable.dependOn(&source.step);
     portable.dependOn(&agreement.step);
+    if ((inputs.options.source_group orelse .first) == .first) portable.dependOn(
+        typingCaseCheck(b, kernel.bin, fixture.getEmittedBin(), inputs.source_checks.typing_cases),
+    );
     portable.dependOn(configureOneShotCheck(b, inputs));
     const all = b.step("check-lockstep", "Check the direct realization in lockstep everywhere");
     all.dependOn(portable);
@@ -2387,6 +2436,7 @@ fn configurePortableChecks(b: *std.Build, kernel: Kernel, fixtures: Fixtures) Po
     current_browser.addFileArg2(kernel.bin, .{});
     current_browser.addFileArg2(fixtures.fixture.getEmittedBin(), .{ .make_absolute = true });
     current_browser.addDirectoryArg2(fixtures.rewrites, .{ .make_absolute = true });
+    current_browser.addFileArg2(fixtures.typing_cases, .{ .make_absolute = true });
     current_browser.step.dependOn(&fixtures.current_fixtures.step);
     current_browser.has_side_effects = true;
     current_browser.expectStdOutMatch("real browser Worker/native/fresh Worker transfer");

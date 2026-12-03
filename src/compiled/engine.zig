@@ -68,7 +68,7 @@ pub const Registers = struct {
     }
 };
 
-const State = enum { idle, ready, parked, yielded, finished, poisoned };
+const State = enum { idle, ready, parked, yielded, finished, fuel_cut, poisoned };
 
 const Counter = struct {
     functions: []const p.Id = &.{},
@@ -267,20 +267,35 @@ pub const Engine = struct {
 
     pub fn discard(self: *Engine) void {
         std.debug.assert(self.state == .parked);
-        for (0..self.depth + 1) |index| {
-            const function = self.frames[index].function;
-            const layout = self.compiled.program.functions[function].layout.slots;
-            const registers = self.registersOf(index);
-            var spills = self.spillsAt(index).iterator();
-            while (spills.next()) |slot| {
-                const at: usize = @intCast(slot);
-                self.heap.drop(self.catalog, @intCast(layout[at]), registers.get(at));
-            }
-        }
+        self.dropFrames(self.compiled.spills(self.site));
         self.values.release(self.payload);
-        self.payload = .{ .word = 0, .schema = 0 };
-        self.depth = 0;
-        self.state = .idle;
+        self.abandon();
+    }
+
+    pub fn discardCut(self: *Engine) void {
+        std.debug.assert(self.state == .fuel_cut);
+        const facts = self.compiled.facts;
+        self.dropFrames(.{ .pool = facts.pool, .root = facts.live[self.entering][0] });
+        self.abandon();
+    }
+
+    fn dropFrames(self: *Engine, top: lower.SpillRow) void {
+        for (0..self.depth) |index| {
+            const site = self.frames[index + 1].site;
+            self.dropRow(index, self.compiled.spills(site));
+        }
+        self.dropRow(self.depth, top);
+    }
+
+    fn dropRow(self: *Engine, index: usize, row: lower.SpillRow) void {
+        const function = self.frames[index].function;
+        const layout = self.compiled.program.functions[function].layout.slots;
+        const registers = self.registersOf(index);
+        var slots = row.iterator();
+        while (slots.next()) |slot| {
+            const at: usize = @intCast(slot);
+            self.heap.drop(self.catalog, @intCast(layout[at]), registers.get(at));
+        }
     }
 
     pub const Suspension = struct {
@@ -417,10 +432,9 @@ pub const Engine = struct {
         if (self.state != .ready) return error.InvalidState;
         self.hard_limit = hard_limit;
         self.fuel = fuel;
-        errdefer self.state = .poisoned;
-        const attempt = self.launch();
-        const outcome = attempt catch |err| {
+        const outcome = self.launch() catch |err| {
             if (comptime builtin.is_test) if (Test.stopped) |observe| observe(self, err);
+            self.state = if (err == error.FuelExhausted) .fuel_cut else .poisoned;
             return err;
         };
         self.state = switch (outcome) {
@@ -557,7 +571,7 @@ pub const Engine = struct {
         };
         const lowered = s.block(self, block);
         if ((lowered.guard or self.hard_limit) and lowered.charge > self.fuel) {
-            if (comptime @TypeOf(s).fixed) self.entering = block;
+            self.entering = block;
             return outOfFuel();
         }
         self.fuel -|= lowered.charge;

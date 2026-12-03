@@ -2,37 +2,48 @@
 const std = @import("std");
 const fuzz = @import("src/compiled/fuzz.zig");
 
+const Campaign = struct {
+    programs: fuzz.Tally = .{},
+    alternate: fuzz.Tally = .{},
+    sessions: fuzz.Sessions = .{},
+    retypings: fuzz.Sessions = .{},
+
+    fn run(self: *Campaign, allocator: std.mem.Allocator, seed: u64) !void {
+        try fuzz.differential(allocator, seed, .{}, .{}, &self.programs);
+        if (seed % 16 == 0) {
+            try fuzz.differential(allocator, seed, .{}, .{ .scratch = true }, &self.alternate);
+            try fuzz.differential(allocator, seed, .{}, .{ .generic = true }, &self.alternate);
+            try fuzz.sessions(allocator, seed, .{ .blob_kernel = true }, &self.retypings);
+        }
+        try fuzz.sessions(allocator, seed, .{}, &self.sessions);
+    }
+};
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 3) return error.Usage;
     const first = try std.fmt.parseInt(u64, args[1], 10);
     const count = try std.fmt.parseInt(u64, args[2], 10);
     var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
-    var tally: fuzz.Tally = .{};
-    var alternate: fuzz.Tally = .{};
-    var sessions: fuzz.Sessions = .{};
+    var campaign: Campaign = .{};
     const started = std.Io.Clock.awake.now(init.io);
-    for (first..first + count) |seed| {
-        try fuzz.differential(safe.allocator(), seed, .{}, .{}, &tally);
-        if (seed % 16 == 0) {
-            try fuzz.differential(safe.allocator(), seed, .{}, .{ .scratch = true }, &alternate);
-            try fuzz.differential(safe.allocator(), seed, .{}, .{ .generic = true }, &alternate);
-        }
-        try fuzz.sessions(safe.allocator(), seed, .{}, &sessions);
-    }
+    for (first..first + count) |seed| try campaign.run(safe.allocator(), seed);
     const elapsed: u64 = @intCast(started.durationTo(std.Io.Clock.awake.now(init.io)).nanoseconds);
+    const tally = &campaign.programs;
+    const sessions = &campaign.sessions;
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     try std.json.Stringify.value(.{
         .first = first,
         .count = count,
         .programs = tally.programs,
-        .alternate_programs = alternate.programs,
+        .alternate_programs = campaign.alternate.programs,
         .completed = tally.completed,
         .failed = tally.failed,
         .requests = tally.requests,
         .yields = tally.yields,
         .deferred = tally.deferred,
+        .fuel_cuts = tally.fuel_cuts,
         .errors = tally.errors,
         .transitions = tally.transitions,
         .in_place = tally.in_place,
@@ -41,7 +52,10 @@ pub fn main(init: std.process.Init) !void {
         .opcodes = tally.coverage.opcodes.count(),
         .terminators = tally.coverage.terminators.count(),
         .schemas = tally.coverage.schemas.count(),
+        .slices = tally.coverage.slices,
         .sessions = sessions.sessions,
+        .retyping_sessions = campaign.retypings.sessions,
+        .retyping_slices = campaign.retypings.slices,
         .refused = sessions.refused,
         .replies_refused = sessions.replies_refused,
         .session_events = sessions.events,

@@ -27,7 +27,28 @@ test "4096 differential seeds cover the permitted opcodes, terminators and schem
             tally.coverage.schemas.contains(tag),
         );
     try std.testing.expect(tally.completed != 0 and tally.failed != 0);
+    try std.testing.expect(tally.fuel_cuts != 0);
     try std.testing.expect(tally.requests != 0 and tally.yields != 0);
+    const slices = &tally.coverage.slices;
+    try std.testing.expectEqual(fuzz.slice_pairs, slices.covered(.executed).count());
+    try expectCompleted(slices, .{
+        &.{ .bytes, .bounded_bytes, .bounded_text, .array },
+        &.{ .bytes, .text, .bounded_bytes },
+        &.{ .bytes, .text, .bounded_bytes, .bounded_text },
+        &.{ .bytes, .text },
+        &.{ .text, .bounded_bytes, .bounded_text },
+    });
+    try std.testing.expectEqual(fuzz.slice_pairs, slices.covered(.faulted).count());
+}
+
+fn expectCompleted(
+    slices: *const fuzz.Slices,
+    targets: [fuzz.slice_kinds][]const fuzz.SliceKind,
+) !void {
+    const covered = slices.covered(.completed);
+    for (std.meta.tags(fuzz.SliceKind), targets) |origin, row| for (row) |target| {
+        try std.testing.expect(covered.isSet(origin.pair(target)));
+    };
 }
 
 test "1024 differential seeds agree with instruction classes forced generic" {
@@ -46,6 +67,23 @@ test "4096 differential seeds agree with straight edge transfers disabled" {
 
 pub const pinned_sessions = 1024;
 
+test "session seeds with the blob kernel execute all slice pairs" {
+    const consecutive = 4096;
+    const additional = [_]u64{
+        4433, 4646, 6460, 7414, 8047, 8406, 10810, 11043, 12507, 14247, 22737,
+    };
+    const settings: generate.Settings = .{ .blob_kernel = true };
+    var tally: fuzz.Sessions = .{};
+    for (0..consecutive) |seed| try fuzz.sessions(a, seed, settings, &tally);
+    for (additional) |seed| try fuzz.sessions(a, seed, settings, &tally);
+    try std.testing.expectEqual(consecutive + additional.len, tally.sessions);
+    try std.testing.expectEqual(fuzz.slice_pairs, tally.slices.covered(.executed).count());
+    try std.testing.expectEqual(fuzz.slice_pairs, tally.slices.covered(.faulted).count());
+    var completed: std.StaticBitSet(fuzz.slice_pairs) = .full;
+    completed.unset(fuzz.SliceKind.bounded_bytes.pair(.array));
+    try std.testing.expect(completed.subsetOf(tally.slices.covered(.completed)));
+}
+
 test "1024 session seeds exercise refusal, capacity, rollback and reoptimization" {
     var tally: fuzz.Sessions = .{};
     for (0..pinned_sessions) |seed| try fuzz.sessions(a, seed, .{}, &tally);
@@ -61,6 +99,7 @@ test "1024 session seeds exercise refusal, capacity, rollback and reoptimization
     try std.testing.expect(tally.rungs != 0 and tally.rollbacks != 0 and tally.poisoned != 0);
     try std.testing.expect(tally.residue != 0 and tally.residue_pinned != 0);
     try std.testing.expect(tally.swept != 0 and tally.ratio.samples != 0);
+    try std.testing.expect(tally.balanced != 0);
     const later = tally.later.outside;
     try std.testing.expect(later.restore != 0 and later.materialize != 0);
 }

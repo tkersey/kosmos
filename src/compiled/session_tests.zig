@@ -672,7 +672,11 @@ const Parking = struct {
     code: *Code,
 
     fn init(self: *Parking, shape: Shape, carried: Carried) !void {
-        self.image = try parkImage(shape, carried);
+        return self.load(try parkImage(shape, carried));
+    }
+
+    fn load(self: *Parking, image: []u8) !void {
+        self.image = image;
         errdefer a.free(self.image);
         self.prepared = try base.Prepared.init(a, self.image);
         errdefer self.prepared.deinit();
@@ -722,6 +726,113 @@ const Parking = struct {
 };
 
 const Measured = struct { need: u64, live: u64, left: u64 };
+
+fn faultAfterReplyImage() ![]u8 {
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const bytes = try b.schema(.bytes);
+    const effect = try b.effect(.{
+        .identity = "kosmos.compiled.test/fault-after-reply",
+        .payload = e.integer,
+        .result = bytes,
+    });
+    const entry = try b.declare(&.{e.integer}, bytes, &.{effect}, &.{});
+    const offset = try e.param(entry, 0);
+    const request = try b.term(.{ .perform = .{ .effect = effect, .payload = offset } });
+    const reply = try b.variable(bytes);
+    const slice = try e.slice(try b.reference(reply), offset, offset);
+    try b.define(entry, try b.bind(reply, request, try b.pure(slice)));
+    return encoded(&b, e, entry);
+}
+
+const Footprint = struct {
+    resident_bytes: usize,
+    heap_words: u64,
+
+    fn read(session: *const compiled.Session, meter: *const fuzz.Meter) Footprint {
+        return .{ .resident_bytes = meter.live, .heap_words = session.executor.?.heap.live_words };
+    }
+};
+
+fn faultAfterReply(session: *compiled.Session) !u64 {
+    const before = session.executor.?.heap.live_words;
+    try session.replyBridge(session.program_identity, 0, "\x01x");
+    try std.testing.expect(try session.run(null) == .failed);
+    try std.testing.expect(session.phase == .finished);
+    const heap = &session.executor.?.heap;
+    try std.testing.expect(heap.live_words > before);
+    try std.testing.expect(heap.live_words <= heap.statistics.peak_words);
+    try std.testing.expect(heap.statistics.peak_words <= session.limits.heap_words);
+    return heap.live_words - before;
+}
+
+fn recoverFaults(parking: *Parking, meter: *fuzz.Meter) !void {
+    var session = try parking.started(meter, 2, roomy);
+    defer session.deinit();
+    try std.testing.expect(try session.run(null) == .requested);
+    var first = try session.begin();
+    const retained = try faultAfterReply(&session);
+    first.rollback();
+    const parked_words = session.executor.?.heap.live_words - retained;
+    var opened: Footprint = undefined;
+    var restored: Footprint = undefined;
+    for (0..8) |index| {
+        var transaction = try session.begin();
+        const after_begin = Footprint.read(&session, meter);
+        if (index == 0) opened = after_begin;
+        try std.testing.expectEqual(parked_words, after_begin.heap_words);
+        try std.testing.expectEqual(opened, after_begin);
+        try std.testing.expectEqual(retained, try faultAfterReply(&session));
+        transaction.rollback();
+        const after_rollback = Footprint.read(&session, meter);
+        if (index == 0) restored = after_rollback;
+        try std.testing.expectEqual(parked_words + retained, after_rollback.heap_words);
+        try std.testing.expectEqual(restored, after_rollback);
+    }
+    try std.testing.expectEqual(retained, try faultAfterReply(&session));
+    const twice = session.executor.?.heap.live_words;
+    try std.testing.expectEqual(parked_words + 2 * retained, twice);
+    try std.testing.expect(try session.run(null) == .failed);
+    try std.testing.expectEqual(twice, session.executor.?.heap.live_words);
+}
+
+fn refuseCompaction(parking: *Parking, meter: *fuzz.Meter) !void {
+    var limits = roomy;
+    limits.heap_words = 8;
+    var session = try parking.started(meter, 2, limits);
+    defer session.deinit();
+    try std.testing.expect(try session.run(null) == .requested);
+    const reply_words = repr.blobWords(1);
+    const count = limits.heap_words / reply_words;
+    try std.testing.expect(count > 2);
+    for (0..@intCast(count)) |index| {
+        if (index != 0) meter.fail_at = meter.requests;
+        var transaction = try session.begin();
+        meter.fail_at = null;
+        try std.testing.expectEqual(index, meter.failures);
+        try std.testing.expectEqual(index * reply_words, session.executor.?.heap.live_words);
+        try std.testing.expectEqual(reply_words, try faultAfterReply(&session));
+        transaction.rollback();
+        try std.testing.expectEqual((index + 1) * reply_words, session.executor.?.heap.live_words);
+    }
+    try std.testing.expectEqual(limits.heap_words, session.executor.?.heap.live_words);
+    try session.replyBridge(session.program_identity, 0, "\x01x");
+    try std.testing.expect(try session.run(null) == .failed);
+    try std.testing.expect(session.phase == .fallback and session.executor == null);
+    try std.testing.expectEqual(1, session.deopts.allocation);
+}
+
+test "failed tier T runs share the heap limit until compaction or executor release" {
+    var parking: Parking = undefined;
+    try parking.load(try faultAfterReplyImage());
+    defer parking.deinit();
+    var meter: fuzz.Meter = .{ .parent = a };
+    try recoverFaults(&parking, &meter);
+    try std.testing.expectEqual(0, meter.live);
+    try refuseCompaction(&parking, &meter);
+    try std.testing.expectEqual(0, meter.live);
+}
 
 fn measured(parking: *Parking, n: u64) !Measured {
     var meter: fuzz.Meter = .{ .parent = a };

@@ -90,6 +90,7 @@ pub const Code = enum(u8) {
     blob_from_byte,
     sequence_pop_last,
     select,
+    blob_span,
     return_value,
     jump,
     branch,
@@ -102,7 +103,7 @@ pub const Code = enum(u8) {
     fail,
 };
 
-pub const instruction_codes = 39;
+pub const instruction_codes = 40;
 
 comptime {
     var permitted = 0;

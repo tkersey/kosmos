@@ -47,6 +47,7 @@ pub fn digest() [32]u8 {
         .{ "step.zig", @embedFile("step.zig") },
         .{ "table.zig", @embedFile("table.zig") },
         .{ "unwind.zig", @embedFile("unwind.zig") },
+        .{ "utf8.zig", @embedFile("utf8.zig") },
         .{ "values.zig", @embedFile("values.zig") },
         .{ "../semantic_artifact.zig", @embedFile("../semantic_artifact.zig") },
         .{ "../base/profile.zig", @embedFile("../base/profile.zig") },

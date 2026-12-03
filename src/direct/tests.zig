@@ -2446,6 +2446,35 @@ test "current projections preserve the guest hints that Kosmos 9.3.0 cannot repr
     try std.testing.expectError(error.InvalidValue, Resident.start(a, &old, &input));
 }
 
+test "the archived 9.3.0 core prepares but refuses to start a blob_span guest" {
+    const inputs = [_]data.program.Id{ 0, 1, 2, 3 };
+    const program: data.activation.Program = .{
+        .roots = .{ .entry = 0, .result = 1, .failure = 1 },
+        .schemas = &.{ .bytes, .u64 },
+        .constants = &.{},
+        .effects = &.{},
+        .functions = &.{.{
+            .entry = 0,
+            .inputs = &inputs,
+            .layout = .{ .slots = &.{ 0, 1, 1, 0, 1 } },
+            .result = 1,
+        }},
+        .blocks = &.{.{
+            .function = 0,
+            .instructions = &.{.{ .destination = 4, .opcode = .blob_span, .operands = &inputs }},
+            .terminator = .{ .return_value = 4 },
+        }},
+    };
+    const image = try data.program_image.encodeAlloc(a, data.program_image.Image.unhinted(program));
+    defer a.free(image);
+    var archived = try release_9_3_0.admit();
+    defer archived.deinit();
+    var old = try core.Prepared.initWithRuntime(a, image, &archived);
+    defer old.deinit();
+    const input: [18]u8 = @splat(0);
+    try std.testing.expectError(error.InvalidValue, Resident.start(a, &old, &input));
+}
+
 test "a realization never switches under an open transaction on any arm" {
     const image = try workloads.image(a, .multi_shot);
     defer a.free(image);
