@@ -396,6 +396,62 @@ test "changing the verified W6 guest returns InvalidState and leaves the cut cou
     try std.testing.expect(pair.candidate.outer == .compiled);
 }
 
+fn relocatingCounter() std.testing.FailingAllocator {
+    return .init(a, .{ .resize_fail_index = 0 });
+}
+
+test "a projection check allocates the same whatever was checked before it" {
+    var shared = try prepared();
+    defer shared.deinit();
+    var pair = try w6.Pair.init(a, &shared);
+    defer pair.deinit();
+    try pair.pump();
+    const code = pair.candidate.outer.compiled.code;
+    const decided = code.projected;
+    defer code.projected = decided;
+    code.projected = null;
+    var requests: [2]usize = undefined;
+    for (&requests) |*count| {
+        var counting = relocatingCounter();
+        try std.testing.expect(try code.projects(counting.allocator(), decided.?));
+        count.* = counting.alloc_index;
+    }
+    try std.testing.expect(requests[0] != 0);
+    try std.testing.expectEqual(requests[0], requests[1]);
+}
+
+test "a W6 cut allocates the same whatever guest it verified before" {
+    var shared = try prepared();
+    defer shared.deinit();
+    var pair = try w6.Pair.init(a, &shared);
+    defer pair.deinit();
+    try pair.pump();
+    const session = &pair.candidate.outer.compiled;
+    const verified = session.verified_guest;
+    defer session.verified_guest = verified;
+    session.verified_guest = null;
+    const cuts = session.cuts;
+    const guest: realization.Guest = .{
+        .admitted = try pair.reference.guest.admitted(),
+        .program = pair.candidate.binding,
+    };
+    var requests: [2]usize = undefined;
+    for (&requests) |*count| {
+        var counting = relocatingCounter();
+        const selected = try driver.runtime(&pair.candidate);
+        var state = try realization.guestCut(
+            counting.allocator(),
+            &pair.candidate.outer,
+            selected,
+            guest,
+        );
+        state.deinit();
+        count.* = counting.alloc_index;
+    }
+    try std.testing.expectEqual(cuts + requests.len, session.cuts);
+    try std.testing.expectEqual(requests[0], requests[1]);
+}
+
 const trusted = @import("../semantic/trusted.zig");
 const artifact = @import("../semantic/artifact.zig");
 const profile = @import("../base/profile.zig");

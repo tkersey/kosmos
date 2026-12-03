@@ -44,8 +44,8 @@ The native roots preserve the evaluator and language contracts:
   in turn in the binary's order, as the lineage tests are dealt to the four budgeted
   parts. Before running anything, every part lists the binary's tests, derives the
   whole assignment and fails unless each test has exactly one part and every prefix
-  selects a test; it prints how many tests each part holds (96, 62, 44, 32 and 6 of the
-  240 at this split). `first` also runs `check-typings`, the metered wasm publication
+  selects a test; it prints how many tests each part holds (97, 64, 44, 32 and 6 of the
+  243 at this split). `first` also runs `check-typings`, the metered wasm publication
   and `check-natives`. Without the option, `check-compiled` runs the whole binary at
   once as before. CI runs every part; a new `CompiledGroup` member needs its own lane.
 - `check-ahead-root`, `check-ahead-corpus` and `check-ahead-approval`: the [ahead-of-time form](compiled-base.md#ahead-of-time-form) of the packaged root against T, of the compiled fuzz corpus against base and T, and of an unapproved and an approved root in the shipped plain form.

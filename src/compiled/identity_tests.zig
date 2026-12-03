@@ -80,5 +80,5 @@ test "the core and compiler digests are Kosmos 10.0.0's on every target" {
         horos,
     );
     const compiler = identity.over(core, &identity.embedded, horos, "");
-    try expectHex("2ebb8ad15d41fef829b1b41fc30f3e69c110863ffce983ab3cb9e45ac17639a8", compiler);
+    try expectHex("be47bc74d2a61b0d0f13483356044f81fdb7703d8551cbe8930bef59c39d0e0e", compiler);
 }

@@ -364,7 +364,6 @@ pub const Session = struct {
             self.program_word = null;
             self.allocator.free(self.program_bytes);
             self.program_bytes = &.{};
-            self.verified_guest = null;
         }
         self.tainted = false;
     }

@@ -145,7 +145,7 @@ pub const Code = struct {
     admission: ?*artifact.Core = null,
     compiler: [32]u8,
     references: std.atomic.Value(usize) = .init(1),
-    projected: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+    projected: ?data.program.Id = null,
     ahead: ?ahead.Pair = null,
 
     pub fn create(
@@ -282,7 +282,7 @@ pub const Code = struct {
             plans[i] = sealed.plan;
             codes[i] = sealed.code;
         }
-        self.projected.store(@intCast(try contracts.machineSchema(core)), .monotonic);
+        self.projected = try contracts.machineSchema(core);
         self.helpers = helpers;
         self.artifact = core.identity;
         self.plan_digest = seal.artifact(core.identity, plans);
@@ -335,19 +335,16 @@ pub const Code = struct {
         return std.mem.eql(u8, &bound, &digest);
     }
 
-    pub fn projects(self: *Code, a: std.mem.Allocator, schema: u64) !bool {
+    pub fn projects(self: *const Code, a: std.mem.Allocator, schema: u64) !bool {
         if (schema >= self.main.program.schemas.len) return false;
-        if (self.projected.load(.monotonic) == schema) return true;
+        if (self.projected == schema) return true;
         const helper = self.roleImage(.projector) orelse return false;
         const program = helper.program;
         const entry = program.functions[@intCast(program.roots.entry)];
         if (entry.inputs.len != 1) return false;
         const input = entry.layout.slots[@intCast(entry.inputs[0])];
         _ = try data.admission.schemaAt(self.main.program.schemas, schema);
-        if (!try contracts.sameSchema(a, self.main.program.schemas, schema, program.schemas, input))
-            return false;
-        self.projected.store(@intCast(schema), .monotonic);
-        return true;
+        return contracts.sameSchema(a, self.main.program.schemas, schema, program.schemas, input);
     }
 
     pub fn sameSchema(

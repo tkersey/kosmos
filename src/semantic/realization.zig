@@ -230,7 +230,7 @@ fn compiledCut(
 
 fn sameGuest(
     a: std.mem.Allocator,
-    session: *compiled.Session,
+    session: *const compiled.Session,
     guest: Guest,
     schema: data.program.Id,
 ) !bool {
@@ -243,9 +243,7 @@ fn sameGuest(
         schema,
     );
     defer a.free(expected);
-    if (!std.mem.eql(u8, expected, session.program_bytes)) return false;
-    session.verified_guest = identity;
-    return true;
+    return std.mem.eql(u8, expected, session.program_bytes);
 }
 
 pub fn baseCut(
