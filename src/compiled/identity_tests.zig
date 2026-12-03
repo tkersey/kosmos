@@ -62,3 +62,23 @@ test "the listed inclusions and exclusions hold and byte edits change the digest
         input.bytes = original.bytes;
     }
 }
+
+fn expectHex(expected: *const [64]u8, digest: [32]u8) !void {
+    try std.testing.expectEqualStrings(expected, &std.fmt.bytesToHex(digest, .lower));
+}
+
+test "the core and compiler digests are Kosmos 10.0.0's on every target" {
+    const packaged = @import("../semantic_packaged.zig");
+    const core = source_identity.digest();
+    try expectHex("3694c1c9a30c496459037140cfea64091056254c81890f44bde5897c9c8ba9d6", core);
+    var artifact: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(packaged.bytes, &artifact, .{});
+    try expectHex("bc3bedf91eccef630784ba8725e2ea51009f8b29acea08825b133e2bb4a88ce7", artifact);
+    const horos = @import("compiler_options").horos_package;
+    try std.testing.expectEqualStrings(
+        "horos-9.0.0-flclaKj_XwDb_3WCXnbI0xGjeKz9bLLktbKPbyreQR4F",
+        horos,
+    );
+    const compiler = identity.over(core, &identity.embedded, horos, "");
+    try expectHex("2ebb8ad15d41fef829b1b41fc30f3e69c110863ffce983ab3cb9e45ac17639a8", compiler);
+}

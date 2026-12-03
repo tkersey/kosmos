@@ -284,6 +284,15 @@ const State = struct {
 
     fn fence(self: *State, pair: residents.Pair) void {
         if (self.fenced(pair.artifact, pair.compiler)) return;
+        const arriving: code_types.Permits = .{ .fences = (&pair)[0..1] };
+        var kept: usize = 0;
+        for (self.fences[0..self.fence_count]) |listed| {
+            if (arriving.fenced(listed.artifact, listed.compiler)) continue;
+            self.fences[kept] = listed;
+            kept += 1;
+        }
+        assert(self.fence_count - kept <= 1);
+        self.fence_count = kept;
         if (self.fence_count == fence_capacity) {
             self.saturated = true;
             return;
