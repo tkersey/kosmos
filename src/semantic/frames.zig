@@ -13,7 +13,7 @@ pub const block_slots = 16;
 pub const summary_blocks = 32;
 const run_blocks = 64;
 pub const empty_block: [block_slots]Slot = @splat(.absent);
-const empty_run: [run_blocks][]const Slot = @splat(&empty_block);
+const hollow_run: [run_blocks][]const Slot = @splat(&.{});
 const zero_run: [run_blocks]u64 = @splat(0);
 const summary_step: u64 = 1 << 32;
 const bit_table: [block_slots]u64 = blk: {
@@ -100,7 +100,7 @@ const Context = struct {
     absent: Id,
     hollow: Id,
     full: Id,
-    full_run: Id,
+    hollow_run: Id,
     zero_run: Id,
     bits: Id,
     holes: Id,
@@ -185,7 +185,7 @@ pub fn define(b: *source.Builder) Error!Definition {
     } });
     const d = try defineD(e, schema);
     const c = try defineContext(e, d, owners);
-    try emitGrow(c, c.grow_blocks, c.full_run);
+    try emitGrow(c, c.grow_blocks, c.hollow_run);
     try emitGrow(c, c.grow_words, c.zero_run);
     try emitMarks(c);
     try emitRemove(c);
@@ -221,7 +221,7 @@ fn defineContext(e: Author, d: Definition, owners: Id) Error!Context {
         .absent = try e.literal(Slot, .absent),
         .hollow = try e.literal([]const Slot, &.{}),
         .full = try e.literal([]const Slot, &empty_block),
-        .full_run = try e.literal([]const []const Slot, &empty_run),
+        .hollow_run = try e.literal([]const []const Slot, &hollow_run),
         .zero_run = try e.literal([]const u64, &zero_run),
         .bits = try e.literal([]const u64, &bit_table),
         .holes = try e.literal([]const u64, &hole_table),
@@ -514,7 +514,7 @@ fn putting(c: Context, held: [3]Id, slot: Id, item: Id, next: anytype) Error!Id 
     const index = try b.reference(at);
     const offset = try b.reference(off);
     const bit = try c.bit(offset);
-    var replaced: Change = .{
+    const kept = try next.build(c, .{
         .blocks = try c.set(try b.reference(hollowed), index, try c.set(
             try b.reference(selected),
             offset,
@@ -522,20 +522,21 @@ fn putting(c: Context, held: [3]Id, slot: Id, item: Id, next: anytype) Error!Id 
         )),
         .masks = try c.set(masks, index, try e.binary(.integer_bit_or, try b.reference(old), bit)),
         .summary = summary,
-    };
-    const kept = try next.build(c, replaced);
-    replaced.summary = try b.reference(marked);
-    const replace = try b.bind(selected, try b.pure(try e.required(blocks, index)), try b.bind(
+    });
+    const occupied = try b.bind(selected, try b.pure(try e.required(blocks, index)), try b.bind(
         hollowed,
         try b.pure(try c.set(blocks, index, c.hollow)),
-        try b.bind(old, try b.pure(try e.required(masks, index)), try e.when(
-            try e.binary(.equal, try b.reference(old), e.zero),
-            try b.bind(marked, try e.call(c.mark, &.{ summary, index }), try next.build(
-                c,
-                replaced,
-            )),
-            kept,
-        )),
+        kept,
+    ));
+    const filled = try b.bind(marked, try e.call(c.mark, &.{ summary, index }), try next.build(c, .{
+        .blocks = try c.set(blocks, index, try c.set(c.full, offset, item)),
+        .masks = try c.set(masks, index, bit),
+        .summary = try b.reference(marked),
+    }));
+    const replace = try b.bind(old, try b.pure(try e.required(masks, index)), try e.when(
+        try e.binary(.equal, try b.reference(old), e.zero),
+        filled,
+        occupied,
     ));
     const placed: Placed = .{
         .summary = try b.reference(extended),
@@ -590,7 +591,7 @@ fn erasing(c: Context, held: [3]Id, slot: Id, next: anytype) Error!Id {
         .masks = held[1],
         .summary = held[2],
     });
-    var cleared: Change = .{
+    const kept = try next.build(c, .{
         .blocks = try c.set(try b.reference(hollowed), index, try c.set(
             try b.reference(selected),
             offset,
@@ -598,25 +599,25 @@ fn erasing(c: Context, held: [3]Id, slot: Id, next: anytype) Error!Id {
         )),
         .masks = try c.set(held[1], index, try b.reference(rest)),
         .summary = held[2],
-    };
-    const kept = try next.build(c, cleared);
-    cleared.summary = try b.reference(marked);
-    const remove = try b.bind(selected, try b.pure(try e.required(held[0], index)), try b.bind(
+    });
+    const occupied = try b.bind(selected, try b.pure(try e.required(held[0], index)), try b.bind(
         hollowed,
         try b.pure(try c.set(held[0], index, c.hollow)),
-        try b.bind(rest, try b.pure(try e.binary(
-            .integer_bit_and,
-            try e.required(held[1], index),
-            try e.required(c.holes, offset),
-        )), try e.when(
-            try e.binary(.equal, try b.reference(rest), e.zero),
-            try b.bind(marked, try e.call(c.unmark, &.{ held[2], index }), try next.build(
-                c,
-                cleared,
-            )),
-            kept,
-        )),
+        kept,
     ));
+    const emptied = try b.bind(marked, try e.call(c.unmark, &.{ held[2], index }), try next.build(
+        c,
+        .{
+            .blocks = try c.set(held[0], index, c.hollow),
+            .masks = try c.set(held[1], index, try b.reference(rest)),
+            .summary = try b.reference(marked),
+        },
+    ));
+    const remove = try b.bind(rest, try b.pure(try e.binary(
+        .integer_bit_and,
+        try e.required(held[1], index),
+        try e.required(c.holes, offset),
+    )), try e.when(try e.binary(.equal, try b.reference(rest), e.zero), emptied, occupied));
     return b.bind(at, try b.pure(try c.index(slot)), try b.bind(
         off,
         try b.pure(try c.offset(slot)),
@@ -1722,13 +1723,11 @@ fn emitValidBlocks(c: Context) Error!Validity {
     const marked = try b.variable(c.d.words);
     const no = try b.pure(try b.constant(bool, false));
     const fewer = try c.fewer(remaining);
-    const next = try e.when(
-        try e.binary(.equal, found, e.zero),
-        try e.call(check, &.{ blocks, masks, summary, width, fewer, expected }),
-        try b.bind(marked, try e.call(c.mark_end, &.{ expected, at }), try e.call(check, &.{
-            blocks, masks, summary, width, fewer, try b.reference(marked),
-        })),
-    );
+    const skip = try e.call(check, &.{ blocks, masks, summary, width, fewer, expected });
+    const extended = try e.call(c.mark_end, &.{ expected, at });
+    const next = try b.bind(marked, extended, try e.call(check, &.{
+        blocks, masks, summary, width, fewer, try b.reference(marked),
+    }));
     const start = try c.first(at);
     const narrow = try e.binary(.less, width, try e.binary(.integer_add, start, c.width));
     const bounded = try e.when(narrow, try e.when(try e.binary(
@@ -1737,11 +1736,22 @@ fn emitValidBlocks(c: Context) Error!Validity {
         try c.bit(try e.binary(.integer_sub, width, start)),
     ), next, no), next);
     const block = try e.required(blocks, at);
-    const visit = try e.when(try e.binary(.equal, try c.length(block), c.width), try b.bind(
+    const mask = try e.required(masks, at);
+    const exact = try e.when(try e.binary(.equal, found, e.zero), no, try e.when(
+        try e.binary(.equal, found, mask),
+        bounded,
+        no,
+    ));
+    const filled = try e.when(try e.binary(.equal, try c.length(block), c.width), try b.bind(
         occupied,
         try e.call(occupancy, &.{ block, e.zero, e.zero }),
-        try e.when(try e.binary(.equal, found, try e.required(masks, at)), bounded, no),
+        exact,
     ), no);
+    const visit = try e.when(try c.none(block), try e.when(
+        try e.binary(.equal, mask, e.zero),
+        skip,
+        no,
+    ), filled);
     const count = try c.length(expected);
     const closed = try e.when(
         try e.binary(.equal, count, try c.length(summary)),
