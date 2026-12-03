@@ -219,3 +219,22 @@ fn expectMeasuredReplay(
     try std.testing.expect(measured.len <= steps);
     try std.testing.expect(measured[measured.len - 1].result == .published);
 }
+
+test "a packaged root runs direct on its preparation and its resident in every direct realization" {
+    const host = try kosmos.Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 0 });
+    defer host.destroy() catch |err| std.debug.panic("{t}", .{err});
+    try kosmos.Diagnostics.Certification.attach(host, 5);
+    const direct = @backingInt(kosmos.Diagnostics.Certification.Executor.direct);
+    for ([_]wire.Realization{ .direct, .lockstep }) |realization| {
+        const prepared = try wire.Operations.prepare(host, a, guest, realization);
+        defer host.releasePrepared(prepared) catch |err| std.debug.panic("{t}", .{err});
+        const resident = try host.start(prepared, a, &@as([8]u8, @splat(0)), null).result;
+        defer host.discardResident(resident) catch |err| std.debug.panic("{t}", .{err});
+        const planned = try describe(host, .prepared, @backingInt(prepared));
+        const running = try describe(host, .resident, @backingInt(resident));
+        for ([_][wire.info_bytes]u8{ planned, running }) |info| {
+            try std.testing.expectEqual(direct, info[2]);
+            try std.testing.expectEqual(0b100, info[3]);
+        }
+    }
+}

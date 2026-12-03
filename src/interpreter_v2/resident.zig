@@ -1167,8 +1167,7 @@ pub const Resident = struct {
         defer self.leave();
         return switch (state.session.realized) {
             .core => |*core| core.driver.outer.executing(),
-            .lockstep => |pair| pair.reference.driver.outer.executing(),
-            .direct => .direct,
+            .lockstep, .direct => .direct,
         };
     }
 
