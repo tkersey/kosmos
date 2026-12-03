@@ -22,12 +22,13 @@ budget past its job limit (below). These jobs are required but outside that budg
 | `Compiled exhaustive mutation` | `check-compiled-exhaustive` | 30 minutes |
 | `Qualify outside the budget / ahead` | `check-ahead-root` | 45 minutes |
 | `Qualify outside the budget / ahead-approval` | `check-ahead-approval` | 45 minutes |
+| `Qualify outside the budget / ahead-proof` | `check-ahead-proof` | 45 minutes |
 | `Qualify outside the budget / compiled-executors` | `check-compiled -Dcompiled-group=executors` | 45 minutes |
 
-The two ahead-of-time lanes are outside the budget because each is one compilation
-longer than the budget on a hosted runner (850 s and 790 s in run 47114075922), which no
-split can shorten. The third lane runs the compiled tier's mixed-executor sweep
-(`src/compiled/executor_tests.zig`). Requiring them, as the exhaustive mutation job is
+The three ahead-of-time lanes are outside the budget because each is one compilation
+of one root's tables, longer than the budget on a hosted runner (850 s and 790 s for the
+first two in run 47114075922), which no split can shorten. The `compiled-executors` lane
+runs the compiled tier's mixed-executor sweep (`src/compiled/executor_tests.zig`). Requiring them, as the exhaustive mutation job is
 required, keeps every check on every run without lengthening the budget for the lanes
 that fit it. They run the same
 steps, compiler cache keys and cache saves as the budgeted lanes; only the budget gate
@@ -59,7 +60,7 @@ The native roots preserve the evaluator and language contracts:
   243 at this split). `first` also runs `check-typings`, the metered wasm publication
   and `check-natives`. Without the option, `check-compiled` runs the whole binary at
   once as before. CI runs every part; a new `CompiledGroup` member needs its own lane.
-- `check-ahead-root`, `check-ahead-corpus` and `check-ahead-approval`: the [ahead-of-time form](compiled-base.md#ahead-of-time-form) of the packaged root against T, of the compiled fuzz corpus against base and T, and of an unapproved and an approved root in the shipped plain form.
+- `check-ahead-root`, `check-ahead-corpus`, `check-ahead-approval` and `check-ahead-proof`: the [ahead-of-time form](compiled-base.md#ahead-of-time-form) of the packaged root against T, of the compiled fuzz corpus against base and T, of an unapproved and an approved root in the shipped plain form, and each compiled-in entry's own program against T with the build-time proof of its name and lineage.
 - `check-storage`: current base storage and allocation contracts.
 - `check-native`: shared native source/session/restore checks and storage tests.
 - `check-publication`: the public-module subset for predecessor large-state

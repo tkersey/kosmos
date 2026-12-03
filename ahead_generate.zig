@@ -1,6 +1,7 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
 const emitter = @import("src/compiled/ahead_generate.zig");
+const lineage = @import("src/compiled/ahead_lineage.zig");
 const corpus = @import("src/compiled/ahead_corpus.zig");
 
 pub fn main(init: std.process.Init) !void {
@@ -19,8 +20,13 @@ pub fn main(init: std.process.Init) !void {
         const limit: std.Io.Limit = .limited(1 << 28);
         const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], allocator, limit);
         const name = args[2];
-        const named = std.mem.eql(u8, name, "-") or emitter.named(bytes, name);
-        if (!named) return emitter.Error.NameHashMismatch;
+        if (!std.mem.eql(u8, name, "-")) {
+            const core = @import("packaged_runtime").bytes;
+            lineage.prove(allocator, bytes, name, core) catch |err| {
+                std.debug.print("ahead entry {s} refused: {t}\n", .{ name, err });
+                return err;
+            };
+        }
         try emitter.emit(allocator, bytes, &output.interface);
     }
     try output.interface.flush();

@@ -371,12 +371,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [ahead, ahead-approval, compiled-executors]
+        lane: [ahead, ahead-approval, ahead-proof, compiled-executors]
         # The lane steps are shared with `qualify`, so this matrix names every property
         # they read; `tests: 0` selects no session fixture check.
         include:
           - {lane: ahead, build: check-ahead-root, tests: 0}
           - {lane: ahead-approval, build: check-ahead-approval, tests: 0}
+          - {lane: ahead-proof, build: check-ahead-proof, tests: 0}
           - {lane: compiled-executors, build: check-compiled -Dcompiled-group=executors, related: compiled-first, tests: 0}
     runs-on: ubuntu-24.04
     timeout-minutes: 45

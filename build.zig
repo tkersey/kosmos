@@ -2109,6 +2109,19 @@ fn configurePackages(
     return .{ .runtime_package = runtime_package };
 }
 
+fn rewriteTool(b: *std.Build, publication: Publication) *std.Build.Step.Compile {
+    return b.addExecutable(.{
+        .name = "rewrite-tool",
+        .root_module = publication.sources(b, "src/rewrite_tool.zig"),
+    });
+}
+
+fn rewriteChildren(b: *std.Build, tool: *std.Build.Step.Compile) std.Build.LazyPath {
+    const derive = b.addRunArtifact(tool);
+    derive.addArg("children");
+    return derive.addOutputDirectoryArg("rewrites");
+}
+
 const Fixtures = struct {
     fixture: *std.Build.Step.Compile,
     current_fixtures: *std.Build.Step.InstallArtifact,
@@ -2160,15 +2173,10 @@ fn configureFixtures(
         "native-consumer.bpi3",
     ).step);
 
-    const tool = b.addExecutable(.{
-        .name = "rewrite-tool",
-        .root_module = publication.sources(b, "src/rewrite_tool.zig"),
-    });
+    const tool = rewriteTool(b, publication);
     b.step("build-rewrite-tool", "Install the native rewrite fixture and replay tool")
         .dependOn(&b.addInstallArtifact(tool, .{}).step);
-    const derive = b.addRunArtifact(tool);
-    derive.addArg("children");
-    const rewrites = derive.addOutputDirectoryArg("rewrites");
+    const rewrites = rewriteChildren(b, tool);
     const evict = b.addRunArtifact(tool);
     evict.addArg("eviction");
     const eviction = evict.addOutputDirectoryArg("eviction");
@@ -3168,8 +3176,9 @@ fn configureAhead(
         "ahead",
         "Absolute directory of <sha256>.kar roots compiled ahead of time into the product",
     );
-    dependencies.public_kosmos.addImport("ahead_registry", if (directory) |path|
-        aheadRegistry(b, generator, aheadRoots(b, path), false)
+    const roots: ?[]const AheadRoot = if (directory) |path| aheadRoots(b, path) else null;
+    dependencies.public_kosmos.addImport("ahead_registry", if (roots) |listed|
+        aheadRegistry(b, generator, listed, false)
     else
         dependencies.ahead_empty);
     const packaged: []const AheadRoot = &.{.{
@@ -3196,7 +3205,7 @@ fn configureAhead(
     bench.root_module.addOptions("kosmos_selection", dependencies.selection);
     b.step("ahead-bench", "Install the packaged root's ahead-of-time replay and benchmark")
         .dependOn(&b.addInstallArtifact(bench, .{}).step);
-    configureAheadChecks(b, generator, publication, packaged);
+    configureAheadChecks(b, generator, publication, packaged, roots);
 }
 
 fn configureAheadChecks(
@@ -3204,6 +3213,7 @@ fn configureAheadChecks(
     generator: *std.Build.Step.Compile,
     publication: Publication,
     packaged: []const AheadRoot,
+    listed: ?[]const AheadRoot,
 ) void {
     const root = publication.sources(b, "test_ahead.zig");
     root.addImport("ahead_registry", aheadRegistry(b, generator, packaged, true));
@@ -3216,7 +3226,7 @@ fn configureAheadChecks(
     const approval = publication.sources(b, "test_ahead_approval.zig");
     const unapproved: []const AheadRoot = &.{.{
         .path = b.path("test/direct/release-9.3.0/semantic-core.kar"),
-        .name = "07f2541d7237f57c684f7654eebba77339831ecc39ba8ae4b3a9142bd4c4e761",
+        .name = "-",
     }};
     approval.addImport("ahead_registry", aheadRegistry(b, generator, unapproved, false));
     const all = b.step("check-ahead", "Check every ahead-of-time lane");
@@ -3237,6 +3247,11 @@ fn configureAheadChecks(
             .description = "Check an unapproved and an approved compiled-in root",
             .module = approval,
         },
+        .{
+            .name = "check-ahead-proof",
+            .description = "Run each compiled-in entry's own program ahead of time against T",
+            .module = aheadProof(b, generator, publication, listed),
+        },
     };
     for (lanes) |lane| {
         const tests = b.addRunArtifact(b.addTest(.{ .root_module = lane.module }));
@@ -3244,4 +3259,40 @@ fn configureAheadChecks(
         b.step(lane.name, lane.description).dependOn(&tests.step);
         all.dependOn(&tests.step);
     }
+}
+
+fn aheadProof(
+    b: *std.Build,
+    generator: *std.Build.Step.Compile,
+    publication: Publication,
+    listed: ?[]const AheadRoot,
+) *std.Build.Module {
+    const rewrites = rewriteChildren(b, rewriteTool(b, publication));
+    const child = rewrites.path(b, "resource.kar");
+    const fixture: []const AheadRoot = &.{.{ .path = child, .name = "-" }};
+    const roots = listed orelse fixture;
+    const module = publication.sources(b, "test_ahead_proof.zig");
+    module.addImport("ahead_registry", aheadRegistry(b, generator, roots, true));
+    module.addImport("ahead_files", aheadFiles(b, roots));
+    module.addAnonymousImport("ahead_child", .{ .root_source_file = child });
+    module.addAnonymousImport("ahead_grandchild", .{
+        .root_source_file = rewrites.path(b, "c2.kar"),
+    });
+    return module;
+}
+
+fn aheadFiles(b: *std.Build, roots: []const AheadRoot) *std.Build.Module {
+    var text: std.ArrayList(u8) = .empty;
+    text.appendSlice(b.allocator, "pub const entries = [_][]const u8{") catch @panic("OOM");
+    for (0..roots.len) |index|
+        text.print(b.allocator, " @embedFile(\"entry_{d}\"),", .{index}) catch @panic("OOM");
+    text.appendSlice(b.allocator, " };\n") catch @panic("OOM");
+    const files = b.addWriteFiles();
+    const module = b.createModule(.{
+        .root_source_file = files.add("ahead_files.zig", text.items),
+    });
+    for (roots, 0..) |root, index| {
+        module.addAnonymousImport(b.fmt("entry_{d}", .{index}), .{ .root_source_file = root.path });
+    }
+    return module;
 }

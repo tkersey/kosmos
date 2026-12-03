@@ -26,6 +26,8 @@ step; that code is its definition.
 | `src/compiled/ahead.zig` | The ahead-of-time form: `Skeleton` derives each function's control at compile time from compiled-in tables and the engine's bodies; `bind` selects it for both roles, or for neither, only when every compiled-in table of both roles equals the local, validated plan. |
 | `src/compiled/ahead_plan.zig` | The liveness rows the ahead-of-time form stores at its exits, derived from the validated facts by one walk that the generator builds tables with and `bind` compares tables with, without allocating. |
 | `src/compiled/ahead_generate.zig` | The build-time generator: a `<sha256>.kar` root to ZON tables, which contain no code. |
+| `src/compiled/ahead_lineage.zig` | `prove`, the build-time proof of a named entry: its name, its root against the build's packaged core and its carried lineage. It is outside the compiler identity, which hashes only what the generated code is made from. |
+| `src/compiled/ahead_proof.zig` | The own-program proof: an entry's embedded program on T and on the ahead-of-time form, side by side, from least inputs and least replies. |
 | `src/compiled/ahead_corpus.zig` | The compiled fuzz corpus: generated programs' tables for the `check-ahead-corpus` lane. |
 
 ## Laws
@@ -157,7 +159,20 @@ Errors propagated by `fuzz.sessions` through `try` can reach the caller directly
 
 An operator compiles approved roots into the product with
 `-Dahead=<absolute directory>` of `<sha256>.kar` files. Configuration refuses any
-other name and the generator refuses a file whose SHA-256 differs from its name.
+other name. Before it emits tables, the generator proves each entry
+(`ahead_lineage.zig`): its SHA-256 equals its name, its approved root is this build's
+packaged core, or the build fails with `OldCore`, and a derived entry's carried
+lineage validates on its own under the policy a Host checks it with. The lineage holds
+its root's bytes and every step, so no ancestor is exported, listed or compiled. A
+promotion keeps its manifest beside the directory it names, so the directory holds
+only entries. The build cannot run what it compiles for another target, so the
+entry's own program is proven by a check instead: `check-ahead-proof` compiles the
+same entries and runs each one's embedded program, or W6's for the packaged core,
+on T and on the ahead-of-time form side by side (`ahead_proof.zig`). It starts the
+program with the least value of each input schema and answers every request with
+the least value of its result schema, up to 64 replies, and requires equal block
+traces, transitions and events at every park and the ahead-of-time form bound at
+each one.
 Nothing loads code at run time: the registry is a compile-time list of ZON tables,
 keyed by artifact identity and plan digest. The plan digest omits native
 bindings, which the code digest adds: compiled-in code reaches natives through the
@@ -215,6 +230,12 @@ certifier, keyed by pair.
   `an ahead-of-time fence leaves the T pair eligible for new preparations`,
   `with only the ahead-of-time pair fenced, capsule restore and rehydration run T's pair`
   (`ahead_certification_tests.zig`)
+- `every compiled-in entry is one listed file and no unlisted ancestor is compiled in`,
+  `entries on this build's core pass the build-time proof with only their carried lineage`,
+  `a mutated entry renamed to its new hash fails the build-time proof`,
+  `an entry on an old core is refused by name`,
+  `every compiled-in entry runs its own program in agreement with T at every park`,
+  `a planted table mismatch fails the own-program proof` (`ahead_proof_tests.zig`)
 
 ## Checks
 
@@ -268,8 +289,11 @@ certifier, keyed by pair.
   runs `src/compiled/ahead_corpus_tests.zig`. `zig build check-ahead-approval`
   compiles the Kosmos 9.3.0 core in the shipped plain form, and runs
   `src/compiled/ahead_admission_tests.zig` and `src/compiled/ahead_plain_tests.zig`.
+  `zig build check-ahead-proof` compiles the `-Dahead` entries, or without the
+  option the derived child in the rewrite fixtures, in trapped form and runs
+  `src/compiled/ahead_proof_tests.zig`.
   Each runs in its own lane, so no lane compiles two roots' tables, and
-  `zig build check-ahead` runs all three.
+  `zig build check-ahead` runs all four.
 - `zig build ahead-bench` installs the selected root's ahead-of-time replay and
   benchmark (`screen-replay`, `screen-sample`; forms `base`, `t`, `t2`, `a`).
 - The configuration check runs whenever `zig build` configures
