@@ -7,9 +7,14 @@ the `Compiled exhaustive mutation` job and every `Qualify outside the budget / `
 
 Runtime qualification has a single workflow budget, temporarily 1,200 seconds: `Runtime
 qualification budget` requires every `Qualify / ` lane to have succeeded within 1,200
-seconds of the run attempt's start. The budget returns to 600 seconds once the five
-`compiled` parts share one test build instead of each compiling the 240-test binary;
-until then a warm run takes 740 to 863 s. These jobs are required but outside that budget:
+seconds of the run attempt's start. A warm run takes 740 to 863 s. Each `compiled` part
+compiles the same 240-test binary in about 210 to 280 s and then runs its share in 250
+to 330 s, and with 31 jobs on 20 runners a part can wait about three minutes to start.
+The parts already compile in parallel, so sharing one test build alone would put the
+build before the runs and save runner time, not elapsed time; returning to 600 seconds
+also needs shorter runs per part. While the budget is 1,200 seconds, each budgeted lane's
+job limit is 26 minutes instead of 20, so that cache work cannot push a lane that fits the
+budget past its job limit (below). These jobs are required but outside that budget:
 
 | Job | Runs | Time limit |
 | --- | --- | --- |
@@ -799,14 +804,14 @@ than the whole cold lane (a cold sessions lane took 548 s in run 45946785256). A
 restore that `track` discards adds none, since the lane then compiles as it would
 without a cache.
 The time cache work adds to a lane is therefore at most 336 s, plus, after such an
-`unstage`, that compilation. The cache steps can push a lane past its 20-minute limit
+`unstage`, that compilation. The cache steps can push a lane past its 26-minute limit
 only when the lane's other steps, that compilation included, take more than
-1,200 − 245 − 91 = 864 s, so only in a lane that fails the gate without them.
+1,560 − 245 − 91 = 1,224 s, so only in a lane that fails the 1,200-second gate without them.
 Every lane that finishes compiling therefore leaves its compiles for the full rerun,
 unless a cache step fails or the tree cannot be saved (no access times, an entry neither
 a file nor a directory, no pairing tool, nothing used, over the ceiling): the stage and
 the compile save run directly after the last compilation, whenever it ends, and take at most 21 + 70 = 91 s, so they finish
-before the job limit for any compilation that ends by 1,109 s into its job, far later
+before the job limit for any compilation that ends by 1,469 s into its job, far later
 than any lane
 that can pass the gate (every compilation measured so far ended by 388 s: native-driver,
 cold, in run 46010143728). The entry is stored whatever the lane does next; the lane's
@@ -931,17 +936,17 @@ The other lanes use `-Dpackaged-runtime=true` to authenticate the exact shipped
 artifact whose source correspondence the native semantic lane checks. All lanes
 retain full runtime artifact and guest-state admission.
 Matching compiler artifacts are restored and missing inputs are rebuilt; every
-selected test still executes. Every budgeted lane's job has a 20-minute limit, only a
+selected test still executes. Every budgeted lane's job has a 26-minute limit, only a
 backstop against a runaway step; for a lane outside the budget the same limit is its only
 time limit. The runtime budget gate first lists its own run
 attempt's jobs. GitHub lists a job that a rerun of only the failed jobs, or of one job,
 did not run again under the new attempt's number but with its original start time,
 which precedes the attempt's start. The gate therefore fails, telling the maintainer to
 re-run all jobs, when any `Qualify / ` job started before its attempt or none is listed;
-otherwise it checks elapsed time from the attempt's start against 600 seconds without
+otherwise it checks elapsed time from the attempt's start against the budget without
 waiting for TigerStyle, the exhaustive mutation job or the lanes outside the budget,
 whose job names do not start with `Qualify / `. The terminal gate requires the bounded
-runtime qualification and every exempt job to succeed. The 600-second gate is the only
+runtime qualification and every exempt job to succeed. The budget gate is the only
 pass/fail time gate of the budgeted lanes; no cache limit decides qualification. The 20 s limits
 `tools/zig-cache.sh` sets on its own steps and `stop()`'s deadline end only cache work:
 after either fires, no later step in that job saves a compiler cache. The one-minute
@@ -950,7 +955,7 @@ later saves: after a restore timeout `track` discards what was extracted and the
 compiles and saves as after a miss, and after a compile-save timeout `unstage` stops
 the leftover `tar` and the admission and the checked save go on. The compiler cache
 retention job runs outside both gates. A truly
-cold run on a slow runner can exceed 600 seconds; recover with a full rerun of the whole
+cold run on a slow runner can exceed the budget; recover with a full rerun of the whole
 workflow, since a rerun of only its failed jobs fails the gate. Before this check, such a
 rerun re-ran only the failed gate whenever every lane had succeeded, and the gate measured
 seconds from the new attempt's start; that let a run pass without any attempt qualifying
@@ -1064,7 +1069,7 @@ allowing independent processes to run without Zig's inherited-terminal lock.
 CI runs the browser check in a separate required matrix lane, so browser engines
 and Node kernel checks do not compete on one runner. Both lanes build from the
 same commit and authenticated inputs; compilation may be duplicated. The existing
-aggregate 600-second gate requires both lanes, including their cache-save steps.
+aggregate budget gate requires both lanes, including their cache-save steps.
 
 The replay constructor and example are outside the explicit retained semantic
 source closure. They do not change `semantic-core.kar`; the existing driver root

@@ -94,7 +94,7 @@ jobs:
           - {lane: lockstep-second, build: check-lockstep-portable -Dsource-group=second}
           - {lane: lockstep-third, build: check-lockstep-portable -Dsource-group=third}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 26
     env: &lane-env
       KOSMOS_HOST_TARGET: x86_64-linux.5.10...7.2-gnu.2.31
       KOSMOS_CACHE_SAVE: ${{ github.ref == 'refs/heads/main' || github.event.pull_request.head.repo.full_name == github.repository }}
@@ -389,7 +389,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require runtime qualification within ten minutes
+      - name: Require runtime qualification within the budget
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
