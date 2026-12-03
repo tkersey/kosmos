@@ -4,6 +4,7 @@ const base = @import("../base/session.zig");
 const engine = @import("engine.zig");
 const lower = @import("lower.zig");
 const repr = @import("repr.zig");
+const codec = @import("codec.zig");
 
 const References = std.AutoHashMapUnmanaged(repr.Word, u32);
 
@@ -11,10 +12,19 @@ const Graph = struct {
     allocator: std.mem.Allocator,
     counts: References = .empty,
     pending: std.ArrayList(repr.Native) = .empty,
+    encoded: bool = false,
+    rows: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *Graph) void {
         self.counts.deinit(self.allocator);
         self.pending.deinit(self.allocator);
+        self.rows.deinit(self.allocator);
+    }
+
+    fn encodeRow(self: *Graph, machine: *const engine.Engine, schema: u64, word: repr.Word) !void {
+        var encoder: codec.Encoder = .{ .catalog = machine.catalog, .allocator = self.allocator };
+        defer encoder.deinit();
+        try encoder.encode(@intCast(schema), word, &self.rows);
     }
 
     fn reference(
@@ -66,12 +76,14 @@ const Graph = struct {
         while (iter.next()) |slot| {
             const at: usize = @intCast(slot);
             try self.reference(machine, slots[at], registers.get(at));
+            if (self.encoded) try self.encodeRow(machine, slots[at], registers.get(at));
         }
     }
 
     fn capture(self: *Graph, machine: *const engine.Engine, ip: u32) !void {
         self.counts.clearRetainingCapacity();
         self.pending.clearRetainingCapacity();
+        self.rows.clearRetainingCapacity();
         const block = machine.image.ops[ip + machine.image.ops[ip].refund].block;
         const position = ip - machine.image.blocks[block].ip;
         for (0..machine.depth) |depth| {
@@ -108,7 +120,7 @@ pub const Observer = struct {
     ip: ?u32 = null,
 
     pub fn init(allocator: std.mem.Allocator) Observer {
-        return .{ .previous = .{ .allocator = allocator } };
+        return .{ .previous = .{ .allocator = allocator, .encoded = true } };
     }
 
     pub fn deinit(self: *Observer) void {
@@ -126,7 +138,7 @@ pub const Observer = struct {
     pub fn unchanged(self: *const Observer, machine: *const engine.Engine) !void {
         if (self.failure) |err| return err;
         if (self.ip != machine.ip) return error.Mismatch;
-        var current: Graph = .{ .allocator = self.previous.allocator };
+        var current: Graph = .{ .allocator = self.previous.allocator, .encoded = true };
         defer current.deinit();
         try current.capture(machine, machine.ip);
         if (self.previous.counts.count() != current.counts.count()) return error.Leak;
@@ -134,6 +146,7 @@ pub const Observer = struct {
         while (entries.next()) |entry| {
             if (entry.value_ptr.* != current.counts.get(entry.key_ptr.*)) return error.Leak;
         }
+        if (!std.mem.eql(u8, self.previous.rows.items, current.rows.items)) return error.Mismatch;
     }
 };
 

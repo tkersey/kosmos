@@ -1166,6 +1166,39 @@ const PayloadCase = struct {
     }
 };
 
+test "a refusal observer rejects a plain list shortened in place under unchanged counts" {
+    const read: SequenceRead = .{ .element = .plain, .items = &.{ 2, 7, 9 }, .index = 1 };
+    const bytes = try (PayloadCase{ .read = read }).image();
+    defer a.free(bytes);
+    const admitted = try data.program_image.Admitted.decode(a, bytes);
+    defer admitted.deinit();
+    const code = try lower.compile(a, admitted, .{});
+    defer code.deinit();
+    var heap: repr.Heap = .{ .backing = a };
+    defer heap.deinit();
+    var machine = try engine.Engine.init(a, code, &heap, .{});
+    defer machine.deinit();
+    var decoder: codec.Codec = .{ .catalog = &code.catalog, .heap = &heap };
+    defer decoder.deinit();
+    const sequence = try decoder.decode(2, read.items);
+    try machine.start(code.image.entry, &.{
+        .{ .word = sequence, .schema = 2, .owned = true },
+        .{ .word = read.index, .schema = 3 },
+    });
+    const cut = try repr.decide(.segment, engine.Engine.runHard, .{ &machine, 0 });
+    try std.testing.expectEqual(engine.Cause.fuel, cut.refused);
+    var observer = @import("refusal_check.zig").Observer.init(a);
+    defer observer.deinit();
+    observer.before(&machine, machine.ip);
+    try observer.unchanged(&machine);
+    repr.header(sequence).len -= 1;
+    try std.testing.expectError(error.Mismatch, observer.unchanged(&machine));
+    repr.header(sequence).len += 1;
+    try observer.unchanged(&machine);
+    machine.discardCut();
+    try std.testing.expectEqual(0, heap.live_cells);
+}
+
 test "sequence payload selection agrees with base across eligibility and fuel boundaries" {
     const counted: SequenceRead = .{
         .element = .counted,
