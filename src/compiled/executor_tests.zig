@@ -325,7 +325,10 @@ test "executor row: a fence that moves a resident off its attempt's pair closes 
         }).result;
         a.free(published.outcome.encoded);
         const moved = try fixture.running(resident);
-        try expectSame(try fixture.planned(), moved);
+        const planned = try fixture.planned();
+        try std.testing.expectEqual(planned.executor, moved.executor);
+        try std.testing.expectEqualSlices(u8, &planned.artifact, &moved.artifact);
+        try std.testing.expectEqual(moved.pair orelse opened.pair, planned.pair);
         try std.testing.expect(!std.meta.eql(opened.pair, moved.pair));
         const verdict = try fixture.settled(resident, key, true);
         try std.testing.expect(verdict == .incomplete);
@@ -344,7 +347,7 @@ test "executor row: a compiled fence makes later preparations plan base, never p
     defer fixture.host.releasePrepared(later) catch @panic("later preparation");
     const planned = try Certification.describePrepared(fixture.host, later);
     try std.testing.expectEqual(.base, planned.executor);
-    try std.testing.expect(planned.fenced and planned.pair == null);
+    try std.testing.expect(planned.fenced and std.meta.eql(planned.pair, opened.pair));
     try expectSame(planned, try fixture.planned());
 }
 

@@ -1449,11 +1449,8 @@ pub fn Certification(comptime Host: type) type {
                 .ahead, .generated, .compiled => if (pending) .pending else kind(decided),
             };
             const artifact_id = try result(object.runtime.identity());
-            var described = describe(host, executor, artifact_id, decided.pair());
-            if (object.bound()) |code| if (code.executor(.compiled).pair()) |compiled| {
-                described.fenced = owner.fenced(compiled.artifact, compiled.compiler);
-            };
-            return described;
+            const bound = if (object.bound()) |code| code.executor(.compiled).pair() else null;
+            return describe(host, executor, artifact_id, decided.pair() orelse bound);
         }
 
         fn kind(executor: code_types.Executor) Executor {

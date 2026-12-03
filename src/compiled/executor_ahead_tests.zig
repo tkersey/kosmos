@@ -61,14 +61,16 @@ test "executor row: a fence removes its own pair, a compiled fence also ahead, s
     const running = try inherited.restore();
     defer inherited.discard(running);
     try std.testing.expectEqual(.ahead, (try inherited.running(running)).executor);
-    try Certification.importFence(inherited.host, .{
+    const compiled: Certification.Pair = .{
         .artifact = planned.artifact,
         .compiler = identity.digest(),
         .code = planned.code,
-    });
+    };
+    try Certification.importFence(inherited.host, compiled);
     const fenced = try inherited.planned();
     try std.testing.expectEqual(.base, fenced.executor);
-    try std.testing.expect(fenced.fenced and fenced.pair == null);
+    try std.testing.expect(fenced.fenced);
+    try std.testing.expectEqual(@as(?Certification.Pair, compiled), fenced.pair);
     try inherited.publishWithin(running, null);
     const retired = try inherited.running(running);
     try std.testing.expectEqual(.base, retired.executor);
