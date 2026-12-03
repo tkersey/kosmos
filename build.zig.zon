@@ -1,6 +1,6 @@
 .{
     .name = .kosmos,
-    .version = "9.4.0",
+    .version = "10.0.0",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0xda7fbe49074dc2bd,
     .horos_recovery = .{

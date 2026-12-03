@@ -2007,7 +2007,7 @@ fn configurePackages(
         .prefix,
         "kernel-profile.json",
     );
-    b.step("build-kernel", "Build the generic ABI 6 kernel")
+    b.step("build-kernel", "Build the generic ABI 7 kernel")
         .dependOn(&b.addInstallFileWithDir(
         kernel.bin,
         .prefix,
@@ -2221,7 +2221,7 @@ fn configureForeignChecks(
     current_check.addFileArg2(fixtures.rewrite_tool, .{ .make_absolute = true });
     current_check.step.dependOn(&fixtures.current_fixtures.step);
     current_check.has_side_effects = true;
-    current_check.expectStdOutMatch("ABI 6 native/Node canonical agreement");
+    current_check.expectStdOutMatch("ABI 7 native/Node canonical agreement");
     current_check.step.dependOn(signatures);
     const plan_probe = b.addSystemCommand(&.{"node"});
     plan_probe.addFileArg2(b.path("test/current/plan_probe.mjs"), .{});
@@ -2234,7 +2234,7 @@ fn configureForeignChecks(
     ancestry.addFileArg2(b.path("test/current/ancestry_model.mjs"), .{});
     ancestry.has_side_effects = true;
     ancestry.expectStdOutMatch("{\"ancestry\":\"agrees\"");
-    const check_kernel = b.step("check-kernel", "Check ABI 6 and current native/Node transfer");
+    const check_kernel = b.step("check-kernel", "Check ABI 7 and current native/Node transfer");
     check_kernel.dependOn(&current_check.step);
     check_kernel.dependOn(&plan_probe.step);
     check_kernel.dependOn(&ancestry.step);
@@ -2351,7 +2351,7 @@ fn configureLockstep(b: *std.Build, inputs: LockstepInputs) void {
     agreement.addFileArg2(kernel.bin, .{});
     agreement.addFileArg2(fixture.getEmittedBin(), .{ .make_absolute = true });
     agreement.has_side_effects = true;
-    agreement.expectStdOutMatch("ABI 6 native/Node canonical agreement");
+    agreement.expectStdOutMatch("ABI 7 native/Node canonical agreement");
     const portable = b.step(
         "check-lockstep-portable",
         "Run source and native/WASM agreement with every realization in lockstep",

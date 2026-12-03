@@ -1,7 +1,7 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
 
-pub const version: u32 = 6;
+pub const version: u32 = 7;
 
 pub const Fixed = struct { name: []const u8, Signature: type };
 

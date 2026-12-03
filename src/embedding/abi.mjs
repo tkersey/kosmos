@@ -1,4 +1,4 @@
-export const KERNEL_ABI_VERSION = 6;
+export const KERNEL_ABI_VERSION = 7;
 export const KERNEL_EXPORTS = Object.freeze([
   ["world_abi_version", [], ["i32"]],
   ["world_initialize", ["i64"], ["i32"]],

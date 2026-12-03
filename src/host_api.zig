@@ -12,9 +12,9 @@ const header =
     \\`zig build generate-host-api`; `zig build check-host-api` fails when it differs from them.
     \\Struct fields show their defaults.
     \\
-    \\The stable contract of Kosmos 9.4.0 is every declaration under `kosmos` except
+    \\The stable contract of Kosmos 10.0.0 is every declaration under `kosmos` except
     \\`kosmos.Diagnostics` and `kosmos.Programs`. Those two namespaces are outside the stable
-    \\contract and may change in any 9.x release. The laws behind these declarations are in
+    \\contract and may change in any 10.x release. The laws behind these declarations are in
     \\[executable semantics](executable-semantics.md#host-algebra).
     \\
 ;
@@ -91,7 +91,7 @@ const horos_header =
     \\
     \\## Horos declarations in stable positions
     \\
-    \\Kosmos 9.4.x binds Horos 9.0.0 by package hash. Consumers import the package's
+    \\Kosmos 10.0.x binds Horos 9.0.0 by package hash. Consumers import the package's
     \\shared `horos` and `horos_data` modules. Kosmos 9.x moves the pin only when
     \\these declarations reachable through stable types and signatures stay unchanged.
     \\

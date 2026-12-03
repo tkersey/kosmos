@@ -127,7 +127,7 @@ serves both afterwards. A Host retains its checks until it is destroyed, and
 
 ## Host algebra
 
-The stable contract of Kosmos 9.4.0 is the Host's operations, the functions that
+The stable contract of Kosmos 10.0.0 is the Host's operations, the functions that
 take no Host, the value types they take and return, and the error sets they
 declare; the [host API reference](host-api.md) is generated from them. Each
 operation realizes one transition or observation of this semantics on one object.
@@ -135,7 +135,7 @@ Keep an operation when it saves measured work in a supported case or its
 replacement requires extra handles, allocation or a different realization.
 The table gives the conditions for each recorded composition.
 `kosmos.Diagnostics` and `kosmos.Programs` are outside the stable contract and
-may change in any 9.x release.
+may change in any 10.x release.
 
 **Errors.** Both public modules translate engine failures to the same 14-name
 `kosmos.Error`. Registry lookup and release retain their structural errors. Every
@@ -453,7 +453,7 @@ retained artifact is the core used for lockstep and fallback. Residents follow
 the selection; `Host.residentRealization` reports a lockstep resident as
 `direct` until it falls back, and `kosmos.Diagnostics.realization` reports
 `lockstep`. The internal `session.Session` is always the semantic core. The
-`kernel-realization` build option selects the realization of the ABI 6 kernel and
+`kernel-realization` build option selects the realization of the ABI 7 kernel and
 the native fixture peer.
 
 Tier T compiles only for a core preparation that can run it: the Host has an attached
@@ -615,7 +615,7 @@ it as before. A core resident at the same cut still reports its binding
 and observation and drives in two phases; neither realization can
 publish a capsule of that cut. The difference is unreachable for a host that
 publishes every cut with a checkpoint, because that publication is refused and
-rolled back before the resident reaches the cut, and for the ABI 6 kernel, which
+rolled back before the resident reaches the cut, and for the ABI 7 kernel, which
 has no core-only operation. Closing it needs either a projection per publication
 without a checkpoint or a retained earlier cut, and each conflicts with a
 qualified law (no projection without a checkpoint; bounded cuts reclaim dead
@@ -737,7 +737,7 @@ root of both public modules: `kosmos` and, built over the checked compiler,
 `kosmos_recovery`, whose differences the
 [host API reference](host-api.md#kosmos_recovery) lists. The package also exports its shared Horos modules,
 `horos` and `horos_data`.
-Kosmos 9.4.x binds Horos 9.0.0 (commit `444e628`) by hash. Kosmos 9.x changes the pin only when
+Kosmos 10.0.x binds Horos 9.0.0 (commit `444e628`) by hash. Kosmos 9.x changes the pin only when
 the [Horos declarations reachable from stable positions](host-api.md#horos-declarations-in-stable-positions) stay unchanged.
 The reference names every declaration with its exact type, field
 defaults and errors, and `check-host-api` fails when it differs from the
@@ -1171,7 +1171,7 @@ Changing a fingerprint without rebuilding cannot pass the byte comparison.
 semantic runtime, plus differential comparisons with the immutable native oracle;
 `check-semantic-driver` covers artifact admission, recovery, capsule custody and
 resident switching. `check-publication` retains the historical public byte,
-large-state and allocator-failure obligations. `check-kernel` compares ABI 6 native
+large-state and allocator-failure obligations. `check-kernel` compares ABI 7 native
 and WASM boundaries and includes native-specialized to generic-WASM continuation.
 
 The shipped WASM default and qualification harness allow 128 MiB of working

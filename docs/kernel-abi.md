@@ -1,4 +1,4 @@
-# Kosmos kernel ABI 6 and byte embedding
+# Kosmos kernel ABI 7 and byte embedding
 
 `src/kernel.zig` compiles one import-free wasm32 module from the stable
 evaluator. The wasm core realization uses the base executor. The kernel defines unshared memory with a declared maximum (256 MiB by default)
@@ -58,7 +58,7 @@ when supplied.
 | world_arm | instance, resident, issuer, sequence:i64 | status |
 | world_evidence | instance, resident, issuer, sequence:i64 | status |
 | world_adopt | instance, resident, length:i64 | status |
-| world_replay | instance, prepared, budget, length:i64 | status |
+| world_replay | instance, prepared, budget, measure, length:i64 | status |
 | world_fence | instance, length:i64 | status |
 
 The rows from `world_prepare` on are the operations listed in `src/kernel/abi.zig`,
@@ -157,8 +157,9 @@ reentry reject without advancing State.
 ABI 4 replaced the singleton handles with `world_handle` and the checkpoint
 transfer flag with `world_take_checkpoint`. ABI 5 replaces `world_abandon`
 with `world_discard` and adds the two refusal accessors. Profile 6 is the
-released 9.4.0 profile. It is numbered above every development profile and has
-no revision export. A loader accepts exactly this export set and version.
+released 9.4.0 profile. Profile 7, released with 10.0.0, adds `measure` to
+`world_replay`. Both are numbered above every development profile and have no
+revision export. A loader accepts exactly the profile 7 export set and version.
 
 ## Profile 6 work, runtimes and the publication owner
 
@@ -200,7 +201,13 @@ base transitions and returns a 130-byte verdict: kind (0 agreement, 1 mismatch,
 2 incomplete, 3 budget exhausted), issuer, sequence, the mismatch field or
 incomplete reason (0 open, 1 start, 2 capture, 3 restore, 4 origin), the step,
 the T segments it covered and the pair, zero when the record names none. An
-exhausted budget restarts from the record. `world_fence` imports an
+exhausted budget restarts from the record. `measure` 1 appends the measurement
+after the verdict: the 32-byte capture digest, issuer, sequence, the end (tag 0
+none, 1 checkpoint, 2 terminal; schema; digest), `next` and a u32 record count,
+then one 136-byte record per measured step followed by its refusal name. A record
+holds the step, grant, work, guest work, result tag, outcome or pump kind, flags
+(grant, checkpoint and trace present), the name length and three digests. Other
+values above 1 are refused. `world_fence` imports an
 owner-authenticated 96-byte pair. A fenced pair stops rewritten selection for
 later preparations and moves each live resident of that pair to base at its next
 executing call. Committed output and reply handling are unaffected.
@@ -404,7 +411,7 @@ persistence remain the caller's responsibility.
 
 ## Build and verification
 
-`zig build build-kernel` builds the generic ABI 6 kernel without constructing
+`zig build build-kernel` builds the generic ABI 7 kernel without constructing
 Horos's authoring compiler. The kernel and its native fixture peer select core
 when the packaged evaluator differs from the production direct pin. A matching
 package uses the engine's direct default. `-Dkernel-realization` explicitly

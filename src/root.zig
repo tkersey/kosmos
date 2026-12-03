@@ -11,7 +11,7 @@ const surface = @import("boundary/surface.zig").Surface(if (selection.checked)
     @import("semantic/recovery_compiler.zig")
 else
     @import("semantic/runtime_compiler.zig"));
-pub const package_version = "9.4.0";
+pub const package_version = "10.0.0";
 pub const Host = surface.Host;
 pub const Prepared = boundary.Prepared;
 pub const Resident = boundary.Resident;

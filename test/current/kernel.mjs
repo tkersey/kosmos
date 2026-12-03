@@ -495,4 +495,4 @@ assert.equal(raw.world_set_limits(999n, 1n, 1n << 32n, 1n), 2);
   }
 }
 
-console.log(JSON.stringify({ check: "ABI 6 native/Node canonical agreement", kernelSha256: expectedSha256, boundaries, transfers, terminal, node: process.version }));
+console.log(JSON.stringify({ check: "ABI 7 native/Node canonical agreement", kernelSha256: expectedSha256, boundaries, transfers, terminal, node: process.version }));
