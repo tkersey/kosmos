@@ -13,6 +13,7 @@ const tables = @import("tables.zig");
 const natives = @import("natives.zig");
 const Word = repr.Word;
 const Native = repr.Native;
+const threaded_dispatch = !builtin.cpu.arch.isWasm();
 
 pub const Error = repr.Error || error{ InvalidProgram, FuelExhausted, DepthExhausted };
 
@@ -415,7 +416,7 @@ pub const Engine = struct {
         self.depth = 0;
         self.focus();
         const into: Based = .{ .base = 0 };
-        self.entering = self.enterFunction(Lowered{}, function, into, words[0..arguments.len]);
+        self.entering = self.enterFunction(self.image, function, into, words[0..arguments.len]);
         if (seam) self.arriving = true;
         self.state = .ready;
     }
@@ -464,7 +465,7 @@ pub const Engine = struct {
         const word = self.values.adopt(value);
         self.values.release(self.payload);
         self.payload = .{ .word = 0, .schema = 0 };
-        self.entering = self.applyEdge(self.window(), self.pending, word);
+        self.entering = self.applyEdge(self.image, self.window(), self.pending, word);
         if (seam) self.arriving = false;
         self.state = .ready;
     }
@@ -511,35 +512,38 @@ pub const Engine = struct {
         }
     };
 
-    const Lowered = struct {
-        const fixed = false;
+    inline fn isFixed(comptime Source: type) bool {
+        return Source != *const kci.Image;
+    }
 
-        inline fn block(_: Lowered, engine: *const Engine, id: u32) kci.Block {
-            return engine.image.blocks[id];
-        }
+    inline fn blockOf(s: anytype, id: anytype) kci.Block {
+        if (comptime isFixed(@TypeOf(s))) return s.block({}, id);
+        return s.blocks[id];
+    }
 
-        inline fn edge(_: Lowered, engine: *const Engine, id: u32) kci.Edge {
-            return engine.image.edges[id];
-        }
+    inline fn edgeOf(s: anytype, id: anytype) kci.Edge {
+        if (comptime isFixed(@TypeOf(s))) return s.edge({}, id);
+        return s.edges[id];
+    }
 
-        inline fn function(_: Lowered, engine: *const Engine, id: u32) kci.Function {
-            return engine.image.functions[id];
-        }
-    };
+    inline fn functionOf(s: anytype, id: anytype) kci.Function {
+        if (comptime isFixed(@TypeOf(s))) return s.function({}, id);
+        return s.functions[id];
+    }
 
     const Enter = struct {
         const Result = Step;
 
         inline fn go(_: Enter, engine: *Engine, block: u32) Error!u32 {
-            return engine.enter(Lowered{}, block);
+            return engine.enter(engine.image, block);
         }
 
         inline fn arrived(_: Enter, engine: *Engine, arrival: Arrival) Error!Step {
-            if (comptime !seam) return engine.enter(Lowered{}, arrival);
+            if (comptime !seam) return engine.enter(engine.image, arrival);
             return switch (arrival) {
-                .entered => |block| try engine.enter(Lowered{}, block),
+                .entered => |block| try engine.enter(engine.image, block),
                 .returned => |word| if (engine.unwind(word)) |block|
-                    try engine.enter(Lowered{}, block)
+                    try engine.enter(engine.image, block)
                 else
                     null,
             };
@@ -559,9 +563,11 @@ pub const Engine = struct {
     };
 
     const Resume = struct {
-        inline fn go(_: Resume, engine: *Engine, continuation: u32, returned: Word) Error!u32 {
-            const block = engine.applyEdge(engine.window(), continuation, returned);
-            return engine.enter(Lowered{}, block);
+        image: *const kci.Image,
+
+        inline fn go(self: Resume, engine: *Engine, continuation: u32, returned: Word) Error!u32 {
+            const block = engine.applyEdge(self.image, engine.window(), continuation, returned);
+            return engine.enter(engine.image, block);
         }
     };
 
@@ -569,7 +575,7 @@ pub const Engine = struct {
         if (counting) if (self.visits) |visits| {
             visits[block] +%= 1;
         };
-        const lowered = s.block(self, block);
+        const lowered = blockOf(s, block);
         if ((lowered.guard or self.hard_limit) and lowered.charge > self.fuel) {
             self.entering = block;
             return outOfFuel();
@@ -642,21 +648,15 @@ pub const Engine = struct {
         return repr.exhaust(.depth);
     }
 
-    fn dropList(self: *Engine, s: anytype, registers: [*]Word, drops: kci.Range) void {
-        if (comptime @TypeOf(s).fixed) {
-            inline for (comptime @TypeOf(s).items(kci.Drop, drops)) |item|
-                self.dropOne(registers, item);
-        } else for (drops.of(kci.Drop, self.image.drops)) |item| self.dropOne(registers, item);
+    fn dropList(self: *Engine, registers: [*]Word, drops: []const kci.Drop) void {
+        for (drops) |item| self.dropOne(registers, item);
     }
 
     inline fn release(self: *Engine, s: anytype, registers: [*]Word, drops: kci.Range) void {
-        if (comptime @TypeOf(s).fixed) return @call(.always_inline, dropList, .{
-            self,
-            s,
-            registers,
-            drops,
-        });
-        self.dropList(s, registers, drops);
+        if (comptime isFixed(@TypeOf(s))) {
+            inline for (comptime @TypeOf(s).items(kci.Drop, drops)) |item|
+                self.dropOne(registers, item);
+        } else self.dropList(registers, drops.of(kci.Drop, s.drops));
     }
 
     inline fn dropOne(self: *Engine, registers: [*]Word, item: kci.Drop) void {
@@ -671,9 +671,9 @@ pub const Engine = struct {
         arguments: ?[]const Word,
     ) u32 {
         self.entries.observe(function);
-        const callee = s.function(self, function);
+        const callee = functionOf(s, function);
         const registers = into.at(self);
-        if (comptime @TypeOf(s).fixed) {
+        if (comptime isFixed(@TypeOf(s))) {
             const inputs = comptime @TypeOf(s).items(u32, callee.inputs);
             if (arguments) |words| inline for (inputs, 0..) |slot, k| {
                 registers[slot] = words[k];
@@ -682,11 +682,11 @@ pub const Engine = struct {
                 self.heap.drop(self.catalog, item.schema, registers[inputs[item.slot]]);
             return callee.entry;
         }
-        const inputs = callee.inputs.of(u32, self.image.indices);
+        const inputs = callee.inputs.of(u32, s.indices);
         if (arguments) |words| for (inputs, words) |slot, word| {
             registers[slot] = word;
         };
-        for (callee.input_drops.of(kci.Drop, self.image.drops)) |item|
+        for (callee.input_drops.of(kci.Drop, s.drops)) |item|
             self.heap.drop(self.catalog, item.schema, registers[inputs[item.slot]]);
         return callee.entry;
     }
@@ -737,8 +737,14 @@ pub const Engine = struct {
         };
     }
 
-    fn applyEdge(self: *Engine, registers: [*]Word, index: u32, returned: Word) u32 {
-        return self.transferEdge(Lowered{}, registers, index, returned, null);
+    fn applyEdge(
+        self: *Engine,
+        image: *const kci.Image,
+        registers: [*]Word,
+        index: u32,
+        returned: Word,
+    ) u32 {
+        return self.transferEdge(image, registers, index, returned, null);
     }
 
     pub fn transferEdge(
@@ -749,8 +755,8 @@ pub const Engine = struct {
         returned: Word,
         scrutinee: ?Scrutinee,
     ) u32 {
-        const edge = s.edge(self, index);
-        if (comptime @TypeOf(s).fixed) {
+        const edge = edgeOf(s, index);
+        if (comptime isFixed(@TypeOf(s))) {
             const moves = comptime @TypeOf(s).items(kci.Move, edge.moves);
             const drops = comptime @TypeOf(s).items(kci.Drop, edge.drops);
             const scratch: []Word = if (edge.straight) &.{} else self.moveWords();
@@ -764,10 +770,10 @@ pub const Engine = struct {
             };
             return kci.transferFixed(edge, moves, drops, &machine) catch |err| switch (err) {};
         }
-        const moves = edge.moves.of(kci.Move, self.image.moves);
+        const moves = edge.moves.of(kci.Move, s.moves);
         const scratch = self.moveWords();
         std.debug.assert(moves.len <= scratch.len);
-        const drops = edge.drops.of(kci.Drop, self.image.drops);
+        const drops = edge.drops.of(kci.Drop, s.drops);
         switch (edge.straight) {
             inline else => |straight| {
                 var machine: Transfer(straight) = .{
@@ -790,7 +796,7 @@ pub const Engine = struct {
         returned: Word,
         scrutinee: ?Scrutinee,
     ) u32 {
-        if (comptime @TypeOf(s).fixed) return @call(.always_inline, transferEdge, .{
+        if (comptime isFixed(@TypeOf(s))) return @call(.always_inline, transferEdge, .{
             self,
             s,
             registers,
@@ -834,7 +840,7 @@ pub const Engine = struct {
         const continuation = self.frames[self.depth].continuation;
         self.depth -= 1;
         self.focus();
-        return self.applyEdge(self.window(), continuation, word);
+        return self.applyEdge(self.image, self.window(), continuation, word);
     }
 
     pub fn land(self: *Engine, arrival: Arrival) Landing {
@@ -851,60 +857,70 @@ pub const Engine = struct {
     }
 
     fn dispatch(self: *Engine) Error!Outcome {
-        const code = self.image.ops;
-        var ip = try self.enter(Lowered{}, self.entering);
-        dispatch: switch (code[ip].code) {
-            .jump => {
-                ip = try self.enter(Lowered{}, self.applyEdge(self.window(), code[ip].target, 0));
-                continue :dispatch code[ip].code;
-            },
-            .branch => {
-                ip = try self.branch(code[ip]);
-                continue :dispatch code[ip].code;
-            },
-            .switch_variant => {
-                ip = try self.switchVariant(code[ip]);
-                continue :dispatch code[ip].code;
-            },
-            .unpack_product => {
-                ip = try self.unpackProduct(code[ip]);
-                continue :dispatch code[ip].code;
-            },
-            .call => {
-                ip = try self.call(code[ip]);
-                continue :dispatch code[ip].code;
-            },
-            .tail_call => {
-                const step = try self.tailCall(code[ip]);
-                ip = if (comptime seam)
-                    step orelse return .{ .completed = self.returned }
-                else
-                    step;
-                continue :dispatch code[ip].code;
-            },
-            .return_value => {
-                ip = try self.returnValue(code[ip]) orelse
-                    return .{ .completed = self.result(code[ip]) };
-                continue :dispatch code[ip].code;
-            },
-            .yield_value => {
-                self.entering = self.applyEdge(self.window(), code[ip].target, 0);
-                return .yielded;
-            },
-            .perform => return self.perform(code[ip]),
-            .fail => return self.fail(Lowered{}, ip, code[ip], self.window()),
-            inline else => |instruction| {
-                const op = &code[ip];
-                if (try self.execute(Lowered{}, instruction, op, Window{})) |failure|
-                    return self.failAt(ip, failure);
-                ip += 1;
-                continue :dispatch code[ip].code;
-            },
+        const image = self.image.*;
+        const s = &image;
+        const code = image.ops;
+        var registers = self.window();
+        var ip = try self.enter(self.image, self.entering);
+        while (true) { // tiger: event-loop
+            dispatch: switch (code[ip].handler) {
+                .jump => {
+                    const next = self.applyEdge(s, registers, code[ip].target, 0);
+                    ip = try self.enter(self.image, next);
+                    if (threaded_dispatch) continue :dispatch code[ip].handler;
+                },
+                .branch => {
+                    ip = try self.branch(s, registers, code[ip]);
+                    if (threaded_dispatch) continue :dispatch code[ip].handler;
+                },
+                .switch_variant => {
+                    ip = try self.switchVariant(s, registers, code[ip]);
+                    if (threaded_dispatch) continue :dispatch code[ip].handler;
+                },
+                .unpack_product => {
+                    ip = try self.unpackProduct(s, registers, code[ip]);
+                    if (threaded_dispatch) continue :dispatch code[ip].handler;
+                },
+                .call => {
+                    ip = try self.call(s, code[ip]);
+                    registers = self.window();
+                    if (threaded_dispatch) continue :dispatch code[ip].handler;
+                },
+                .tail_call => {
+                    const step = try self.tailCall(s, code[ip]);
+                    ip = if (comptime seam)
+                        step orelse return .{ .completed = self.returned }
+                    else
+                        step;
+                    registers = self.window();
+                    if (threaded_dispatch) continue :dispatch code[ip].handler;
+                },
+                .return_value => {
+                    ip = try self.returnValue(s, registers, code[ip]) orelse
+                        return .{ .completed = result(registers, code[ip]) };
+                    registers = self.window();
+                    if (threaded_dispatch) continue :dispatch code[ip].handler;
+                },
+                .yield_value => {
+                    self.entering = self.applyEdge(s, registers, code[ip].target, 0);
+                    return .yielded;
+                },
+                .perform => return self.perform(s, registers, code[ip]),
+                .fail => return self.fail(s, ip, code[ip], registers),
+                inline else => |instruction| {
+                    const op = &code[ip];
+                    const view: Locals = .{ .words = registers };
+                    if (try self.execute(s, instruction, op, view)) |failure|
+                        return self.failAt(ip, failure);
+                    ip += 1;
+                    if (threaded_dispatch) continue :dispatch code[ip].handler;
+                },
+            }
         }
     }
 
-    fn result(self: *const Engine, op: kci.Op) Native {
-        return .{ .word = self.window()[op.slot], .schema = op.schema };
+    fn result(registers: [*]Word, op: kci.Op) Native {
+        return .{ .word = registers[op.slot], .schema = op.schema };
     }
 
     pub inline fn failAt(self: *Engine, ip: u32, failure: Native) Outcome {
@@ -923,41 +939,40 @@ pub const Engine = struct {
         return self.failAt(ip, .{ .word = registers[op.slot], .schema = op.schema });
     }
 
-    pub fn execute(
+    pub inline fn execute(
         self: *Engine,
         s: anytype,
-        comptime code: kci.Code,
+        comptime instruction: kci.Handler,
         op: anytype,
         view: anytype,
     ) Error!?Native {
         errdefer self.transitions -%= @as(u64, op.refund) + 1;
-        const fixed = comptime @TypeOf(s).fixed;
-        switch (op.class) {
-            inline else => |class| {
-                const arguments = .{ self, s, code, class, op, view };
-                const handled = if (fixed)
-                    try @call(.always_inline, special, arguments)
-                else
-                    try self.special(s, code, class, op, view);
-                if (handled) return null;
-            },
+        const pair = comptime kci.handler_pairs[@backingInt(instruction)];
+        const registers = view.at(self);
+        if (comptime pair.class != .generic) {
+            const args = .{ self, pair.code, pair.class, s, registers, op };
+            const handled = if (comptime isFixed(@TypeOf(s)))
+                try @call(.always_inline, special, args)
+            else
+                try self.special(pair.code, pair.class, s, registers, op);
+            if (handled) return null;
         }
-        const opcode = comptime kci.opcode(code);
-        if (fixed) return @call(.always_inline, generic, .{ self, s, opcode, op, view });
-        return self.generic(s, opcode, op, view);
+        const opcode = comptime kci.opcode(pair.code);
+        if (comptime isFixed(@TypeOf(s)))
+            return @call(.always_inline, generic, .{ self, opcode, s, registers, op });
+        return self.generic(opcode, s, registers, op);
     }
 
     fn special(
         self: *Engine,
-        s: anytype,
         comptime code: kci.Code,
         comptime class: kci.Class,
+        s: anytype,
+        registers: [*]Word,
         op: anytype,
-        view: anytype,
     ) Error!bool {
-        if (comptime !handles(code, class)) return false;
-        const registers = view.at(self);
-        const operands = self.operandsOf(s, op);
+        comptime std.debug.assert(kci.handles(code, class));
+        const operands = listOf(s, kci.Operand, op.operands);
         const word: Word = switch (code) {
             .constant => self.values.literal(@intCast(op.immediate)),
             .enum_tag => ops.enumTag(registers[operands[0].slot]),
@@ -973,22 +988,23 @@ pub const Engine = struct {
                 if (!ops.selects(op.immediate, tag)) return false;
                 break :payload repr.carried(source, comptime kind(class), class == .counted);
             },
-            .product => if (class == .plain) repr.empty else try self.values.product(
-                if (comptime @TypeOf(s).fixed)
-                    self.marshalFixed(registers, operands)
-                else
-                    self.marshal(registers, operands),
-            ),
-            .variant => if (class == .tag) repr.tagged(op.immediate) else try self.values.sum(
-                @intCast(op.immediate),
-                if (comptime @TypeOf(s).fixed)
-                    self.marshalFixed(registers, operands)[0]
-                else
-                    self.marshal(registers, operands)[0],
+            .product => if (class == .plain) repr.empty else try self.product(registers, operands),
+            .variant => if (class == .tag) repr.tagged(op.immediate) else variant: {
+                const operand = operands[0];
+                const payload = registers[operand.slot];
+                const cell = try self.heap.sum(@intCast(op.immediate), payload);
+                if (operand.dup) repr.dup(payload);
+                break :variant cell;
+            },
+            .sequence_length => repr.length(registers[operands[0].slot]),
+            .sequence_get => try self.sequenceGet(
+                registers[operands[0].slot],
+                registers[operands[1].slot],
+                class == .counted,
             ),
             else => switch (ops.scalarBinary(
                 kci.opcode(code),
-                comptime scalarTag(class).?,
+                comptime kci.scalarTag(class).?,
                 registers[operands[0].slot],
                 registers[operands[1].slot],
             )) {
@@ -1000,35 +1016,22 @@ pub const Engine = struct {
         return true;
     }
 
-    inline fn operandsOf(self: *const Engine, s: anytype, op: anytype) []const kci.Operand {
-        if (comptime @TypeOf(s).fixed) return comptime @TypeOf(s).items(kci.Operand, op.operands);
-        return op.operands.of(kci.Operand, self.image.operands);
+    fn product(self: *Engine, registers: [*]const Word, operands: []const kci.Operand) Error!Word {
+        const cell = try self.heap.uninitializedProduct(operands.len);
+        for (repr.fields(cell)[0..operands.len], operands) |*field, operand| {
+            const word = registers[operand.slot];
+            if (operand.dup) repr.dup(word);
+            field.* = word;
+        }
+        return cell;
     }
 
-    fn handles(comptime code: kci.Code, comptime class: kci.Class) bool {
-        return switch (code) {
-            .constant => class == .plain,
-            .enum_tag => class == .enumeration,
-            .field => class == .plain or class == .counted,
-            .variant_tag => class == .tag or class == .counted,
-            .variant_payload => class == .tag or class == .plain or class == .counted,
-            .product => class == .plain or class == .counted,
-            .variant => class == .tag or class == .counted,
-            else => if (comptime !ops.checked(code)) false else if (scalarTag(class)) |tag|
-                ops.acceptsBinary(kci.opcode(code), @unionInit(p.Schema, @tagName(tag), {}))
-            else
-                false,
-        };
-    }
-
-    fn scalarTag(comptime class: kci.Class) ?p.SchemaTag {
-        return switch (class) {
-            .u8, .u16, .u32, .u64, .i8, .i16, .i32, .i64, .boolean => @field(
-                p.SchemaTag,
-                @tagName(class),
-            ),
-            else => null,
-        };
+    fn sequenceGet(self: *Engine, sequence: Word, at: u64, comptime counted: bool) Error!Word {
+        if (at >= repr.length(sequence)) return self.heap.sum(0, repr.empty);
+        const payload = repr.borrowedElement(sequence, at);
+        const cell = try self.heap.sum(1, payload);
+        if (counted) repr.dup(payload);
+        return cell;
     }
 
     fn kind(comptime class: kci.Class) repr.Kind {
@@ -1077,13 +1080,12 @@ pub const Engine = struct {
 
     fn generic(
         self: *Engine,
-        s: anytype,
         comptime opcode: p.Opcode,
+        s: anytype,
+        registers: [*]Word,
         op: anytype,
-        view: anytype,
     ) Error!?Native {
-        const registers = view.at(self);
-        const operands = self.operandsOf(s, op);
+        const operands = listOf(s, kci.Operand, op.operands);
         const positions: []const p.Id = if (operands.len <= kci.operands_max)
             &lower.positions
         else blk: {
@@ -1097,7 +1099,7 @@ pub const Engine = struct {
             .operands = positions[0..operands.len],
             .immediate = op.immediate,
         };
-        const outcome = if (comptime @TypeOf(s).fixed) try ops.operate(
+        const outcome = if (comptime isFixed(@TypeOf(s))) try ops.operate(
             opcode,
             self.aheadValues(),
             instruction,
@@ -1112,7 +1114,8 @@ pub const Engine = struct {
         );
         switch (outcome) {
             .fault => |fault| {
-                const source = self.image.sources[op.instruction].*;
+                const image = if (comptime isFixed(@TypeOf(s))) self.image else s;
+                const source = image.sources[op.instruction].*;
                 const id = ops.failure(source, fault) orelse return error.InvalidProgram;
                 const failure = try self.values.constant(id);
                 self.transitions -%= op.refund;
@@ -1130,10 +1133,14 @@ pub const Engine = struct {
         return ops.truth(condition);
     }
 
-    fn branch(self: *Engine, op: kci.Op) Error!u32 {
-        const registers = self.window();
+    fn branch(
+        self: *Engine,
+        s: *const kci.Image,
+        registers: [*]Word,
+        op: kci.Op,
+    ) Error!u32 {
         const edge = if (self.truth(op, registers)) op.target else op.alternate;
-        return self.enter(Lowered{}, self.applyEdge(registers, edge, 0));
+        return self.enter(self.image, self.applyEdge(s, registers, edge, 0));
     }
 
     pub inline fn variantTag(
@@ -1143,7 +1150,7 @@ pub const Engine = struct {
         registers: [*]Word,
     ) Error!p.Id {
         const value: Native = .{ .word = registers[op.slot], .schema = op.schema };
-        if (comptime !@TypeOf(s).fixed) return self.values.variantTag(value);
+        if (comptime !isFixed(@TypeOf(s))) return self.values.variantTag(value);
         return switch (comptime @TypeOf(s).kind(op.schema)) {
             .tag, .sum => |form| @intCast(repr.discriminant(value.word, form)),
             else => error.InvalidState,
@@ -1159,7 +1166,7 @@ pub const Engine = struct {
         then: anytype,
     ) Error!u32 {
         const value: Native = .{ .word = registers[op.slot], .schema = op.schema };
-        const cases = self.listOf(s, u32, op.list);
+        const cases = listOf(s, u32, op.list);
         if (tag >= cases.len) return error.InvalidState;
         const edge = cases[@intCast(tag)];
         const form = self.kindOf(s, op.schema);
@@ -1168,45 +1175,48 @@ pub const Engine = struct {
             self.transferOf(s, registers, edge, repr.carried(value.word, form, false), null),
         );
         const child = self.childOf(s, op.schema, tag);
-        const moved = s.edge(self, edge).consume and repr.unique(value.word);
+        const moved = edgeOf(s, edge).consume and repr.unique(value.word);
         const payload = repr.carried(value.word, form, !moved and self.countedOf(s, child));
         const scrutinee: Scrutinee = .{ .value = value, .moved = moved };
         return then.go(self, self.transferOf(s, registers, edge, payload, scrutinee));
     }
 
-    fn switchVariant(self: *Engine, op: kci.Op) Error!u32 {
-        const registers = self.window();
-        const tag = try self.variantTag(Lowered{}, op, registers);
-        return self.variantCase(Lowered{}, op, tag, registers, Enter{});
+    fn switchVariant(
+        self: *Engine,
+        s: *const kci.Image,
+        registers: [*]Word,
+        op: kci.Op,
+    ) Error!u32 {
+        const tag = try self.variantTag(s, op, registers);
+        return self.variantCase(s, op, tag, registers, Enter{});
     }
 
     inline fn listOf(
-        self: *const Engine,
         s: anytype,
         comptime T: type,
         range: kci.Range,
     ) []const T {
-        if (comptime @TypeOf(s).fixed) return comptime @TypeOf(s).items(T, range);
-        return range.of(T, @field(self.image, tables.field(T)));
+        if (comptime isFixed(@TypeOf(s))) return comptime @TypeOf(s).items(T, range);
+        return range.of(T, @field(s, tables.field(T)));
     }
 
     inline fn kindOf(self: *const Engine, s: anytype, schema: p.Id) repr.Kind {
-        if (comptime @TypeOf(s).fixed) return comptime @TypeOf(s).kind(schema);
+        if (comptime isFixed(@TypeOf(s))) return comptime @TypeOf(s).kind(schema);
         return self.catalog.kind(schema);
     }
 
     inline fn countedOf(self: *const Engine, s: anytype, schema: p.Id) bool {
-        if (comptime @TypeOf(s).fixed) return comptime @TypeOf(s).counted(schema);
+        if (comptime isFixed(@TypeOf(s))) return comptime @TypeOf(s).counted(schema);
         return self.catalog.counted(schema);
     }
 
     inline fn childOf(self: *const Engine, s: anytype, schema: u32, index: anytype) p.Id {
-        if (comptime @TypeOf(s).fixed) return comptime @TypeOf(s).child(schema, index);
+        if (comptime isFixed(@TypeOf(s))) return comptime @TypeOf(s).child(schema, index);
         return self.catalog.layouts[schema].children[@intCast(index)];
     }
 
     inline fn childrenOf(self: *const Engine, s: anytype, schema: u32) []const p.Id {
-        if (comptime @TypeOf(s).fixed) return comptime @TypeOf(s).children(schema);
+        if (comptime isFixed(@TypeOf(s))) return comptime @TypeOf(s).children(schema);
         return self.catalog.layouts[schema].children;
     }
 
@@ -1218,12 +1228,12 @@ pub const Engine = struct {
         then: anytype,
     ) Error!u32 {
         const value: Native = .{ .word = registers[op.slot], .schema = op.schema };
-        const destinations = self.listOf(s, u32, op.list);
+        const destinations = listOf(s, u32, op.list);
         if (self.kindOf(s, op.schema) != .product)
             return then.go(self, self.transferOf(s, registers, op.target, 0, null));
         const children = self.childrenOf(s, op.schema);
-        const moved = s.edge(self, op.target).consume and repr.unique(value.word);
-        if (comptime @TypeOf(s).fixed) {
+        const moved = edgeOf(s, op.target).consume and repr.unique(value.word);
+        if (comptime isFixed(@TypeOf(s))) {
             inline for (destinations, children, 0..) |destination, child, k|
                 registers[destination] = repr.member(
                     value.word,
@@ -1236,8 +1246,13 @@ pub const Engine = struct {
         return then.go(self, self.transferOf(s, registers, op.target, 0, scrutinee));
     }
 
-    fn unpackProduct(self: *Engine, op: kci.Op) Error!u32 {
-        return self.unpack(Lowered{}, op, self.window(), Enter{});
+    fn unpackProduct(
+        self: *Engine,
+        s: *const kci.Image,
+        registers: [*]Word,
+        op: kci.Op,
+    ) Error!u32 {
+        return self.unpack(s, op, registers, Enter{});
     }
 
     inline fn gather(
@@ -1249,7 +1264,7 @@ pub const Engine = struct {
         places: ?[]const u32,
     ) void {
         const registers = view.at(self);
-        if (comptime @TypeOf(s).fixed) {
+        if (comptime isFixed(@TypeOf(s))) {
             inline for (comptime @TypeOf(s).items(kci.Operand, op.operands), 0..) |operand, k| {
                 into[if (places) |map| map[k] else k] = self.values.adopt(.{
                     .word = registers[operand.slot],
@@ -1259,7 +1274,7 @@ pub const Engine = struct {
             }
             return;
         }
-        for (op.operands.of(kci.Operand, self.image.operands), 0..) |operand, k| {
+        for (op.operands.of(kci.Operand, s.operands), 0..) |operand, k| {
             into[if (places) |map| map[k] else k] = self.values.adopt(.{
                 .word = registers[operand.slot],
                 .schema = operand.schema,
@@ -1277,7 +1292,7 @@ pub const Engine = struct {
         comptime always: bool,
     ) Error!Arrival {
         const arrival = .{ self, s, function, into, arguments };
-        const inlined = comptime @TypeOf(s).fixed or always;
+        const inlined = comptime isFixed(@TypeOf(s)) or always;
         const entry = if (inlined)
             @call(.always_inline, enterFunction, arrival)
         else
@@ -1296,12 +1311,12 @@ pub const Engine = struct {
     ) Error!@TypeOf(then).Result {
         const frame = self.frames[self.depth];
         const base = self.end(frame);
-        const callee = s.function(self, op.target);
+        const callee = functionOf(s, op.target);
         if (op.guard) {
             errdefer self.transitions -%= 1;
             try self.reach(@as(u64, self.depth) + 2, @as(u64, base) + callee.slots);
         }
-        const inputs = self.listOf(s, u32, callee.inputs);
+        const inputs = listOf(s, u32, callee.inputs);
         self.gather(s, op, view, self.registers.ptr + base, inputs);
         self.release(s, view.at(self), op.drops);
         self.depth += 1;
@@ -1316,8 +1331,12 @@ pub const Engine = struct {
         return then.arrived(self, try self.arrive(s, op.target, into, null, true));
     }
 
-    fn call(self: *Engine, op: kci.Op) Error!u32 {
-        const step = try self.invoke(Lowered{}, op, Window{}, Enter{});
+    fn call(
+        self: *Engine,
+        s: *const kci.Image,
+        op: kci.Op,
+    ) Error!u32 {
+        const step = try self.invoke(s, op, Window{}, Enter{});
         return if (comptime seam) step.? else step;
     }
 
@@ -1331,7 +1350,7 @@ pub const Engine = struct {
         then: anytype,
     ) Error!@TypeOf(then).Result {
         const base = self.frames[self.depth].base;
-        const callee = s.function(self, op.target);
+        const callee = functionOf(s, op.target);
         if (op.guard) {
             errdefer self.transitions -%= 1;
             try self.reach(@as(u64, self.depth) + 1, @as(u64, base) + callee.slots);
@@ -1344,8 +1363,12 @@ pub const Engine = struct {
         return then.arrived(self, try self.arrive(s, op.target, target, arguments, false));
     }
 
-    fn tailCall(self: *Engine, op: kci.Op) Error!Step {
-        return self.replace(Lowered{}, op, Window{}, Window{}, Arguments{}, Enter{});
+    fn tailCall(
+        self: *Engine,
+        s: *const kci.Image,
+        op: kci.Op,
+    ) Error!Step {
+        return self.replace(s, op, Window{}, Window{}, Arguments{}, Enter{});
     }
 
     pub fn finish(
@@ -1365,8 +1388,13 @@ pub const Engine = struct {
         return try then.go(self, continuation, returned);
     }
 
-    fn returnValue(self: *Engine, op: kci.Op) Error!?u32 {
-        return self.finish(Lowered{}, op, self.window(), Resume{});
+    fn returnValue(
+        self: *Engine,
+        s: *const kci.Image,
+        registers: [*]Word,
+        op: kci.Op,
+    ) Error!?u32 {
+        return self.finish(s, op, registers, Resume{ .image = s });
     }
 
     pub inline fn request(self: *Engine, s: anytype, op: anytype, registers: [*]Word) Outcome {
@@ -1383,7 +1411,12 @@ pub const Engine = struct {
         } };
     }
 
-    fn perform(self: *Engine, op: kci.Op) Error!Outcome {
-        return self.request(Lowered{}, op, self.window());
+    fn perform(
+        self: *Engine,
+        s: *const kci.Image,
+        registers: [*]Word,
+        op: kci.Op,
+    ) Error!Outcome {
+        return self.request(s, op, registers);
     }
 };

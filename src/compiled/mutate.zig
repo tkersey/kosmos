@@ -16,6 +16,7 @@ pub const Class = enum {
     consumed_read,
     wrong_class,
     wrong_immediate,
+    wrong_handler,
 };
 
 const attempts_max = 64;
@@ -194,6 +195,7 @@ pub fn apply(m: *Mutable, class: Class, random: std.Random) !?Undo {
             .consumed_read => consumedRead(m, random, &undo),
             .wrong_class => wrongClass(m, random, &undo),
             .wrong_immediate => wrongImmediate(m, random, &undo),
+            .wrong_handler => wrongHandler(m, random, &undo),
         };
         if (applied) return undo;
     }
@@ -468,6 +470,16 @@ fn wrongImmediate(m: *Mutable, random: std.Random, undo: *Undo) bool {
         op.immediate - 1
     else
         op.immediate +% 1;
+    return true;
+}
+
+fn wrongHandler(m: *Mutable, random: std.Random, undo: *Undo) bool {
+    const site = m.opIn(random);
+    const op = m.ops[site.index];
+    const other = random.enumValue(kci.Handler);
+    if (other == op.handler) return false;
+    undo.op = .{ .index = site.index, .value = op };
+    m.ops[site.index].handler = other;
     return true;
 }
 

@@ -7,6 +7,7 @@ const core = @import("../semantic/session.zig");
 const workloads = @import("../semantic_workloads.zig");
 const Author = @import("../semantic/author.zig").Author;
 const lower = @import("lower.zig");
+const kci = @import("kci.zig");
 const engine = @import("engine.zig");
 const repr = @import("repr.zig");
 const codec = @import("codec.zig");
@@ -432,4 +433,192 @@ test "sampled scalar results and errors agree with the Horos oracle" {
                 try expectUnary(opcode, &values, @intCast(from), @intCast(to), input);
         }
     }
+}
+
+const SequenceElement = enum {
+    plain,
+    counted,
+    repeated,
+
+    fn image(element: SequenceElement) ![]u8 {
+        const shape: data.program.Schema = switch (element) {
+            .plain => .u8,
+            .counted => .bytes,
+            .repeated => .{ .product = &.{0} },
+        };
+        const program: data.activation.Program = .{
+            .roots = .{ .entry = 0, .result = 6, .failure = 0 },
+            .schemas = &.{
+                .unit,
+                shape,
+                .{ .seq = 1 },
+                .u64,
+                .{ .sum = &.{ 0, 1 } },
+                .{ .sum = &.{ 3, 4 } },
+                .{ .product = &.{ 2, 4, 4, 5, 5, 3 } },
+            },
+            .constants = if (element == .repeated) &.{.{ .schema = 2, .bytes = &.{3} }} else &.{},
+            .effects = &.{},
+            .functions = &.{.{
+                .entry = 0,
+                .inputs = &.{ 0, 1 },
+                .layout = .{ .slots = &.{ 2, 3, 3, 4, 5, 5, 6 } },
+                .result = 6,
+            }},
+            .blocks = &.{.{
+                .function = 0,
+                .instructions = &.{
+                    .{ .opcode = .sequence_length, .destination = 2, .operands = &.{0} },
+                    .{ .opcode = .sequence_get, .destination = 3, .operands = &.{ 0, 1 } },
+                    .{ .opcode = .variant, .destination = 4, .operands = &.{3}, .immediate = 1 },
+                    .{ .opcode = .variant, .destination = 5, .operands = &.{2} },
+                    .{ .opcode = .product, .destination = 6, .operands = &.{ 0, 3, 3, 4, 5, 2 } },
+                },
+                .terminator = .{ .return_value = 6 },
+            }},
+        };
+        return data.program_image.encodeAlloc(a, .unhinted(program));
+    }
+};
+
+const SequenceRead = struct {
+    element: SequenceElement,
+    items: []const u8,
+    index: u64,
+
+    fn compare(case: SequenceRead) !void {
+        const image = try case.element.image();
+        defer a.free(image);
+        const admitted = try data.program_image.Admitted.decode(a, image);
+        defer admitted.deinit();
+        const compiled = try lower.compile(a, admitted, .{});
+        defer compiled.deinit();
+        const get: kci.Handler = if (case.element == .plain)
+            .@"sequence_get.plain"
+        else
+            .@"sequence_get.counted";
+        for (compiled.image.ops[0..5], [_]kci.Handler{
+            .@"sequence_length.plain", get, .@"variant.counted", .@"variant.counted",
+            .@"product.counted",
+        }) |op, handler| try std.testing.expectEqual(handler, op.handler);
+
+        const input = try std.mem.concat(a, u8, &.{ case.items, &ops.bitsOf(case.index) });
+        defer a.free(input);
+        var reference = try base.Session.initImage(a, image, input, .{});
+        defer reference.deinit();
+        const outcome = try reference.run(null);
+        try std.testing.expect(outcome == .completed);
+        const bytes = try reference.bytes(&outcome.completed);
+        for ([_]u64{ 1, 3, 5, 12, 13 }, 0..) |budget, completed_allocations| {
+            const transitions = try case.run(
+                compiled,
+                budget,
+                completed_allocations,
+                bytes,
+                reference.transitions,
+            );
+            const base_transitions = if (completed_allocations == 4)
+                reference.transitions
+            else
+                try baseRefusal(image, input, completed_allocations + 1);
+            try std.testing.expectEqual(base_transitions, transitions);
+        }
+    }
+
+    fn baseRefusal(image: []const u8, input: []const u8, before: usize) !u64 {
+        var backing: std.testing.FailingAllocator = .init(a, .{});
+        var reference = try base.Session.initImage(backing.allocator(), image, input, .{});
+        defer reference.deinit();
+        for (0..before) |_| try reference.step();
+        backing.fail_index = backing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, reference.step());
+        return reference.transitions;
+    }
+
+    fn refusedGenericGet(case: SequenceRead, values: *repr.Repr, sequence: repr.Word) !void {
+        const items = try values.collection(.{ .schema = 2, .word = sequence, .owned = false });
+        const result = ops.sequenceGet(values, 4, items, case.index);
+        try std.testing.expectError(error.OutOfMemory, result);
+    }
+
+    fn run(
+        case: SequenceRead,
+        compiled: *const lower.Compiled,
+        budget: u64,
+        completed_allocations: usize,
+        expected: []const u8,
+        transitions: u64,
+    ) !u64 {
+        var heap: repr.Heap = .{ .backing = a };
+        defer heap.deinit();
+        var machine = try engine.Engine.init(a, compiled, &heap, .{});
+        defer machine.deinit();
+        var decoder: codec.Codec = .{ .catalog = &compiled.catalog, .heap = &heap };
+        defer decoder.deinit();
+        const sequence = if (case.element == .repeated)
+            machine.values.literal(0)
+        else
+            try decoder.decode(2, case.items);
+        try std.testing.expectEqual(case.element == .repeated, repr.repeated(sequence));
+        try machine.start(compiled.image.entry, &.{
+            .{ .word = sequence, .schema = 2 },
+            .{ .word = case.index, .schema = 3 },
+        });
+        heap.release(try heap.product(6), 7);
+        heap.release(try heap.sum(1, 37), 2);
+        const before = heap.statistics;
+        const cells = heap.live_cells;
+        const words = heap.live_words;
+        heap.limit_words = words + budget;
+        if (completed_allocations == 0) try case.refusedGenericGet(&machine.values, sequence);
+        const run_result = try repr.decide(.segment, engine.Engine.run, .{ &machine, transitions });
+        const added: u64 = if (completed_allocations == 4) 13 else 2 * completed_allocations;
+        try std.testing.expectEqual(words + added, heap.live_words);
+        try std.testing.expectEqual(cells + completed_allocations, heap.live_cells);
+        var statistics = before;
+        statistics.peak_words = @max(statistics.peak_words, words + added);
+        statistics.allocations += completed_allocations;
+        statistics.reused += @intFromBool(completed_allocations > 0);
+        statistics.reused += @intFromBool(completed_allocations == 4);
+        try std.testing.expectEqualDeep(statistics, heap.statistics);
+
+        if (case.element == .counted and case.index < repr.length(sequence)) {
+            const selected = repr.elements(sequence)[@intCast(case.index)];
+            const rc: u32 = if (completed_allocations == 0) 1 else 2;
+            try std.testing.expectEqual(rc, repr.header(selected).rc);
+        }
+        if (completed_allocations != 4) {
+            try std.testing.expect(run_result == .refused);
+            try std.testing.expectEqual(engine.Cause.allocation, run_result.refused);
+            if (completed_allocations != 0) try std.testing.expectEqual(
+                @as(u32, if (completed_allocations == 1) 1 else 2),
+                repr.header(machine.registers[3]).rc,
+            );
+            return machine.transitions;
+        }
+        try std.testing.expect(run_result == .done and run_result.done == .completed);
+        const value = run_result.done.completed;
+        try std.testing.expectEqual(3, repr.header(repr.fields(value.word)[1]).rc);
+        var encoder: codec.Encoder = .{ .catalog = &compiled.catalog, .allocator = a };
+        defer encoder.deinit();
+        const actual = try encoder.encodeAlloc(value.schema, value.word, a);
+        defer a.free(actual);
+        try std.testing.expectEqualSlices(u8, expected, actual);
+        machine.values.release(value);
+        try std.testing.expectEqual(0, heap.live_cells);
+        return machine.transitions;
+    }
+};
+
+test "sequence reads and aggregate ownership agree with base and exhaust at each result cell" {
+    for ([_]SequenceRead{
+        .{ .element = .plain, .items = &.{ 2, 65, 66 }, .index = 1 },
+        .{ .element = .plain, .items = &.{ 2, 65, 66 }, .index = 2 },
+        .{ .element = .plain, .items = &.{0}, .index = 0 },
+        .{ .element = .counted, .items = &.{ 2, 1, 65, 1, 66 }, .index = 1 },
+        .{ .element = .counted, .items = &.{ 2, 1, 65, 1, 66 }, .index = std.math.maxInt(u64) },
+        .{ .element = .counted, .items = &.{0}, .index = 0 },
+        .{ .element = .repeated, .items = &.{3}, .index = 2 },
+        .{ .element = .repeated, .items = &.{3}, .index = 3 },
+    }) |case| try case.compare();
 }

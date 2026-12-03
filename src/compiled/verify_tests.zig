@@ -8,6 +8,44 @@ const lower = @import("lower.zig");
 const verify = @import("verify.zig");
 const a = std.testing.allocator;
 
+test "sequence read classes require the represented option and natural widths" {
+    const schemas = [_]data.program.Schema{
+        .unit,
+        .u64,
+        .{ .seq = 0 },
+        .{ .sum = &.{ 0, 0 } },
+        .{ .seq = 1 },
+        .{ .sum = &.{ 0, 1 } },
+        .{ .sum = &.{ 1, 1 } },
+        .u32,
+        .{ .vector = .{ .element = 1, .maximum = 17 } },
+        .{ .array = .{ .element = 1, .length = 1 << 32 } },
+    };
+    const minimum: [schemas.len]u64 = @splat(0);
+    var catalog = try @import("repr.zig").Catalog.init(a, &schemas, &minimum);
+    defer catalog.deinit(a);
+    const Row = struct { source: u32, index: ?u32, result: u32, class: kci.Class };
+    for ([_]Row{
+        .{ .source = 2, .index = 1, .result = 3, .class = .generic },
+        .{ .source = 4, .index = 1, .result = 5, .class = .plain },
+        .{ .source = 4, .index = 1, .result = 6, .class = .generic },
+        .{ .source = 4, .index = 7, .result = 5, .class = .generic },
+        .{ .source = 4, .index = null, .result = 7, .class = .generic },
+        .{ .source = 8, .index = null, .result = 7, .class = .plain },
+        .{ .source = 9, .index = null, .result = 7, .class = .generic },
+    }) |row| {
+        const inputs = [_]kci.Operand{
+            .{ .slot = 0, .schema = row.source, .owned = false, .dup = true },
+            .{ .slot = 1, .schema = row.index orelse 0, .owned = false, .dup = false },
+        };
+        const class = if (row.index != null)
+            kci.classify(&catalog, 0, .sequence_get, &inputs, row.result, 0)
+        else
+            kci.classify(&catalog, 0, .sequence_length, inputs[0..1], row.result, 0);
+        try std.testing.expectEqual(row.class, class);
+    }
+}
+
 pub fn packaged(images: *[5]*const data.program_image.Admitted) !core.Prepared {
     const image = try workloads.image(a, .scalar);
     defer a.free(image);
@@ -204,6 +242,10 @@ const Probes = struct {
     }
 
     pub fn check(self: *Probes, name: []const u8) !void {
+        return self.checkReason(name, null);
+    }
+
+    pub fn checkReason(self: *Probes, name: []const u8, expected: ?verify.Reason) !void {
         var diagnostic: verify.Diagnostic = .{};
         self.fields.directed.applied += 1;
         if (verify.validate(a, self.subject, &diagnostic)) |_| {
@@ -211,6 +253,7 @@ const Probes = struct {
             try self.fields.note(name, false);
         } else |err| switch (err) {
             error.InvalidTranslation => {
+                if (expected) |reason| try std.testing.expectEqual(reason, diagnostic.reason);
                 self.fields.directed.rejected += 1;
                 try self.fields.note(name, true);
             },
@@ -408,6 +451,13 @@ fn corpus(compiled: *const lower.Compiled, seed: u64, per_class: u32, tally: *Ta
                 std.debug.print("accepted {s} seed {d}\n", .{ @tagName(class), seed });
             } else |err| switch (err) {
                 error.InvalidTranslation => {
+                    const reason = diagnostic.reason;
+                    switch (class) {
+                        .wrong_class => try std.testing.expectEqual(.class, reason),
+                        .wrong_immediate => try std.testing.expectEqual(.immediate, reason),
+                        .wrong_handler => try std.testing.expectEqual(.handler, reason),
+                        else => {},
+                    }
                     tally.rejected[@backingInt(class)] += 1;
                     try tally.fields.mutation(&mutable, undo, true);
                 },

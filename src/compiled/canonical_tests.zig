@@ -12,19 +12,43 @@ const no_result_schema = "edge.no_result_schema";
 const empty_operands = "instruction.empty_operands_start";
 
 pub const cases = .{
-    source_order,                 edge_order,
-    identical_edges,              operand_drop,
-    consume_drop,                 no_result_schema,
-    empty_operands,               "static_drop.jump",
-    "static_drop.yield_value",    "static_drop.branch",
-    "static_drop.switch_variant", "static_drop.unpack_product",
-    "static_drop.call",           "static_drop.perform",
+    source_order,                    edge_order,
+    identical_edges,                 operand_drop,
+    consume_drop,                    no_result_schema,
+    empty_operands,                  "static_drop.jump",
+    "static_drop.yield_value",       "static_drop.branch",
+    "static_drop.switch_variant",    "static_drop.unpack_product",
+    "static_drop.call",              "static_drop.perform",
+    "sequence_get.plain_as_counted", "sequence_get.counted_as_plain",
+    "sequence_length.as_generic",    "move.as_sequence_length",
 };
 
 pub fn probe(p: anytype, m: *mutate.Mutable) !void {
     if (!p.fields.counts.contains(source_order)) try sources(p, m);
     try wrongDropRows(p, m);
     for (m.ops) |*op| {
+        switch (op.handler) {
+            .@"sequence_length.plain" => try wrongDispatch(
+                p,
+                op,
+                .sequence_length,
+                "sequence_length.as_generic",
+            ),
+            .move => try wrongDispatch(p, op, .@"sequence_length.plain", "move.as_sequence_length"),
+            .@"sequence_get.plain" => try wrongDispatch(
+                p,
+                op,
+                .@"sequence_get.counted",
+                "sequence_get.plain_as_counted",
+            ),
+            .@"sequence_get.counted" => try wrongDispatch(
+                p,
+                op,
+                .@"sequence_get.plain",
+                "sequence_get.counted_as_plain",
+            ),
+            else => {},
+        }
         if (op.code == .branch and !p.fields.counts.contains(identical_edges) and
             std.meta.eql(m.edges[op.target], m.edges[op.alternate]))
         {
@@ -65,6 +89,16 @@ pub fn probe(p: anytype, m: *mutate.Mutable) !void {
             }
         }
     }
+}
+
+fn wrongDispatch(p: anytype, op: *kci.Op, handler: kci.Handler, name: []const u8) !void {
+    if (p.fields.counts.contains(name)) return;
+    const original = op.*;
+    defer op.* = original;
+    op.handler = handler;
+    try p.checkReason(name, .handler);
+    op.class = kci.handler_pairs[@backingInt(handler)].class;
+    try p.checkReason(name, .class);
 }
 
 fn wrongDropRows(p: anytype, m: *mutate.Mutable) !void {
@@ -126,6 +160,8 @@ fn compensateOperand(p: anytype, m: *mutate.Mutable, op: *kci.Op) !void {
         if (!operand.owned or !m.compiled.catalog.counted(operand.schema)) continue;
         operand.owned = false;
         defer operand.owned = true;
+        operand.dup = true;
+        defer operand.dup = false;
         const item: kci.Drop = .{ .slot = operand.slot, .schema = operand.schema };
         try withDrop(p, m, &op.drops, item, operand_drop);
         return;

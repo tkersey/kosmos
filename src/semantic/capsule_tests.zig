@@ -618,14 +618,22 @@ fn oppositeCloneClaim(
         .slot = cursor,
         .schema = @intCast(entry.layout.slots[cursor]),
         .owned = false,
+        .dup = false,
     });
+    const compare: kci.Code = if (valid) .less else .equal;
     const ops = [_]kci.Op{ .{
-        .code = if (valid) .less else .equal,
+        .code = compare,
+        .handler = kci.handler(compare, .u64),
         .class = .u64,
         .slot = cursor,
         .schema = @intCast(entry.result),
         .operands = .{ .len = 2 },
-    }, .{ .code = .return_value, .slot = cursor, .schema = @intCast(entry.result) } };
+    }, .{
+        .code = .return_value,
+        .handler = kci.handler(.return_value, .generic),
+        .slot = cursor,
+        .schema = @intCast(entry.result),
+    } };
     const saved = helper.image;
     defer helper.image = saved;
     const block = &@constCast(saved.blocks)[saved.functions[saved.entry].entry];

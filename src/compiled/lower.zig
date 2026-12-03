@@ -395,6 +395,15 @@ const Builder = struct {
         return self.catalog.counted(self.layout[s]);
     }
 
+    fn operand(self: *const Builder, slot_id: u32, owned: bool) kci.Operand {
+        return .{
+            .slot = slot_id,
+            .schema = self.schema(slot_id),
+            .owned = owned,
+            .dup = !owned and self.counted(slot_id),
+        };
+    }
+
     fn drop(self: *Builder, s: u32) Error!void {
         if (!self.counted(s)) return;
         try self.append("drops", .{ .slot = s, .schema = self.schema(s) });
@@ -421,11 +430,7 @@ const Builder = struct {
             const slot_id = try self.slot(raw);
             const dies = slot_id == destination or !self.pool.contains(after, slot_id);
             const owned = dies and kci.consumes(code, k) and self.multiplicity[slot_id] == 1;
-            self.operands.appendAssumeCapacity(.{
-                .slot = slot_id,
-                .schema = self.schema(slot_id),
-                .owned = owned,
-            });
+            self.operands.appendAssumeCapacity(self.operand(slot_id, owned));
             if (!owned and dies and !self.taken.isSet(slot_id)) try self.drop(slot_id);
             self.taken.set(slot_id);
         }
@@ -451,17 +456,19 @@ const Builder = struct {
         const drop_start = self.drops.items.len;
         try self.instructionOperands(source, code, after, destination);
         const lowered = self.operands.items[start..];
+        const class = kci.classify(
+            self.catalog,
+            self.program.constants.len,
+            code,
+            lowered,
+            self.schema(destination),
+            source.immediate,
+        );
         self.sources.appendAssumeCapacity(source);
         self.ops.appendAssumeCapacity(.{
             .code = code,
-            .class = kci.classify(
-                self.catalog,
-                self.program.constants.len,
-                code,
-                lowered,
-                self.schema(destination),
-                source.immediate,
-            ),
+            .class = class,
+            .handler = kci.handler(code, class),
             .immediate = source.immediate,
             .dead = !self.pool.contains(after, destination),
             .slot = destination,
@@ -484,10 +491,12 @@ const Builder = struct {
             .fail => |s| self.returning(.fail, s),
             .jump => |e| .{
                 .code = .jump,
+                .handler = kci.handler(.jump, .generic),
                 .target = try self.edge(self.before_row, e, null, null),
             },
             .yield_value => |e| .{
                 .code = .yield_value,
+                .handler = kci.handler(.yield_value, .generic),
                 .target = try self.edge(self.before_row, e, null, null),
             },
             .branch => |branch| self.branching(branch),
@@ -504,6 +513,7 @@ const Builder = struct {
         if (try self.rows.remove(self.before_row, s) != sets.empty) return error.LivenessShape;
         return .{
             .code = code,
+            .handler = kci.handler(code, .generic),
             .slot = s,
             .schema = self.schema(s),
             .drops = range(self.drops.items.len, self.drops.items.len),
@@ -514,6 +524,7 @@ const Builder = struct {
         const condition = try self.read(branch.condition);
         return .{
             .code = .branch,
+            .handler = kci.handler(.branch, .generic),
             .slot = condition,
             .schema = self.schema(condition),
             .target = try self.edge(self.before_row, branch.when_true, null, null),
@@ -541,6 +552,7 @@ const Builder = struct {
         try self.indices.appendSlice(self.allocator, self.cases.items);
         return .{
             .code = .switch_variant,
+            .handler = kci.handler(.switch_variant, .generic),
             .slot = s,
             .schema = self.schema(s),
             .list = range(start, self.indices.items.len),
@@ -568,6 +580,7 @@ const Builder = struct {
         const scrutinee: ?u32 = if (layout.kind == .product) s else null;
         return .{
             .code = .unpack_product,
+            .handler = kci.handler(.unpack_product, .generic),
             .slot = s,
             .schema = self.schema(s),
             .list = range(start, self.indices.items.len),
@@ -587,19 +600,17 @@ const Builder = struct {
             const s = try self.slot(raw);
             const take = !self.pool.contains(anchor, raw) and !self.taken.isSet(s);
             if (take) self.taken.set(s);
-            self.operands.appendAssumeCapacity(.{
-                .slot = s,
-                .schema = self.schema(s),
-                .owned = take,
-            });
+            self.operands.appendAssumeCapacity(self.operand(s, take));
         }
         defer for (call.arguments) |raw| {
             self.work.operand_visits += 1;
             self.taken.unset(@intCast(raw));
         };
         const tail = ops.isTail(self.program, call.next);
+        const code: kci.Code = if (tail) .tail_call else .call;
         return .{
-            .code = if (tail) .tail_call else .call,
+            .code = code,
+            .handler = kci.handler(code, .generic),
             .guard = true,
             .target = @intCast(call.function),
             .operands = range(start, self.operands.items.len),
@@ -617,6 +628,7 @@ const Builder = struct {
         if (!self.pool.contains(self.anchored[self.current], payload)) try self.drop(payload);
         return .{
             .code = .perform,
+            .handler = kci.handler(.perform, .generic),
             .slot = payload,
             .schema = self.schema(payload),
             .drops = range(drop_start, self.drops.items.len),

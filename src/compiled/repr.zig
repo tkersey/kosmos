@@ -325,6 +325,11 @@ pub fn length(word: Word) u32 {
     return if (word == 0) 0 else header(word).len;
 }
 
+pub fn borrowedElement(word: Word, at: u64) Word {
+    std.debug.assert(at < length(word));
+    return elements(word)[if (repeated(word)) 0 else @intCast(at)];
+}
+
 fn octets(word: Word) [*]u8 {
     return @ptrFromInt(@as(usize, @intCast(word)) + @sizeOf(Header));
 }
@@ -500,12 +505,17 @@ pub const Heap = struct {
     }
 
     pub fn product(self: *Heap, count: usize) Error!Word {
+        const word = try self.uninitializedProduct(count);
+        @memset(fields(word)[0..count], 0);
+        return word;
+    }
+
+    pub fn uninitializedProduct(self: *Heap, count: usize) Error!Word {
         std.debug.assert(count != 0);
         const len = try self.extent(count);
         const words = try addExtent(count, 1);
         const word = try self.allocate(words);
         header(word).* = .{ .rc = self.birth(), .len = len };
-        @memset(fields(word)[0..count], 0);
         return word;
     }
 
@@ -779,14 +789,18 @@ pub fn Representation(comptime tier: Tier) type {
             return result;
         }
 
-        pub fn find(self: *Self, items: Items, at: u64) Error!?Native {
+        pub fn find(_: *Self, items: Items, at: u64) Error!?Native {
             if (at >= items.count) return null;
-            return try self.get(items, at);
+            return .{
+                .word = borrowedElement(items.word, at),
+                .schema = items.element,
+                .owned = false,
+            };
         }
 
         pub fn get(self: *Self, items: Items, at: u64) Error!Native {
             if (at >= items.count) return error.InvalidState;
-            const result = elements(items.word)[if (repeated(items.word)) 0 else @intCast(at)];
+            const result = borrowedElement(items.word, at);
             if (self.catalog.counted(items.element)) dup(result);
             return .{ .word = result, .schema = items.element };
         }

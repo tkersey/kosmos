@@ -60,7 +60,10 @@ const Shape = struct {
 fn shapeOf(comptime K: *const tables.Tables) Shape {
     comptime {
         @setEvalBranchQuota(1 << 26);
-        const entered: [K.blocks.len]bool = K.reachable[0..K.blocks.len].*;
+        var entered: [K.blocks.len]bool = @splat(false);
+        for (K.functions) |function| {
+            if (K.reachable[function.entry]) entered[function.entry] = true;
+        }
         var seen: [K.edges.len]bool = @splat(false);
         var continuations: [K.edges.len]u32 = undefined;
         var count: usize = 0;
@@ -72,6 +75,7 @@ fn shapeOf(comptime K: *const tables.Tables) Shape {
                 .yield_value => op.target,
                 else => continue,
             };
+            entered[K.edges[edge].block] = true;
             if (op.code != .call or seen[edge]) continue;
             seen[edge] = true;
             continuations[count] = edge;
@@ -248,8 +252,21 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
                         },
                     }
                 },
-                _ => return exit.stop(error.InvalidState),
+                _ => continue :b resumed(L, f, e, &words) catch |err| return exit.stop(err),
             }
+        }
+
+        fn resumed(comptime L: type, comptime f: u32, e: *Engine, words: []Word) Error!L {
+            const bid = e.entering;
+            if (!resumes(f, bid)) return error.InvalidState;
+            const window = e.window();
+            const row = K.live[bid];
+            for (K.rows[row.start..][0..row.len]) |slot| words[slot] = window[slot];
+            return @fromBackingInt(@intCast(bid | run_bit));
+        }
+
+        fn resumes(comptime f: u32, bid: u32) bool {
+            return bid < K.blocks.len and K.reachable[bid] and K.homes[bid] == f;
         }
 
         inline fn label(comptime L: type, comptime bid: u32) L {
@@ -277,7 +294,7 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
             inline for (block.ip..comptime block.terminator()) |ip| {
                 const op = comptime K.ops[ip];
                 const view: Engine.Locals = .{ .words = words };
-                const arguments = .{ e, s, op.code, op, view };
+                const arguments = .{ e, s, op.handler, op, view };
                 const outcome = try @call(.always_inline, Engine.execute, arguments);
                 if (outcome) |failure| {
                     if (comptime K.faults[ip]) store(f, e, words, K.stops[ip]);

@@ -33,6 +33,7 @@ pub const Reason = enum {
     released,
     class,
     immediate,
+    handler,
 };
 
 pub const Diagnostic = struct {
@@ -117,7 +118,12 @@ const Counts = struct {
 };
 
 fn usesFields(op: kci.Op, comptime fields: anytype) bool {
-    var expected: kci.Op = .{ .code = op.code, .class = op.class, .immediate = op.immediate };
+    var expected: kci.Op = .{
+        .code = op.code,
+        .class = op.class,
+        .immediate = op.immediate,
+        .handler = op.handler,
+    };
     inline for (fields) |name| @field(expected, name) = @field(op, name);
     return std.meta.eql(expected, op);
 }
@@ -362,6 +368,7 @@ const Validator = struct {
         const literals = self.program.constants.len;
         const class = kci.classify(self.catalog, literals, code, operands, op.schema, op.immediate);
         if (op.class != class) return self.fail(.class);
+        if (op.handler != kci.handler(code, class)) return self.fail(.handler);
     }
 
     fn instructionOwnership(
@@ -385,6 +392,7 @@ const Validator = struct {
             const dies = slot == source.destination or !self.pool.contains(after, slot);
             const take = dies and self.multiplicity[slot] == 1 and kci.consumes(code, position);
             if (operand.owned != take) return self.fail(.owned);
+            if (operand.dup != (!take and self.counted(slot))) return self.fail(.dup);
             if (!dies or take or !self.counted(slot) or self.resume_read.isSet(slot)) continue;
             if (dropped >= drops.len or drops[dropped].slot != slot or
                 drops[dropped].schema != self.layout[slot]) return self.fail(.drop);
@@ -430,6 +438,7 @@ const Validator = struct {
             .perform => |perform| try self.performing(op, perform),
             else => return self.fail(.terminator),
         }
+        if (op.handler != kci.handler(op.code, .generic)) return self.fail(.handler);
     }
 
     fn returning(self: *Validator, op: kci.Op, code: kci.Code, slot: p.Id) Error!void {
@@ -516,6 +525,7 @@ const Validator = struct {
             const take = !self.anchor_pool.contains(anchor, slot) and
                 !self.resume_read.isSet(operand.slot);
             if (take != operand.owned) return self.fail(.owned);
+            if (operand.dup != (!take and self.counted(slot))) return self.fail(.dup);
             self.resume_read.set(operand.slot);
         }
         for (operands) |operand| {

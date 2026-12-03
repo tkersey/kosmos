@@ -359,6 +359,15 @@ fn withBlobKernel(settings: generate.Settings) generate.Settings {
     return widened;
 }
 
+fn genericOps(allocator: std.mem.Allocator, ops: []const kci.Op) ![]kci.Op {
+    const copy = try allocator.dupe(kci.Op, ops);
+    for (copy) |*op| {
+        op.class = .generic;
+        op.handler = kci.handler(op.code, op.class);
+    }
+    return copy;
+}
+
 pub fn differential(
     allocator: std.mem.Allocator,
     seed: u64,
@@ -379,9 +388,8 @@ pub fn differential(
     const lowered = try lower.compile(allocator, admitted, .{});
     defer lowered.deinit();
     const image = lowered.image;
-    const classes: []kci.Op = if (limits.generic) try allocator.dupe(kci.Op, image.ops) else &.{};
+    const classes = if (limits.generic) try genericOps(allocator, image.ops) else &.{};
     defer allocator.free(classes);
-    for (classes) |*op| op.class = .generic;
     const edges = try allocator.dupe(kci.Edge, if (limits.scratch) image.edges else &.{});
     defer allocator.free(edges);
     for (edges) |*edge| edge.straight = false;
@@ -1854,7 +1862,7 @@ const Stage = struct {
             self.effects(),
             false,
             chosen.limits,
-            true,
+            false,
         );
     }
 

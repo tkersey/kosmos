@@ -149,9 +149,9 @@ a function's registers in native locals and stores the validated live row to the
 window at a call, perform, yield, fuel stop, fault and `fail`; it records the block
 a fuel stop could not enter, and both forms record the operation a failure stopped
 at, so the stored rows can be compared with T's window. Every reachable block of a
-function is an entry of its switch that loads the block's live row, so the form resumes
-from the block a fuel stop recorded while every transfer inside the function stays a
-direct jump. Its compiler identity
+function is an entry of its switch: a call continuation, a yield destination or a
+function entry loads its live row directly, and any other block loads it from the
+plan's rows, so the form resumes from the block a fuel stop recorded. Its compiler identity
 frames T's identity (sources, including the skeleton and generator), the tier `A`,
 the Zig version and the optimize mode. A fence on T's pair also fences the
 ahead-of-time pair and retires running residents from it; a fence on the

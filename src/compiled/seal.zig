@@ -56,6 +56,11 @@ const Stream = struct {
     }
 };
 
+fn derived(comptime T: type, comptime name: []const u8) bool {
+    if (T == kci.Operand) return std.mem.eql(u8, name, "dup");
+    return @FieldType(T, name) == kci.Handler;
+}
+
 fn Fields(comptime T: type) type {
     return struct {
         const width = switch (@typeInfo(T)) {
@@ -64,7 +69,9 @@ fn Fields(comptime T: type) type {
             .@"enum" => 4,
             .@"struct" => |s| sum: {
                 var size: usize = 0;
-                for (s.field_types) |Field| size += Fields(Field).width;
+                for (s.field_names) |name| {
+                    if (!derived(T, name)) size += Fields(@FieldType(T, name)).width;
+                }
                 break :sum size;
             },
             else => @compileError("unframed KCI field " ++ @typeName(T)),
@@ -78,6 +85,7 @@ fn Fields(comptime T: type) type {
                 .@"struct" => |s| {
                     comptime var at = 0;
                     inline for (s.field_names) |name| {
+                        if (comptime derived(T, name)) continue;
                         const Field = Fields(@FieldType(T, name));
                         Field.write(bytes[at..][0..Field.width], @field(value, name));
                         at += Field.width;

@@ -144,9 +144,13 @@ pub fn consumes(code: Code, position: usize) bool {
     };
 }
 
-pub const Operand = struct { slot: u32, schema: u32, owned: bool };
+pub const Operand = struct { slot: u32, schema: u32, owned: bool, dup: bool };
 pub const Drop = struct { slot: u32, schema: u32 };
 pub const Move = struct { destination: u32, source: u32, dup: bool };
+
+comptime {
+    std.debug.assert(@sizeOf(Operand) <= 12);
+}
 
 pub const Edge = struct {
     block: u32,
@@ -228,6 +232,75 @@ pub const Class = enum(u8) {
     tag,
 };
 
+pub fn handles(comptime code: Code, comptime class: Class) bool {
+    return switch (code) {
+        .constant => class == .plain,
+        .enum_tag => class == .enumeration,
+        .field, .sequence_get => class == .plain or class == .counted,
+        .sequence_length => class == .plain,
+        .variant_tag => class == .tag or class == .counted,
+        .variant_payload => class == .tag or class == .plain or class == .counted,
+        .product => class == .plain or class == .counted,
+        .variant => class == .tag or class == .counted,
+        else => if (comptime !ops.checked(code)) false else if (scalarTag(class)) |tag|
+            ops.acceptsBinary(opcode(code), @unionInit(p.Schema, @tagName(tag), {}))
+        else
+            false,
+    };
+}
+
+pub fn scalarTag(comptime class: Class) ?p.SchemaTag {
+    return switch (class) {
+        .u8, .u16, .u32, .u64, .i8, .i16, .i32, .i64, .boolean => @field(
+            p.SchemaTag,
+            @tagName(class),
+        ),
+        else => null,
+    };
+}
+
+const codes = std.meta.tags(Code);
+const classes = std.meta.tags(Class);
+const Pair = struct { code: Code, class: Class };
+
+pub const handler_pairs = pairs: {
+    @setEvalBranchQuota(100_000);
+    var pairs: [codes.len * classes.len]Pair = undefined;
+    var count: usize = 0;
+    for (codes) |code| {
+        for (classes) |class| {
+            if (class != .generic and !handles(code, class)) continue;
+            pairs[count] = .{ .code = code, .class = class };
+            count += 1;
+        }
+    }
+    break :pairs pairs[0..count].*;
+};
+
+pub const Handler = enum_type: {
+    var names: [handler_pairs.len][:0]const u8 = undefined;
+    var values: [handler_pairs.len]u8 = undefined;
+    for (handler_pairs, 0..) |pair, i| {
+        const name = @tagName(pair.code);
+        names[i] = if (pair.class == .generic) name else name ++ "." ++ @tagName(pair.class);
+        values[i] = @intCast(i);
+    }
+    break :enum_type @Enum(u8, .exhaustive, &names, &values);
+};
+
+const handlers = table: {
+    var table: [codes.len][classes.len]Handler = undefined;
+    for (codes) |code| table[@backingInt(code)] = @splat(@field(Handler, @tagName(code)));
+    for (handler_pairs, std.meta.tags(Handler)) |pair, member_handler| {
+        table[@backingInt(pair.code)][@backingInt(pair.class)] = member_handler;
+    }
+    break :table table;
+};
+
+pub fn handler(code: Code, class: Class) Handler {
+    return handlers[@backingInt(code)][@backingInt(class)];
+}
+
 pub fn classify(
     catalog: *const repr.Catalog,
     constants: usize,
@@ -246,11 +319,43 @@ pub fn classify(
         .field => member(catalog, operands, immediate),
         .variant_tag, .variant_payload => alternative(catalog, code, operands, immediate),
         .product, .variant => construction(catalog, code, operands.len, result, immediate),
+        .sequence_get, .sequence_length => sequenceRead(catalog, code, operands, result, immediate),
         inline else => |known| if (comptime ops.checked(known))
             scalar(catalog, opcode(known), operands)
         else
             .generic,
     };
+}
+
+fn sequenceRead(
+    catalog: *const repr.Catalog,
+    code: Code,
+    operands: []const Operand,
+    result: u32,
+    immediate: u64,
+) Class {
+    if (immediate != 0 or operands.len == 0 or operands[0].owned) return .generic;
+    const source = operands[0].schema;
+    const sequence = catalog.layouts[source];
+    if (sequence.kind != .sequence) return .generic;
+    if (code == .sequence_length) {
+        if (operands.len != 1) return .generic;
+        if (catalog.schemas[result] == .u64) return .plain;
+        if (catalog.schemas[result] != .u32) return .generic;
+        const bound = switch (catalog.schemas[source]) {
+            .vector => |vector| vector.maximum,
+            .array => |array| array.length,
+            else => return .generic,
+        };
+        return if (bound <= std.math.maxInt(u32)) .plain else .generic;
+    }
+    std.debug.assert(code == .sequence_get);
+    if (operands.len != 2 or catalog.schemas[operands[1].schema] != .u64) return .generic;
+    const option = catalog.layouts[result];
+    if (option.kind != .sum or option.children.len != 2 or
+        catalog.schemas[@intCast(option.children[0])] != .unit or
+        option.children[1] != sequence.element) return .generic;
+    return if (sequence.referenced) .counted else .plain;
 }
 
 fn scalar(catalog: *const repr.Catalog, code: p.Opcode, operands: []const Operand) Class {
@@ -320,6 +425,7 @@ fn construction(
 pub const Op = struct {
     code: Code,
     class: Class = .generic,
+    handler: Handler,
     dead: bool = false,
     guard: bool = false,
     slot: u32 = 0,
