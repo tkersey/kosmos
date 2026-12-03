@@ -1399,19 +1399,26 @@ test "generated transformer reads actual generic semantic source" {
     var proposed = try runGenerated(&producer, input);
     defer proposed.deinit();
     try std.testing.expectEqual(@as(usize, 1), proposed.value.steps.len);
-    try std.testing.expectError(error.Capacity, validateGeneratedWithBudget(
-        original,
-        proposed.value,
-        &.{},
-        1_000_000,
-    ));
-    const allocated_bytes = try validateGeneratedWithBudget(
+    const charged_bytes = try validateGeneratedWithBudget(
         original,
         proposed.value,
         &.{},
         (compiler.ValidationPolicy{}).work,
     );
-    std.debug.print("generated source decoding allocated_bytes={d}\n", .{allocated_bytes});
+    try std.testing.expect(charged_bytes <= 1_000_000);
+    try std.testing.expectEqual(charged_bytes, try validateGeneratedWithBudget(
+        original,
+        proposed.value,
+        &.{},
+        charged_bytes,
+    ));
+    try std.testing.expectError(error.Capacity, validateGeneratedWithBudget(
+        original,
+        proposed.value,
+        &.{},
+        charged_bytes - 1,
+    ));
+    std.debug.print("generated source decoding charged_bytes={d}\n", .{charged_bytes});
 }
 
 fn emittedReferenceModule(b: *source.Builder, failure: bool) !source.Module {
