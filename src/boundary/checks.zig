@@ -1,5 +1,6 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Digest = [32]u8;
@@ -22,7 +23,7 @@ pub const Checks = opaque {
     pub const Capacities = struct { plans: u16 };
 
     pub fn create(capacities: Capacities) Allocator.Error!*Checks {
-        return handle(try Ledger.sharing(std.heap.page_allocator, capacities));
+        return handle(try Ledger.sharing(process_memory, capacities));
     }
 
     pub fn retain(self: *Checks) error{Capacity}!*Checks {
@@ -34,6 +35,11 @@ pub const Checks = opaque {
         ledger(self).release();
     }
 };
+
+const process_memory = if (builtin.single_threaded)
+    std.heap.page_allocator
+else
+    std.heap.smp_allocator;
 
 pub fn ledger(checks: *Checks) *Ledger {
     return @ptrCast(@alignCast(checks));

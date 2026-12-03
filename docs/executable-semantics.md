@@ -117,9 +117,9 @@ of each work boundary. When the parent passes, they also compare shared ancestry
 with both private ancestry and private standalone validation. When the parent fails, ancestry can report its
 refusal before a standalone check reaches the child's first failing unit.
 
-`Checks.create(.{ .plans = n })` takes its memory from the operating system's page
-allocator, which any thread may use, so no Host allocator is ever reached from another
-Host's thread. The checks also keep the tier T plans of up to `n` artifacts for every
+`Checks.create(.{ .plans = n })` takes its memory from the process's thread-safe general
+allocator (the page allocator in a single-threaded build), which any thread may use, so no
+Host allocator is ever reached from another Host's thread. The checks also keep the tier T plans of up to `n` artifacts for every
 Host that shares them. The checks serialize their own lookups and insertions, release a
 kept export when its last reader finishes, and may be shared by Hosts on different
 threads. Two Hosts that miss
