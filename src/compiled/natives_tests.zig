@@ -286,7 +286,7 @@ fn listSession(prepared: *base.Prepared, heap_words: u64) !compiled_session.Sess
             .budget_ratio = 1,
             .heap_words = heap_words,
         },
-        true,
+        .ahead,
     );
 }
 

@@ -1953,7 +1953,7 @@ const Stage = struct {
             self.effects(),
             false,
             chosen.limits,
-            false,
+            .compiled,
         );
     }
 

@@ -19,6 +19,8 @@ const certification = @import("../direct/certification.zig");
 const attempts = @import("../semantic/certification.zig");
 pub const Key = attempts.Key;
 pub const Pair = attempts.Pair;
+const code_types = @import("../compiled/code.zig");
+pub const Executor = code_types.Executor;
 pub const Segment = certification.Segment;
 pub const Certificate = certification.Certificate;
 pub const Refusal = error{
@@ -326,14 +328,23 @@ pub const Resident = struct {
         const state: *State = @ptrCast(&self.storage);
         return state;
     }
-    const Entry = enum { ordinary, opening, arm, evidence, executing_pair, artifact, physical };
+    const Entry = enum {
+        ordinary,
+        opening,
+        arm,
+        evidence,
+        executing_pair,
+        reselect,
+        artifact,
+        physical,
+    };
 
     fn entryState(self: *Resident, comptime entry: Entry) *State {
         std.debug.assert(self.live);
         const state = self.owner();
         switch (entry) {
             .ordinary => state.dropBoundary(),
-            .opening, .arm, .evidence, .executing_pair, .artifact, .physical => {},
+            .opening, .arm, .evidence, .executing_pair, .reselect, .artifact, .physical => {},
         }
         return state;
     }
@@ -767,7 +778,7 @@ pub const Resident = struct {
         publisher: capsules.SwitchOwner,
     ) !capsules.SwitchDecision {
         var fuel: Fuel = .unbounded;
-        return self.realizeWithFuel(expected, target, provenance, publisher, &fuel);
+        return self.realizeWithFuel(expected, target, provenance, publisher, .{}, &fuel);
     }
     pub fn realizeWithFuel(
         self: *Resident,
@@ -775,6 +786,7 @@ pub const Resident = struct {
         target: *const @import("../semantic/trusted.zig").Artifact,
         provenance: capsules.Provenance,
         publisher: capsules.SwitchOwner,
+        permits: code_types.Permits,
         fuel: *Fuel,
     ) !capsules.SwitchDecision {
         const state = try self.enter();
@@ -786,7 +798,7 @@ pub const Resident = struct {
             return error.StaleRuntimeBinding;
         const generation = try std.math.add(u64, state.generation, 1);
         const a = state.session.allocator;
-        var candidate = try current.rehydrateWithFuel(target, fuel);
+        var candidate = try current.rehydrateWithFuel(target, permits, fuel);
         errdefer candidate.deinit();
         const source = try capsules.publishWithFuel(
             a,
@@ -1035,7 +1047,9 @@ pub const Resident = struct {
         defer self.leave();
         if (state.session.currentCore() == null) return error.RealizationUnsupported;
         if (state.attempt != null) return error.InvalidState;
-        state.attempt = try attempts.Attempt.adopt(state.session.allocator, record);
+        const adopted = try attempts.Attempt.adopt(state.session.allocator, record);
+        bindAttempt(state, adopted);
+        state.attempt = adopted;
     }
 
     pub fn takeEvidence(self: *Resident, output: std.mem.Allocator, key: Key) !?[]u8 {
@@ -1148,28 +1162,42 @@ pub const Resident = struct {
         return pairOf(&session.driver.outer);
     }
 
+    pub fn executing(self: *Resident) Refusal!Executor {
+        const state = try self.enterFor(.executing_pair);
+        defer self.leave();
+        return switch (state.session.realized) {
+            .core => |*core| core.driver.outer.executing(),
+            .lockstep => |pair| pair.reference.driver.outer.executing(),
+            .direct => .direct,
+        };
+    }
+
     pub fn artifactIdentity(self: *Resident) ![32]u8 {
         const state = try self.enterFor(.artifact);
         defer self.leave();
         return (try state.session.runtime()).identity();
     }
 
-    pub fn retireCompiled(self: *Resident) !void {
-        const state = try self.enter();
+    pub fn reselect(self: *Resident, permits: code_types.Permits) !void {
+        const state = try self.enterFor(.reselect);
         defer self.leave();
         const session = state.session.currentCore() orelse return;
-        try session.driver.outer.retire();
+        const outer = &session.driver.outer;
+        const code = outer.code() orelse return;
+        const before = outer.executing();
+        if (code_types.decide(code, permits).runner()) |runner| {
+            if (runner == .compiled) outer.select(.compiled);
+        } else try outer.retire();
+        if (!std.meta.eql(before, outer.executing())) state.dropBoundary();
     }
 
     pub fn pairOf(outer: *const drivers.Outer) ?Pair {
-        if (comptime !@import("../compiled/code.zig").supported) return null;
-        const code = outer.code() orelse return null;
-        const ahead = outer.* == .compiled and code.runners(outer.compiled.ahead) != null;
-        return .{
-            .artifact = code.artifact orelse return null,
-            .compiler = if (ahead) code.aheadCompiler() else code.compiler,
-            .code = code.code_digest,
-        };
+        return outer.executing().pair();
+    }
+
+    fn bindAttempt(state: *State, attempt: *attempts.Attempt) void {
+        const session = state.session.currentCore() orelse return;
+        if (!std.meta.eql(attempt.pair, pairOf(&session.driver.outer))) attempt.lost = true;
     }
 
     fn compiledSegments(state: *State) u64 {
@@ -1186,7 +1214,10 @@ pub const Resident = struct {
         const boundary = state.takeBoundary();
         defer if (boundary) |bytes| state.session.allocator.free(bytes);
         const attempt = state.attempt orelse return state;
-        if (attempt.started) return state;
+        if (attempt.started) {
+            bindAttempt(state, attempt);
+            return state;
+        }
         const session = state.session.currentCore() orelse return error.InvalidState;
         const keeper = attempt.startAllocator();
         attempt.start = capture(session, keeper, boundary) catch |err| start: {
@@ -1266,6 +1297,7 @@ pub const Resident = struct {
     }
 
     fn settle(state: *State, attempt: *attempts.Attempt) void {
+        bindAttempt(state, attempt);
         state.attempt = null;
         const retain = !builtin.is_test or !state.reuse_disabled;
         attempt.end = observeEnd(state, retain) catch missing: {

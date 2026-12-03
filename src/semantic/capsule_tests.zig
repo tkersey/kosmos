@@ -657,7 +657,7 @@ fn oppositeCloneClaim(
             .code = code,
             .binding = owner.binding,
             .literals = code.literalLease(),
-            .ahead = owner.ahead,
+            .runner = @import("../compiled/code.zig").decide(code, .{}).runner(),
         },
     );
     if (valid) {

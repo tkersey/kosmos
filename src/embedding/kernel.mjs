@@ -131,7 +131,7 @@ export class Kernel {
     if (bytes.length !== 132 || bytes[0] !== 1 || bytes[2] > 3) throw kosmosError("WORLD_KERNEL_PROTOCOL_INVALID", "Runtime information has an unknown shape");
     const hex = (from) => Array.from(bytes.subarray(from, from + 32), byte => byte.toString(16).padStart(2, "0")).join("");
     return Object.freeze({
-      executor: ["base", "compiled", "direct", "pending"][bytes[2]],
+      executor: ["base", "compiled", "direct", "pending", "ahead", "generated"][bytes[2]],
       artifact: hex(4),
       pair: bytes[3] & 1 ? Object.freeze({ artifact: hex(36), compiler: hex(68), code: hex(100) }) : null,
       fenced: Boolean(bytes[3] & 2),

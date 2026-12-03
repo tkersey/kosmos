@@ -43,9 +43,9 @@ pub fn phases(
     const image = runtime.executable();
     const effects = runtime.bridge();
     var outer = if (plan.binding) |binding|
-        try compiled.Session.startBound(a, code, image, input, effects, binding, true)
+        try compiled.Session.startBound(a, code, image, input, effects, binding, .ahead)
     else
-        try compiled.Session.start(a, code, image, input, effects, false, .{}, true);
+        try compiled.Session.start(a, code, image, input, effects, false, .{}, .ahead);
     defer outer.deinit();
     const ready = clock.now(io);
     const outcome = try outer.run(null);

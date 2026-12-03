@@ -41,7 +41,7 @@ fn started(shared: *const core.Prepared, state: anytype, selected: bool) !driver
         .{
             .code = code,
             .literals = if (code) |owner| owner.literalLease() else null,
-            .ahead = selected,
+            .runner = if (selected) .ahead else .compiled,
         },
     );
 }
@@ -505,7 +505,7 @@ test "W6 on ahead-of-time code makes no code allocator request and T's resident 
     sentinel.armed = true;
     var meters: [2]fuzz.Meter = .{ .{ .parent = a }, .{ .parent = a } };
     for (&meters, [_]bool{ false, true }) |*meter, selected| {
-        shared.ahead = selected;
+        shared.runner = if (selected) .ahead else .compiled;
         try residentDrive(meter.allocator(), &shared);
         try std.testing.expectEqual(0, meter.live);
     }

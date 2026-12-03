@@ -178,7 +178,7 @@ pub const Prepared = struct {
     plan: ?*Plan = null,
     binding: ?*Binding = null,
     force_base: bool = true,
-    ahead: bool = true,
+    runner: ?code_types.Runner = null,
     pub fn init(a: std.mem.Allocator, image: []const u8) Error!Prepared {
         return initRealization(a, image, runtime_types.default_realization);
     }
@@ -256,7 +256,7 @@ pub const Prepared = struct {
             .realization = self.realization,
             .plan = if (self.plan) |plan| plan.retain() else null,
             .force_base = self.force_base,
-            .ahead = self.ahead,
+            .runner = self.runner,
             .binding = if (self.binding) |owned| owned.retain() else null,
         };
     }
@@ -306,12 +306,19 @@ pub const Prepared = struct {
         const binding = self.binding orelse return selected;
         return if (try binding.prepare(selected)) selected else null;
     }
+    pub fn bound(self: *const Prepared) ?*driver.CompiledCode {
+        if (self.force_base) return null;
+        const plan = self.plan orelse return null;
+        if (!plan.published.load(.acquire)) return null;
+        return plan.code;
+    }
     pub fn executor(self: *const Prepared) Error!driver.Preparation {
+        const selected = try self.code();
         return .{
-            .code = try self.code(),
+            .code = selected,
             .binding = self.binding,
             .literals = if (self.plan) |plan| plan.baseLiterals() else null,
-            .ahead = self.ahead,
+            .runner = self.runner orelse code_types.decide(selected, .{}).runner(),
         };
     }
     pub fn baseReference(self: *const Prepared) Prepared {
@@ -542,11 +549,12 @@ pub const Session = struct {
     }
     pub fn rehydrate(self: *Session, target: *const trusted.Artifact) !Session {
         var fuel: Fuel = .unbounded;
-        return self.rehydrateWithFuel(target, &fuel);
+        return self.rehydrateWithFuel(target, .{}, &fuel);
     }
     pub fn rehydrateWithFuel(
         self: *Session,
         target: *const trusted.Artifact,
+        permits: code_types.Permits,
         fuel: *Fuel,
     ) !Session {
         const capsule = @import("capsule.zig");
@@ -556,6 +564,7 @@ pub const Session = struct {
                 &self.driver,
                 target,
                 null,
+                .base,
                 fuel,
             ));
         const selected = try trusted.view(target);
@@ -571,6 +580,7 @@ pub const Session = struct {
             &self.driver,
             target,
             compiled,
+            code_types.decide(compiled, permits),
             fuel,
         );
         var session = try fromDriver(execution);

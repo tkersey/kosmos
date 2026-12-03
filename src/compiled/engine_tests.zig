@@ -1261,7 +1261,7 @@ const SessionRow = struct {
             effects,
             false,
             limits,
-            false,
+            .compiled,
         );
         defer fused.deinit();
         var generic = try sessions.Session.start(
@@ -1272,7 +1272,7 @@ const SessionRow = struct {
             effects,
             false,
             limits,
-            false,
+            .compiled,
         );
         defer generic.deinit();
         for (0..64) |_| {

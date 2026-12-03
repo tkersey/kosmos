@@ -22,7 +22,7 @@ pub const End = union(enum) {
 };
 const Capture = union(enum) { incomplete: Reason, closed: End };
 pub const Key = struct { issuer: u64, sequence: u64 };
-pub const Pair = struct { artifact: Digest, compiler: Digest, code: Digest };
+pub const Pair = @import("../compiled/code.zig").Pair;
 pub const Mode = invocation.CheckpointMode;
 
 pub const Input = union(enum) {

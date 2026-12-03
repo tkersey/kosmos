@@ -7,6 +7,7 @@ const artifact = @import("artifact.zig");
 const trusted = @import("trusted.zig");
 const service = @import("service.zig");
 const driver = @import("driver.zig");
+const code_types = @import("../compiled/code.zig");
 const projection = @import("projection.zig");
 const results = @import("results.zig");
 const realization = @import("realization.zig");
@@ -136,7 +137,7 @@ pub fn publishWithFuel(
             }, .{
                 .binding = pump.binding,
                 .literals = pump.literalLease(),
-                .ahead = pump.ahead,
+                .runner = null,
             }, fuel);
             candidate.deinit();
         } else if (pump.operation == null) try sameStatus(a, pump, pump.last_cut, fuel);
@@ -228,17 +229,8 @@ pub fn rehydrate(
     original: *driver.Driver,
     target: *const trusted.Artifact,
 ) !driver.Driver {
-    return rehydrateWithCode(a, original, target, null);
-}
-
-pub fn rehydrateWithCode(
-    a: std.mem.Allocator,
-    original: *driver.Driver,
-    target: *const trusted.Artifact,
-    code: ?*driver.CompiledCode,
-) !driver.Driver {
     var fuel: Fuel = .unbounded;
-    return rehydrateWithCodeAndFuel(a, original, target, code, &fuel);
+    return rehydrateWithCodeAndFuel(a, original, target, null, .base, &fuel);
 }
 
 pub fn rehydrateWithCodeAndFuel(
@@ -246,6 +238,7 @@ pub fn rehydrateWithCodeAndFuel(
     original: *driver.Driver,
     target: *const trusted.Artifact,
     code: ?*driver.CompiledCode,
+    executor: code_types.Executor,
     fuel: *Fuel,
 ) !driver.Driver {
     if (original.operation != null or original.closed) return error.GuestCutUnavailable;
@@ -267,10 +260,10 @@ pub fn rehydrateWithCodeAndFuel(
     }, .{
         .binding = original.binding,
         .literals = if (code) |owner| owner.literalLease() else original.literalLease(),
-        .ahead = original.ahead,
+        .runner = executor.runner(),
     }, fuel);
     errdefer candidate.deinit();
-    try candidate.prepareContinuation(destination, code);
+    try candidate.prepareContinuation(destination, code, executor.runner());
     candidate.guest_revision = original.guest_revision;
     candidate.revision = revision;
     return candidate;
@@ -300,7 +293,7 @@ pub fn restoreSelected(
     bytes: []const u8,
     verifier: Verifier,
 ) !driver.Driver {
-    return restoreWithPreparation(a, guest, origin, target, bytes, verifier, .{ .ahead = true });
+    return restoreWithPreparation(a, guest, origin, target, bytes, verifier, .{ .runner = null });
 }
 
 pub fn restoreWithPreparation(
@@ -338,7 +331,7 @@ pub fn restoreWithCodeAndFuel(
     return restoreWithPreparationAndFuel(a, guest, origin, target, bytes, verifier, .{
         .code = code,
         .literals = if (code) |owner| owner.literalLease() else null,
-        .ahead = true,
+        .runner = code_types.decide(code, .{}).runner(),
     }, fuel);
 }
 
@@ -404,7 +397,7 @@ pub fn restoreWithPreparationAndFuel(
         );
     errdefer result.deinit();
     try validateRestored(a, &result, record, fuel);
-    try result.prepareContinuation(destination, selected_plan.code);
+    try result.prepareContinuation(destination, selected_plan.code, selected_plan.runner);
     try verifier.claim(verifier.context, reference(bytes), record, target_ref);
     return result;
 }
@@ -501,7 +494,7 @@ fn reconstruct(
         destination,
         .{ .state = state.state },
         cut.root,
-        .{ .binding = plan.binding, .literals = plan.literals, .ahead = plan.ahead },
+        .{ .binding = plan.binding, .literals = plan.literals, .runner = plan.runner },
     );
     errdefer restored.deinit();
     var first = try restored.runOperation(fuel);
@@ -557,7 +550,6 @@ fn restoreOuterExecution(
         .guest = guest_lease,
         .selected = retained,
         .root = root,
-        .ahead = plan.ahead,
         .outer = outer,
         .binding = binding,
         .initial = initial_copy,
@@ -599,7 +591,6 @@ pub fn restoreOuter(
         .guest = guest_lease,
         .selected = retained,
         .root = root,
-        .ahead = plan.ahead,
         .outer = outer,
         .binding = binding,
         .initial = initial_copy,

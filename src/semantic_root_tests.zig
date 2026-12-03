@@ -367,7 +367,7 @@ pub fn rehydrate(pump: *driver.Driver, target: *const artifact.Admitted) !driver
     var tank = fuel();
     var runtime = try retain(target);
     defer runtime.deinit();
-    return capsules.rehydrateWithCodeAndFuel(a, pump, &runtime, null, &tank);
+    return capsules.rehydrateWithCodeAndFuel(a, pump, &runtime, null, .base, &tank);
 }
 
 pub fn driverCheckpoint(pump: *driver.Driver) ![]u8 {

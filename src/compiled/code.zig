@@ -24,6 +24,66 @@ pub const supported = !builtin.cpu.arch.isWasm() or builtin.cpu.arch == .wasm32;
 
 pub const Shared = if (supported) Code else Absent;
 
+pub const Pair = struct { artifact: [32]u8, compiler: [32]u8, code: [32]u8 };
+pub const Runner = enum { ahead, compiled };
+
+pub const Executor = union(enum) {
+    direct,
+    ahead: Pair,
+    generated: Pair,
+    compiled: Pair,
+    base,
+
+    pub fn pair(self: Executor) ?Pair {
+        return switch (self) {
+            .direct, .base => null,
+            .ahead, .generated, .compiled => |selected| selected,
+        };
+    }
+
+    pub fn runner(self: Executor) ?Runner {
+        return switch (self) {
+            .ahead => .ahead,
+            .compiled => .compiled,
+            .direct, .generated, .base => null,
+        };
+    }
+};
+
+pub const Permits = struct {
+    certified: bool = true,
+    fences: []const Pair = &.{},
+    saturated: bool = false,
+
+    pub fn fenced(self: Permits, artifact_id: [32]u8, compiler_id: [32]u8) bool {
+        if (self.saturated or self.listed(artifact_id, compiler_id)) return true;
+        const tier = compiler.digest();
+        return std.mem.eql(u8, &compiler_id, &compiler.ahead(tier)) and
+            self.listed(artifact_id, tier);
+    }
+
+    fn listed(self: Permits, artifact_id: [32]u8, compiler_id: [32]u8) bool {
+        for (self.fences) |known| {
+            if (std.mem.eql(u8, &known.artifact, &artifact_id) and
+                std.mem.eql(u8, &known.compiler, &compiler_id)) return true;
+        }
+        return false;
+    }
+};
+
+pub fn decide(code: ?*const Shared, permits: Permits) Executor {
+    if (comptime !supported) return .base;
+    if (!permits.certified) return .base;
+    const bound = code orelse return .base;
+    const compiled = bound.executor(.compiled);
+    const identity = compiled.pair() orelse return .base;
+    if (permits.fenced(identity.artifact, identity.compiler)) return .base;
+    const ahead_executor = bound.executor(.ahead);
+    if (ahead_executor != .ahead) return compiled;
+    const fixed = ahead_executor.ahead;
+    return if (permits.fenced(fixed.artifact, fixed.compiler)) compiled else ahead_executor;
+}
+
 pub const Refusal = union(enum) {
     unsupported_target,
     allocation,
@@ -143,8 +203,19 @@ pub const Code = struct {
         return ahead.bind(identity, self.plan_digest, self.main, projector);
     }
 
-    pub fn runners(self: *const Code, eligible: bool) ?ahead.Pair {
-        return if (eligible) self.ahead else null;
+    pub fn runners(self: *const Code, runner: Runner) ?ahead.Pair {
+        return if (runner == .ahead) self.ahead else null;
+    }
+
+    pub fn executor(self: *const Code, runner: Runner) Executor {
+        const artifact_id = self.artifact orelse return .base;
+        const fixed = runner == .ahead and self.ahead != null;
+        const selected: Pair = .{
+            .artifact = artifact_id,
+            .compiler = if (fixed) self.aheadCompiler() else self.compiler,
+            .code = self.code_digest,
+        };
+        return if (fixed) .{ .ahead = selected } else .{ .compiled = selected };
     }
 
     pub fn aheadCompiler(self: *const Code) [32]u8 {

@@ -13,6 +13,8 @@ const engine = @import("engine.zig");
 const codec = @import("codec.zig");
 const bridge = @import("bridge.zig");
 const Code = @import("code.zig").Code;
+const Runner = @import("code.zig").Runner;
+const Selected = @import("code.zig").Executor;
 const Binding = @import("guest.zig").Binding;
 const Word = repr.Word;
 const Native = repr.Native;
@@ -109,7 +111,7 @@ pub const Session = struct {
     discarded_transitions: u64 = 0,
     conversion_bytes: u64 = 0,
     retired: bool = false,
-    ahead: bool,
+    runner: Runner,
 
     storage_statistics: @FieldType(@FieldType(base.Session, "store"), "statistics") = null,
     entry_counter: ?base.Counter = null,
@@ -147,7 +149,7 @@ pub const Session = struct {
         effects: profile.Bridge,
         program_argument: bool,
         limits: Limits,
-        ahead: bool,
+        runner: Runner,
     ) Error!Session {
         const admitted = try executable.admitted();
         _ = try profile.check(admitted, effects);
@@ -162,7 +164,7 @@ pub const Session = struct {
             .effects = effects,
             .limits = limits,
             .program_argument = program_argument,
-            .ahead = ahead,
+            .runner = runner,
         };
         errdefer result.deinit();
         const admission = try repr.decide(.admission, admitArguments, .{
@@ -183,7 +185,7 @@ pub const Session = struct {
         initial: []const u8,
         effects: profile.Bridge,
         binding: *Binding,
-        ahead: bool,
+        runner: Runner,
     ) Error!Session {
         const admitted = try executable.admitted();
         if (!code.boundTo(binding.artifact_id) or
@@ -200,7 +202,7 @@ pub const Session = struct {
             .effects = effects,
             .limits = .{},
             .program_argument = true,
-            .ahead = ahead,
+            .runner = runner,
         };
         errdefer self.deinit();
         self.useBinding(binding);
@@ -245,7 +247,7 @@ pub const Session = struct {
         fallback: base.Session,
         effects: profile.Bridge,
         program_argument: bool,
-        ahead: bool,
+        runner: Runner,
     ) Session {
         code.retain();
         var bound = fallback;
@@ -262,7 +264,7 @@ pub const Session = struct {
             .program_argument = program_argument,
             .transitions = fallback.transitions,
             .phase = .{ .fallback = bound },
-            .ahead = ahead,
+            .runner = runner,
         };
     }
 
@@ -334,7 +336,7 @@ pub const Session = struct {
             &executor.heap,
             self.limits.main,
         );
-        const runners = self.code.runners(self.ahead);
+        const runners = self.code.runners(self.runner);
         executor.main.ahead = if (runners) |pair| pair.main else null;
         executor.projector = null;
         if (self.code.roleImage(.projector)) |helper| {
@@ -392,6 +394,20 @@ pub const Session = struct {
 
     pub fn fallbackSession(self: *Session) ?*base.Session {
         return if (self.phase == .fallback) &self.phase.fallback else null;
+    }
+
+    pub fn executing(self: *const Session) Selected {
+        if (self.retired) return .base;
+        return self.code.executor(self.runner);
+    }
+
+    pub fn select(self: *Session, runner: Runner) void {
+        if (runner == self.runner) return;
+        std.debug.assert(runner == .compiled);
+        self.runner = runner;
+        const executor = self.executor orelse return;
+        executor.main.ahead = null;
+        if (executor.projector) |*projector| projector.ahead = null;
     }
 
     pub fn observe(self: *Session) Error!base.Observation {

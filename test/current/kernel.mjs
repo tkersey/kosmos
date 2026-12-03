@@ -424,11 +424,20 @@ assert.equal(raw.world_set_limits(999n, 1n, 1n << 32n, 1n), 2);
   const prepared = k.prepareRuntime({ guest: program, artifact: runtimeBytes, expectedSha256: expected });
   const planned = k.runtimeInfo(prepared);
   assert.deepEqual([planned.executor, planned.owner, planned.fenced], ["compiled", true, false]);
+  const packaged = k.prepare(program);
+  const packagedSession = k.start(packaged, integer(30));
+  for (const handle of [packaged, packagedSession]) {
+    const info = k.runtimeInfo(handle);
+    assert.deepEqual([info.executor, info.pair], ["direct", null]);
+  }
+  k.discard(packagedSession);
+  k.releasePrepared(packaged);
   const grant = 1n << 40n;
   const session = k.start(prepared, integer(30), { allowance: grant });
   let meter = k.metered();
   assert.equal(meter.remainder, grant - meter.work);
   assert.equal(k.runtimeInfo(session).executor, "compiled");
+  assert.deepEqual(k.runtimeInfo(session).pair, planned.pair);
   let compiled = 0n, sequence = 0n, outcome;
   do {
     sequence++;

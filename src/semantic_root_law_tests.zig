@@ -81,7 +81,8 @@ fn selectAtBridge(owner: *driver.Driver, root: *const artifact.Admitted, image: 
     var prepared = try roots.prepare(image, root);
     defer prepared.deinit();
     try prepared.selectCompiled(a);
-    try owner.prepareContinuation(try driver.runtime(owner), try prepared.code());
+    const plan = try prepared.executor();
+    try owner.prepareContinuation(try driver.runtime(owner), plan.code, plan.runner);
     var bridge = try owner.begin();
     bridge.commit();
     try std.testing.expect(owner.outer.compiled.fallbackSession() == null);

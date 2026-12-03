@@ -265,20 +265,21 @@ const State = struct {
 
     const Entry = struct { identity: Digest, plan: *session.Plan };
 
-    fn fenced(self: *const State, artifact_id: Digest, compiler_id: Digest) bool {
-        if (self.saturated or self.listed(artifact_id, compiler_id)) return true;
-        if (comptime !code_types.supported) return false;
-        const tier = tier_identity.digest();
-        const ahead = tier_identity.ahead(tier);
-        return std.mem.eql(u8, &compiler_id, &ahead) and self.listed(artifact_id, tier);
+    fn permits(self: *const State) code_types.Permits {
+        return .{
+            .certified = self.certifier != null,
+            .fences = self.fences[0..self.fence_count],
+            .saturated = self.saturated,
+        };
     }
 
-    fn listed(self: *const State, artifact_id: Digest, compiler_id: Digest) bool {
-        for (self.fences[0..self.fence_count]) |known| {
-            if (std.mem.eql(u8, &known.artifact, &artifact_id) and
-                std.mem.eql(u8, &known.compiler, &compiler_id)) return true;
-        }
-        return false;
+    fn fenced(self: *const State, artifact_id: Digest, compiler_id: Digest) bool {
+        return self.permits().fenced(artifact_id, compiler_id);
+    }
+
+    fn decide(self: *const State, prepared: *const session.Prepared) code_types.Executor {
+        if (prepared.realization != .core) return .direct;
+        return code_types.decide(prepared.bound(), self.permits());
     }
 
     fn fence(self: *State, pair: residents.Pair) void {
@@ -291,11 +292,6 @@ const State = struct {
         self.fence_count += 1;
     }
 
-    fn eligible(self: *const State, pair: ?residents.Pair) bool {
-        const selected = pair orelse return false;
-        return self.certifier != null and !self.fenced(selected.artifact, selected.compiler);
-    }
-
     fn admits(self: *const State, prepared: *const session.Prepared) trusted.Error!bool {
         if (comptime !code_types.supported) return false;
         if (prepared.force_base or self.certifier == null) return false;
@@ -305,15 +301,12 @@ const State = struct {
     fn executable(
         self: *const State,
         prepared: *const session.Prepared,
-    ) trusted.Error!session.Prepared {
+    ) session.Error!session.Prepared {
+        if (prepared.realization == .core and try self.admits(prepared)) _ = try prepared.code();
         var selected = prepared.*;
-        if (selected.realization == .core and !try self.admits(prepared))
-            selected.force_base = true;
-        if (comptime code_types.supported) {
-            const ahead = tier_identity.ahead(tier_identity.digest());
-            const refused = self.fenced(try prepared.runtime.identity(), ahead);
-            if (selected.realization == .core and refused) selected.ahead = false;
-        }
+        const decided = self.decide(prepared);
+        selected.runner = decided.runner();
+        if (decided == .base) selected.force_base = true;
         return selected;
     }
 
@@ -324,8 +317,7 @@ const State = struct {
     }
 
     fn gate(self: *const State, resident: *residents.Resident) !void {
-        const pair = (try resident.executingPair()) orelse return;
-        if (!self.eligible(pair)) try resident.retireCompiled();
+        try resident.reselect(self.permits());
     }
 
     fn sharePlan(self: *State, prepared: *session.Prepared) !void {
@@ -367,23 +359,6 @@ const State = struct {
         return prepared;
     }
 };
-
-fn preparedPair(owner: *const State, prepared: *const session.Prepared) ?residents.Pair {
-    if (comptime !code_types.supported) return null;
-    if (prepared.force_base) return null;
-    const plan = prepared.plan orelse return null;
-    if (!plan.published.load(.acquire)) return null;
-    const code = plan.code orelse return null;
-    const artifact_id = code.artifact orelse return null;
-    const ahead = code.aheadCompiler();
-    const eligible = prepared.ahead and !owner.fenced(artifact_id, ahead);
-    const selected = code.runners(eligible) != null;
-    return .{
-        .artifact = artifact_id,
-        .compiler = if (selected) ahead else code.compiler,
-        .code = code.code_digest,
-    };
-}
 
 fn prepareRuntime(
     owner: *State,
@@ -1063,6 +1038,7 @@ pub fn HostOf(comptime compiler: type) type {
                 selected,
                 provenance,
                 publisher,
+                self.ownerState().permits(),
                 fuel,
             ));
         }
@@ -1295,7 +1271,7 @@ pub fn Certification(comptime Host: type) type {
         pub const Advanced = attempts.Advanced;
         pub const Replay = registry.Handle(attempts.Job);
         pub const ReplayAuthority = attempts.ReplayAuthority;
-        pub const Executor = enum(u8) { base, compiled, direct, pending };
+        pub const Executor = enum(u8) { base, compiled, direct, pending, ahead, generated };
         pub const Description = struct {
             executor: Executor,
             artifact: Digest,
@@ -1363,7 +1339,7 @@ pub fn Certification(comptime Host: type) type {
         pub fn planned(host: *Host, prepared: Prepared) errors.Error!?Pair {
             const held = try Access(Host).objects(host).lease(session.Prepared, prepared);
             defer held.leave();
-            return preparedPair(state(host), held.object);
+            return state(host).decide(held.object).pair();
         }
 
         pub fn createHost(
@@ -1464,29 +1440,39 @@ pub fn Certification(comptime Host: type) type {
             const held = try Access(Host).objects(host).lease(session.Prepared, prepared);
             defer held.leave();
             const object = held.object;
-            const pair = preparedPair(state(host), object);
-            const admitted = try result(state(host).admits(object));
-            const selected: Executor = if (!admitted) .base else switch (object.selection()) {
-                .compiled => .compiled,
-                .pending => .pending,
-                .base, .refused => .base,
+            const owner = state(host);
+            const decided = owner.decide(object);
+            const pending = object.selection() == .pending;
+            const executor: Executor = switch (decided) {
+                .direct => .direct,
+                .base => if (pending and try result(owner.admits(object))) .pending else .base,
+                .ahead, .generated, .compiled => if (pending) .pending else kind(decided),
             };
-            const executor: Executor = if (object.realization == .core) selected else .direct;
-            return describe(host, executor, try result(object.runtime.identity()), pair);
+            const artifact_id = try result(object.runtime.identity());
+            var described = describe(host, executor, artifact_id, decided.pair());
+            if (object.bound()) |code| if (code.executor(.compiled).pair()) |compiled| {
+                described.fenced = owner.fenced(compiled.artifact, compiled.compiler);
+            };
+            return described;
+        }
+
+        fn kind(executor: code_types.Executor) Executor {
+            return switch (executor) {
+                .direct => .direct,
+                .ahead => .ahead,
+                .generated => .generated,
+                .compiled => .compiled,
+                .base => .base,
+            };
         }
 
         pub fn describeResident(host: *Host, resident: Resident) errors.Error!Description {
             const held = try Access(Host).objects(host).lease(Running, resident);
             defer held.leave();
             const live = &held.object.resident;
-            const physical = try result(live.physical());
-            const executor: Executor = switch (physical.executor) {
-                .base => .base,
-                .compiled => .compiled,
-                .direct => .direct,
-            };
-            const pair = try result(live.executingPair());
-            return describe(host, executor, try result(live.artifactIdentity()), pair);
+            const selected = try result(live.executing());
+            const artifact_id = try result(live.artifactIdentity());
+            return describe(host, kind(selected), artifact_id, selected.pair());
         }
 
         fn describe(host: *Host, executor: Executor, artifact_id: Digest, pair: ?Pair) Description {
