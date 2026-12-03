@@ -232,6 +232,10 @@ pub const Class = enum(u8) {
     tag,
     payload_plain,
     payload_counted,
+    owned,
+    u8_to_u64,
+    u32_to_u64,
+    u64_to_u8,
 };
 
 pub fn handles(comptime code: Code, comptime class: Class) bool {
@@ -242,6 +246,9 @@ pub fn handles(comptime code: Code, comptime class: Class) bool {
         .sequence_get => class == .plain or class == .counted or
             class == .payload_plain or class == .payload_counted,
         .sequence_length => class == .plain,
+        .sequence_set => class == .plain or class == .counted,
+        .sequence_pop => class == .owned,
+        .integer_convert => conversion(class) != null,
         .variant_tag => class == .tag or class == .counted,
         .variant_payload => class == .tag or class == .plain or class == .counted,
         .product => class == .plain or class == .counted,
@@ -347,12 +354,77 @@ pub fn classify(
         .field => member(catalog, operands, immediate),
         .variant_tag, .variant_payload => alternative(catalog, code, operands, immediate),
         .product, .variant => construction(catalog, code, operands.len, result, immediate),
+        .sequence_set, .sequence_pop => sequenceUpdate(catalog, code, operands, result, immediate),
+        .integer_convert => convertClass(catalog, operands, result, immediate),
         .sequence_get, .sequence_length => sequenceRead(catalog, code, operands, result, site),
         inline else => |known| if (comptime ops.checked(known))
             scalar(catalog, opcode(known), operands)
         else
             .generic,
     };
+}
+
+pub const Conversion = struct { source: p.Schema, target: p.Schema, fallible: bool };
+
+pub fn conversion(comptime class: Class) ?Conversion {
+    const source: p.Schema, const target: p.Schema = switch (class) {
+        .u8_to_u64 => .{ .u8, .u64 },
+        .u32_to_u64 => .{ .u32, .u64 },
+        .u64_to_u8 => .{ .u64, .u8 },
+        else => return null,
+    };
+    return .{
+        .source = source,
+        .target = target,
+        .fallible = data.scalar.conversionCanFail(source, target),
+    };
+}
+
+fn convertClass(
+    catalog: *const repr.Catalog,
+    operands: []const Operand,
+    result: u32,
+    immediate: u64,
+) Class {
+    if (immediate != 0 or operands.len != 1) return .generic;
+    const source = operands[0].schema;
+    if (catalog.kind(source) != .scalar or catalog.kind(result) != .scalar) return .generic;
+    const from = std.meta.activeTag(catalog.schemas[source]);
+    const to = std.meta.activeTag(catalog.schemas[result]);
+    inline for (classes) |class| {
+        if (comptime conversion(class)) |pair| {
+            if (from == std.meta.activeTag(pair.source) and to == std.meta.activeTag(pair.target))
+                return class;
+        }
+    }
+    return .generic;
+}
+
+fn sequenceUpdate(
+    catalog: *const repr.Catalog,
+    code: Code,
+    operands: []const Operand,
+    result: u32,
+    immediate: u64,
+) Class {
+    if (immediate != 0 or operands.len == 0 or !operands[0].owned) return .generic;
+    const source = operands[0].schema;
+    const sequence = catalog.layouts[source];
+    if (sequence.kind != .sequence) return .generic;
+    if (code == .sequence_set) {
+        if (operands.len != 3 or source != result or catalog.schemas[operands[1].schema] != .u64 or
+            operands[2].schema != sequence.element) return .generic;
+        return if (sequence.referenced) .counted else .plain;
+    }
+    std.debug.assert(code == .sequence_pop);
+    if (operands.len != 1 or catalog.schemas[source] == .array) return .generic;
+    const option = catalog.layouts[result];
+    if (option.kind != .sum or option.children.len != 2 or
+        catalog.schemas[@intCast(option.children[0])] != .unit) return .generic;
+    const pair = catalog.layouts[@intCast(option.children[1])];
+    if (pair.kind != .product or pair.children.len != 2 or pair.children[0] != sequence.element or
+        pair.children[1] != source) return .generic;
+    return .owned;
 }
 
 fn sequenceRead(

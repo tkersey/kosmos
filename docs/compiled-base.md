@@ -96,6 +96,12 @@ Refusal cuts (`fuzz.zig`, `refusal_check.zig`, `refusal_sweep.zig`):
   result cell and block budget` and `sequence reads and aggregate ownership agree with
   base and exhaust at each result cell` (`engine_tests.zig`) apply the same law to
   sequence reads and pops under classified and forced-generic dispatch.
+- The update tests in `engine_tests.zig` cross allocation ordinals and fuel
+  budgets with unique, aliased and borrowed sequence inputs. The integer
+  conversion matrix in `typing_sweep_tests.zig` checks all 64 pairs at their
+  source and target limits. The replay test in `ahead_bench.zig` requires
+  all six update and conversion handlers to execute on each packaged and
+  rewritten agent-turn and short-turn drive.
 
 ### Values and bridge state
 
@@ -333,10 +339,21 @@ certifier, keyed by pair.
   built, so the peak is the current footprint plus the need to leave the base.
 - A state the compiled heap cannot hold is not refused before the
   re-optimization starts, so every `begin` projects and partly adopts it again.
-- Sequence reads use specialized handlers for matching layouts. Other sequence
-  operations, including both pops, use the generic handler. Blob operations,
-  moves, selects, `integer_convert`, `integer_bit_not` and `boolean_not` also
-  use generic dispatch. Tail calls gather arguments through scratch.
+- Sequence reads use specialized handlers for matching layouts. Sequence
+  updates and integer conversions require immediate zero to specialize. An in-range
+  `sequence_set` on an owned, unique sequence replaces its plain or counted
+  element in place. A shared or borrowed source, or an invalid index, uses
+  generic dispatch. Front `sequence_pop` specializes owned sequences and vectors with
+  the admitted option-of-pair layout. It allocates the empty option or both
+  result cells before touching the source. A unique source transfers its first
+  element, and a shared source uses the same slice and copy as the generic path.
+  Borrowed front pops, all `sequence_pop_last` operations and the remaining
+  sequence updates use generic dispatch.
+- `integer_convert` specializes `u8` to `u64`, `u32` to `u64` and `u64`
+  to `u8` through Horos's integer decoder and checked encoder. A narrowing
+  overflow takes the generic instruction fault path. Other conversion pairs,
+  blob operations, moves, selects, `integer_bit_not` and `boolean_not` use
+  generic dispatch. Tail calls gather arguments through scratch.
 - A compiled session cannot snapshot or checkpoint a yielded state; the Driver
   treats outer yields as a runtime failure.
 - An instruction fault leaves the values live in its frame and its callers on

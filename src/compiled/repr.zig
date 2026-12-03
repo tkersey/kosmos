@@ -896,6 +896,25 @@ pub fn Representation(comptime tier: Tier) type {
             return .{ .word = cell, .schema = schema };
         }
 
+        pub fn replaceUnique(
+            self: *Self,
+            sequence: Word,
+            owned: bool,
+            index: usize,
+            item: Native,
+            element: p.Id,
+            counted: bool,
+        ) ?Word {
+            if (!owned or !unique(sequence)) return null;
+            const slot = &elements(sequence)[index];
+            const old = slot.*;
+            if (counted and !item.owned) dup(item.word);
+            slot.* = item.word;
+            self.heap.statistics.in_place += 1;
+            if (counted) self.heap.dropCounted(self.catalog, element, old);
+            return sequence;
+        }
+
         pub fn replaced(
             self: *Self,
             schema: p.Id,
@@ -904,14 +923,14 @@ pub fn Representation(comptime tier: Tier) type {
             item: Native,
         ) Error!Native {
             const index: usize = @intCast(at);
-            if (items.owned and unique(items.word)) {
-                const slot = &elements(items.word)[index];
-                const old = slot.*;
-                slot.* = self.adopt(item);
-                self.heap.statistics.in_place += 1;
-                self.heap.drop(self.catalog, items.element, old);
-                return .{ .word = items.word, .schema = schema };
-            }
+            if (self.replaceUnique(
+                items.word,
+                items.owned,
+                index,
+                item,
+                items.element,
+                self.catalog.counted(items.element),
+            )) |sequence| return .{ .word = sequence, .schema = schema };
             const count: usize = @intCast(items.count);
             const copy = try self.heap.sequence(count, count);
             self.duplicate(items, elements(copy), 0, index);
@@ -937,6 +956,20 @@ pub fn Representation(comptime tier: Tier) type {
             item: ?Native,
             rest: Native,
         } {
+            if (!last and items.owned and unique(items.word)) {
+                const sequence = items.word;
+                const item = elements(sequence)[0];
+                const cell = sequenceHeader(sequence);
+                std.debug.assert(cell.len != 0);
+                const singleton = cell.len == 1;
+                if (singleton) {
+                    self.heap.release(sequence, 2 + @as(usize, cell.capacity));
+                } else self.shortenSequence(sequence, 1, cell.len - 1);
+                return .{
+                    .item = .{ .word = item, .schema = items.element },
+                    .rest = .{ .word = if (singleton) 0 else sequence, .schema = schema },
+                };
+            }
             const present = items.count != 0;
             std.debug.assert(present or last);
             const count: usize = @intCast(items.count - @intFromBool(present));
@@ -946,6 +979,13 @@ pub fn Representation(comptime tier: Tier) type {
                 .item = if (item) |v| .{ .schema = v.schema, .word = v.word } else null,
                 .rest = rest,
             };
+        }
+
+        fn shortenSequence(self: *Self, sequence: Word, start: usize, kept: usize) void {
+            const cell = sequenceHeader(sequence);
+            cell.offset += @intCast(start);
+            cell.len = @intCast(kept);
+            self.heap.statistics.in_place += 1;
         }
 
         fn slice(
@@ -971,9 +1011,7 @@ pub fn Representation(comptime tier: Tier) type {
                     elements(items.word)[kept..cell.len]
                 else
                     elements(items.word)[0..start];
-                cell.offset += @intCast(start);
-                cell.len = @intCast(kept);
-                self.heap.statistics.in_place += 1;
+                self.shortenSequence(items.word, start, kept);
                 for (removed) |element| self.heap.drop(self.catalog, items.element, element);
                 return .{ .word = items.word, .schema = schema };
             }

@@ -494,9 +494,11 @@ fn corpus(compiled: *const lower.Compiled, seed: u64, per_class: u32, tally: *Ta
                 error.InvalidTranslation => {
                     const reason = diagnostic.reason;
                     switch (class) {
-                        .wrong_class, .forged_plain_pair, .forged_counted_pair => {
-                            try std.testing.expectEqual(.class, reason);
-                        },
+                        .wrong_class,
+                        .forged_plain_pair,
+                        .forged_counted_pair,
+                        .forged_update_class,
+                        => try std.testing.expectEqual(.class, reason),
                         .wrong_immediate => try std.testing.expectEqual(.immediate, reason),
                         .wrong_handler => try std.testing.expectEqual(.handler, reason),
                         else => {},
@@ -587,6 +589,34 @@ fn rejected(
         error.InvalidTranslation => return diagnostic.reason == reason,
         else => return err,
     }
+}
+
+test "validation rejects a forged integer conversion class and its matching handler" {
+    const cases = @import("typing_cases.zig");
+    const typing: cases.Typing = .{
+        .opcode = .integer_convert,
+        .operands = .{ cases.u64_schema, 0, 0, 0 },
+        .result = cases.u64_schema,
+        .arity = 1,
+        .immediate = 0,
+        .failures = &.{},
+    };
+    var built: cases.Image = .{};
+    const image = try built.encode(a, &typing);
+    defer a.free(image);
+    const admitted = try data.program_image.Admitted.decode(a, image);
+    defer admitted.deinit();
+    const compiled = try lower.compile(a, admitted, .{});
+    defer compiled.deinit();
+    var mutable = try mutate.Mutable.init(a, compiled);
+    defer mutable.deinit();
+    const op = &mutable.ops[compiled.image.blocks[0].ip];
+    try std.testing.expectEqual(.integer_convert, op.code);
+    try std.testing.expectEqual(.generic, op.class);
+    op.class = .u64_to_u8;
+    op.handler = kci.handler(op.code, op.class);
+    try std.testing.expect(op.handler != .integer_convert);
+    try std.testing.expect(try rejected(compiled, &mutable, .class));
 }
 
 fn forwarded(seed: u64, tally: *Tally) !void {
@@ -991,5 +1021,70 @@ test "validation refuses misencoded blob_span and blob_slice re-typings" {
         std.mem.swap(kci.Operand, &operands[1], &operands[2]);
         std.mem.swap(kci.Operand, &operands[0], &operands[operands.len - 1]);
         try std.testing.expect(try rejected(compiled, &mutable, .operand));
+    }
+}
+
+test "sequence updates and conversions classify only their checked layouts" {
+    const schemas = [_]data.program.Schema{
+        .unit,
+        .u8,
+        .u64,
+        .{ .seq = 1 },
+        .{ .product = &.{ 1, 3 } },
+        .{ .sum = &.{ 0, 4 } },
+        .{ .array = .{ .element = 1, .length = 1 } },
+        .{ .product = &.{ 1, 6 } },
+        .{ .sum = &.{ 0, 7 } },
+        .{ .sum = &.{ 1, 4 } },
+        .{ .sum = &.{ 0, 1 } },
+    };
+    const minimum: [schemas.len]u64 = @splat(0);
+    var catalog = try @import("repr.zig").Catalog.init(a, &schemas, &minimum);
+    defer catalog.deinit(a);
+    const Row = struct { data.program.Opcode, []const u32, u32, u64, bool, bool };
+    for ([_]Row{
+        .{ .sequence_set, &.{ 3, 2, 1 }, 3, 0, true, true },
+        .{ .sequence_set, &.{ 3, 2, 1 }, 3, 7, true, false },
+        .{ .sequence_set, &.{ 3, 2 }, 3, 0, true, false },
+        .{ .sequence_set, &.{ 3, 2, 1 }, 6, 0, true, false },
+        .{ .sequence_set, &.{ 3, 1, 1 }, 3, 0, true, false },
+        .{ .sequence_set, &.{ 3, 2, 2 }, 3, 0, true, false },
+        .{ .sequence_set, &.{ 3, 2, 1 }, 3, 0, false, false },
+        .{ .sequence_pop, &.{3}, 5, 0, true, true },
+        .{ .sequence_pop, &.{3}, 5, 1, true, false },
+        .{ .sequence_pop, &.{ 3, 3 }, 5, 0, true, false },
+        .{ .sequence_pop, &.{3}, 5, 0, false, false },
+        .{ .sequence_pop, &.{3}, 4, 0, true, false },
+        .{ .sequence_pop, &.{6}, 8, 0, true, false },
+        .{ .sequence_pop, &.{3}, 8, 0, true, false },
+        .{ .sequence_pop, &.{3}, 9, 0, true, false },
+        .{ .sequence_pop, &.{3}, 10, 0, true, false },
+        .{ .integer_convert, &.{1}, 2, 0, false, true },
+        .{ .integer_convert, &.{1}, 2, 4, false, false },
+        .{ .integer_convert, &.{}, 2, 0, false, false },
+        .{ .integer_convert, &.{ 1, 2 }, 2, 0, false, false },
+        .{ .integer_convert, &.{1}, 3, 0, false, false },
+    }) |row| {
+        const opcode, const ids, const result, const immediate, const owned, const eligible = row;
+        var operands: [3]kci.Operand = undefined;
+        for (ids, 0..) |id, i| operands[i] = .{
+            .slot = @intCast(i),
+            .schema = id,
+            .owned = i == 0 and owned,
+            .dup = i == 0 and !owned and catalog.counted(id),
+        };
+        const site: kci.Site = .{
+            .instructions = &.{.{
+                .opcode = opcode,
+                .immediate = immediate,
+                .operands = (&[_]data.program.Id{ 0, 1, 2 })[0..ids.len],
+                .destination = 0,
+            }},
+            .live = &.{},
+            .pool = &.{ .allocator = a, .limit = 3 },
+        };
+        const code = kci.fromOpcode(opcode).?;
+        const class = kci.classify(&catalog, 0, code, operands[0..ids.len], result, site);
+        try std.testing.expectEqual(eligible, class != .generic);
     }
 }

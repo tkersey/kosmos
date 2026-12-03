@@ -19,6 +19,7 @@ pub const Class = enum {
     wrong_handler,
     forged_plain_pair,
     forged_counted_pair,
+    forged_update_class,
 };
 
 const attempts_max = 64;
@@ -198,8 +199,9 @@ pub fn apply(m: *Mutable, class: Class, random: std.Random) !?Undo {
             .wrong_class => wrongClass(m, random, &undo),
             .wrong_immediate => wrongImmediate(m, random, &undo),
             .wrong_handler => wrongHandler(m, random, &undo),
-            .forged_plain_pair => return forgePair(m, random, .payload_plain, undo),
-            .forged_counted_pair => return forgePair(m, random, .payload_counted, undo),
+            .forged_plain_pair, .forged_counted_pair, .forged_update_class => {
+                return forgeClass(m, random, class, undo);
+            },
         };
         if (applied) return undo;
     }
@@ -487,17 +489,35 @@ fn wrongHandler(m: *Mutable, random: std.Random, undo: *Undo) bool {
     return true;
 }
 
-fn forgePair(m: *Mutable, random: std.Random, class: kci.Class, initial: Undo) ?Undo {
+fn forgedClass(kind: Class, op: kci.Op) ?kci.Class {
+    return switch (kind) {
+        .forged_plain_pair => if (op.code == .sequence_get) .payload_plain else null,
+        .forged_counted_pair => if (op.code == .sequence_get) .payload_counted else null,
+        .forged_update_class => switch (op.code) {
+            .integer_convert, .sequence_set, .sequence_pop, .sequence_pop_last => blk: {
+                for (kci.handler_pairs) |pair| {
+                    if (pair.code == op.code and pair.class != .generic and pair.class != op.class)
+                        break :blk pair.class;
+                }
+                break :blk if (op.class != .generic) .generic else null;
+            },
+            else => null,
+        },
+        else => unreachable,
+    };
+}
+
+fn forgeClass(m: *Mutable, random: std.Random, kind: Class, initial: Undo) ?Undo {
     var index = random.uintLessThan(usize, m.ops.len);
     for (0..m.ops.len) |_| {
         const op = &m.ops[index];
-        if (op.code == .sequence_get and op.class != class) {
+        if (forgedClass(kind, op.*)) |class| if (op.class != class) {
             var undo = initial;
             undo.op = .{ .index = @intCast(index), .value = op.* };
             op.class = class;
-            op.handler = kci.handler(.sequence_get, class);
+            op.handler = kci.handler(op.code, class);
             return undo;
-        }
+        };
         index = (index + 1) % m.ops.len;
     }
     return null;

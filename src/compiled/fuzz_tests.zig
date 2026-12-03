@@ -67,6 +67,31 @@ test "1024 differential seeds agree with instruction classes forced generic" {
     try checkCuts(tally, "generic");
 }
 
+test "generated sequence updates and integer conversions agree under both dispatch modes" {
+    const settings: generate.Settings = .{ .update_edges = true };
+    for ([_]bool{ false, true }) |generic| {
+        const kci = @import("kci.zig");
+        const observation = @import("engine.zig").Test;
+        var hits: [kci.handler_pairs.len]u64 = @splat(0);
+        observation.hits = &hits;
+        defer observation.hits = null;
+        var tally: fuzz.Tally = .{};
+        const limits: fuzz.Limits = .{ .generic = generic };
+        for (0..128) |seed| try fuzz.differential(a, seed, settings, limits, &tally);
+        for ([_]p.Opcode{ .sequence_set, .sequence_pop, .sequence_pop_last, .integer_convert }) |op|
+            try std.testing.expect(tally.coverage.opcodes.contains(op));
+        for ([_]kci.Code{ .sequence_set, .sequence_pop, .integer_convert }) |code| {
+            var count: u64 = 0;
+            for (kci.handler_pairs, hits) |pair, n| {
+                if (pair.code == code and pair.class != .generic) count += n;
+            }
+            try std.testing.expectEqual(!generic, count != 0);
+        }
+        try std.testing.expect(tally.completed != 0 and tally.failed != 0);
+        try std.testing.expect(tally.cut_trials != 0);
+    }
+}
+
 test "4096 differential seeds agree with straight edge transfers disabled" {
     var tally: fuzz.Tally = .{};
     const scratch: fuzz.Limits = .{ .scratch = true };

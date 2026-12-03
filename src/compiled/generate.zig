@@ -28,6 +28,7 @@ pub const Settings = struct {
     depth_mask: u64 = 7,
     sequence_max: u32 = 4,
     blob_kernel: bool = false,
+    update_edges: bool = false,
 };
 
 pub const differential: Settings = .{ .blob_kernel = true };
@@ -470,6 +471,35 @@ fn arithmeticFaults(opcode: p.Opcode) []const p.Fault {
 }
 
 const Instructions = struct {
+    fn conversionTypes(g: *Generator) [2]Id {
+        const u = &g.u;
+        if (!g.settings.update_edges or g.random.boolean()) {
+            const from = u.integer(g.random);
+            return .{ from, u.integer(g.random) };
+        }
+        const pairs = [_][2]Id{
+            .{ u.integers[4], u.integers[7] },
+            .{ u.integers[6], u.integers[7] },
+            .{ u.integers[7], u.integers[4] },
+        };
+        return pairs[g.random.uintLessThan(usize, pairs.len)];
+    }
+
+    fn conversionOperand(g: *Generator, from: Id, to: Id) !Id {
+        if (!g.settings.update_edges or g.random.boolean()) return g.operand(from);
+        const width = data.scalar.width(g.shape(to)).?;
+        const high = @as(u64, 1) << @intCast(width * 8 - 1);
+        const limits = [_]u64{ 0, high - 1, 0 -% high, high +% high -% 1 };
+        const limit = limits[g.random.uintLessThan(usize, limits.len)];
+        const bits = limit +% g.random.uintLessThan(u64, 3) -% 1;
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, bits, .little);
+        return g.b.literal(.{
+            .schema = from,
+            .bytes = bytes[0..data.scalar.width(g.shape(from)).?],
+        });
+    }
+
     fn scalar(g: *Generator, opcode: p.Opcode) !Produced {
         const u = &g.u;
         switch (opcode) {
@@ -489,9 +519,8 @@ const Instructions = struct {
                 return .{ .schema = t, .value = try g.primitive(t, opcode, &.{operand}, 0, &.{}) };
             },
             .integer_convert => {
-                const from = u.integer(g.random);
-                const to = u.integer(g.random);
-                const operand = try g.operand(from);
+                const from, const to = conversionTypes(g);
+                const operand = try conversionOperand(g, from, to);
                 const fallible = data.scalar.conversionCanFail(g.shape(from), g.shape(to));
                 const kinds: []const p.Fault = if (fallible) &.{.arithmetic_overflow} else &.{};
                 return .{
@@ -652,11 +681,59 @@ const Instructions = struct {
         }
     }
 
+    fn updateType(g: *Generator, opcode: p.Opcode) !Id {
+        const growable = opcode != .sequence_set;
+        if (!g.settings.update_edges or g.random.boolean()) return g.u.sequenceType(
+            g.random,
+            growable,
+        );
+        const choices = [_]Id{ g.u.unit, g.u.bytes, g.u.pair, g.u.integers[4] };
+        const item = choices[g.random.uintLessThan(usize, choices.len)];
+        const lengths = [_]u64{ 0, 1, 9 };
+        const length = lengths[g.random.uintLessThan(usize, lengths.len)];
+        return g.b.schema(switch (g.random.uintLessThan(u8, if (growable) 2 else 3)) {
+            0 => .{ .seq = item },
+            1 => .{ .vector = .{ .element = item, .maximum = length } },
+            else => .{ .array = .{ .element = item, .length = length } },
+        });
+    }
+
+    fn updateIndex(g: *Generator, schema: Id, operand: Id) !Id {
+        if (!g.settings.update_edges) return g.small();
+        return switch (g.random.uintLessThan(u8, 4)) {
+            0 => g.b.constant(u64, 0),
+            1 => g.b.constant(u64, std.math.maxInt(u64)),
+            2 => g.primitive(g.u.integers[7], .sequence_length, &.{operand}, 0, &.{}),
+            else => if (g.shape(schema) == .array)
+                g.b.constant(u64, g.shape(schema).array.length -| 1)
+            else
+                g.small(),
+        };
+    }
+
+    fn updateOperand(g: *Generator, schema: Id) !Id {
+        if (!g.settings.update_edges or g.random.boolean()) return g.operand(schema);
+        const lengths = [_]usize{ 0, 1, 9 };
+        const length = lengths[g.random.uintLessThan(usize, lengths.len)];
+        const count = switch (g.shape(schema)) {
+            .array => |array| array.length,
+            .vector => |vector| @min(vector.maximum, length),
+            .seq => length,
+            else => unreachable,
+        };
+        const items = try g.allocator().alloc(Id, @intCast(count));
+        const item = element(g, schema);
+        if (g.random.boolean()) {
+            @memset(items, try g.operand(item));
+        } else for (items) |*slot| slot.* = try g.operand(item);
+        return g.primitive(schema, .sequence, items, 0, &.{});
+    }
+
     fn update(g: *Generator, opcode: p.Opcode) !Produced {
         const u = &g.u;
-        const t = u.sequenceType(g.random, opcode != .sequence_set);
+        const t = try updateType(g, opcode);
         const bounded = g.shape(t) == .vector;
-        const operand = try g.operand(t);
+        const operand = try updateOperand(g, t);
         switch (opcode) {
             .sequence_append, .sequence_concat => {
                 const other = if (opcode == .sequence_append) try g.operand(
@@ -669,7 +746,7 @@ const Instructions = struct {
                 };
             },
             .sequence_set => {
-                const index = try g.small();
+                const index = try updateIndex(g, t, operand);
                 const item = try g.operand(element(g, t));
                 return .{ .schema = t, .value = try g.primitive(
                     t,
@@ -816,6 +893,13 @@ const Instructions = struct {
     }
 
     fn any(g: *Generator) !Produced {
+        if (g.settings.update_edges and g.random.boolean()) {
+            const codes = [_]p.Opcode{
+                .integer_convert, .sequence_set, .sequence_pop_last, .sequence_pop,
+            };
+            const selected = codes[g.random.uintLessThan(usize, codes.len)];
+            return if (selected == .integer_convert) scalar(g, selected) else update(g, selected);
+        }
         const pool: []const p.Opcode = if (g.chance(1, 4)) &instruction_opcodes else &total_opcodes;
         const offered = pool.len - @intFromBool(!g.settings.blob_kernel);
         const opcode = pool[g.random.uintLessThan(usize, offered)];

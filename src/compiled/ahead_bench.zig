@@ -352,3 +352,68 @@ fn fenceAhead(host: *Host, prepared: boundary.Prepared) !void {
         .code = @splat(0),
     });
 }
+
+fn prepareRewritten(host: *Host, arena: std.mem.Allocator, guest: Guest) !boundary.Prepared {
+    const data = @import("horos_data");
+    const setup = @import("w6_setup.zig");
+    var parent = try @import("../semantic/session.zig").builtin(arena);
+    defer parent.deinit();
+    const admitted = try data.program_image.Admitted.decode(arena, guest.image);
+    defer admitted.deinit();
+    var child = try setup.derived(arena, &parent, admitted);
+    defer child.deinit();
+    const bytes = try child.encode(arena);
+    defer arena.free(bytes);
+    try Diagnostics.Certification.attach(host, 1);
+    const runtime = try host.admitRuntime(arena, bytes, try child.identity());
+    defer host.releaseRuntime(runtime) catch @panic("benchmark runtime");
+    return host.prepareWithRuntime(arena, guest.image, runtime, .{});
+}
+
+fn checkHandlers(kind: Workload, rewritten: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = std.testing.allocator;
+    const guest = try Guest.load(kind, arena.allocator());
+    const host = try Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 1 });
+    defer host.destroy() catch @panic("benchmark host");
+    const prepared = if (rewritten)
+        try prepareRewritten(host, a, guest)
+    else
+        try w6.prepareLane(host, a, guest.image, .compiled);
+    defer host.releasePrepared(prepared) catch @panic("benchmark prepared");
+    try fenceAhead(host, prepared);
+    var driver: Driver = .{
+        .guest = guest,
+        .host = host,
+        .prepared = prepared,
+        .lane = .compiled,
+        .form = .t,
+        .verify_bridge = false,
+        .io = std.testing.io,
+        .a = a,
+    };
+    const kci = @import("kci.zig");
+    const observation = @import("engine.zig").Test;
+    var hits: [kci.handler_pairs.len]u64 = @splat(0);
+    observation.hits = &hits;
+    defer observation.hits = null;
+    var transcript: Transcript = .{ .raw = .init(a) };
+    defer transcript.raw.deinit();
+    _ = try driver.drive(false, &transcript);
+    const handlers = [_]kci.Handler{
+        .@"sequence_set.plain",
+        .@"sequence_set.counted",
+        .@"sequence_pop.owned",
+        .@"integer_convert.u8_to_u64",
+        .@"integer_convert.u32_to_u64",
+        .@"integer_convert.u64_to_u8",
+    };
+    for (handlers) |handler| try std.testing.expect(hits[@backingInt(handler)] > 0);
+}
+
+test "packaged and rewritten agent-turn and short-turn execute the classified handlers" {
+    for ([_]Workload{ .w6, .chain }) |kind| {
+        for ([_]bool{ false, true }) |rewritten| try checkHandlers(kind, rewritten);
+    }
+}

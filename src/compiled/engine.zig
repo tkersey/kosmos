@@ -28,6 +28,7 @@ pub fn traced(trace: u64, block: u64, transitions: u64) u64 {
 pub const Cause = repr.Cause;
 
 pub const Test = if (builtin.is_test) struct {
+    pub threadlocal var hits: ?*[kci.handler_pairs.len]u64 = null;
     pub threadlocal var stopped: ?*const fn (*const Engine, Error) void = null;
 } else void;
 
@@ -975,7 +976,12 @@ pub const Engine = struct {
                 try @call(.always_inline, special, args)
             else
                 try self.special(pair.code, pair.class, s, registers, op);
-            if (handled) return null;
+            if (handled) {
+                if (comptime builtin.is_test) {
+                    if (Test.hits) |hits| hits[@backingInt(instruction)] += 1;
+                }
+                return null;
+            }
         }
         const opcode = comptime kci.opcode(pair.code);
         if (comptime isFixed(@TypeOf(s)))
@@ -1016,6 +1022,11 @@ pub const Engine = struct {
                 if (operand.dup) repr.dup(payload);
                 break :variant cell;
             },
+            .sequence_set => self.updateSequence(registers, operands, class == .counted) orelse
+                return false,
+            .sequence_pop => try self.popFront(registers[operands[0].slot], operands[0].schema),
+            .integer_convert => try convertInteger(class, registers[operands[0].slot]) orelse
+                return false,
             .sequence_length => repr.length(registers[operands[0].slot]),
             .sequence_get => try self.sequenceGet(
                 registers[operands[0].slot],
@@ -1044,6 +1055,55 @@ pub const Engine = struct {
             field.* = word;
         }
         return cell;
+    }
+
+    fn updateSequence(
+        self: *Engine,
+        registers: [*]Word,
+        operands: []const kci.Operand,
+        comptime counted: bool,
+    ) ?Word {
+        const sequence = registers[operands[0].slot];
+        const index = registers[operands[1].slot];
+        if (index >= repr.length(sequence)) return null;
+        const item = operands[2];
+        return self.values.replaceUnique(sequence, operands[0].owned, @intCast(index), .{
+            .word = registers[item.slot],
+            .schema = item.schema,
+            .owned = item.owned,
+        }, self.catalog.layouts[operands[0].schema].element, counted);
+    }
+
+    fn popFront(self: *Engine, source: Word, schema: u32) Error!Word {
+        const length = repr.length(source);
+        if (length == 0) {
+            const option = try self.heap.sum(0, repr.empty);
+            self.heap.dropCounted(self.catalog, schema, source);
+            return option;
+        }
+        const items: repr.Items = .{
+            .word = source,
+            .schema = schema,
+            .element = self.catalog.layouts[schema].element,
+            .count = length,
+            .owned = true,
+        };
+        const pair = try self.heap.uninitializedProduct(2);
+        errdefer self.heap.release(pair, 3);
+        const option = try self.heap.sum(1, pair);
+        errdefer self.heap.release(option, 2);
+        const split = try self.values.popParts(schema, items, false);
+        repr.fields(pair)[0] = split.item.?.word;
+        repr.fields(pair)[1] = split.rest.word;
+        return option;
+    }
+
+    fn convertInteger(comptime class: kci.Class, word: Word) Error!?Word {
+        const pair = comptime kci.conversion(class).?;
+        const value = try data.scalar.integer(pair.source, ops.bitsOf(word));
+        const encoded = data.scalar.fromInteger(pair.target, value);
+        if (comptime pair.fallible) return ops.index(encoded orelse return null);
+        return ops.index(encoded.?);
     }
 
     fn sequenceGet(self: *Engine, sequence: Word, at: u64, comptime counted: bool) Error!Word {

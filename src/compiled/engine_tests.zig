@@ -445,6 +445,31 @@ const SequenceRead = struct {
     element: SequenceElement,
     items: []const u8,
     index: u64,
+    replacement: ?[]const u8 = null,
+    alias_element: ?usize = null,
+    empty_cell: bool = false,
+
+    fn start(case: SequenceRead, machine: *engine.Engine) !void {
+        var decoder: codec.Codec = .{ .catalog = machine.catalog, .heap = machine.heap };
+        defer decoder.deinit();
+        const sequence = if (case.element == .repeated)
+            machine.values.literal(0)
+        else if (case.empty_cell)
+            try machine.heap.sequence(0, 1)
+        else
+            try decoder.decode(2, case.items);
+        var args = [_]repr.Native{
+            .{ .schema = 2, .word = sequence }, .{ .schema = 3, .word = case.index }, undefined,
+        };
+        if (case.replacement) |bytes| {
+            args[2] = if (case.alias_element) |slot|
+                .{ .schema = 1, .word = repr.borrowedElement(sequence, slot), .owned = false }
+            else
+                .{ .schema = 1, .word = try decoder.decode(1, bytes) };
+        }
+        const count: usize = if (case.replacement != null) 3 else 2;
+        try machine.start(machine.image.entry, args[0..count]);
+    }
 
     fn compare(case: SequenceRead) !void {
         const image = try corpus.readImage(a, .{ .element = case.element, .split = false });
@@ -653,6 +678,7 @@ const CellTrial = struct {
     input: []const u8,
     output: []const u8,
     transitions: u64,
+    failed: bool,
 
     const Result = struct {
         transitions: u64,
@@ -664,13 +690,18 @@ const CellTrial = struct {
         heap: []const u64,
     };
 
-    fn compare(case: SequenceRead, image: []const u8) !void {
-        const input = try std.mem.concat(a, u8, &.{ case.items, &ops.bitsOf(case.index) });
+    fn compare(case: SequenceRead, image: []const u8, update: ?SequenceUpdate) !void {
+        const input = try std.mem.concat(a, u8, &.{
+            case.items, &ops.bitsOf(case.index), case.replacement orelse &.{},
+        });
         defer a.free(input);
         var reference = try base.Session.initImage(a, image, input, .{});
         defer reference.deinit();
         const outcome = try reference.run(null);
-        try std.testing.expect(outcome == .completed);
+        var reader: data.wire.Reader = .{ .input = case.items };
+        const failed = case.replacement != null and case.index >= try reader.natural();
+        try std.testing.expect(if (failed) outcome == .failed else outcome == .completed);
+        const expected = if (failed) outcome.failed else outcome.completed;
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
         const trial: CellTrial = .{
@@ -678,8 +709,9 @@ const CellTrial = struct {
             .case = case,
             .image = image,
             .input = input,
-            .output = try reference.bytes(&outcome.completed),
+            .output = try reference.bytes(&expected),
             .transitions = reference.transitions,
+            .failed = failed,
         };
         const admitted = try data.program_image.Admitted.decode(a, image);
         defer admitted.deinit();
@@ -687,17 +719,21 @@ const CellTrial = struct {
         defer code.deinit();
         const generic_ops = try @import("fuzz.zig").genericOps(a, code.image.ops);
         defer a.free(generic_ops);
+        if (update) |site| {
+            const ip = code.image.blocks[1].ip;
+            try site.checkDispatch(code.image.ops[ip], generic_ops[ip]);
+        }
         var generic = code.*;
         generic.image.ops = generic_ops;
-        const full = try trial.run(code, null, trial.transitions);
+        var charge: u64 = 0;
+        for (code.image.blocks) |block| charge += block.charge;
+        const full = try trial.run(code, null, charge);
         try std.testing.expect(full.refused == null);
-        var boundary: u64 = 0;
-        try trial.budget(code, &generic, full.allocations, 1);
-        for (code.image.blocks) |block| {
-            boundary += block.charge;
-            if (boundary != 1) try trial.budget(code, &generic, full.allocations, boundary);
-        }
-        try std.testing.expectEqual(trial.transitions, boundary);
+        const last = code.image.blocks[code.image.blocks.len - 1];
+        const reached = charge - @intFromBool(last.charge == 1);
+        for (0..@intCast(charge + 1)) |fuel|
+            try trial.budget(code, &generic, full.allocations, fuel, .{ reached, charge });
+        if (!failed) try std.testing.expectEqual(trial.transitions, charge);
     }
 
     fn budget(
@@ -706,14 +742,16 @@ const CellTrial = struct {
         generic: *const lower.Compiled,
         allocations: u64,
         fuel: u64,
+        bounds: struct { u64, u64 },
     ) !void {
+        const reached, const charge = bounds;
         for (0..@intCast(allocations + 1)) |index| {
             const cut: ?usize = if (index == allocations) null else index;
             const actual = try trial.run(code, cut, fuel);
             try std.testing.expectEqualDeep(actual, try trial.run(generic, cut, fuel));
-            if (cut != null and fuel + 1 == trial.transitions)
+            if (cut != null and fuel >= reached)
                 try std.testing.expectEqual(engine.Cause.allocation, actual.refused.?);
-            if (fuel == trial.transitions) {
+            if (fuel == charge) {
                 const cause: ?engine.Cause = if (cut != null) .allocation else null;
                 try std.testing.expectEqual(cause, actual.refused);
             }
@@ -725,15 +763,7 @@ const CellTrial = struct {
         defer heap.deinit();
         var machine = try engine.Engine.init(a, code, &heap, .{});
         defer machine.deinit();
-        var decoder: codec.Codec = .{ .catalog = &code.catalog, .heap = &heap };
-        defer decoder.deinit();
-        const sequence = if (trial.case.element == .repeated)
-            machine.values.literal(0)
-        else
-            try decoder.decode(2, trial.case.items);
-        try machine.start(code.image.entry, &.{
-            .{ .schema = 2, .word = sequence }, .{ .schema = 3, .word = trial.case.index },
-        });
+        try trial.case.start(&machine);
         const before = heap.statistics.allocations;
         if (cut) |index| heap.refuse_allocation = before + index;
         var memory: SequenceHeap = .{ .arena = trial.arena };
@@ -746,12 +776,25 @@ const CellTrial = struct {
                 try memory.capture(&machine, &base_prefix, null);
             },
             .done => |outcome| {
-                try std.testing.expect(outcome == .completed);
+                try std.testing.expect(if (trial.failed)
+                    outcome == .failed
+                else
+                    outcome == .completed);
+                const value = if (trial.failed) outcome.failed else outcome.completed;
                 try std.testing.expectEqual(trial.transitions, machine.transitions);
-                try checkBytes(code, outcome.completed, trial.output);
-                try memory.capture(&machine, null, outcome.completed);
-                machine.values.release(outcome.completed);
-                try std.testing.expectEqual(0, heap.live_cells);
+                try checkBytes(code, value, trial.output);
+                try memory.capture(&machine, null, value);
+                if (trial.failed and !trial.case.empty_cell) {
+                    var prefix = try base.Session.initImage(a, trial.image, trial.input, .{});
+                    defer prefix.deinit();
+                    try std.testing.expect(try prefix.run(machine.transitions - 1) == .progressed);
+                    const fault = try refusal.Point.read(&prefix);
+                    const ip = code.image.blocks[fault.block].ip + fault.position;
+                    try std.testing.expectEqual(ip, machine.failed_at);
+                    try memory.capture(&machine, &prefix, null);
+                }
+                machine.values.release(value);
+                if (!trial.failed) try std.testing.expectEqual(0, heap.live_cells);
             },
         }
         return .{
@@ -785,9 +828,168 @@ test "generic and classified sequence pops agree with base at every result cell 
             const pop: corpus.Pop = .{ .element = case.element, .opcode = opcode, .kept = kept };
             const image = try corpus.popImage(a, pop);
             defer a.free(image);
-            try CellTrial.compare(case, image);
+            try CellTrial.compare(case, image, null);
         }
     };
+}
+
+const SequenceUpdate = struct {
+    const Ownership = enum { unique, shared, borrowed };
+    const ir = data.activation;
+
+    element: SequenceElement,
+    opcode: data.program.Opcode,
+    ownership: Ownership,
+
+    fn checkDispatch(case: SequenceUpdate, op: kci.Op, generic: kci.Op) !void {
+        const code = kci.fromOpcode(case.opcode).?;
+        try std.testing.expectEqual(code, op.code);
+        try std.testing.expectEqual(code, generic.code);
+        try std.testing.expectEqual(kci.Class.generic, generic.class);
+        try std.testing.expectEqual(kci.handler(code, .generic), generic.handler);
+        if (case.ownership == .borrowed or code == .sequence_pop_last) {
+            try std.testing.expectEqual(generic.class, op.class);
+            try std.testing.expectEqual(generic.handler, op.handler);
+            return;
+        }
+        try std.testing.expect(op.handler != generic.handler);
+        try std.testing.expect(op.class != .generic);
+        try std.testing.expectEqual(kci.handler(code, op.class), op.handler);
+        if (code == .sequence_set) {
+            const expected: kci.Class = if (case.element == .plain) .plain else .counted;
+            try std.testing.expectEqual(expected, op.class);
+        } else try std.testing.expectEqual(kci.Class.owned, op.class);
+    }
+
+    fn image(case: SequenceUpdate) ![]u8 {
+        const set = case.opcode == .sequence_set;
+        const result: u64 = switch (case.opcode) {
+            .sequence_set => 2,
+            .sequence_pop => 6,
+            .sequence_pop_last => 7,
+            else => unreachable,
+        };
+        const keep = case.ownership != .unique;
+        const original: u64 = if (case.ownership == .shared) 3 else 0;
+        const pair: []const u64 = if (set) &.{ result, 2, 1 } else &.{ result, 2 };
+        const first = [_]ir.Instruction{.{ .opcode = .move, .destination = 3, .operands = &.{0} }};
+        const operations = [_]ir.Instruction{
+            .{
+                .opcode = case.opcode,
+                .destination = 4,
+                .operands = if (set) &.{ 0, 1, 2 } else &.{0},
+                .failures = if (set) &.{.{ .kind = .invalid_index, .value = 0 }} else &.{},
+            },
+            .{ .opcode = .move, .destination = 6, .operands = &.{1} },
+            .{
+                .opcode = .product,
+                .destination = 5,
+                .operands = if (set) &.{ 4, original, 2 } else &.{ 4, original },
+            },
+        };
+        const output: u64 = if (keep) 8 else result;
+        const program: ir.Program = .{
+            .roots = .{ .entry = 0, .result = output, .failure = 3 },
+            .schemas = &.{
+                .unit,                  case.element.shape(),       .{ .seq = 1 },
+                .u64,                   .{ .sum = &.{ 0, 1 } },     .{ .product = &.{ 1, 2 } },
+                .{ .sum = &.{ 0, 5 } }, .{ .product = &.{ 2, 4 } }, .{ .product = pair },
+            },
+            .effects = &.{},
+            .constants = &.{.{ .schema = 3, .bytes = &ops.bitsOf(97) }},
+            .functions = &.{.{
+                .entry = 0,
+                .inputs = if (set) &.{ 0, 1, 2 } else &.{ 0, 1 },
+                .layout = .{ .slots = &.{ 2, 3, 1, 2, result, 8, 3 } },
+                .result = output,
+            }},
+            .blocks = &.{ .{
+                .function = 0,
+                .instructions = if (case.ownership == .shared) &first else &.{},
+                .terminator = .{ .jump = .{ .block = 1 } },
+            }, .{
+                .function = 0,
+                .instructions = if (keep) &operations else operations[0..2],
+                .terminator = .{ .jump = .{ .block = 2 } },
+            }, .{
+                .function = 0,
+                .instructions = &.{},
+                .terminator = .{ .return_value = if (keep) 5 else 4 },
+            } },
+        };
+        return data.program_image.encodeAlloc(a, .unhinted(program));
+    }
+};
+
+test "pop and pop last preserve unique, shared and borrowed sequence contents at every cut" {
+    var long = [_]u8{ 0x81, 1 } ++ @as([129]u8, @splat(0));
+    var blobs = [_]u8{ 0x81, 1 } ++ @as([258]u8, @splat(1));
+    for (long[2..], 0..) |*item, i| {
+        item.* = @intCast(i);
+        blobs[3 + 2 * i] = item.*;
+    }
+    for ([_]SequenceRead{
+        .{ .element = .plain, .items = &.{0}, .index = 0 },
+        .{ .element = .plain, .items = &.{0}, .index = 0, .empty_cell = true },
+        .{ .element = .plain, .items = &.{ 1, 9 }, .index = 0 },
+        .{ .element = .plain, .items = &long, .index = 0 },
+        .{ .element = .counted, .items = &.{0}, .index = 0 },
+        .{ .element = .counted, .items = &.{0}, .index = 0, .empty_cell = true },
+        .{ .element = .counted, .items = &.{ 1, 1, 'a' }, .index = 0 },
+        .{ .element = .counted, .items = &blobs, .index = 0 },
+    }) |case| for (std.enums.values(SequenceUpdate.Ownership)) |ownership| {
+        for ([_]data.program.Opcode{ .sequence_pop, .sequence_pop_last }) |opcode| {
+            const update: SequenceUpdate = .{
+                .element = case.element,
+                .ownership = ownership,
+                .opcode = opcode,
+            };
+            const image = try update.image();
+            defer a.free(image);
+            try CellTrial.compare(case, image, update);
+        }
+    };
+}
+
+test "sequence set agrees at allocation, fuel and index boundaries while preserving aliases" {
+    for ([_]SequenceElement{ .plain, .counted }) |element| {
+        const counted = element == .counted;
+        const items: []const u8 = if (counted)
+            &.{ 3, 1, 'a', 1, 'b', 1, 'c' }
+        else
+            &.{ 3, 7, 8, 9 };
+        const replacement: []const u8 = if (counted) &.{ 1, 'z' } else &.{42};
+        for (std.enums.values(SequenceUpdate.Ownership)) |ownership| {
+            const update: SequenceUpdate = .{
+                .element = element,
+                .ownership = ownership,
+                .opcode = .sequence_set,
+            };
+            const image = try update.image();
+            defer a.free(image);
+            var case: SequenceRead = .{
+                .element = element,
+                .items = &.{0},
+                .index = 0,
+                .replacement = replacement,
+            };
+            try CellTrial.compare(case, image, update);
+            case.empty_cell = true;
+            try CellTrial.compare(case, image, update);
+            case.empty_cell = false;
+            case.items = items;
+            for ([_]u64{ 0, 2, 3, std.math.maxInt(u64) }) |index| {
+                case.index = index;
+                try CellTrial.compare(case, image, update);
+            }
+            case.replacement = if (counted) &.{ 1, 'c' } else &.{9};
+            case.alias_element = 2;
+            for ([_]u64{ 0, 2 }) |index| {
+                case.index = index;
+                try CellTrial.compare(case, image, update);
+            }
+        }
+    }
 }
 
 test "sequence reads and aggregate ownership agree with base and exhaust at each result cell" {
@@ -804,7 +1006,7 @@ test "sequence reads and aggregate ownership agree with base and exhaust at each
         try case.compare();
         const image = try corpus.readImage(a, .{ .element = case.element, .split = true });
         defer a.free(image);
-        try CellTrial.compare(case, image);
+        try CellTrial.compare(case, image, null);
     }
 }
 

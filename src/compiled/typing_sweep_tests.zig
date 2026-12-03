@@ -591,6 +591,95 @@ test "admitted one-instruction typings agree on base, tier T, direct and the cor
     }
 }
 
+const Integer = struct {
+    schema: p.Id,
+    width: usize,
+    min: i128,
+    max: i128,
+
+    fn contains(self: Integer, value: i128) bool {
+        return self.min <= value and value <= self.max;
+    }
+};
+
+const integers = table: {
+    var table: [8]Integer = undefined;
+    for (.{ i8, i16, i32, i64, u8, u16, u32, u64 }, 0..) |T, index| {
+        const schema = for (catalog, 0..) |shape, id| {
+            if (std.meta.activeTag(shape) == @field(p.SchemaTag, @typeName(T))) break id;
+        } else @compileError("missing integer schema");
+        table[index] = .{
+            .schema = schema,
+            .width = @sizeOf(T),
+            .min = std.math.minInt(T),
+            .max = std.math.maxInt(T),
+        };
+    }
+    break :table table;
+};
+
+test "all integer conversions agree at both type boundaries and every block budget" {
+    for (integers) |from| for (integers) |to| try checkConversion(from, to);
+}
+
+fn checkConversion(from: Integer, to: Integer) !void {
+    const fallible = !to.contains(from.min) or !to.contains(from.max);
+    const typing: Typing = .{
+        .opcode = .integer_convert,
+        .operands = .{ from.schema, 0, 0, 0 },
+        .arity = 1,
+        .result = to.schema,
+        .immediate = 0,
+        .failures = if (fallible) &.{.arithmetic_overflow} else &.{},
+    };
+    var built: cases.Image = .{};
+    const image = try built.encode(a, &typing);
+    defer a.free(image);
+    var prepared = try base.Prepared.init(a, image);
+    defer prepared.deinit();
+    const code = try lower.compile(a, try prepared.admitted(), .{});
+    defer code.deinit();
+    const op = code.image.ops[code.image.blocks[0].ip];
+    const expected_class: @TypeOf(op.class) = switch (catalog[@intCast(from.schema)]) {
+        .u8 => if (catalog[@intCast(to.schema)] == .u64) .u8_to_u64 else .generic,
+        .u32 => if (catalog[@intCast(to.schema)] == .u64) .u32_to_u64 else .generic,
+        .u64 => if (catalog[@intCast(to.schema)] == .u8) .u64_to_u8 else .generic,
+        else => .generic,
+    };
+    try std.testing.expectEqual(.integer_convert, op.code);
+    try std.testing.expectEqual(expected_class, op.class);
+    const generic_ops = try @import("fuzz.zig").genericOps(a, code.image.ops);
+    defer a.free(generic_ops);
+    var generic = code.*;
+    generic.image.ops = generic_ops;
+    const values = [_]i128{
+        from.min,   from.max, -1, 0, 1, to.min - 1, to.min, to.min + 1, to.max - 1, to.max,
+        to.max + 1,
+    };
+    for (values, 0..) |value, index| {
+        if (!from.contains(value) or std.mem.indexOfScalar(i128, values[0..index], value) != null)
+            continue;
+        var bytes: [16]u8 = undefined;
+        std.mem.writeInt(i128, &bytes, value, .little);
+        const args = bytes[0..from.width];
+        const expected: Exit = if (to.contains(value))
+            .of(.completed, bytes[0..to.width], 0)
+        else
+            .of(.failed, &.{@backingInt(p.Fault.arithmetic_overflow)}, 0);
+        const reference = baseExit(&prepared, args, null);
+        try std.testing.expect(reference.same(expected));
+        for (0..code.image.blocks[0].charge + 2) |budget| {
+            const actual = compiledExit(code, args, null, budget, .leave_inputs);
+            const plain = compiledExit(&generic, args, null, budget, .leave_inputs);
+            try std.testing.expectEqualDeep(plain, actual);
+            if (budget < code.image.blocks[0].charge) {
+                try std.testing.expectEqual(.exhausted, actual.kind);
+                try std.testing.expectEqual(0, actual.work);
+            } else try std.testing.expectEqualDeep(reference, actual);
+        }
+    }
+}
+
 const Crafted = struct {
     subject: *const Subject,
     step_core: *const StepCore,

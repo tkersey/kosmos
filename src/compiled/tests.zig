@@ -1,5 +1,6 @@
 test {
     _ = @import("engine_tests.zig");
+    _ = @import("ahead_bench.zig");
     _ = @import("executor_tests.zig");
     _ = @import("wide_tests.zig");
     _ = @import("guest_tests.zig");
