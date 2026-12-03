@@ -16,7 +16,7 @@ pub const admitAndPrepare = access.admitAndPrepare;
 const Certification = kosmos.Diagnostics.Certification;
 pub const Key = Certification.Key;
 pub const Owner = struct { issuer: u64 };
-pub const Budget = struct { budget: u64 };
+pub const Budget = struct { budget: u64, measure: u64 };
 pub const Target = struct { handle: u64 };
 pub const Info = union(enum) {
     prepared,
@@ -27,11 +27,13 @@ pub const Info = union(enum) {
 pub const info_version = 1;
 pub const info_bytes = 4 + 32 * 4;
 pub const verdict_bytes = 1 + 8 + 8 + 1 + 8 + 8 + 32 * 3;
+pub const measurement_bytes = 32 + 8 + 8 + 1 + 8 + 32 + 8 + 4;
+pub const measured_bytes = 8 * 4 + 4 + 4 + 32 * 3;
 
 pub fn outcomeCheckpoint(published: []const u8) ?[]const u8 {
     const header = data.wire.header_length;
     assert(published.len > header);
-    const tag: std.meta.Tag(data.invocation.Outcome) = @fromBackingInt(published[header]);
+    const tag = Certification.outcomeKind(published) catch @panic("invalid published outcome");
     switch (tag) {
         .progressed, .requested, .yielded => {
             const present = published[header + 1];
@@ -253,10 +255,23 @@ pub const Operations = struct {
         output: std.mem.Allocator,
         call: *Call,
     ) kosmos.Error![]u8 {
+        if (budget.measure > 1) return error.InvalidInput;
         const objects = call.objects;
-        const replayed = try Certification.replay(host, prepared, objects, record, budget.budget);
+        const measure: ?std.mem.Allocator = if (budget.measure == 1) objects else null;
+        var replayed = try Certification.replay(
+            host,
+            prepared,
+            objects,
+            record,
+            budget.budget,
+            measure,
+        );
+        defer if (replayed.measurement) |*owned| owned.release(objects);
         call.work = replayed.work;
-        return encodeVerdict(output, replayed.verdict);
+        const verdict = try encodeVerdict(output, replayed.verdict);
+        const measured = replayed.measurement orelse return verdict;
+        defer output.free(verdict);
+        return encodeMeasurement(output, verdict, &measured);
     }
 
     pub fn fence(host: *Host, pair: []const u8) kosmos.Error!void {
@@ -309,6 +324,73 @@ pub fn encodeVerdict(
         bytes[98..130].* = value.code;
     }
     return bytes;
+}
+
+pub fn encodeMeasurement(
+    output: std.mem.Allocator,
+    verdict: []const u8,
+    measurement: *const Certification.Measurement,
+) error{OutOfMemory}![]u8 {
+    const records = measurement.measured();
+    var length: usize = verdict.len + measurement_bytes + records.len * measured_bytes;
+    for (records) |record| length += refusalName(record.result).len;
+    const bytes = try output.alloc(u8, length);
+    @memset(bytes, 0);
+    @memcpy(bytes[0..verdict.len], verdict);
+    var at: usize = verdict.len;
+    bytes[at..][0..32].* = measurement.binding.capture;
+    std.mem.writeInt(u64, bytes[at + 32 ..][0..8], measurement.binding.key.issuer, .little);
+    std.mem.writeInt(u64, bytes[at + 40 ..][0..8], measurement.binding.key.sequence, .little);
+    if (measurement.end) |end| switch (end) {
+        .checkpoint => |value| {
+            bytes[at + 48] = 1;
+            bytes[at + 57 ..][0..32].* = value;
+        },
+        .terminal => |value| {
+            bytes[at + 48] = 2;
+            std.mem.writeInt(u64, bytes[at + 49 ..][0..8], value.schema, .little);
+            bytes[at + 57 ..][0..32].* = value.result;
+        },
+    };
+    std.mem.writeInt(u64, bytes[at + 89 ..][0..8], measurement.next, .little);
+    std.mem.writeInt(u32, bytes[at + 97 ..][0..4], @intCast(records.len), .little);
+    at += measurement_bytes;
+    for (records) |*record| at += encodeMeasured(bytes[at..], record);
+    assert(at == bytes.len);
+    return bytes;
+}
+
+fn refusalName(result: Certification.Result) []const u8 {
+    return if (result == .refused) result.refused else "";
+}
+
+fn encodeMeasured(bytes: []u8, record: *const Certification.Measured) usize {
+    std.mem.writeInt(u64, bytes[0..8], record.step, .little);
+    std.mem.writeInt(u64, bytes[8..16], record.grant orelse 0, .little);
+    std.mem.writeInt(u64, bytes[16..24], record.work, .little);
+    bytes[32] = @backingInt(std.meta.activeTag(record.result));
+    bytes[34] = @intFromBool(record.grant != null);
+    switch (record.result) {
+        .refused, .begun => {},
+        .physical => unreachable,
+        .published => |value| {
+            std.mem.writeInt(u64, bytes[24..32], value.guest_work, .little);
+            bytes[33] = @backingInt(record.kind.?);
+            bytes[40..72].* = value.outcome;
+            if (value.checkpoint) |digest| bytes[72..104].* = digest;
+            if (value.trace) |digest| bytes[104..136].* = digest;
+            bytes[34] |= @as(u8, @intFromBool(value.checkpoint != null)) << 1;
+            bytes[34] |= @as(u8, @intFromBool(value.trace != null)) << 2;
+        },
+        .pumped => |value| {
+            bytes[33] = @backingInt(std.meta.activeTag(value));
+            if (value == .event) bytes[40..72].* = value.event;
+        },
+    }
+    const name = refusalName(record.result);
+    std.mem.writeInt(u32, bytes[36..40], @intCast(name.len), .little);
+    @memcpy(bytes[measured_bytes..][0..name.len], name);
+    return measured_bytes + name.len;
 }
 
 pub const Supplied = struct {

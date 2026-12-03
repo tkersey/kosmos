@@ -13,23 +13,23 @@ const Certification = Diagnostics.Certification;
 const a = std.testing.allocator;
 const issuer = 7;
 
-fn restore(host: *Host, prepared: boundary.Prepared) !boundary.Resident {
+pub fn restore(host: *Host, prepared: boundary.Prepared) !boundary.Resident {
     return host.restore(prepared, a, w6.state, boundary.packaged_root, null).result;
 }
 
-const Driven = struct {
+pub const Driven = struct {
     control: protocol.Control = .none,
     reply: ?[]u8 = null,
     finished: bool = false,
     replied: usize = 0,
     requested: bool = false,
 
-    fn deinit(self: *Driven) void {
+    pub fn deinit(self: *Driven) void {
         if (self.reply) |bytes| a.free(bytes);
         self.* = undefined;
     }
 
-    fn next(self: *Driven, encoded: []const u8) !void {
+    pub fn next(self: *Driven, encoded: []const u8) !void {
         var decoded = try protocol.decode(protocol.Outcome, a, encoded);
         defer decoded.deinit();
         if (self.reply) |bytes| a.free(bytes);
@@ -72,7 +72,14 @@ fn publishArmed(
 }
 
 fn verdictOf(host: *Host, prepared: boundary.Prepared, record: []const u8) !Certification.Verdict {
-    const replayed = try Certification.replay(host, prepared, a, record, std.math.maxInt(u64));
+    const replayed = try Certification.replay(
+        host,
+        prepared,
+        a,
+        record,
+        std.math.maxInt(u64),
+        null,
+    );
     return replayed.verdict orelse error.Suspended;
 }
 
@@ -96,7 +103,7 @@ fn chargeOne(step: *attempts.Step) void {
     step.work += 1;
 }
 
-fn flipEnd(record: []const u8) ![]u8 {
+pub fn flipEnd(record: []const u8) ![]u8 {
     var decoded = try attempts.read(a, record);
     defer decoded.deinit();
     var value = decoded.value;
@@ -363,6 +370,11 @@ const Comparison = struct {
         const expected = try verdictOf(self.host, self.prepared, reference);
         const actual = try verdictOf(self.host, self.prepared, candidate);
         try std.testing.expectEqualDeep(expected, actual);
+        try @import("replay_outcome_tests.zig").expectAgreementRecords(
+            self.host,
+            self.prepared,
+            candidate,
+        );
         try expect(actual == .agreement);
         const pair = (try Certification.planned(self.host, self.prepared)).?;
         try expect(std.meta.eql(pair, actual.agreement.pair.?));
@@ -664,9 +676,9 @@ test "an attempt without its live start or with a lost step never certifies" {
     value.key.issuer = 0;
     const anonymous = try projection.encode(attempts.Record, a, value);
     defer a.free(anonymous);
-    const refused = Certification.replay(host, prepared, a, anonymous, std.math.maxInt(u64));
+    const refused = Certification.replay(host, prepared, a, anonymous, std.math.maxInt(u64), null);
     try std.testing.expectError(error.InvalidInput, refused);
-    const partial = try Certification.replay(host, prepared, a, record, 0);
+    const partial = try Certification.replay(host, prepared, a, record, 0, null);
     try std.testing.expectEqual(null, partial.verdict);
     try std.testing.expectEqual(null, try Certification.evidence(host, resident, a, .{
         .issuer = issuer,
@@ -674,10 +686,10 @@ test "an attempt without its live start or with a lost step never certifies" {
     }));
 }
 
-const Settlement = struct {
+pub const Settlement = struct {
     cursor: [32]u8,
 
-    fn authority(self: *Settlement) Certification.ReplayAuthority {
+    pub fn authority(self: *Settlement) Certification.ReplayAuthority {
         return .{ .context = self, .verify = verify };
     }
 
@@ -687,7 +699,7 @@ const Settlement = struct {
     }
 };
 
-fn discardReplay(host: *Host, job: Certification.Replay) void {
+pub fn discardReplay(host: *Host, job: Certification.Replay) void {
     Certification.abandonReplay(host, job) catch @panic("live replay");
 }
 
@@ -707,13 +719,13 @@ fn sliced(
     for (0..rounds) |round| {
         const fuel = fuels[round % fuels.len];
         const bound = @max(fuel, try Certification.nextReplayWork(host, job.?));
-        const advanced = try Certification.advanceReplay(host, job.?, fuel);
+        const advanced = try Certification.advanceReplay(host, job.?, fuel, null);
         try std.testing.expect(advanced.work >= previous);
         try std.testing.expect(advanced.slice_work <= bound);
         if (advanced.verdict != null) {
-            const again = Certification.advanceReplay(host, job.?, fuel);
+            const again = Certification.advanceReplay(host, job.?, fuel, null);
             try std.testing.expectError(error.InvalidState, again);
-            return .{ .verdict = advanced.verdict, .work = advanced.work };
+            return .{ .verdict = advanced.verdict, .work = advanced.work, .measurement = null };
         }
         previous = advanced.work;
         if (persist) {
@@ -734,7 +746,7 @@ fn expectSlices(
     prepared: boundary.Prepared,
     bytes: []const u8,
 ) !Certification.Verdict {
-    const full = try Certification.replay(host, prepared, a, bytes, std.math.maxInt(u64));
+    const full = try Certification.replay(host, prepared, a, bytes, std.math.maxInt(u64), null);
     for ([_][]const u64{ &.{1}, &.{ 8, 1, 65536 }, &.{std.math.maxInt(u64)} }) |fuels| {
         const observed = try sliced(host, prepared, bytes, fuels, false);
         try std.testing.expectEqualDeep(full, observed);
@@ -808,10 +820,13 @@ fn expectFailedReplay(host: *Host, prepared: boundary.Prepared, record: []const 
     const job = try Certification.openReplay(host, prepared, failing.allocator(), record);
     defer discardReplay(host, job);
     failing.fail_index = failing.alloc_index;
-    const failed = Certification.advanceReplay(host, job, std.math.maxInt(u64));
+    const failed = Certification.advanceReplay(host, job, std.math.maxInt(u64), null);
     try std.testing.expectError(error.OutOfMemory, failed);
     try std.testing.expectError(error.InvalidState, Certification.nextReplayWork(host, job));
-    try std.testing.expectError(error.InvalidState, Certification.advanceReplay(host, job, 1));
+    try std.testing.expectError(
+        error.InvalidState,
+        Certification.advanceReplay(host, job, 1, null),
+    );
     try std.testing.expectError(error.InvalidState, Certification.saveReplay(host, job, a));
 }
 
@@ -823,11 +838,11 @@ fn expectReplayCustody(host: *Host, prepared: boundary.Prepared, record: []const
     try std.testing.expectError(error.OutOfMemory, failed);
     try std.testing.expectEqual(0, (try Diagnostics.census(host)).replay);
     const job = try Certification.openReplay(host, prepared, a, record);
-    const foreign = Certification.advanceReplay(other, job, 1);
+    const foreign = Certification.advanceReplay(other, job, 1, null);
     try std.testing.expectError(error.InvalidHandle, foreign);
     const full = Certification.openReplay(host, prepared, a, record);
     try std.testing.expectError(error.RegistryFull, full);
-    const paused = try Certification.advanceReplay(host, job, 1);
+    const paused = try Certification.advanceReplay(host, job, 1, null);
     try std.testing.expectEqual(null, paused.verdict);
     var output = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     const unsaved = Certification.saveReplay(host, job, output.allocator());
@@ -851,7 +866,10 @@ fn expectReplayCustody(host: *Host, prepared: boundary.Prepared, record: []const
     try std.testing.expectError(error.InvalidInput, misbound);
     const successor = try Certification.restoreReplay(host, prepared, a, record, saved, authority);
     defer discardReplay(host, successor);
-    try std.testing.expectError(error.InvalidHandle, Certification.advanceReplay(host, job, 1));
+    try std.testing.expectError(
+        error.InvalidHandle,
+        Certification.advanceReplay(host, job, 1, null),
+    );
 }
 
 test "every slicing and durable cursor preserves the complete certification result and work" {
@@ -915,7 +933,14 @@ test "an understated unbounded publication retains the unsliced field order and 
     var steps = [_]attempts.Step{value.steps[0]};
     const step = &steps[0];
     try std.testing.expectEqual(null, step.grant);
-    const original = try Certification.replay(host, prepared, a, record, std.math.maxInt(u64));
+    const original = try Certification.replay(
+        host,
+        prepared,
+        a,
+        record,
+        std.math.maxInt(u64),
+        null,
+    );
     try std.testing.expect(original.verdict.? == .agreement and original.work > 4);
     try std.testing.expectEqual(original.work, step.work);
     step.work /= 4;
@@ -924,7 +949,7 @@ test "an understated unbounded publication retains the unsliced field order and 
         if (field == .outcome) flipOutcome(step);
         const bytes = try projection.encode(attempts.Record, a, value);
         defer a.free(bytes);
-        const full = try Certification.replay(host, prepared, a, bytes, std.math.maxInt(u64));
+        const full = try Certification.replay(host, prepared, a, bytes, std.math.maxInt(u64), null);
         try std.testing.expectEqual(original.work, full.work);
         try std.testing.expectEqual(field, full.verdict.?.mismatch.field);
         const observed = try sliced(host, prepared, bytes, &.{1}, true);
@@ -976,13 +1001,13 @@ test "a refused begin after a compiled finish certifies its terminal result agai
     try std.testing.expectEqual(1, value.steps[1].input.begin.quantum);
     try std.testing.expectEqualStrings("InvalidState", value.steps[1].result.refused);
     try std.testing.expect(value.end != null and value.end.? == .terminal);
-    const agreement = try attempts.Job.once(a, &prepared, record, budget);
+    const agreement = try attempts.Job.once(a, &prepared, record, budget, null);
     try std.testing.expect(agreement.verdict.? == .agreement);
     var altered = value.*;
     altered.end.?.terminal.result[0] ^= 1;
     const bytes = try projection.encode(attempts.Record, a, altered);
     defer a.free(bytes);
-    const changed = try attempts.Job.once(a, &prepared, bytes, budget);
+    const changed = try attempts.Job.once(a, &prepared, bytes, budget, null);
     try std.testing.expectEqual(attempts.Field.end, changed.verdict.?.mismatch.field);
     try std.testing.expectEqual(value.steps.len, changed.verdict.?.mismatch.step);
 }

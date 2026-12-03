@@ -264,6 +264,11 @@ fn Export(comptime operation: []const u8) type {
                 return dispatch(operation, .{ a, b, c, d });
             }
         },
+        5 => struct {
+            fn call(a: W[0], b: W[1], c: W[2], d: W[3], e: W[4]) callconv(.c) u32 {
+                return dispatch(operation, .{ a, b, c, d, e });
+            }
+        },
         7 => struct {
             fn call(
                 a: W[0],

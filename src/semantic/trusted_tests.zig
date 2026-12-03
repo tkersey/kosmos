@@ -199,7 +199,15 @@ const BoundaryFixture = struct {
         }
         pub fn borrow(_: *Host, _: Leaky) void {}
         pub fn many(_: *Host, _: [1]Single) void {}
+        pub fn fill(_: *Host, _: []Row) void {}
+        pub fn rows(_: *Host, _: std.mem.Allocator) []Row {
+            unreachable;
+        }
+        pub fn scribble(_: *Host, _: []Counters) void {}
+        pub fn spill(_: *Host, _: []Spilled) void {}
     };
+    const Row = struct { name: []const u8, value: u64 };
+    const Spilled = struct { cell: *u64 };
     const State = opaque {};
     const Identity = struct {
         allocator: std.mem.Allocator,
@@ -269,6 +277,7 @@ test "the boundary walk refuses pointers, slices, allocators and lent types outs
             BoundaryFixture.Single,
         },
         .decoded = &.{ BoundaryFixture.Decoded, BoundaryFixture.Viewed, BoundaryFixture.Probed },
+        .records = &.{ BoundaryFixture.Row, BoundaryFixture.Spilled },
     });
     const expected = [_]struct { []const u8, values.Reason }{
         .{ "Host.read).issuer", .pointer },
@@ -298,6 +307,8 @@ test "the boundary walk refuses pointers, slices, allocators and lent types outs
         .{ "pass(", .lent },
         .{ "Holder.lent", .lent },
         .{ "second(", .pointer },
+        .{ "Host.scribble(", .slice },
+        .{ "Host.spill([].cell", .pointer },
     };
     errdefer for (found.crossings) |crossing| std.debug.print("{s} {s}\n", .{
         crossing.path,

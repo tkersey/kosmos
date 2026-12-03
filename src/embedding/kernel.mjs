@@ -2,7 +2,7 @@
 import { compileKernelWasm, KERNEL_ABI_VERSION, wasmRange } from "./wasm.mjs";
 import { KERNEL_CONTROLS, KERNEL_ROLES } from "./abi.mjs";
 import { copyBytes, u64, UTF8 } from "./wire.mjs";
-import { decodeOutcome, decodeVerdict } from "./codec.mjs";
+import { decodeMeasurement, decodeOutcome, decodeVerdict } from "./codec.mjs";
 import { kosmosError } from "./errors.mjs";
 const authority = Symbol("admitted kernel");
 const empty = new Uint8Array();
@@ -155,13 +155,16 @@ export class Kernel {
     const entry = this.#handle(token, "session"), length = this.#stage(record);
     this.#call("world_adopt", { instance: this.#identity, resident: entry.handle, input: length });
   }
-  replayBytes(token, record, budget = (1n << 64n) - 1n) {
+  replayBytes(token, record, budget = (1n << 64n) - 1n, measure = false) {
+    if (typeof measure !== "boolean") throw new TypeError("measure is a boolean");
     const entry = this.#handle(token, "prepared"), length = this.#stage(record);
-    this.#call("world_replay", { instance: this.#identity, prepared: entry.handle, budget: u64(budget), input: length });
+    this.#call("world_replay", { instance: this.#identity, prepared: entry.handle, budget: u64(budget), measure: measure ? 1n : 0n, input: length });
     return this.#bytes();
   }
-  replay(token, record, budget) {
-    return decodeVerdict(this.replayBytes(token, record, budget));
+  replay(token, record, budget, measure = false) {
+    const bytes = this.replayBytes(token, record, budget, measure);
+    if (!measure) return decodeVerdict(bytes);
+    return Object.freeze({ ...decodeVerdict(bytes.subarray(0, 130)), measurement: decodeMeasurement(bytes.subarray(130)) });
   }
   fence(pair) {
     const owned = copyBytes(pair);

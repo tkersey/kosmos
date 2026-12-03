@@ -81,7 +81,7 @@ function open(probe) {
       return output();
     },
     replay(prepared, record) {
-      call("world_replay", { instance: identity, prepared, budget: (1n << 64n) - 1n, input: stage(record) });
+      call("world_replay", { instance: identity, prepared, budget: (1n << 64n) - 1n, measure: 0n, input: stage(record) });
       return decodeVerdict(output());
     },
   };

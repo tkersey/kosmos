@@ -157,9 +157,9 @@ pub const Published = struct { kind: u8, outcome: [32]u8, checkpoint: [32]u8, gu
 const OutcomeHead = struct { tag: u64, identity: ?[32]u8 };
 
 fn outcomeHead(encoded: []const u8) !OutcomeHead {
-    if (encoded.len < data.wire.header_length) return error.InvalidStream;
-    var reader: data.wire.Reader = .{ .input = encoded[data.wire.header_length..] };
-    const tag = try reader.natural();
+    const tag: u64 = @backingInt(try @import("semantic/certification.zig").outcomeKind(encoded));
+    var reader: data.wire.Reader = .{ .input = encoded, .position = data.wire.header_length };
+    _ = try reader.natural();
     var identity: ?[32]u8 = null;
     if (tag <= 2) {
         if (try reader.byte() == 1) _ = try reader.bytes();

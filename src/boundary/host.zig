@@ -1269,6 +1269,16 @@ pub fn Certification(comptime Host: type) type {
         pub const Verdict = attempts.Verdict;
         pub const Replayed = attempts.Replayed;
         pub const Advanced = attempts.Advanced;
+        pub const Measured = attempts.Measured;
+        pub const Measurement = attempts.Measurement;
+        pub const Binding = attempts.Binding;
+        pub const Position = attempts.Position;
+        pub const Kind = attempts.Kind;
+        pub const Result = attempts.Result;
+        pub const Published = attempts.Published;
+        pub const Pumped = attempts.Pumped;
+        pub const End = attempts.End;
+        pub const outcomeKind = attempts.outcomeKind;
         pub const Replay = registry.Handle(attempts.Job);
         pub const ReplayAuthority = attempts.ReplayAuthority;
         pub const Executor = enum(u8) { base, compiled, direct, pending, ahead, generated };
@@ -1375,10 +1385,21 @@ pub fn Certification(comptime Host: type) type {
             return result(held.object.nextWork());
         }
 
-        pub fn advanceReplay(host: *Host, replay_job: Replay, fuel: u64) errors.Error!Advanced {
+        pub fn replayPosition(host: *Host, replay_job: Replay) errors.Error!Position {
             const held = try Access(Host).objects(host).lease(attempts.Job, replay_job);
             defer held.leave();
-            return result(held.object.advance(fuel));
+            return result(held.object.position());
+        }
+
+        pub fn advanceReplay(
+            host: *Host,
+            replay_job: Replay,
+            fuel: u64,
+            measured: ?[]Measured,
+        ) errors.Error!Advanced {
+            const held = try Access(Host).objects(host).lease(attempts.Job, replay_job);
+            defer held.leave();
+            return result(held.object.advance(fuel, measured));
         }
 
         pub fn saveReplay(
@@ -1426,10 +1447,11 @@ pub fn Certification(comptime Host: type) type {
             allocator: std.mem.Allocator,
             record: []const u8,
             budget: u64,
+            measure: ?std.mem.Allocator,
         ) errors.Error!Replayed {
             const held = try Access(Host).objects(host).lease(session.Prepared, prepared);
             defer held.leave();
-            return result(attempts.Job.once(allocator, held.object, record, budget));
+            return result(attempts.Job.once(allocator, held.object, record, budget, measure));
         }
 
         pub fn attached(host: *Host) bool {

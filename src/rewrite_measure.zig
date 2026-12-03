@@ -286,6 +286,7 @@ pub fn replay(a: Allocator, io: std.Io, input: anytype, kar: []const u8, path: [
             a,
             bytes,
             std.math.maxInt(u64),
+            null,
         );
         const ns = elapsed(io, start);
         const verdict = result.verdict orelse return error.ReplaySuspended;

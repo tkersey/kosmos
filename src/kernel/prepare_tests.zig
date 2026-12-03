@@ -105,13 +105,14 @@ test "profile 6 meters calls and certifies a staged runtime through the owner ad
         defer a.free(evidence);
         try std.testing.expect(evidence.len != 0);
         call = .{ .objects = a, .allowance = null };
-        const budget: wire.Budget = .{ .budget = grant };
+        const budget: wire.Budget = .{ .budget = grant, .measure = 0 };
         const verdict = try wire.Operations.replay(host, prepared, budget, evidence, a, &call);
         defer a.free(verdict);
         try std.testing.expectEqual(wire.verdict_bytes, verdict.len);
         try std.testing.expectEqual(0, verdict[0]);
         try std.testing.expectEqual(sequence, std.mem.readInt(u64, verdict[9..17], .little));
         compiled += std.mem.readInt(u64, verdict[26..34], .little);
+        try expectMeasuredReplay(host, prepared, evidence, verdict);
         const absent = try wire.Operations.evidence(host, resident, key, a);
         defer a.free(absent);
         try std.testing.expectEqual(0, absent.len);
@@ -175,4 +176,46 @@ test "checkpoint fingerprints distinguish every bit and every prefix of a receip
             byte.* ^= mask;
         }
     }
+}
+
+fn expectMeasuredReplay(
+    host: *kosmos.Host,
+    prepared: kosmos.Prepared,
+    evidence: []const u8,
+    verdict: []const u8,
+) !void {
+    var call: wire.Call = .{ .objects = a, .allowance = null };
+    const refused: wire.Budget = .{ .budget = std.math.maxInt(u64), .measure = 2 };
+    const invalid = wire.Operations.replay(host, prepared, refused, evidence, a, &call);
+    try std.testing.expectError(error.InvalidInput, invalid);
+    const budget: wire.Budget = .{ .budget = std.math.maxInt(u64), .measure = 1 };
+    const bytes = try wire.Operations.replay(host, prepared, budget, evidence, a, &call);
+    defer a.free(bytes);
+    try std.testing.expectEqualSlices(u8, verdict, bytes[0..wire.verdict_bytes]);
+    const block = bytes[wire.verdict_bytes..];
+    var expected: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(evidence, &expected, .{});
+    try std.testing.expectEqualSlices(u8, &expected, block[0..32]);
+    try std.testing.expectEqualSlices(u8, verdict[1..17], block[32..48]);
+    try std.testing.expectEqual(1, block[48]);
+    const Certification = kosmos.Diagnostics.Certification;
+    const limit = std.math.maxInt(u64);
+    var replayed = try Certification.replay(host, prepared, a, evidence, limit, a);
+    defer if (replayed.measurement) |*owned| owned.release(a);
+    const measured = replayed.measurement.?.measured();
+    const count = std.mem.readInt(u32, block[97..101], .little);
+    try std.testing.expectEqual(measured.len, count);
+    const steps = std.mem.readInt(u64, verdict[18..26], .little);
+    try std.testing.expectEqual(steps, std.mem.readInt(u64, block[89..97], .little));
+    var at: usize = wire.measurement_bytes;
+    for (measured) |record| {
+        const row = block[at..];
+        try std.testing.expectEqual(record.step, std.mem.readInt(u64, row[0..8], .little));
+        try std.testing.expectEqual(record.work, std.mem.readInt(u64, row[16..24], .little));
+        try std.testing.expectEqual(@backingInt(record.result), row[32]);
+        at += wire.measured_bytes + std.mem.readInt(u32, row[36..40], .little);
+    }
+    try std.testing.expectEqual(block.len, at);
+    try std.testing.expect(measured.len <= steps);
+    try std.testing.expect(measured[measured.len - 1].result == .published);
 }

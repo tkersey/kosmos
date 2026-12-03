@@ -32,6 +32,7 @@ pub const Policy = struct {
     lent: []const type,
     decoded: []const type = &.{},
     named: []const type = &.{},
+    records: []const type = &.{},
     static_text: ?*const fn () [:0]const u8 = null,
     omitted: []const type = &.{},
 };
@@ -54,6 +55,7 @@ pub fn contract(comptime Root: type) Policy {
             Root.Compiler.SourceReferences,
             @FieldType(Root.Compiler.SourceModule, "module"),
         },
+        .records = &.{Root.Diagnostics.Certification.Measured},
     };
 }
 
@@ -100,6 +102,7 @@ fn permitted(
     comptime policy: Policy,
 ) bool {
     if (info.size != .slice) return false;
+    if (position != .callback and contains(policy.records, info.child)) return true;
     return switch (position) {
         .declared, .borrowed, .lent => info.attrs.@"const" or info.child == u8,
         .callback => info.attrs.@"const" and
@@ -274,7 +277,7 @@ fn step(comptime current: Pending, comptime policy: Policy) Found {
         return next(T, current.path, .tree);
     return switch (@typeInfo(T)) {
         .pointer => |info| if (comptime permitted(info, position, policy))
-            next(info.child, current.path ++ "[]", inner(position))
+            next(info.child, current.path ++ "[]", element(info.child, position, policy))
         else if (position == .decoded and info.size == .one and info.child == policy.host)
             .{}
         else if (info.size == .one and handed(position) and contains(policy.shared, info.child))
@@ -308,6 +311,11 @@ fn handed(comptime position: Position) bool {
 
 fn governed(comptime T: type, comptime policy: Policy) bool {
     return contains(policy.named, T) or contains(policy.decoded, T);
+}
+
+fn element(comptime Child: type, comptime position: Position, comptime policy: Policy) Position {
+    if (position != .tree and contains(policy.records, Child)) return .lent;
+    return inner(position);
 }
 
 fn inner(comptime position: Position) Position {
@@ -351,6 +359,7 @@ pub fn walk(comptime Contract: type, comptime declared: Policy) Walk {
         .omitted = declared.omitted,
         .lent = declared.lent,
         .decoded = declared.decoded,
+        .records = declared.records,
         .named = declared.named ++ comptime names(Contract, declared.omitted),
         .static_text = declared.static_text,
     };

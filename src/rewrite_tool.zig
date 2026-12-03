@@ -210,7 +210,7 @@ fn replay(a: Allocator, io: std.Io, args: Args) ![]u8 {
     const job = try open(a, io, host, prepared, record, options.cursor);
     defer Certification.abandonReplay(host, job) catch |err| @panic(@errorName(err));
 
-    var slice = try Certification.advanceReplay(host, job, options.fuel);
+    var slice = try Certification.advanceReplay(host, job, options.fuel, null);
     while (slice.verdict == null) {
         if (options.cursor == .save) {
             const bytes = try Certification.saveReplay(host, job, a);
@@ -222,7 +222,7 @@ fn replay(a: Allocator, io: std.Io, args: Args) ![]u8 {
             try file.replace(io);
             break;
         }
-        slice = try Certification.advanceReplay(host, job, options.fuel);
+        slice = try Certification.advanceReplay(host, job, options.fuel, null);
     }
     return encodeVerdict(a, slice.verdict);
 }

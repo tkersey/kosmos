@@ -167,7 +167,8 @@ pub const Fixture = struct {
         defer decoded.deinit();
         try std.testing.expectEqual(lost, decoded.value.lost);
         const budget = std.math.maxInt(u64);
-        const replayed = try Certification.replay(self.host, self.prepared, a, record, budget);
+        const replayed =
+            try Certification.replay(self.host, self.prepared, a, record, budget, null);
         return replayed.verdict.?;
     }
 

@@ -35,7 +35,7 @@ export const KERNEL_EXPORTS = Object.freeze([
   ["world_arm", ["i64", "i64", "i64", "i64"], ["i32"]],
   ["world_evidence", ["i64", "i64", "i64", "i64"], ["i32"]],
   ["world_adopt", ["i64", "i64", "i64"], ["i32"]],
-  ["world_replay", ["i64", "i64", "i64", "i64"], ["i32"]],
+  ["world_replay", ["i64", "i64", "i64", "i64", "i64"], ["i32"]],
   ["world_fence", ["i64", "i64"], ["i32"]],
 ]);
 export const KERNEL_ROLES = Object.freeze({
@@ -54,7 +54,7 @@ export const KERNEL_ROLES = Object.freeze({
   world_arm: Object.freeze(["instance", "resident", "issuer", "sequence"]),
   world_evidence: Object.freeze(["instance", "resident", "issuer", "sequence"]),
   world_adopt: Object.freeze(["instance", "resident", "input"]),
-  world_replay: Object.freeze(["instance", "prepared", "budget", "input"]),
+  world_replay: Object.freeze(["instance", "prepared", "budget", "measure", "input"]),
   world_fence: Object.freeze(["instance", "input"]),
 });
 export const KERNEL_CONTROLS = Object.freeze([

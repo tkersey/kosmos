@@ -60,7 +60,14 @@ fn agreement(host: *Host, prepared: boundary.Prepared, sequence: u64) !Certifica
     defer host.discardResident(resident) catch @panic("agreement resident");
     const record = try armedRecord(host, resident, sequence);
     defer a.free(record);
-    const replayed = try Certification.replay(host, prepared, a, record, std.math.maxInt(u64));
+    const replayed = try Certification.replay(
+        host,
+        prepared,
+        a,
+        record,
+        std.math.maxInt(u64),
+        null,
+    );
     const verdict = replayed.verdict.?;
     try std.testing.expect(verdict == .agreement);
     return verdict.agreement.pair.?;
@@ -100,7 +107,14 @@ test "an injected ahead-of-time discrepancy mints exactly one fence and later re
     defer a.free(record);
     const altered = try flipped(record);
     defer a.free(altered);
-    const replayed = try Certification.replay(host, prepared, a, altered, std.math.maxInt(u64));
+    const replayed = try Certification.replay(
+        host,
+        prepared,
+        a,
+        altered,
+        std.math.maxInt(u64),
+        null,
+    );
     const verdict = replayed.verdict.?;
     try std.testing.expect(verdict == .mismatch);
     try std.testing.expectEqualSlices(u8, &fixed(), &verdict.mismatch.pair.?.compiler);

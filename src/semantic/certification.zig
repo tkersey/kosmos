@@ -45,6 +45,26 @@ pub const Result = union(enum) {
     pumped: Pumped,
 };
 pub const Step = struct { input: Input, grant: ?u64, work: u64, result: Result };
+pub const Kind = std.meta.Tag(protocol.Outcome);
+pub const Measured = struct { step: u64, grant: ?u64, work: u64, result: Result, kind: ?Kind };
+pub const Binding = struct { capture: Digest, key: Key };
+pub const Position = struct { next: u64, steps: u64 };
+pub const Measurement = struct {
+    binding: Binding,
+    end: ?End,
+    next: u64,
+    steps: []Measured,
+    count: usize,
+
+    pub fn measured(self: *const Measurement) []const Measured {
+        return self.steps[0..self.count];
+    }
+
+    pub fn release(self: *Measurement, output: std.mem.Allocator) void {
+        output.free(self.steps);
+        self.* = undefined;
+    }
+};
 pub const Record = struct {
     contract: []const u8,
     key: Key,
@@ -258,6 +278,21 @@ pub fn published(
     } };
 }
 
+pub fn outcomeKind(encoded: []const u8) error{InvalidState}!Kind {
+    if (encoded.len <= data.wire.header_length) return error.InvalidState;
+    var reader: data.wire.Reader = .{ .input = encoded, .position = data.wire.header_length };
+    const tag = reader.natural() catch return error.InvalidState;
+    return std.enums.fromInt(Kind, tag) orelse error.InvalidState;
+}
+
+fn publicationKind(publication: *const residents.Publication) error{InvalidState}!Kind {
+    return switch (publication.outcome) {
+        .record => |record| std.meta.activeTag(record.record),
+        .encoded => |bytes| outcomeKind(bytes),
+        .buffer => |bytes| outcomeKind(bytes),
+    };
+}
+
 pub fn pumped(scratch: std.mem.Allocator, progress: *const runtime.Session.Pump) !Result {
     return .{ .pumped = switch (progress.*) {
         .suspended => .suspended,
@@ -284,8 +319,36 @@ pub const ReplayAuthority = struct {
     verify: *const fn (*anyopaque, Digest) error{UnauthorizedCapsule}!void,
 };
 
-pub const Replayed = struct { verdict: ?Verdict, work: u64 };
-pub const Advanced = struct { verdict: ?Verdict, work: u64, slice_work: u64 };
+pub const Replayed = struct { verdict: ?Verdict, work: u64, measurement: ?Measurement };
+pub const Advanced = struct {
+    verdict: ?Verdict,
+    work: u64,
+    slice_work: u64,
+    binding: Binding,
+    end: ?End,
+    next: u64,
+    measured: usize,
+};
+
+const Sink = struct {
+    storage: ?[]Measured,
+    count: usize = 0,
+
+    fn full(self: *const Sink) bool {
+        const storage = self.storage orelse return false;
+        return self.count == storage.len;
+    }
+
+    fn slot(self: *Sink, local: *Measured) *Measured {
+        const storage = self.storage orelse return local;
+        assert(self.count < storage.len);
+        return &storage[self.count];
+    }
+
+    fn settle(self: *Sink) void {
+        if (self.storage != null) self.count += 1;
+    }
+};
 
 pub const Job = struct {
     allocator: std.mem.Allocator,
@@ -298,6 +361,7 @@ pub const Job = struct {
 
     record_digest: ?Digest = null,
     verdict: ?Verdict = null,
+    end: ?End = null,
     invalid: bool = false,
 
     fn decode(a: std.mem.Allocator, source: *const runtime.Prepared, bytes: []const u8) !Job {
@@ -405,26 +469,41 @@ pub const Job = struct {
         return @min(step.grant orelse std.math.maxInt(u64), estimated);
     }
 
-    pub fn advance(self: *Job, budget: u64) !Advanced {
+    pub fn position(self: *const Job) !Position {
+        if (self.invalid) return error.InvalidState;
+        return .{ .next = self.next, .steps = self.record.value.steps.len };
+    }
+
+    pub fn advance(self: *Job, budget: u64, storage: ?[]Measured) !Advanced {
         if (self.invalid) return error.InvalidState;
         errdefer self.invalid = true;
         const steps = self.record.value.steps;
+        var sink: Sink = .{ .storage = storage };
         var left = budget;
         var spent: u64 = 0;
         while (self.verdict == null and self.next < steps.len and left > 0) {
             const step = steps[self.next];
+            if (step.result != .physical and sink.full()) break;
             const bound = try self.nextWork();
             if (left < budget and bound > left) break;
-            const work = try self.advanceStep(step, bound);
+            const work = try self.advanceStep(step, bound, &sink);
             spent = try std.math.add(u64, spent, work);
             left -|= @max(1, work);
         }
         if (self.verdict == null and self.next == steps.len) self.verdict = try self.finish();
         if (self.verdict != null) self.invalid = true;
-        return .{ .verdict = self.verdict, .work = self.used, .slice_work = spent };
+        return .{
+            .verdict = self.verdict,
+            .work = self.used,
+            .slice_work = spent,
+            .binding = .{ .capture = self.record_digest.?, .key = self.record.value.key },
+            .end = self.end,
+            .next = self.next,
+            .measured = sink.count,
+        };
     }
 
-    fn advanceStep(self: *Job, step: Step, bound: u64) !u64 {
+    fn advanceStep(self: *Job, step: Step, bound: u64, sink: *Sink) !u64 {
         if (step.result == .physical) {
             self.next += 1;
             return 0;
@@ -435,8 +514,10 @@ pub const Job = struct {
         const limited = step.grant == null or bound < step.grant.?;
         const before = if (limited) try self.resident.replayState(arena) else null;
         var fuel: Fuel = .{ .remaining = bound, .missing_grant = step.grant == null };
-        const actual = try execute(&self.resident, arena, step.input, &fuel);
-        if (limited and fuel.work == bound and interrupted(actual)) {
+        var local: Measured = undefined;
+        const measured = sink.slot(&local);
+        try self.measure(arena, step, &fuel, measured);
+        if (limited and fuel.work == bound and interrupted(measured.result)) {
             if (bound == std.math.maxInt(u64)) return error.Overflow;
             self.resident.discard();
             self.resident = try residents.Resident.restoreReplayState(
@@ -445,8 +526,27 @@ pub const Job = struct {
                 before.?,
             );
             self.trial = @max(1, bound *| 2);
-        } else self.completeStep(step, actual, fuel.work);
+        } else self.settle(step, measured, sink);
         return fuel.work;
+    }
+
+    fn measure(
+        self: *Job,
+        arena: std.mem.Allocator,
+        step: Step,
+        fuel: *Fuel,
+        out: *Measured,
+    ) !void {
+        out.* = .{
+            .step = self.next,
+            .grant = step.grant,
+            .work = 0,
+            .result = .begun,
+            .kind = null,
+        };
+        try execute(&self.resident, arena, step.input, fuel, out);
+        out.work = fuel.work;
+        assert(out.result != .physical);
     }
 
     fn interrupted(actual: Result) bool {
@@ -457,11 +557,13 @@ pub const Job = struct {
         };
     }
 
-    fn completeStep(self: *Job, step: Step, actual: Result, work: u64) void {
-        self.used +|= work;
-        if (compare(step, actual, work)) |field| self.verdict = self.mismatch(self.next, field);
+    fn settle(self: *Job, step: Step, measured: *const Measured, sink: *Sink) void {
+        assert(measured.step == self.next);
+        self.used +|= measured.work;
+        if (compare(step, measured)) |field| self.verdict = self.mismatch(self.next, field);
         self.next += 1;
         self.trial = null;
+        sink.settle();
     }
 
     pub fn once(
@@ -469,28 +571,47 @@ pub const Job = struct {
         source: *const runtime.Prepared,
         bytes: []const u8,
         budget: u64,
+        measure_output: ?std.mem.Allocator,
     ) !Replayed {
         var job = try decode(a, source, bytes);
         defer job.discard();
-        const verdict = try job.run(budget);
-        return .{ .verdict = verdict, .work = job.used };
+        const begun = try job.begin();
+        const output = measure_output orelse {
+            var sink: Sink = .{ .storage = null };
+            const verdict = begun orelse try job.run(budget, &sink);
+            return .{ .verdict = verdict, .work = job.used, .measurement = null };
+        };
+        const length = if (begun == null) job.record.value.steps.len else 0;
+        const storage = try output.alloc(Measured, length);
+        errdefer output.free(storage);
+        var sink: Sink = .{ .storage = storage };
+        const verdict = begun orelse try job.run(budget, &sink);
+        return .{ .verdict = verdict, .work = job.used, .measurement = .{
+            .binding = .{ .capture = digest(bytes), .key = job.record.value.key },
+            .end = job.end,
+            .next = job.next,
+            .steps = storage,
+            .count = sink.count,
+        } };
     }
 
-    fn run(self: *Job, budget: u64) !?Verdict {
-        if (try self.begin()) |verdict| return verdict;
+    fn run(self: *Job, budget: u64, sink: *Sink) !?Verdict {
         const steps = self.record.value.steps;
         while (self.next < steps.len) {
             if (self.used >= budget) return null;
-            const index = self.next;
-            self.next += 1;
-            const step = steps[index];
-            if (step.result == .physical) continue;
+            const step = steps[self.next];
+            if (step.result == .physical) {
+                self.next += 1;
+                continue;
+            }
             var scratch = std.heap.ArenaAllocator.init(self.allocator);
             defer scratch.deinit();
             var fuel: Fuel = .{ .remaining = step.grant };
-            const actual = try execute(&self.resident, scratch.allocator(), step.input, &fuel);
-            self.used +|= fuel.work;
-            if (compare(step, actual, fuel.work)) |field| return self.mismatch(index, field);
+            var local: Measured = undefined;
+            const measured = sink.slot(&local);
+            try self.measure(scratch.allocator(), step, &fuel, measured);
+            self.settle(step, measured, sink);
+            if (self.verdict) |verdict| return verdict;
         }
         return try self.finish();
     }
@@ -503,6 +624,7 @@ pub const Job = struct {
             if (physical(err)) return err;
             return self.mismatch(record.steps.len, .end);
         };
+        self.end = actual;
         if (!std.meta.eql(actual, capture.closed)) return self.mismatch(record.steps.len, .end);
         return .{ .agreement = .{
             .key = record.key,
@@ -544,35 +666,39 @@ fn execute(
     a: std.mem.Allocator,
     input: Input,
     fuel: *Fuel,
-) !Result {
+    out: *Measured,
+) !void {
     switch (input) {
         .publish => |value| {
             var publication = resident.publishWithFuel(.{ .encoded = a }, value.control, .{
                 .quantum = value.quantum,
                 .checkpoint = value.checkpoint,
-            }, fuel) catch |err| return refusal(a, err);
+            }, fuel) catch |err| return refusal(err, out);
             defer publication.deinit();
-            return published(a, &publication);
+            out.kind = try publicationKind(&publication);
+            out.result = try published(a, &publication);
         },
         .begin => |value| {
             resident.beginAdvanceWithFuel(value.control, value.quantum, fuel) catch |err|
-                return refusal(a, err);
-            return .begun;
+                return refusal(err, out);
+            out.result = .begun;
         },
         .pump => {
-            var progress = resident.pumpWithFuel(fuel) catch |err| return refusal(a, err);
+            var progress = resident.pumpWithFuel(fuel) catch |err| return refusal(err, out);
             defer progress.deinit();
-            return pumped(a, &progress);
+            out.result = try pumped(a, &progress);
         },
     }
 }
 
-fn refusal(a: std.mem.Allocator, err: anyerror) !Result {
+fn refusal(err: anyerror, out: *Measured) !void {
     if (physical(err)) return err;
-    return failure(a, err);
+    out.result = .{ .refused = @errorName(err) };
 }
 
-fn compare(expected: Step, actual: Result, work: u64) ?Field {
+fn compare(expected: Step, measured: *const Measured) ?Field {
+    const actual = measured.result;
+    const work = measured.work;
     if (std.meta.activeTag(expected.result) != std.meta.activeTag(actual)) return .result;
     switch (expected.result) {
         .refused => |name| if (!std.mem.eql(u8, name, actual.refused)) return .result,

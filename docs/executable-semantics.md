@@ -682,6 +682,24 @@ continue from that boundary. The cumulative work counts completed record steps.
 The slice transition count includes interrupted trials. CPU time for decoding,
 hashing, allocation, restoration and individual transitions varies with the input.
 
+Replay can return what it measured. `advanceReplay` takes optional caller storage
+for `Measured` records and `replay` takes an optional allocator. Each completed
+non-physical step writes one record before Kosmos compares it, and the comparison
+reads that record, so a mismatch at step k returns exactly the operand that
+disagreed. A record holds the step index, its captured grant, the measured base
+work, the result digests and, for a publication, the outcome kind read from the
+head of the bytes whose digest is the outcome. Refusal names are static error
+names and outlive the job. Captured physical steps and abandoned trials give no
+record. A call stops at a step boundary when its storage is full; storage of at
+least `steps - next` from `replayPosition` never ends a call early, so measuring
+with that room leaves the verdict, work, slicing and cursor unchanged. Every
+result carries the binding (capture digest and attempt key), the measured end
+once `finish` reads it, and `next`, the position after the call; the ranges of
+successive calls tile the capture. One-shot replay allocates one exact-size
+array after `begin`, which the caller releases. The wasm kernel appends the
+measurement after the 130-byte verdict when `measure` is 1 and refuses other
+values above 0.
+
 `saveReplay` encodes the replay resident, its metadata and the verified prefix.
 `restoreReplay` checks the prepared guest, interpreter and full record identity.
 Its authority callback must verify the cursor digest against the authenticated
