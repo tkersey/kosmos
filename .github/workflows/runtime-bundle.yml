@@ -65,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [sessions, session-ownership, source-regressions, native, native-driver, root-heap, native-recovery, specialization, recovery-specialization, publication, source, source-second, portable, browser, consumer, direct, direct-generated, compiled, compiled-lockstep, ahead, ahead-corpus, ahead-approval, lockstep, lockstep-second, lockstep-third]
+        lane: [sessions, session-ownership, source-regressions, native, native-driver, root-heap, native-recovery, specialization, recovery-specialization, publication, source, source-second, portable, browser, consumer, direct, direct-generated, compiled-first, compiled-second, compiled-third, compiled-fourth, compiled-lockstep, ahead-corpus, lockstep, lockstep-second, lockstep-third]
         include:
           - {lane: sessions, build: build-session-check -Dsession-group=behavior, tests: 58}
           - {lane: session-ownership, build: build-session-check -Dsession-group=ownership, tests: 17}
@@ -84,20 +84,21 @@ jobs:
           - {lane: consumer, build: emit-native-input}
           - {lane: direct, build: check-direct -Ddirect-group=fixed}
           - {lane: direct-generated, build: check-direct -Ddirect-group=generated}
-          - {lane: compiled, build: check-compiled}
+          - {lane: compiled-first, build: check-compiled -Dcompiled-group=first, related: compiled-second}
+          - {lane: compiled-second, build: check-compiled -Dcompiled-group=second, related: compiled-first}
+          - {lane: compiled-third, build: check-compiled -Dcompiled-group=third, related: compiled-first}
+          - {lane: compiled-fourth, build: check-compiled -Dcompiled-group=fourth, related: compiled-first}
           - {lane: compiled-lockstep, build: check-compiled-lockstep}
-          - {lane: ahead, build: check-ahead-root}
           - {lane: ahead-corpus, build: check-ahead-corpus}
-          - {lane: ahead-approval, build: check-ahead-approval}
           - {lane: lockstep, build: check-lockstep-portable -Dsource-group=first}
           - {lane: lockstep-second, build: check-lockstep-portable -Dsource-group=second}
           - {lane: lockstep-third, build: check-lockstep-portable -Dsource-group=third}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    env:
+    env: &lane-env
       KOSMOS_HOST_TARGET: x86_64-linux.5.10...7.2-gnu.2.31
       KOSMOS_CACHE_SAVE: ${{ github.ref == 'refs/heads/main' || github.event.pull_request.head.repo.full_name == github.repository }}
-    steps:
+    steps: &lane-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -135,10 +136,10 @@ jobs:
           key: ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane }}/${{ hashFiles('build.zig.zon', 'build-profile.json') }}-${{ github.run_id }}-${{ github.run_attempt }}-checked
           restore-keys: |
             ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane }}/${{ hashFiles('build.zig.zon', 'build-profile.json') }}-
-            ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane == 'native-recovery' && 'native-driver' || matrix.lane == 'native-driver' && 'native' || (matrix.lane == 'publication' || matrix.lane == 'recovery-specialization' || matrix.lane == 'root-heap') && 'specialization' || matrix.lane }}/${{ hashFiles('build.zig.zon', 'build-profile.json') }}-
+            ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.related || matrix.lane == 'native-recovery' && 'native-driver' || matrix.lane == 'native-driver' && 'native' || (matrix.lane == 'publication' || matrix.lane == 'recovery-specialization' || matrix.lane == 'root-heap') && 'specialization' || matrix.lane }}/${{ hashFiles('build.zig.zon', 'build-profile.json') }}-
             ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane == 'source' && 'source-second' || matrix.lane == 'lockstep-third' && 'lockstep-second' || matrix.lane == 'direct-generated' && 'direct' || matrix.lane }}/${{ hashFiles('build.zig.zon', 'build-profile.json') }}-
             ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane }}/
-            ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane == 'browser' && 'portable' || (matrix.lane == 'publication' || matrix.lane == 'recovery-specialization' || matrix.lane == 'root-heap') && 'specialization' || matrix.lane }}/
+            ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.related || matrix.lane == 'browser' && 'portable' || (matrix.lane == 'publication' || matrix.lane == 'recovery-specialization' || matrix.lane == 'root-heap') && 'specialization' || matrix.lane }}/
       - name: Record native compiler and restored target identities
         if: startsWith(matrix.lane, 'native') || matrix.lane == 'source'
         continue-on-error: true
@@ -365,6 +366,22 @@ jobs:
         with:
           path: .zig-cache.saved
           key: ${{ env.KOSMOS_CACHE_PREFIX }}/${{ matrix.lane }}/${{ hashFiles('build.zig.zon', 'build-profile.json') }}-${{ github.run_id }}-${{ github.run_attempt }}-checked
+  qualify-unbudgeted:
+    name: Qualify outside the budget / ${{ matrix.lane }}
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [ahead, ahead-approval, compiled-executors]
+        # The lane steps are shared with `qualify`, so this matrix names every property
+        # they read; `tests: 0` selects no session fixture check.
+        include:
+          - {lane: ahead, build: check-ahead-root, tests: 0}
+          - {lane: ahead-approval, build: check-ahead-approval, tests: 0}
+          - {lane: compiled-executors, build: check-compiled -Dcompiled-group=executors, related: compiled-first, tests: 0}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env: *lane-env
+    steps: *lane-steps
   runtime-complete:
     name: Runtime qualification budget
     needs: qualify
@@ -393,23 +410,25 @@ jobs:
           test "$elapsed" -le 600
   complete:
     name: Complete qualification
-    needs: [tiger-style, runtime-complete, compiled-exhaustive]
+    needs: [tiger-style, runtime-complete, compiled-exhaustive, qualify-unbudgeted]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require TigerStyle, bounded runtime qualification and the exhaustive mutation
+      - name: Require TigerStyle, bounded runtime qualification and the lanes outside the budget
         env:
           TIGER_STYLE: ${{ needs.tiger-style.result }}
           QUALIFICATION: ${{ needs.runtime-complete.result }}
           EXHAUSTIVE: ${{ needs.compiled-exhaustive.result }}
+          UNBUDGETED: ${{ needs.qualify-unbudgeted.result }}
         run: |
           test "$TIGER_STYLE" = success
           test "$QUALIFICATION" = success
           test "$EXHAUSTIVE" = success
+          test "$UNBUDGETED" = success
   cache-retention:
     name: Keep one compiler cache per lane and CPU
-    needs: qualify
+    needs: [qualify, qualify-unbudgeted]
     if: ${{ always() && (github.ref == 'refs/heads/main' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5

@@ -159,6 +159,7 @@ fn configureCompileOnly(b: *std.Build) void {
 const SessionGroup = enum { behavior, ownership, regressions };
 const SourceGroup = enum { first, second, third };
 const DirectGroup = enum { fixed, generated };
+const CompiledGroup = enum { first, second, third, fourth, executors };
 const FixtureProfile = enum { full, prepared_only };
 
 const Options = struct {
@@ -171,6 +172,7 @@ const Options = struct {
     session_group: ?SessionGroup,
     source_group: ?SourceGroup,
     direct_group: ?DirectGroup,
+    compiled_group: ?CompiledGroup,
     fixture_profile: FixtureProfile,
     economy_workload: ?[]const u8,
     input_capacity: usize,
@@ -277,6 +279,7 @@ fn configureOptions(b: *std.Build) Options {
         .session_group = groups.session,
         .source_group = groups.source,
         .direct_group = groups.direct,
+        .compiled_group = groups.compiled,
         .fixture_profile = fixture_profile,
         .economy_workload = economy_workload,
         .input_capacity = capacities.input_capacity,
@@ -294,6 +297,7 @@ const Groups = struct {
     session: ?SessionGroup,
     source: ?SourceGroup,
     direct: ?DirectGroup,
+    compiled: ?CompiledGroup,
 };
 
 fn configureGroups(b: *std.Build) Groups {
@@ -312,6 +316,11 @@ fn configureGroups(b: *std.Build) Groups {
             DirectGroup,
             "direct-group",
             "Select the fixed or the generated direct realization tests (default: both)",
+        ),
+        .compiled = b.option(
+            CompiledGroup,
+            "compiled-group",
+            "Run one part of the compiled executor tests (default: the whole binary at once)",
         ),
     };
 }
@@ -1448,7 +1457,9 @@ fn configureCompiled(
         "Mutate every record field and table extent of the W6 guest KCI",
     ).dependOn(&run_exhaustive.step);
     const check = b.step("check-compiled", "Check the compiled base executor against the base");
-    check.dependOn(&run.step);
+    const part = if (options.compiled_group) |group| compiledPart(b, group, tests) else &run.step;
+    check.dependOn(part);
+    const companions = (options.compiled_group orelse compiled_companions) == compiled_companions;
     const typings = b.addTest(.{ .root_module = publication.sources(b, "test_typings.zig") });
     typings.root_module.addAnonymousImport("horos_blob_fixtures", .{
         .root_source_file = dependencies.source.path(b, "test/v2/blob_fixtures.zig"),
@@ -1461,8 +1472,10 @@ fn configureCompiled(
         "Run admitted one-instruction typings on base, compiled, direct and core lanes",
     );
     check_typings.dependOn(&run_typings.step);
-    check.dependOn(check_typings);
-    check.dependOn(meteredPublicationWasm(b, options, dependencies, wasm_modules, publication));
+    if (companions) check.dependOn(check_typings);
+    if (companions) check.dependOn(
+        meteredPublicationWasm(b, options, dependencies, wasm_modules, publication),
+    );
     const triple = publication.sources(b, "test_compiled_lockstep.zig");
     const lockstep = b.addTest(.{ .root_module = triple });
     const run_lockstep = b.addRunArtifact(lockstep);
@@ -1471,7 +1484,8 @@ fn configureCompiled(
         "check-compiled-lockstep",
         "Check core, compiled and direct in three-way lockstep on the packaged core",
     ).dependOn(&run_lockstep.step);
-    check.dependOn(configureNatives(b, options, dependencies, publication, runtime_modules));
+    const natives = configureNatives(b, options, dependencies, publication, runtime_modules);
+    if (companions) check.dependOn(natives);
 }
 
 fn configureNatives(
@@ -1511,6 +1525,56 @@ fn configureNatives(
     const check = b.step("check-natives", "Check natives qualification, manifest and binding");
     check.dependOn(&run.step);
     return check;
+}
+
+const CompiledPart = struct { groups: []const CompiledGroup, prefix: []const u8 };
+
+/// Each test of the compiled executor binary belongs to the entry with the longest prefix
+/// of its name; an entry naming several groups deals its tests to them in turn. The
+/// executors group is the mixed-executor sweep, which CI runs outside the runtime budget.
+const compiled_parts = [_]CompiledPart{
+    .{ .groups = &.{.first}, .prefix = "" },
+    .{ .groups = &.{.executors}, .prefix = "src.compiled.executor_tests." },
+    .{
+        .groups = &.{ .first, .second, .third, .fourth },
+        .prefix = "src.compiled.lineage_tests.",
+    },
+    .{ .groups = &.{.second}, .prefix = "src.compiled.w6_tests." },
+    .{ .groups = &.{.second}, .prefix = "src.compiled.fuzz_tests." },
+    .{ .groups = &.{.second}, .prefix = "src.compiled.session_tests." },
+    .{ .groups = &.{.second}, .prefix = "src.compiled.lineage_lifetime_tests." },
+    .{ .groups = &.{.third}, .prefix = "src.compiled.replay_outcome_tests." },
+    .{ .groups = &.{.third}, .prefix = "src.compiled.certification_tests." },
+    .{ .groups = &.{.third}, .prefix = "src.compiled.verify_tests." },
+    .{ .groups = &.{.third}, .prefix = "src.compiled.capacity_tests." },
+    .{ .groups = &.{.third}, .prefix = "src.compiled.guest_tests." },
+    .{ .groups = &.{.fourth}, .prefix = "src.compiled.checks_tests." },
+    .{ .groups = &.{.fourth}, .prefix = "src.compiled.plan_tests." },
+};
+
+/// The group that also runs check-compiled's typings, metered wasm and natives checks.
+const compiled_companions: CompiledGroup = .first;
+
+fn compiledPart(
+    b: *std.Build,
+    group: CompiledGroup,
+    tests: *std.Build.Step.Compile,
+) *std.Build.Step {
+    const part = b.addSystemCommand(&.{"node"});
+    part.addFileArg2(b.path("test/current/compiled_part.mjs"), .{});
+    part.addFileArg2(tests.getEmittedBin(), .{ .make_absolute = true });
+    part.addArg(@tagName(group));
+    for (compiled_parts) |entry| {
+        var groups: std.ArrayList(u8) = .empty;
+        for (entry.groups, 0..) |dealt, index| {
+            if (index != 0) groups.append(b.allocator, '+') catch @panic("OOM");
+            groups.appendSlice(b.allocator, @tagName(dealt)) catch @panic("OOM");
+        }
+        part.addArg(b.fmt("{s}={s}", .{ groups.items, entry.prefix }));
+    }
+    // Inherited output keeps the tests' own stderr when one fails.
+    part.has_side_effects = true;
+    return &part.step;
 }
 
 const lineage_sweeps = [_][]const u8{

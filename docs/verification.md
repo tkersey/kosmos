@@ -2,11 +2,30 @@
 
 [TigerStyle](https://github.com/tkersey/kosmos/blob/main/docs/tiger-style.md) adds a concurrent development-source gate. Its native
 auditor self-tests and full-source audit of the committed candidate must pass
-along with all existing runtime qualification lanes. `Complete qualification` requires both results
-and the `Compiled exhaustive mutation` job.
-Runtime qualification retains its 600-second workflow budget; TigerStyle and the
-exhaustive mutation job are exempt from that budget and have independent 10- and
-30-minute job timeouts.
+along with all existing runtime qualification lanes. `Complete qualification` requires both results,
+the `Compiled exhaustive mutation` job and every `Qualify outside the budget / ` lane.
+
+Runtime qualification retains its single 600-second workflow budget: `Runtime
+qualification budget` requires every `Qualify / ` lane to have succeeded within 600
+seconds of the run attempt's start. These jobs are required but outside that budget:
+
+| Job | Runs | Time limit |
+| --- | --- | --- |
+| `TigerStyle` | the source gate above | 10 minutes |
+| `Compiled exhaustive mutation` | `check-compiled-exhaustive` | 30 minutes |
+| `Qualify outside the budget / ahead` | `check-ahead-root` | 20 minutes |
+| `Qualify outside the budget / ahead-approval` | `check-ahead-approval` | 20 minutes |
+| `Qualify outside the budget / compiled-executors` | `check-compiled -Dcompiled-group=executors` | 20 minutes |
+
+The two ahead-of-time lanes are outside the budget because each is one compilation
+longer than the budget on a hosted runner (850 s and 790 s in run 47114075922), which no
+split can shorten. The third lane runs the compiled tier's mixed-executor sweep
+(`src/compiled/executor_tests.zig`). Requiring them, as the exhaustive mutation job is
+required, keeps every check on every run without lengthening the budget for the lanes
+that fit it. They run the same
+steps, compiler cache keys and cache saves as the budgeted lanes; only the budget gate
+does not wait for them, and their 20-minute job limit is their only time limit.
+`check-ahead-corpus` stays in the budget.
 
 The native roots preserve the evaluator and language contracts:
 
@@ -15,6 +34,20 @@ The native roots preserve the evaluator and language contracts:
   comparison. `check-compiled-exhaustive` mutates every record field of the W6
   guest's KCI in its own CI job outside the 600-second budget. The [compiled executor checks](compiled-base.md)
   give the allocation, fuel and mutation coverage.
+- `check-compiled -Dcompiled-group=<part>` runs one of five parts of `check-compiled`'s
+  test binary: `first`, `second`, `third` and `fourth` in the budget and `executors`
+  outside it. Every part builds the binary that `check-compiled` alone runs, and
+  `test/current/compiled_part.mjs` runs the part's tests over Zig's test-runner
+  protocol. The parts come from `compiled_parts` in `build.zig`: each test belongs to
+  the entry with the longest prefix of its name (the empty prefix of `first` takes every
+  test no other entry names), and an entry naming several parts deals its tests to them
+  in turn in the binary's order, as the lineage tests are dealt to the four budgeted
+  parts. Before running anything, every part lists the binary's tests, derives the
+  whole assignment and fails unless each test has exactly one part and every prefix
+  selects a test; it prints how many tests each part holds (96, 62, 44, 32 and 6 of the
+  240 at this split). `first` also runs `check-typings`, the metered wasm publication
+  and `check-natives`. Without the option, `check-compiled` runs the whole binary at
+  once as before. CI runs every part; a new `CompiledGroup` member needs its own lane.
 - `check-ahead-root`, `check-ahead-corpus` and `check-ahead-approval`: the [ahead-of-time form](compiled-base.md#ahead-of-time-form) of the packaged root against T, of the compiled fuzz corpus against base and T, and of an unapproved and an approved root in the shipped plain form.
 - `check-storage`: current base storage and allocation contracts.
 - `check-native`: shared native source/session/restore checks and storage tests.
@@ -528,7 +561,9 @@ is cached. An independent native-consumer lane builds only its Horos-authored
 input producer and the extracted public package, without compiling the optional
 ABI fixture peer. Compiler caches may reuse content across dependency-lock changes.
 Cache lookup prefers the same lane and lock, then a related lane with the same lock,
-then the same lane or its related lane across dependency-lock changes. Zig's input
+then the same lane or its related lane across dependency-lock changes. A matrix entry may
+name its related lane with `related`: the compiled parts name another part, since every
+part builds the same test binary. Zig's input
 hashes and the dependency admission guards remain authoritative; a cache hit never
 replaces test execution.
 Hosted lanes build host tools, the evaluator emitter and native tests for
@@ -745,8 +780,9 @@ bounded only by its own limit, and `track`, the stage, the compile save, `unstag
 the admission run whenever every earlier step succeeded or was tolerated. The only times
 a cache step measures are its own: `stop()`'s 10 s deadline and how long a killed step
 ran. The runtime budget gate's 600 s, measured from
-the start of the run attempt, is the only pass/fail time limit. Each lane's job carries
-`timeout-minutes: 20` only as a backstop against a runaway step: a lane still running
+the start of the run attempt, is the only pass/fail time limit of the budgeted lanes. Each
+budgeted lane's job carries `timeout-minutes: 20` only as a backstop against a runaway
+step: a lane still running
 after 600 s already fails its attempt's gate, and the gate passes a later attempt only
 when that attempt ran every lane itself, so the limit decides no attempt's outcome and
 leaves passing attempts unchanged. Cache work counts against the gate like any other
@@ -893,16 +929,18 @@ The other lanes use `-Dpackaged-runtime=true` to authenticate the exact shipped
 artifact whose source correspondence the native semantic lane checks. All lanes
 retain full runtime artifact and guest-state admission.
 Matching compiler artifacts are restored and missing inputs are rebuilt; every
-selected test still executes. Every runtime lane's job has a 20-minute limit, only a
-backstop against a runaway step. The runtime budget gate first lists its own run
+selected test still executes. Every budgeted lane's job has a 20-minute limit, only a
+backstop against a runaway step; for a lane outside the budget the same limit is its only
+time limit. The runtime budget gate first lists its own run
 attempt's jobs. GitHub lists a job that a rerun of only the failed jobs, or of one job,
 did not run again under the new attempt's number but with its original start time,
 which precedes the attempt's start. The gate therefore fails, telling the maintainer to
 re-run all jobs, when any `Qualify / ` job started before its attempt or none is listed;
 otherwise it checks elapsed time from the attempt's start against 600 seconds without
-waiting for TigerStyle or the exhaustive mutation job. The terminal gate requires the
-bounded runtime qualification and both exempt jobs to succeed. The 600-second gate is the
-only pass/fail time gate; no cache limit decides qualification. The 20 s limits
+waiting for TigerStyle, the exhaustive mutation job or the lanes outside the budget,
+whose job names do not start with `Qualify / `. The terminal gate requires the bounded
+runtime qualification and every exempt job to succeed. The 600-second gate is the only
+pass/fail time gate of the budgeted lanes; no cache limit decides qualification. The 20 s limits
 `tools/zig-cache.sh` sets on its own steps and `stop()`'s deadline end only cache work:
 after either fires, no later step in that job saves a compiler cache. The one-minute
 timeouts of the restore and of the compile save end only that action, not the job's
