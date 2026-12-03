@@ -76,7 +76,7 @@ test "the core and compiler digests are Kosmos 10.0.0's on every target" {
     try expectHex("bc3bedf91eccef630784ba8725e2ea51009f8b29acea08825b133e2bb4a88ce7", artifact);
     const horos = @import("compiler_options").horos_package;
     try std.testing.expectEqualStrings(
-        "horos-9.0.0-flclaKj_XwDb_3WCXnbI0xGjeKz9bLLktbKPbyreQR4F",
+        "horos-9.0.0-flclaAocYACbKaGyQz0Nmq36XpoBbGXdrnAUegDZPnyg",
         horos,
     );
     const compiler = identity.over(core, &identity.embedded, horos, "");

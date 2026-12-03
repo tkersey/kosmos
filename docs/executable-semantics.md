@@ -762,7 +762,7 @@ root of both public modules: `kosmos` and, built over the checked compiler,
 `kosmos_recovery`, whose differences the
 [host API reference](host-api.md#kosmos_recovery) lists. The package also exports its shared Horos modules,
 `horos` and `horos_data`.
-Kosmos 10.0.x binds Horos 9.0.0 (commit `444e628`) by hash. Kosmos 9.x changes the pin only when
+Kosmos 10.0.x binds Horos 9.0.0 (commit `b5e28c1`) by hash. Kosmos 9.x changes the pin only when
 the [Horos declarations reachable from stable positions](host-api.md#horos-declarations-in-stable-positions) stay unchanged.
 The reference names every declaration with its exact type, field
 defaults and errors, and `check-host-api` fails when it differs from the

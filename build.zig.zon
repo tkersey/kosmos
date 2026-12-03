@@ -4,8 +4,8 @@
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0xda7fbe49074dc2bd,
     .horos_recovery = .{
-        .url = "https://github.com/tkersey/horos/archive/444e628ee61be62748a316c2f5fb6f95630df045.tar.gz",
-        .hash = "horos-9.0.0-flclaKj_XwDb_3WCXnbI0xGjeKz9bLLktbKPbyreQR4F",
+        .url = "https://github.com/tkersey/horos/archive/b5e28c17fc54861e24f3b03f3e2242400a35ac70.tar.gz",
+        .hash = "horos-9.0.0-flclaAocYACbKaGyQz0Nmq36XpoBbGXdrnAUegDZPnyg",
     },
     .horos_historical = .{
         .url = "https://github.com/tkersey/horos/archive/d79310bb9a75f6693828ca2a4af0b6bacac8475a.tar.gz",
@@ -13,8 +13,8 @@
     },
     .dependencies = .{
         .horos = .{
-            .url = "https://github.com/tkersey/horos/archive/444e628ee61be62748a316c2f5fb6f95630df045.tar.gz",
-            .hash = "horos-9.0.0-flclaKj_XwDb_3WCXnbI0xGjeKz9bLLktbKPbyreQR4F",
+            .url = "https://github.com/tkersey/horos/archive/b5e28c17fc54861e24f3b03f3e2242400a35ac70.tar.gz",
+            .hash = "horos-9.0.0-flclaAocYACbKaGyQz0Nmq36XpoBbGXdrnAUegDZPnyg",
             .lazy = true,
         },
     },

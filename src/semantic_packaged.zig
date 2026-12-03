@@ -3,7 +3,7 @@
 //! These fingerprints select that checked content; they are not derivation proof.
 const std = @import("std");
 pub const bytes = @embedFile("semantic-core.kar");
-pub const horos_package = "horos-9.0.0-flclaKj_XwDb_3WCXnbI0xGjeKz9bLLktbKPbyreQR4F";
+pub const horos_package = "horos-9.0.0-flclaAocYACbKaGyQz0Nmq36XpoBbGXdrnAUegDZPnyg";
 pub const source_sha256 = "3694c1c9a30c496459037140cfea64091056254c81890f44bde5897c9c8ba9d6";
 pub const artifact_sha256 = "bc3bedf91eccef630784ba8725e2ea51009f8b29acea08825b133e2bb4a88ce7";
 

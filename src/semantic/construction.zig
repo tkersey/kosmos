@@ -1051,10 +1051,22 @@ fn checkDecoded(
         fold.policy.static_scopes,
         scopes,
     });
-    for (decoded.fresh, stored.steps.len - decoded.fresh.len..) |step, index| {
-        const spent = try fold.advance(step_storage, scratch, step);
+    var catalogs: [2]RecycledArena = @splat(RecycledArena.init(arena.child_allocator));
+    defer for (&catalogs) |*catalog| catalog.deinit();
+    const shared = stored.steps.len - decoded.fresh.len;
+    for (decoded.fresh, 0..) |step, index| {
+        const catalog = if (index + 1 == decoded.fresh.len) scratch else recycled: {
+            const next = &catalogs[index % catalogs.len];
+            next.recycle();
+            break :recycled next.allocator();
+        };
+        const spent = try fold.advanceWithin(step_storage, .{
+            .step = step_storage,
+            .catalog = catalog,
+            .policy = scratch,
+        }, step);
         temporary.recycle();
-        if (costs) |units| units.steps[index].fold = spent;
+        if (costs) |units| units.steps[shared + index].fold = spent;
     }
     try fold.finish(stored.selected);
     const start = if (parent) |known| known.mapping else initial;

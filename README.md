@@ -17,7 +17,7 @@ The in-repository [request-checked replay](docs/diagnostic-replay.md) example ru
 supplied transcripts as offline ordinary programs and composes scoped views with
 finite runtime comparisons; its program builder is internal.
 
-Kosmos `10.0.0` requires exact Zig `0.17.1`; source builds use Horos 9.0.0 at commit `444e628`.
+Kosmos `10.0.0` requires exact Zig `0.17.1`; source builds use Horos 9.0.0 at commit `b5e28c1`.
 It consumes BPI3 programs and PST3 states through ABI 7. See the
 [ABI contract](docs/kernel-abi.md) and [verification boundaries](docs/verification.md).
 Current source/package identities are selected by the consuming lock; published

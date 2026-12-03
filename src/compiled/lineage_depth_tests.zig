@@ -142,4 +142,5 @@ test "cold identity lineage growth is bounded by rebuilt bytes and decoded modul
     const alignment_and_headers = 16 * 1024;
     const durable = sizes.rebuilt + sizes.decoded + alignment_and_headers;
     try std.testing.expect(growth <= durable + sizes.working + sizes.catalog);
+    try std.testing.expect(growth <= durable);
 }
