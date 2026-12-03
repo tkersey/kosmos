@@ -1141,6 +1141,10 @@ fn ancestryWith(
 
 const sweep_strides = 16;
 
+fn relocating(fail_index: usize) std.testing.FailingAllocator {
+    return .init(a, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+}
+
 pub fn following(index: usize, total: usize) usize {
     if (index < 3 or index + 3 >= total) return index + 1;
     return @min(index + @max(total / sweep_strides, 1), total - 3);
@@ -1154,7 +1158,7 @@ test "allocation failures in a resumed check retain nothing and decide like a fu
     const counted = try checks.Checks.create();
     defer counted.release();
     try retainParent(counted, fx, index, .{});
-    var counting = std.testing.FailingAllocator.init(a, .{});
+    var counting = relocating(std.math.maxInt(usize));
     try expectOutcome(.{}, try ancestryWith(counted, child, parent, counting.allocator()));
     const total = counting.allocations;
     const shared = try checks.Checks.create();
@@ -1163,7 +1167,7 @@ test "allocation failures in a resumed check retain nothing and decide like a fu
     const records = statistics(shared).records;
     var fail_index: usize = 0;
     while (fail_index < total) : (fail_index = following(fail_index, total)) {
-        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        var failing = relocating(fail_index);
         const outcome = try ancestryWith(shared, child, parent, failing.allocator());
         errdefer std.debug.print("allocation {d}: {any}\n", .{ fail_index, outcome });
         try std.testing.expectEqualStrings("OutOfMemory", outcome.failure);
@@ -1183,7 +1187,7 @@ fn retainedWith(
     expected: [2]Outcome,
 ) !Retention {
     const child = fx.chain[index];
-    var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+    var exhausted = relocating(fail_index);
     const shared = checks.handle(try checks.Ledger.sharing(exhausted.allocator()));
     defer shared.release();
     try retainParent(shared, fx, index, .{});

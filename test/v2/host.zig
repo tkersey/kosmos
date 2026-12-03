@@ -723,7 +723,7 @@ test "finite core pumps retain the same outer capsule as the base" {
 }
 
 test "a derived preparation retries a refused compilation and shares its result" {
-    var code = std.testing.FailingAllocator.init(a, .{});
+    var code = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
     const host = try Host.create(code.allocator(), fixtures.capacities);
     defer fixtures.release(host);
     try Diagnostics.Certification.attach(host, 1);
