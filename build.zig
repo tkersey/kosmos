@@ -1486,6 +1486,7 @@ fn configureNatives(
         .target = options.target,
         .optimize = options.optimize,
         .imports = &.{
+            .{ .name = "ahead_registry", .module = dependencies.ahead_empty },
             .{ .name = "horos_data", .module = dependencies.data },
             .{ .name = "horos", .module = b.modules.get("horos").? },
             .{ .name = "packaged_runtime", .module = b.createModule(.{
