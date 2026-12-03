@@ -301,7 +301,7 @@ const Run = struct {
             try self.transfer(.outer_execution);
             var restored = try self.owner.?.pendingBinding(a, false);
             defer restored.deinit();
-            try std.testing.expectEqualDeep(pending.request, restored.request);
+            try expectSameRequest(pending.request, restored.request);
             self.coverage.parked = true;
         }
     }
@@ -347,7 +347,7 @@ fn advance(owner: *driver.Driver, oracle: *native.Session) !void {
             defer expected.deinit();
             var actual = try owner.pendingBinding(a, false);
             defer actual.deinit();
-            try std.testing.expectEqualDeep(expected.request, actual.request);
+            try expectSameRequest(expected.request, actual.request);
             const response = try data.invocation.encodeOwned(data.invocation.Result, a, .{
                 .request_identity = expected.request.request_identity,
                 .value = &scalarBytes(41),
@@ -704,4 +704,17 @@ test "binding time hints preserve guest work and bind the checkpoint request and
     try std.testing.expect(!std.meta.eql(first.program, second.program));
     try std.testing.expect(!std.meta.eql(first.state, second.state));
     try std.testing.expect(!std.meta.eql(first.request, second.request));
+}
+
+fn expectSameRequest(expected: anytype, actual: anytype) !void {
+    comptime std.debug.assert(@typeInfo(@TypeOf(expected)).@"struct".field_names.len == 2);
+    try std.testing.expectEqualSlices(u8, &expected.request_identity, &actual.request_identity);
+    const names = @typeInfo(@TypeOf(expected.binding)).@"struct".field_names;
+    const other = @typeInfo(@TypeOf(actual.binding)).@"struct".field_names;
+    comptime std.debug.assert(names.len == other.len);
+    const left = expected.binding;
+    const right = actual.binding;
+    inline for (names) |name| {
+        try std.testing.expectEqualDeep(@field(left, name), @field(right, name));
+    }
 }
