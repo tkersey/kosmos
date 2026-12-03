@@ -14,6 +14,9 @@ const codec = @import("codec.zig");
 const ops = @import("../base/ops.zig");
 const Store = @import("../interpreter_v2/store.zig").Store;
 const Values = @import("../interpreter_v2/values.zig").Values;
+const Code = @import("code.zig").Code;
+const sessions = @import("session.zig");
+const fuzz = @import("fuzz.zig");
 const a = std.testing.allocator;
 
 test "the packaged main and four helpers lower to nonempty op arrays" {
@@ -1198,6 +1201,116 @@ test "a refusal observer rejects a plain list shortened in place under unchanged
     machine.discardCut();
     try std.testing.expectEqual(0, heap.live_cells);
 }
+
+test "fused, forced-generic and base sessions agree through bounded runs across quanta and heaps" {
+    const reads = [_]SequenceRead{
+        .{ .element = .counted, .items = &.{ 2, 1, 65, 1, 66 }, .index = 1 },
+        .{ .element = .plain, .items = &.{ 2, 7, 9 }, .index = 1 },
+        .{ .element = .plain, .items = &.{0}, .index = 0 },
+        .{ .element = .counted, .items = &.{0}, .index = 0 },
+    };
+    for (reads) |read| {
+        const bytes = try (PayloadCase{ .read = read }).image();
+        defer a.free(bytes);
+        const index = ops.bitsOf(read.index);
+        const input = try std.mem.concat(a, u8, &.{ read.items, &index });
+        defer a.free(input);
+        var prepared = try base.Prepared.init(a, bytes);
+        defer prepared.deinit();
+        const admitted = try prepared.admitted();
+        const fused = try Code.createImage(a, admitted);
+        defer fused.release();
+        const generic = try Code.createImage(a, admitted);
+        defer generic.release();
+        const generic_ops = try fuzz.genericOps(a, generic.main.image.ops);
+        defer a.free(generic_ops);
+        const lowered_ops = generic.main.image.ops;
+        generic.main.image.ops = generic_ops;
+        defer generic.main.image.ops = lowered_ops;
+        var classes: [2]usize = @splat(0);
+        for (fused.main.image.ops, generic_ops) |left, right| {
+            classes[0] += @intFromBool(kci.instructionWidth(left.handler) == 2);
+            classes[1] += @intFromBool(right.class != .generic);
+        }
+        try std.testing.expectEqual([2]usize{ 1, 0 }, classes);
+        const row: SessionRow = .{ .prepared = &prepared, .input = input };
+        for ([_]u64{ 1, 2, 3, 5, 64 }) |quantum| {
+            for ([_]u64{ 0, 1, 2, 3, 4, 6, 8, 1 << 27 }) |words| {
+                try row.compare(.{ fused, generic }, quantum, words);
+            }
+        }
+    }
+}
+
+const SessionRow = struct {
+    prepared: *base.Prepared,
+    input: []const u8,
+
+    fn compare(row: SessionRow, codes: [2]*Code, quantum: u64, words: u64) !void {
+        const admitted = try row.prepared.admitted();
+        const effects: profile.Bridge = .{ .effects = admitted.program().effects };
+        var reference = try base.Session.start(a, row.prepared, row.input, effects);
+        defer reference.deinit();
+        var limits: sessions.Limits = .{};
+        limits.heap_words = words;
+        var fused = try sessions.Session.start(
+            a,
+            codes[0],
+            row.prepared,
+            row.input,
+            effects,
+            false,
+            limits,
+            false,
+        );
+        defer fused.deinit();
+        var generic = try sessions.Session.start(
+            a,
+            codes[1],
+            row.prepared,
+            row.input,
+            effects,
+            false,
+            limits,
+            false,
+        );
+        defer generic.deinit();
+        for (0..64) |_| {
+            const expected = try reference.run(quantum);
+            try agree(&reference, expected, &fused, try fused.runBounded(quantum));
+            try agree(&reference, expected, &generic, try generic.runBounded(quantum));
+            if (expected != .progressed) return;
+        }
+        return error.UnexpectedEnd;
+    }
+
+    fn agree(
+        reference: *base.Session,
+        expected: base.Observation,
+        candidate: *sessions.Session,
+        actual: base.Observation,
+    ) !void {
+        try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(actual));
+        try std.testing.expectEqual(reference.transitions, candidate.transitions);
+        const values: [2]data.graph.Value = switch (expected) {
+            .completed => |value| .{ value, actual.completed },
+            .failed => |value| .{ value, actual.failed },
+            .progressed => {
+                const left = try reference.checkpoint(a);
+                defer a.free(left);
+                const right = try candidate.checkpoint(a);
+                defer a.free(right);
+                return std.testing.expectEqualSlices(u8, left, right);
+            },
+            .requested, .yielded => return error.UnexpectedObservation,
+        };
+        try std.testing.expectEqualSlices(
+            u8,
+            try reference.bytes(&values[0]),
+            try candidate.bytes(&values[1]),
+        );
+    }
+};
 
 test "sequence payload selection agrees with base across eligibility and fuel boundaries" {
     const counted: SequenceRead = .{
