@@ -31,7 +31,9 @@ pub const Publish = struct {
     checkpoint: @FieldType(residents.Publish, "checkpoint") = .none,
     trace_buffer: ?[]u8 = null,
     base_transitions: ?u64 = null,
+    evidence: Custody = .handed,
 };
+pub const Custody = residents.Custody;
 pub const ProducingRoot = lineage_root.Root;
 pub const packaged_root = lineage_root.packaged();
 pub const RootedCheckpoint = struct { state: []u8, producer: ProducingRoot };
@@ -88,12 +90,14 @@ pub const Checkpoint = struct {
     ticket: Ticket,
 };
 pub const CapsuleReceipt = struct { capsule: []u8, ticket: Ticket };
+pub const Evidence = struct { key: residents.Key, record: []u8 };
 pub const Publication = struct {
     producer: ProducingRoot,
     outcome: Published,
     checkpoint: ?Checkpoint,
     trace: ?TraceOutput,
     guest_work: u64,
+    evidence: ?Evidence,
 };
 pub const RuntimeObservation = struct {
     observation: []u8,
@@ -819,6 +823,7 @@ pub fn HostOf(comptime compiler: type) type {
                 .quantum = options.quantum,
                 .checkpoint = options.checkpoint,
                 .trace_buffer = options.trace_buffer,
+                .evidence = options.evidence,
             };
             const published = try held.run(resident_held.publishWithFuel(
                 selected,
@@ -836,6 +841,10 @@ pub fn HostOf(comptime compiler: type) type {
                 .checkpoint = if (published.checkpoint) |receipt| checkpointOf(receipt) else null,
                 .trace = published.trace,
                 .guest_work = published.guest_work,
+                .evidence = if (published.evidence) |sealed|
+                    .{ .key = sealed.key, .record = sealed.record }
+                else
+                    null,
             };
         }
         pub fn beginAdvance(
@@ -1314,7 +1323,7 @@ pub fn Certification(comptime Host: type) type {
             return result(held.object.resident.arm(key));
         }
 
-        pub fn evidence(
+        pub fn takeRecord(
             host: *Host,
             resident: Resident,
             output: std.mem.Allocator,
@@ -1322,7 +1331,7 @@ pub fn Certification(comptime Host: type) type {
         ) errors.Error!?[]u8 {
             const held = try Access(Host).objects(host).lease(Running, resident);
             defer held.leave();
-            return result(held.object.resident.takeEvidence(output, key));
+            return result(held.object.resident.takeRecord(output, key));
         }
 
         pub fn adopt(host: *Host, resident: Resident, record: []const u8) errors.Error!void {

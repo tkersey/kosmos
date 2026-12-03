@@ -74,13 +74,15 @@ contract and may change in any 10.x release. The laws behind these declarations 
 | `kosmos.default_realization` | value | `Realization = .direct` |
 | `kosmos.Control` | union | `(invocation.ControlTag) { none: void, reply: []const u8, resume_yield: void, cancel: Reason }` |
 | `kosmos.Reason` | union | `(invocation.ReasonTag) { text: []const u8, bytes: []const u8 }` |
-| `kosmos.Publish` | struct | `{ quantum: ?u64 = null, checkpoint: CheckpointMode = .none, trace_buffer: ?[]u8 = null, base_transitions: ?u64 = null }` |
+| `kosmos.Publish` | struct | `{ quantum: ?u64 = null, checkpoint: CheckpointMode = .none, trace_buffer: ?[]u8 = null, base_transitions: ?u64 = null, evidence: Custody = .handed }` |
 | `kosmos.Destination` | union | `(enum(u1)) { encoded: Allocator = 0, buffer: []u8 = 1 }` |
 | `kosmos.ProducingRoot` | union | `(enum(u1)) { build: Digest = 0, authored: semantic.lineage_root.Approved = 1 }` |
 | `kosmos.RootedCheckpoint` | struct | `{ state: []u8, producer: ProducingRoot }` |
 | `kosmos.packaged_root` | value | `ProducingRoot = .{ .build = { 139, 186, 37, 44, 200, 222, 161, 228, 182, 135, 174, 154, 206, 215, 28, 50, 201, 2, 84, 43, 11, 120, 64, 111, 176, 227, 34, 45, 192, 36, 141, 50 } }` |
 | `kosmos.CheckpointMode` | enum | `(u2) { none = 0, inline_state = 1, receipt = 2 }` |
-| `kosmos.Publication` | struct | `{ producer: ProducingRoot, outcome: Published, checkpoint: ?Checkpoint, trace: ?Instrumentation.Output, guest_work: u64 }` |
+| `kosmos.Publication` | struct | `{ producer: ProducingRoot, outcome: Published, checkpoint: ?Checkpoint, trace: ?Instrumentation.Output, guest_work: u64, evidence: ?Evidence }` |
+| `kosmos.Evidence` | struct | `{ key: Diagnostics.Certification.Key, record: []u8 }` |
+| `kosmos.Custody` | enum | `(u1) { handed = 0, held = 1 }` |
 | `kosmos.Published` | union | `(enum(u1)) { encoded: []u8 = 0, buffer: usize = 1 }` |
 | `kosmos.Checkpoint` | struct | `{ state: []u8, producer: ProducingRoot, pending_digest: ?Digest, ticket: Ticket }` |
 | `kosmos.CapsuleReceipt` | struct | `{ capsule: []u8, ticket: Ticket }` |
@@ -237,7 +239,7 @@ the last refusal reason, and the lockstep realization.
 | `kosmos.Diagnostics.Certification.attach` | fn | `fn (*Host, u64) Error!void` |
 | `kosmos.Diagnostics.Certification.detach` | fn | `fn (*Host) Error!void` |
 | `kosmos.Diagnostics.Certification.arm` | fn | `fn (*Host, Resident, Diagnostics.Certification.Key) Error!void` |
-| `kosmos.Diagnostics.Certification.evidence` | fn | `fn (*Host, Resident, Allocator, Diagnostics.Certification.Key) Error!?[]u8` |
+| `kosmos.Diagnostics.Certification.takeRecord` | fn | `fn (*Host, Resident, Allocator, Diagnostics.Certification.Key) Error!?[]u8` |
 | `kosmos.Diagnostics.Certification.adopt` | fn | `fn (*Host, Resident, []const u8) Error!void` |
 | `kosmos.Diagnostics.Certification.executing` | fn | `fn (*Host, Resident) Error!?Diagnostics.Certification.Pair` |
 | `kosmos.Diagnostics.Certification.planned` | fn | `fn (*Host, Prepared) Error!?Diagnostics.Certification.Pair` |
@@ -375,7 +377,7 @@ passes an invalid handle of every kind in every one of these positions
 | Handle | Positions | Sites |
 |---|---|---|
 | `Prepared` | 18 | `derive:1, releasePrepared:1, hooksEnabled:1, retainRuntime:1, inspect:1, inspectDetailed:1, inspectOuter:1, start:1, restore:1, restoreCapsule:1, Diagnostics.derive:1, Diagnostics.deriveBase:1, Diagnostics.selection:1, Diagnostics.Certification.planned:1, Diagnostics.Certification.openReplay:1, Diagnostics.Certification.restoreReplay:1, Diagnostics.Certification.replay:1, Diagnostics.Certification.describePrepared:1` |
-| `Resident` | 28 | `publish:1, beginAdvance:1, pump:1, checkpoint:1, residentRealization:1, residentRuntime:1, runtimeBinding:1, runtimeObservation:1, publishCapsule:1, realize:1, resolveRealization:1, takeCheckpoint:1, transferCheckpoint:1, transferCapsule:1, close:1, releaseResident:1, discardResident:1, Diagnostics.realization:1, Diagnostics.physical:1, Diagnostics.observeStatistics:1, Diagnostics.observeGuestCensus:1, Diagnostics.guestCensus:1, Diagnostics.statistics:1, Diagnostics.Certification.arm:1, Diagnostics.Certification.evidence:1, Diagnostics.Certification.adopt:1, Diagnostics.Certification.executing:1, Diagnostics.Certification.describeResident:1` |
+| `Resident` | 28 | `publish:1, beginAdvance:1, pump:1, checkpoint:1, residentRealization:1, residentRuntime:1, runtimeBinding:1, runtimeObservation:1, publishCapsule:1, realize:1, resolveRealization:1, takeCheckpoint:1, transferCheckpoint:1, transferCapsule:1, close:1, releaseResident:1, discardResident:1, Diagnostics.realization:1, Diagnostics.physical:1, Diagnostics.observeStatistics:1, Diagnostics.observeGuestCensus:1, Diagnostics.guestCensus:1, Diagnostics.statistics:1, Diagnostics.Certification.arm:1, Diagnostics.Certification.takeRecord:1, Diagnostics.Certification.adopt:1, Diagnostics.Certification.executing:1, Diagnostics.Certification.describeResident:1` |
 | `RuntimeArtifact` | 16 | `copyRuntime:1, releaseRuntime:1, artifactIdentity:1, approvedRootIdentity:1, encodeRuntime:1, runtimeManifest:1, runtimeImage:1, validateRuntime:1, validateRuntimeAgainst:1, validateRuntimeAgainst:2, deriveRecord:1, prepareWithRuntime:3, restoreCapsule:5, realize:3, startExperiment:1, restoreExperiment:1` |
 | `Experiment` | 6 | `beginExperiment:1, pumpExperiment:1, experimentSegment:1, checkpointExperiment:1, experimentStatus:1, releaseExperiment:1` |
 | `Diagnostics.Certification.Replay` | 5 | `Diagnostics.Certification.nextReplayWork:1, Diagnostics.Certification.replayPosition:1, Diagnostics.Certification.advanceReplay:1, Diagnostics.Certification.saveReplay:1, Diagnostics.Certification.abandonReplay:1` |

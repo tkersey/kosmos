@@ -41,7 +41,7 @@ const Fixture = struct {
         const destination: boundary.Destination = .{ .encoded = a };
         const published = try host.publish(resident, destination, .none, .{ .quantum = 0 }).result;
         defer a.free(published.outcome.encoded);
-        const record = (try Certification.evidence(host, resident, a, key)).?;
+        const record = published.evidence.?.record;
         return .{ .host = host, .prepared = prepared, .record = record };
     }
 
@@ -409,7 +409,7 @@ fn refusedRecord(fixture: *const Fixture) ![]u8 {
     const destination: boundary.Destination = .{ .encoded = a };
     const refused = fixture.host.publish(resident, destination, .resume_yield, .{ .quantum = 1 });
     try expect(std.meta.isError(refused.result));
-    return (try Certification.evidence(fixture.host, resident, a, key)).?;
+    return (try Certification.takeRecord(fixture.host, resident, a, key)).?;
 }
 
 test "outcomes stay bound to their capture and step, and stale or foreign handles refuse" {
@@ -516,7 +516,7 @@ fn publishKind(
         .{ .quantum = quantum },
     ).result;
     errdefer a.free(published.outcome.encoded);
-    const record = (try Certification.evidence(host, resident, a, key)).?;
+    const record = published.evidence.?.record;
     defer a.free(record);
     const kind = try expectKind(host, prepared, record, published.outcome.encoded);
     return .{ .kind = kind, .encoded = published.outcome.encoded };

@@ -190,6 +190,7 @@ pub const Operations = struct {
             .quantum = options.quantum,
             .checkpoint = if (options.checkpoint) .inline_state else .none,
             .base_transitions = call.allowance,
+            .evidence = .held,
         }));
         const encoded = published.outcome.encoded;
         call.checkpoint = outcomeCheckpoint(encoded);
@@ -239,7 +240,7 @@ pub const Operations = struct {
         key: Key,
         output: std.mem.Allocator,
     ) kosmos.Error![]u8 {
-        return (try Certification.evidence(host, resident, output, key)) orelse
+        return (try Certification.takeRecord(host, resident, output, key)) orelse
             try output.alloc(u8, 0);
     }
 

@@ -674,6 +674,16 @@ terminal, a different end cut or different guest work) is a
 `CertificationMismatch` and fences the resident. Kosmos chooses no certification
 policy.
 
+An armed `publish` seals its attempt's record before it commits. When the record
+cannot be allocated, the publication fails like any other physical failure: the
+preceding state, receipt, expected reply and open attempt stay as they were, and the
+same input can be sent again. A successful armed publication hands the record over in
+`Publication.evidence`, allocated by the resident's allocator and owned by the caller
+like `checkpoint.state`, so nothing that can fail follows the commit. With
+`Publish.evidence = .held` the resident keeps it instead.
+`Diagnostics.Certification.takeRecord` returns a held record, an attempt settled by a
+refusal, or the open attempt, and keeps it when its output cannot be allocated.
+
 ### Slicing a recorded certification attempt
 
 `Diagnostics.Certification.openReplay` retains a prepared base execution and its

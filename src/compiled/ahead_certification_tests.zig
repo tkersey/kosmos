@@ -40,7 +40,9 @@ fn armedRecord(host: *Host, resident: boundary.Resident, sequence: u64) ![]u8 {
         .quantum = w6.quantum,
     }).result;
     defer a.free(published.outcome.encoded);
-    return (try Certification.evidence(host, resident, a, key)) orelse error.MissingEvidence;
+    const sealed = published.evidence orelse return error.MissingEvidence;
+    std.debug.assert(std.meta.eql(sealed.key, key));
+    return sealed.record;
 }
 
 fn flipped(record: []const u8) ![]u8 {

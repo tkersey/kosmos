@@ -208,11 +208,8 @@ const Run = struct {
             .{ .quantum = self.quantum, .checkpoint = .inline_state },
         ).result;
         defer self.a.free(publication.outcome.encoded);
-        if (armed) {
-            const record = try Certification.evidence(self.host, resident, self.a, key) orelse
-                return error.MissingEvidence;
-            self.a.free(record);
-        }
+        if (publication.evidence) |sealed| self.a.free(sealed.record);
+        if (armed and publication.evidence == null) return error.MissingEvidence;
         if (publication.guest_work != self.cuts[i]) return error.GuestWorkMismatch;
         const last = i + 1 == self.cuts.len;
         try replies.accept(self.a, publication.outcome.encoded, self.replies, last);

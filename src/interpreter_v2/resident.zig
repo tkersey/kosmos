@@ -41,7 +41,9 @@ pub const Publish = struct {
     /// Optional caller capacity witness. Failure rolls back the entire
     /// publication; it is an observer blockage, never a guest failure.
     trace_buffer: ?[]u8 = null,
+    evidence: Custody = .handed,
 };
+pub const Custody = enum { handed, held };
 pub const Destination = union(enum) {
     record: std.mem.Allocator,
     encoded: std.mem.Allocator,
@@ -90,6 +92,16 @@ pub const CapsuleReceipt = struct {
     }
 };
 
+pub const Evidence = struct {
+    allocator: std.mem.Allocator,
+    key: Key,
+    record: []u8,
+
+    pub fn deinit(self: Evidence) void {
+        self.allocator.free(self.record);
+    }
+};
+
 pub const Publication = struct {
     outcome: Published,
     producer: runtime.Root,
@@ -97,14 +109,21 @@ pub const Publication = struct {
     allocator: ?std.mem.Allocator,
     trace: ?@import("../semantic/instrumentation.zig").Output = null,
     guest_work: u64 = 0,
+    evidence: ?Evidence = null,
 
     pub fn takeCheckpoint(self: *Publication) ?Checkpoint {
         const receipt = self.checkpoint;
         self.checkpoint = null;
         return receipt;
     }
+    pub fn takeEvidence(self: *Publication) ?Evidence {
+        const sealed = self.evidence;
+        self.evidence = null;
+        return sealed;
+    }
     pub fn deinit(self: *Publication) void {
         if (self.checkpoint) |receipt| receipt.deinit();
+        if (self.evidence) |sealed| sealed.deinit();
         switch (self.outcome) {
             .record => |*record| record.deinit(),
             .encoded => |bytes| self.allocator.?.free(bytes),
@@ -134,7 +153,7 @@ const State = struct {
     switching: ?*SwitchStorage = null,
     fence: ?Fence = null,
     attempt: ?*attempts.Attempt = null,
-    evidence: ?*attempts.Attempt = null,
+    evidence: ?Settled = null,
     boundary: ?[]u8 = null,
     reuse_disabled: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
 
@@ -146,6 +165,32 @@ const State = struct {
     fn dropBoundary(state: *State) void {
         if (state.takeBoundary()) |bytes| state.session.allocator.free(bytes);
     }
+};
+const Settled = union(enum) {
+    attempt: *attempts.Attempt,
+    sealed: Evidence,
+
+    fn key(self: Settled) Key {
+        return switch (self) {
+            .attempt => |attempt| attempt.key,
+            .sealed => |sealed| sealed.key,
+        };
+    }
+
+    fn destroy(self: Settled) void {
+        switch (self) {
+            .attempt => |attempt| attempt.destroy(),
+            .sealed => |sealed| sealed.deinit(),
+        }
+    }
+};
+const Armed = struct {
+    attempt: *attempts.Attempt,
+    grant: ?u64,
+    work: u64,
+    segments: u64,
+    sealing: bool = false,
+    end: ?attempts.End = null,
 };
 pub const ReplayState = struct {
     outer: []const u8,
@@ -210,6 +255,10 @@ pub const simulation = if (builtin.is_test) struct {
     pub fn boundaryLength(resident: *Resident) usize {
         std.debug.assert(resident.live);
         return if (resident.owner().boundary) |bytes| bytes.len else 0;
+    }
+    pub fn generation(resident: *Resident) u64 {
+        std.debug.assert(resident.live);
+        return resident.owner().generation;
     }
 } else struct {};
 
@@ -388,29 +437,36 @@ pub const Resident = struct {
     ) !Publication {
         const state = try self.opened();
         defer self.leave();
-        const attempt = state.attempt;
-        const grant = fuel.remaining;
-        const work = fuel.work;
-        const segments = compiledSegments(state);
-        const result = publishEntered(state, destination, control, options, fuel);
-        const active = attempt orelse return result;
-        active.compiled +|= compiledSegments(state) -% segments;
-        const a = active.allocator();
-        const input: anyerror!attempts.Input = if (attempts.copyControl(a, control)) |copy| .{
-            .publish = .{
-                .control = copy,
-                .quantum = options.quantum,
-                .checkpoint = options.checkpoint,
-            },
-        } else |err| err;
-        const publication = result catch |err| {
-            noted(active, input, grant, fuel.work -% work, attempts.failure(a, err));
+        const active = state.attempt orelse
+            return publishEntered(state, destination, control, options, fuel, null);
+        const expected = state.expected;
+        var armed: Armed = .{
+            .attempt = active,
+            .grant = fuel.remaining,
+            .work = fuel.work,
+            .segments = compiledSegments(state),
+        };
+        const result = publishEntered(state, destination, control, options, fuel, &armed);
+        var publication = result catch |err| {
+            if (attempts.physical(err)) state.expected = expected;
+            if (armed.sealing) return err;
+            active.compiled +|= compiledSegments(state) -% armed.segments;
+            const a = active.allocator();
+            const input: anyerror!attempts.Input = if (attempts.copyControl(a, control)) |copy| .{
+                .publish = .{
+                    .control = copy,
+                    .quantum = options.quantum,
+                    .checkpoint = options.checkpoint,
+                },
+            } else |copy_error| copy_error;
+            noted(active, input, armed.grant, fuel.work -% armed.work, attempts.failure(a, err));
             if (!attempts.physical(err)) settle(state, active);
             return err;
         };
-        const observed = attempts.published(state.session.allocator, &publication);
-        noted(active, input, grant, fuel.work -% work, observed);
-        settle(state, active);
+        state.attempt = null;
+        active.destroy();
+        dropEvidence(state);
+        if (options.evidence == .held) state.evidence = .{ .sealed = publication.takeEvidence().? };
         return publication;
     }
 
@@ -420,6 +476,7 @@ pub const Resident = struct {
         control: protocol.Control,
         options: Publish,
         fuel: *Fuel,
+        armed: ?*Armed,
     ) !Publication {
         const session = &state.session;
         const producer = try session.producingRoot();
@@ -436,15 +493,7 @@ pub const Resident = struct {
         var transaction = try session.begin();
         errdefer transaction.rollback();
         const transitions_before = session.transitions();
-        if (owned == .reply) {
-            if (session.statistics()) |statistics| statistics.reused_expected_bindings +|= 1;
-            try session.answerExpectedWithFuel(owned.reply, state.expected.?, fuel);
-            state.expected = null;
-            _ = try session.runWithFuel(options.quantum, fuel);
-        } else {
-            if (owned != .none) state.expected = null;
-            _ = try invocation.advanceWithFuel(session, owned, options.quantum, fuel);
-        }
+        try advancePublished(state, owned, options.quantum, fuel);
         const staging_allocator = switch (destination) {
             .record => |allocator| allocator,
             .encoded, .buffer => session.allocator,
@@ -456,18 +505,20 @@ pub const Resident = struct {
             &state.expected,
             fuel,
         );
-        errdefer finished.outcome.deinit();
+        var staged = true;
+        errdefer if (staged) finished.outcome.deinit();
         errdefer if (finished.checkpoint) |bytes| session.allocator.free(bytes);
         const receipt = makeReceipt(state, &finished, generation, producer);
         errdefer if (receipt) |checkpoint_receipt| checkpoint_receipt.deinit();
         const trace = if (session.currentCore()) |selected| selected.trace() else null;
         try writeTrace(trace, options.trace_buffer);
         const published = try encodePublication(destination, session.allocator, finished.outcome);
-        if (destination != .record) finished.outcome.deinit();
-        state.generation = generation;
-        transaction.commit();
-        compactCommitted(session);
-        return .{
+        errdefer if (destination == .encoded) destination.encoded.free(published.encoded);
+        if (destination != .record) {
+            finished.outcome.deinit();
+            staged = false;
+        }
+        var publication: Publication = .{
             .outcome = published,
             .producer = producer,
             .checkpoint = receipt,
@@ -475,6 +526,90 @@ pub const Resident = struct {
             .trace = trace,
             .guest_work = session.transitions() -% transitions_before,
         };
+        if (armed) |active|
+            publication.evidence = try seal(state, active, &publication, owned, options, fuel.work);
+        state.generation = generation;
+        transaction.commit();
+        compactCommitted(session);
+        if (builtin.is_test) if (armed) |active| committedEnd(state, active.end);
+        return publication;
+    }
+
+    fn advancePublished(
+        state: *State,
+        control: protocol.Control,
+        quantum: ?u64,
+        fuel: *Fuel,
+    ) !void {
+        const session = &state.session;
+        if (control == .reply) {
+            if (session.statistics()) |statistics| statistics.reused_expected_bindings +|= 1;
+            try session.answerExpectedWithFuel(control.reply, state.expected.?, fuel);
+            state.expected = null;
+            _ = try session.runWithFuel(quantum, fuel);
+        } else {
+            if (control != .none) state.expected = null;
+            _ = try invocation.advanceWithFuel(session, control, quantum, fuel);
+        }
+    }
+
+    fn seal(
+        state: *State,
+        armed: *Armed,
+        publication: *const Publication,
+        control: protocol.Control,
+        options: Publish,
+        work: u64,
+    ) !Evidence {
+        armed.sealing = true;
+        const attempt = armed.attempt;
+        const steps = attempt.steps.items.len;
+        const lost = attempt.lost;
+        const compiled = attempt.compiled;
+        const allocator = state.session.allocator;
+        attempt.compiled +|= compiledSegments(state) -% armed.segments;
+        if (attempts.published(allocator, publication)) |result| {
+            if (attempt.steps.ensureUnusedCapacity(attempt.allocator(), 1)) {
+                attempt.steps.appendAssumeCapacity(.{
+                    .input = .{ .publish = .{
+                        .control = control,
+                        .quantum = options.quantum,
+                        .checkpoint = options.checkpoint,
+                    } },
+                    .grant = armed.grant,
+                    .work = work -% armed.work,
+                    .result = result,
+                });
+            } else |_| attempt.lost = true;
+        } else |_| attempt.lost = true;
+        bindAttempt(state, attempt);
+        std.debug.assert(attempt.end == null);
+        const retain = !builtin.is_test or !state.reuse_disabled;
+        attempt.end = observeEnd(state, retain) catch missing: {
+            attempt.lost = true;
+            break :missing null;
+        };
+        const record = attempt.seal(allocator, false) catch |err| {
+            attempt.steps.shrinkRetainingCapacity(steps);
+            attempt.lost = lost;
+            attempt.compiled = compiled;
+            attempt.end = null;
+            state.dropBoundary();
+            return err;
+        };
+        armed.end = attempt.end;
+        return .{ .allocator = allocator, .key = attempt.key, .record = record };
+    }
+
+    fn committedEnd(state: *State, sealed: ?attempts.End) void {
+        const end = sealed orelse return;
+        if (end != .checkpoint) return;
+        const session = state.session.currentCore() orelse unreachable;
+        const committed = session.driver.outer.checkpointEnd(null) catch |err| {
+            if (attempts.physical(err)) return;
+            std.debug.panic("unobservable committed end: {s}", .{@errorName(err)});
+        };
+        if (!std.mem.eql(u8, &end.checkpoint, &committed.digest)) @panic("sealed end is stale");
     }
 
     fn writeTrace(
@@ -606,6 +741,7 @@ pub const Resident = struct {
         return (try self.publish(.{ .record = output }, control, .{
             .quantum = options.quantum,
             .checkpoint = if (options.checkpoint) .inline_state else .none,
+            .evidence = .held,
         })).outcome.record;
     }
     pub fn driveEncoded(
@@ -617,6 +753,7 @@ pub const Resident = struct {
         return (try self.publish(.{ .encoded = output }, control, .{
             .quantum = options.quantum,
             .checkpoint = if (options.checkpoint) .inline_state else .none,
+            .evidence = .held,
         })).outcome.encoded;
     }
     pub fn driveInto(
@@ -628,6 +765,7 @@ pub const Resident = struct {
         return (try self.publish(.{ .buffer = output }, control, .{
             .quantum = options.quantum,
             .checkpoint = if (options.checkpoint) .inline_state else .none,
+            .evidence = .held,
         })).outcome.buffer;
     }
 
@@ -1053,11 +1191,14 @@ pub const Resident = struct {
         state.attempt = adopted;
     }
 
-    pub fn takeEvidence(self: *Resident, output: std.mem.Allocator, key: Key) !?[]u8 {
+    pub fn takeRecord(self: *Resident, output: std.mem.Allocator, key: Key) !?[]u8 {
         const state = try self.enterFor(.evidence);
         defer self.leave();
-        if (state.evidence) |evidence| if (std.meta.eql(evidence.key, key)) {
-            const bytes = try evidence.seal(output, false);
+        if (state.evidence) |settled| if (std.meta.eql(settled.key(), key)) {
+            const bytes = switch (settled) {
+                .attempt => |attempt| try attempt.seal(output, false),
+                .sealed => |sealed| try output.dupe(u8, sealed.record),
+            };
             dropEvidence(state);
             return bytes;
         };
@@ -1310,12 +1451,12 @@ pub const Resident = struct {
             break :missing null;
         };
         dropEvidence(state);
-        state.evidence = attempt;
+        state.evidence = .{ .attempt = attempt };
     }
 
     fn dropEvidence(state: *State) void {
-        const evidence = state.evidence orelse return;
-        evidence.destroy();
+        const settled = state.evidence orelse return;
+        settled.destroy();
         state.evidence = null;
     }
 

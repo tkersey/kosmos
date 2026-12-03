@@ -59,6 +59,7 @@ pub const Driven = struct {
 fn publishArmed(
     host: *Host,
     resident: boundary.Resident,
+    owner: std.mem.Allocator,
     driven: *Driven,
     key: Certification.Key,
 ) ![]u8 {
@@ -67,8 +68,11 @@ fn publishArmed(
         .quantum = w6.quantum,
     }).result;
     defer a.free(published.outcome.encoded);
+    const sealed = published.evidence orelse return error.MissingEvidence;
+    defer owner.free(sealed.record);
+    try std.testing.expect(std.meta.eql(sealed.key, key));
     try driven.next(published.outcome.encoded);
-    return (try Certification.evidence(host, resident, a, key)) orelse error.MissingEvidence;
+    return a.dupe(u8, sealed.record);
 }
 
 fn verdictOf(host: *Host, prepared: boundary.Prepared, record: []const u8) !Certification.Verdict {
@@ -112,7 +116,7 @@ pub fn flipEnd(record: []const u8) ![]u8 {
 }
 
 const CaptureFailure = struct { allocation: usize, exhaust: bool = false, optional: bool = false };
-const CaptureResult = struct { bytes: []u8, output_index: usize };
+const CaptureResult = struct { bytes: []u8, output_index: usize, sealed_index: usize };
 const Meter = @import("fuzz.zig").Meter;
 
 const CaptureResident = struct {
@@ -157,7 +161,7 @@ fn endCapturePublication(failure: ?CaptureFailure) !CaptureResult {
     } else meter.trace = &trace;
     defer meter.trace = null;
     const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
-    const bytes = try publishArmed(host, resident, &driven, key);
+    const bytes = try publishArmed(host, resident, meter.allocator(), &driven, key);
     errdefer a.free(bytes);
     meter.trace = null;
     var record = try attempts.read(a, bytes);
@@ -172,7 +176,7 @@ fn endCapturePublication(failure: ?CaptureFailure) !CaptureResult {
         if (injection.optional) {
             try expect(record.value.end != null and verdict == .agreement);
             const second: Certification.Key = .{ .issuer = issuer, .sequence = 2 };
-            const next = try publishArmed(host, resident, &driven, second);
+            const next = try publishArmed(host, resident, meter.allocator(), &driven, second);
             defer a.free(next);
             try expect((try verdictOf(host, capture.prepared, next)) == .agreement);
             const counts = try Diagnostics.statistics(host, resident);
@@ -183,19 +187,23 @@ fn endCapturePublication(failure: ?CaptureFailure) !CaptureResult {
             try equal(attempts.Reason.capture, verdict.incomplete.reason);
             try std.testing.expectError(error.InvalidState, Certification.fence(host, verdict));
         }
-        return .{ .bytes = bytes, .output_index = 0 };
+        return .{ .bytes = bytes, .output_index = 0, .sealed_index = 0 };
     }
     try expect(record.value.end != null and verdict == .agreement and length > 0);
     try expect(!meter.lost);
     var allocations: usize = 0;
-    var last: usize = 0;
+    var sealed: ?usize = null;
+    var preceding: usize = 0;
     for (trace.items) |entry| if (!entry.released) {
+        if (sealed == null and entry.length == bytes.len) {
+            sealed = allocations;
+            try equal(length, preceding);
+        }
+        preceding = entry.length;
         allocations += 1;
-        last = entry.length;
     };
     try equal(meter.requests - start, allocations);
-    try equal(length, last);
-    return .{ .bytes = bytes, .output_index = allocations - 1 };
+    return .{ .bytes = bytes, .output_index = sealed.? - 1, .sealed_index = sealed.? };
 }
 
 test "failed boundary storage preserves agreement and failed digest capture cannot earn it" {
@@ -207,12 +215,11 @@ test "failed boundary storage preserves agreement and failed digest capture cann
     });
     defer a.free(fallback.bytes);
     try bytesEqual(u8, baseline.bytes, fallback.bytes);
-    for ([_]bool{ false, true }) |exhaust| {
-        const incomplete = try endCapturePublication(.{
-            .allocation = baseline.output_index - 1,
-            .exhaust = exhaust,
-        });
-        a.free(incomplete.bytes);
+    const incomplete = try endCapturePublication(.{ .allocation = baseline.output_index - 1 });
+    a.free(incomplete.bytes);
+    for ([_]usize{ baseline.output_index - 1, baseline.sealed_index }) |allocation| {
+        const exhausted = endCapturePublication(.{ .allocation = allocation, .exhaust = true });
+        try std.testing.expectError(error.OutOfMemory, exhausted);
     }
 }
 
@@ -227,10 +234,11 @@ fn firstVerdict(failure: CaptureFailure, reuse: bool) !Certification.Verdict {
     }
     var driven: Driven = .{};
     defer driven.deinit();
-    meter.fail_at = meter.requests + failure.allocation;
+    meter.fail_at = if (reuse) meter.requests + failure.allocation else null;
     meter.exhaust = failure.exhaust;
     const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
-    const bytes = try publishArmed(capture.host, capture.resident, &driven, key);
+    const owner = meter.allocator();
+    const bytes = try publishArmed(capture.host, capture.resident, owner, &driven, key);
     defer a.free(bytes);
     meter.fail_at = null;
     if (reuse) try expect(meter.failures > 0);
@@ -238,10 +246,10 @@ fn firstVerdict(failure: CaptureFailure, reuse: bool) !Certification.Verdict {
     return verdictOf(capture.host, capture.prepared, bytes);
 }
 
-test "sustained exhaustion from the retained copy keeps the digest-only verdict" {
+test "a failed retained copy keeps the digest-only verdict of a resident that never retains" {
     const baseline = try endCapturePublication(null);
     defer a.free(baseline.bytes);
-    const failure: CaptureFailure = .{ .allocation = baseline.output_index, .exhaust = true };
+    const failure: CaptureFailure = .{ .allocation = baseline.output_index };
     const digest_only = try firstVerdict(failure, false);
     const reused = try firstVerdict(failure, true);
     try expect(digest_only == .agreement);
@@ -361,11 +369,16 @@ const Comparison = struct {
         return key;
     }
 
-    fn evidence(self: *Comparison, key: Certification.Key) ![]u8 {
-        const reference = (try Certification.evidence(self.host, self.residents[1], a, key)).?;
+    fn taken(self: *Comparison, key: Certification.Key) ![]u8 {
+        const reference = (try Certification.takeRecord(self.host, self.residents[1], a, key)).?;
         defer a.free(reference);
-        const candidate = (try Certification.evidence(self.host, self.residents[0], a, key)).?;
+        const candidate = (try Certification.takeRecord(self.host, self.residents[0], a, key)).?;
         errdefer a.free(candidate);
+        try self.agree(candidate, reference);
+        return candidate;
+    }
+
+    fn agree(self: *Comparison, candidate: []const u8, reference: []const u8) !void {
         try bytesEqual(u8, reference, candidate);
         const expected = try verdictOf(self.host, self.prepared, reference);
         const actual = try verdictOf(self.host, self.prepared, candidate);
@@ -379,7 +392,6 @@ const Comparison = struct {
         const pair = (try Certification.planned(self.host, self.prepared)).?;
         try expect(std.meta.eql(pair, actual.agreement.pair.?));
         self.compiled += actual.agreement.compiled;
-        return candidate;
     }
 
     fn counts(self: Comparison, fresh: u64, reused: u64) !void {
@@ -408,10 +420,16 @@ const Comparison = struct {
         const host = self.host;
         const first = try host.publish(self.residents[0], .{ .encoded = a }, input, options).result;
         defer a.free(first.outcome.encoded);
+        defer if (first.evidence) |sealed| a.free(sealed.record);
         const next = try host.publish(self.residents[1], .{ .encoded = a }, input, options).result;
         defer a.free(next.outcome.encoded);
+        defer if (next.evidence) |sealed| a.free(sealed.record);
         try bytesEqual(u8, next.outcome.encoded, first.outcome.encoded);
-        if (key) |armed| a.free(try self.evidence(armed));
+        try equal(key != null, first.evidence != null and next.evidence != null);
+        if (key) |armed| for ([_]boundary.Evidence{ first.evidence.?, next.evidence.? }) |sealed| {
+            try expect(std.meta.eql(armed, sealed.key));
+        };
+        if (key != null) try self.agree(first.evidence.?.record, next.evidence.?.record);
         try self.driven.next(first.outcome.encoded);
     }
 
@@ -432,7 +450,7 @@ const Comparison = struct {
             });
             try std.testing.expectError(error.InvalidInput, rejected.result);
         }
-        const bytes = try self.evidence(key);
+        const bytes = try self.taken(key);
         defer a.free(bytes);
         var record = try attempts.read(a, bytes);
         defer record.deinit();
@@ -536,11 +554,11 @@ test "a matched-start difference fences the pair without intercepting a committe
     var driven: Driven = .{};
     defer driven.deinit();
     var sequence: u64 = 1;
-    var record = try publishArmed(host, resident, &driven, .{ .issuer = issuer, .sequence = 1 });
+    var record = try publishArmed(host, resident, a, &driven, .{ .issuer = issuer, .sequence = 1 });
     while (!driven.requested) {
         a.free(record);
         sequence += 1;
-        record = try publishArmed(host, resident, &driven, .{
+        record = try publishArmed(host, resident, a, &driven, .{
             .issuer = issuer,
             .sequence = sequence,
         });
@@ -580,7 +598,7 @@ test "a matched-start difference fences the pair without intercepting a committe
     try std.testing.expectEqual(.base, (try Diagnostics.physical(host, later)).executor);
     var unpaired: Driven = .{};
     defer unpaired.deinit();
-    const base_record = try publishArmed(host, later, &unpaired, .{
+    const base_record = try publishArmed(host, later, a, &unpaired, .{
         .issuer = issuer,
         .sequence = sequence + 1,
     });
@@ -605,7 +623,7 @@ test "a two-phase turn certifies as one attempt and an open turn yields no verdi
     const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
     try Certification.arm(host, resident, key);
     try host.beginAdvance(resident, .none, w6.quantum, null).result;
-    const open = (try Certification.evidence(host, resident, a, key)).?;
+    const open = (try Certification.takeRecord(host, resident, a, key)).?;
     defer a.free(open);
     const pending = try verdictOf(host, prepared, open);
     try std.testing.expectEqual(attempts.Reason.open, pending.incomplete.reason);
@@ -622,7 +640,7 @@ test "a two-phase turn certifies as one attempt and an open turn yields no verdi
         .quantum = 0,
     }).result;
     defer a.free(finished.outcome.encoded);
-    const record = (try Certification.evidence(host, resident, a, key)).?;
+    const record = finished.evidence.?.record;
     defer a.free(record);
     var decoded = try attempts.read(a, record);
     defer decoded.deinit();
@@ -630,7 +648,7 @@ test "a two-phase turn certifies as one attempt and an open turn yields no verdi
     const verdict = try verdictOf(host, prepared, record);
     try std.testing.expect(verdict == .agreement);
     try std.testing.expect(verdict.agreement.compiled != 0);
-    try std.testing.expectEqual(null, try Certification.evidence(host, resident, a, key));
+    try std.testing.expectEqual(null, try Certification.takeRecord(host, resident, a, key));
 }
 
 test "an attempt without its live start or with a lost step never certifies" {
@@ -643,7 +661,8 @@ test "an attempt without its live start or with a lost step never certifies" {
     defer host.discardResident(resident) catch @panic("incomplete resident");
     var driven: Driven = .{};
     defer driven.deinit();
-    const record = try publishArmed(host, resident, &driven, .{ .issuer = issuer, .sequence = 1 });
+    const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
+    const record = try publishArmed(host, resident, a, &driven, key);
     defer a.free(record);
     var decoded = try attempts.read(a, record);
     defer decoded.deinit();
@@ -680,7 +699,7 @@ test "an attempt without its live start or with a lost step never certifies" {
     try std.testing.expectError(error.InvalidInput, refused);
     const partial = try Certification.replay(host, prepared, a, record, 0, null);
     try std.testing.expectEqual(null, partial.verdict);
-    try std.testing.expectEqual(null, try Certification.evidence(host, resident, a, .{
+    try std.testing.expectEqual(null, try Certification.takeRecord(host, resident, a, .{
         .issuer = issuer,
         .sequence = 2,
     }));
@@ -890,7 +909,7 @@ test "every slicing and durable cursor preserves the complete certification resu
     const destination: boundary.Destination = .{ .encoded = a };
     const publication = try host.publish(resident, destination, .none, .{ .quantum = 0 }).result;
     defer a.free(publication.outcome.encoded);
-    const record = (try Certification.evidence(host, resident, a, key)).?;
+    const record = publication.evidence.?.record;
     defer a.free(record);
     const agreement = try expectSlices(host, prepared, record);
     try std.testing.expectEqual(4, agreement.agreement.steps);
@@ -925,7 +944,7 @@ test "an understated unbounded publication retains the unsliced field order and 
     var driven: Driven = .{};
     defer driven.deinit();
     const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
-    const record = try publishArmed(host, resident, &driven, key);
+    const record = try publishArmed(host, resident, a, &driven, key);
     defer a.free(record);
     var decoded = try attempts.read(a, record);
     defer decoded.deinit();
@@ -983,7 +1002,7 @@ test "a refused begin after a compiled finish certifies its terminal result agai
     const physical = try resident.physical();
     try std.testing.expectEqual(.compiled, physical.executor);
     try std.testing.expectEqual(0, physical.deopts.retired);
-    const record = (try resident.takeEvidence(a, key)) orelse return error.MissingEvidence;
+    const record = (try resident.takeRecord(a, key)) orelse return error.MissingEvidence;
     defer a.free(record);
     var decoded = try attempts.read(a, record);
     defer decoded.deinit();
@@ -1010,4 +1029,141 @@ test "a refused begin after a compiled finish certifies its terminal result agai
     const changed = try attempts.Job.once(a, &prepared, bytes, budget, null);
     try std.testing.expectEqual(attempts.Field.end, changed.verdict.?.mismatch.field);
     try std.testing.expectEqual(value.steps.len, changed.verdict.?.mismatch.step);
+}
+
+const Sealed = struct { outcome: []u8, record: []u8 };
+
+fn sealedPublish(
+    host: *Host,
+    resident: boundary.Resident,
+    control: protocol.Control,
+    options: boundary.Publish,
+    key: Certification.Key,
+) !Sealed {
+    const published = try host.publish(resident, .{ .encoded = a }, control, options).result;
+    errdefer a.free(published.outcome.encoded);
+    const sealed = published.evidence orelse return error.MissingEvidence;
+    try expect(std.meta.eql(sealed.key, key));
+    return .{ .outcome = published.outcome.encoded, .record = sealed.record };
+}
+
+const Turn = enum { direct, two_phase };
+
+const Parked = struct {
+    host: *Host,
+    prepared: boundary.Prepared,
+    state: []u8,
+    reply: []u8,
+
+    fn init() !Parked {
+        const host = try Host.create(a, .{ .prepared = 1, .resident = 2, .runtime = 0 });
+        errdefer host.destroy() catch @panic("parked Host");
+        try Certification.attach(host, issuer);
+        const prepared = try host.prepare(a, w6.image, .core);
+        errdefer host.releasePrepared(prepared) catch @panic("parked preparation");
+        const live = try restore(host, prepared);
+        defer host.discardResident(live) catch @panic("parked live resident");
+        var driven: Driven = .{};
+        defer driven.deinit();
+        for (0..w6.publications_max) |_| {
+            const published = try host.publish(live, .{ .encoded = a }, driven.control, .{
+                .quantum = w6.quantum,
+            }).result;
+            defer a.free(published.outcome.encoded);
+            try driven.next(published.outcome.encoded);
+            if (driven.requested) break;
+        } else return error.MissingRequest;
+        const parked = try host.checkpoint(live, a, null).result;
+        errdefer a.free(parked.state);
+        const reply = try a.dupe(u8, driven.control.reply);
+        return .{ .host = host, .prepared = prepared, .state = parked.state, .reply = reply };
+    }
+
+    fn deinit(self: *Parked) void {
+        a.free(self.reply);
+        a.free(self.state);
+        self.host.releasePrepared(self.prepared) catch @panic("parked preparation");
+        self.host.destroy() catch @panic("parked Host");
+        self.* = undefined;
+    }
+
+    fn generation(self: *Parked, resident: boundary.Resident) !u64 {
+        const held = try table(self.host).lease(boundary.Running, resident);
+        defer held.leave();
+        return simulation.generation(&held.object.resident);
+    }
+
+    fn cut(self: *Parked, resident: boundary.Resident) !void {
+        const reply: protocol.Control = .{ .reply = self.reply };
+        try self.host.beginAdvance(resident, reply, w6.quantum, null).result;
+        var progress: boundary.Pump = .suspended;
+        var pumps: usize = 0;
+        while (progress == .suspended) : (pumps += 1) {
+            if (pumps == w6.exchanges_max) return error.TooManyPumps;
+            progress = try self.host.pump(resident, std.math.maxInt(u64)).result;
+        }
+        try expect(progress == .cut);
+    }
+
+    fn sealAt(self: *Parked, turn: Turn, failure: ?usize) !usize {
+        var meter: Meter = .{ .parent = a };
+        const host = self.host;
+        const root = boundary.packaged_root;
+        const resident = try host.restore(self.prepared, meter.allocator(), self.state, root, null)
+            .result;
+        defer host.discardResident(resident) catch @panic("sealed resident");
+        const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
+        try Certification.arm(host, resident, key);
+        if (turn == .two_phase) try self.cut(resident);
+        const control: protocol.Control = if (turn == .two_phase) .none else .{
+            .reply = self.reply,
+        };
+        const options: boundary.Publish = .{ .quantum = if (turn == .two_phase) 0 else w6.quantum };
+        const before = try host.checkpoint(resident, a, null).result;
+        defer a.free(before.state);
+        const generation_before = try self.generation(resident);
+        const start = meter.requests;
+        meter.fail_at = if (failure) |index| start + index else null;
+        const first = sealedPublish(host, resident, control, options, key);
+        meter.fail_at = null;
+        const requests = meter.requests - start;
+        const sealed = first catch |err| retried: {
+            try equal(error.OutOfMemory, err);
+            const after = try host.checkpoint(resident, a, null).result;
+            defer a.free(after.state);
+            try bytesEqual(u8, before.state, after.state);
+            try equal(generation_before, try self.generation(resident));
+            break :retried try sealedPublish(host, resident, control, options, key);
+        };
+        defer a.free(sealed.outcome);
+        defer meter.allocator().free(sealed.record);
+        meter.fail_at = meter.requests;
+        meter.exhaust = true;
+        try equal(null, try Certification.takeRecord(host, resident, a, key));
+        meter.fail_at = null;
+        meter.exhaust = false;
+        switch (try verdictOf(host, self.prepared, sealed.record)) {
+            .agreement => {},
+            .incomplete => |incomplete| {
+                _ = first catch return error.RetriedAttemptIncomplete;
+                try equal(attempts.Reason.capture, incomplete.reason);
+            },
+            .mismatch => return error.SealedAttemptMismatch,
+        }
+        return requests;
+    }
+};
+
+test "an armed reply that cannot seal its record keeps its request and receipt for one retry" {
+    var parked = try Parked.init();
+    defer parked.deinit();
+    for ([_]Turn{ .direct, .two_phase }) |turn| {
+        const requests = try parked.sealAt(turn, null);
+        try expect(requests > 0);
+        var index = requests;
+        while (index > 0) {
+            index -= 1;
+            _ = try parked.sealAt(turn, index);
+        }
+    }
 }

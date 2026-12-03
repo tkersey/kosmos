@@ -160,7 +160,7 @@ pub const Fixture = struct {
         key: Certification.Key,
         lost: bool,
     ) !attempts.Verdict {
-        const record = (try Certification.evidence(self.host, resident, a, key)) orelse
+        const record = (try Certification.takeRecord(self.host, resident, a, key)) orelse
             return error.MissingEvidence;
         defer a.free(record);
         var decoded = try attempts.read(a, record);
@@ -323,6 +323,7 @@ test "executor row: a fence that moves a resident off its attempt's pair closes 
         try fixture.pumpToCut(resident);
         const published = try fixture.host.publish(resident, .{ .encoded = a }, .none, .{
             .quantum = 0,
+            .evidence = .held,
         }).result;
         a.free(published.outcome.encoded);
         const moved = try fixture.running(resident);
