@@ -291,16 +291,20 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
                 mark(.fuel);
                 return err;
             };
-            inline for (block.ip..comptime block.terminator()) |ip| {
+            comptime var ip = block.ip;
+            inline while (ip < comptime block.terminator()) {
+                const width_ip = comptime kci.instructionWidth(K.ops[ip].handler);
+                const last = comptime ip + (width_ip - 1);
                 const op = comptime K.ops[ip];
                 const view: Engine.Locals = .{ .words = words };
-                const arguments = .{ e, s, op.handler, op, view };
+                const arguments = .{ e, s, op.handler, ip, view };
                 const outcome = try @call(.always_inline, Engine.execute, arguments);
                 if (outcome) |failure| {
-                    if (comptime K.faults[ip]) store(f, e, words, K.stops[ip]);
+                    if (comptime K.faults[last]) store(f, e, words, K.stops[last]);
                     mark(.fault);
-                    return e.failAt(ip, failure);
+                    return e.failAt(last, failure);
                 }
+                ip += width_ip;
             }
             return null;
         }

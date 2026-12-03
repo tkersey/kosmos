@@ -21,12 +21,14 @@ pub const cases = .{
     "static_drop.call",              "static_drop.perform",
     "sequence_get.plain_as_counted", "sequence_get.counted_as_plain",
     "sequence_length.as_generic",    "move.as_sequence_length",
+    "sequence_get.false_pair",       "sequence_get.wrong_pair_ownership",
 };
 
 pub fn probe(p: anytype, m: *mutate.Mutable) !void {
     if (!p.fields.counts.contains(source_order)) try sources(p, m);
     try wrongDropRows(p, m);
     for (m.ops) |*op| {
+        if (op.code == .sequence_get) try payloadPair(p, op);
         switch (op.handler) {
             .@"sequence_length.plain" => try wrongDispatch(
                 p,
@@ -89,6 +91,19 @@ pub fn probe(p: anytype, m: *mutate.Mutable) !void {
             }
         }
     }
+}
+
+fn payloadPair(p: anytype, op: *kci.Op) !void {
+    const forged: kci.Class = switch (op.class) {
+        .plain, .payload_counted => .payload_plain,
+        .counted, .payload_plain => .payload_counted,
+        else => return,
+    };
+    const name = switch (op.class) {
+        .plain, .counted => "sequence_get.false_pair",
+        else => "sequence_get.wrong_pair_ownership",
+    };
+    try wrongDispatch(p, op, kci.handler(.sequence_get, forged), name);
 }
 
 fn wrongDispatch(p: anytype, op: *kci.Op, handler: kci.Handler, name: []const u8) !void {

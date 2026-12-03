@@ -64,6 +64,10 @@ pub fn Fixed(comptime K: *const Tables) type {
             return comptime range.of(T, @field(K, field(T)));
         }
 
+        pub inline fn op(_: @This(), comptime ip: u32) *const kci.Op {
+            return &K.ops[ip];
+        }
+
         pub fn kind(comptime schema: p.Id) repr.Kind {
             return comptime K.layouts.kinds[@intCast(schema)];
         }

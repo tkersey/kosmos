@@ -11,7 +11,65 @@ const a = std.testing.allocator;
 const fuzz = @import("fuzz.zig");
 const generate = @import("generate.zig");
 const lower = @import("lower.zig");
-const corpus: []const tables.Corpus = @import("ahead_corpus");
+const fixtures = @import("ahead_corpus.zig");
+const cases: fixtures.Cases = @import("ahead_corpus");
+const corpus = cases.seeds;
+
+test "both generated payload handlers return the element and fault at the second record" {
+    inline for (&cases.payloads, 0..) |*fixed, element| {
+        const counted = element == 1;
+        const image = try fixtures.payloadImage(a, counted);
+        defer a.free(image);
+        const admitted = try data.program_image.Admitted.decode(a, image);
+        defer admitted.deinit();
+        const compiled = try lower.compile(a, admitted, .{});
+        defer compiled.deinit();
+        try std.testing.expect(plan.matches(fixed, compiled));
+        const class: kci.Class = if (counted) .payload_counted else .payload_plain;
+        try std.testing.expectEqual(kci.handler(.sequence_get, class), fixed.ops[1].handler);
+        try std.testing.expectEqualSlices(u32, &.{5}, fixed.stops[2].of(u32, fixed.rows));
+        const runs = [_]?engine.Engine.Ahead{
+            null, ahead.Skeleton(fixed, .plain).run, ahead.Skeleton(fixed, .trapped).run,
+        };
+        for (runs) |run| for (0..2) |index| try checkPayload(compiled, run, counted, index);
+    }
+}
+
+fn checkPayload(
+    compiled: *const lower.Compiled,
+    run: ?engine.Engine.Ahead,
+    counted: bool,
+    index: usize,
+) !void {
+    var heap: repr.Heap = .{ .backing = a };
+    defer heap.deinit();
+    var machine = try engine.Engine.init(a, compiled, &heap, .{});
+    defer machine.deinit();
+    machine.ahead = run;
+    var decoder: codec.Codec = .{ .catalog = &compiled.catalog, .heap = &heap };
+    defer decoder.deinit();
+    const input: []const u8 = if (counted) &.{ 1, 1, 17 } else &.{ 1, 17 };
+    const sequence = try decoder.decode(2, input);
+    try machine.start(0, &.{ .{ .word = sequence, .schema = 2 }, .{ .word = index, .schema = 3 } });
+    const before = heap.statistics.allocations;
+    const outcome = try machine.run(5);
+    const value = if (index == 0) outcome.completed else outcome.failed;
+    defer machine.values.release(value);
+    try std.testing.expectEqual(@intFromBool(index == 0), heap.statistics.allocations - before);
+    try std.testing.expectEqual(@as(u64, if (index == 0) 5 else 3), machine.transitions);
+    if (index != 0) {
+        try std.testing.expectEqual(2, machine.failed_at);
+        try std.testing.expectEqual(97, machine.registersOf(0).get(5));
+    }
+    var encoder: codec.Encoder = .{ .catalog = &compiled.catalog, .allocator = a };
+    defer encoder.deinit();
+    const encoded = try encoder.encodeAlloc(value.schema, value.word, a);
+    defer a.free(encoded);
+    const marker = [_]u8{ 97, 0, 0, 0, 0, 0, 0, 0 };
+    const payload = if (index == 0) input[1..] else &.{};
+    try std.testing.expectEqualSlices(u8, payload, encoded[0..payload.len]);
+    try std.testing.expectEqualSlices(u8, &marker, encoded[payload.len..]);
+}
 
 fn bound(comptime entry: *const tables.Corpus) !void {
     var prng = std.Random.DefaultPrng.init(entry.seed);

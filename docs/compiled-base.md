@@ -69,6 +69,31 @@ strict-decision setting and build script are outside that identity.
 - `1024 differential seeds agree with instruction classes forced generic` (`fuzz_tests.zig`)
 - `4096 differential seeds agree with straight edge transfers disabled` (`fuzz_tests.zig`)
 - `sampled scalar results and errors agree with the Horos oracle` (`engine_tests.zig`)
+- `sequence payload selection agrees with base across eligibility and fuel boundaries` (`engine_tests.zig`)
+
+Sequence payload pairs (`kci.Site`, `Engine.sequencePayload`): a `sequence_get`
+whose option is read only by the next `variant_payload` in its block selecting tag
+1, and is dead after it, executes both records without building the option. Both
+records stay in the KCI for metering, validation and the payload's failure and
+refund. The pair has no option-cell allocation; a refusal inside the pair leaves
+the state before the get and is reported at the get.
+
+Refusal cuts (`fuzz.zig`, `refusal_check.zig`, `refusal_sweep.zig`):
+
+- At a fuel, depth or allocation refusal the three differential tests above advance
+  the base to the candidate's transition count and require the same function, block
+  and instruction, the block-entry fuel charge, and a heap whose live cells are exactly
+  those reachable from live registers and spills with matching reference counts; a
+  refused instruction changes no cell or reference count.
+- Each test replays every segment at every result-cell allocation ordinal of the
+  original run, crossed with fuel 1, each block-entry offset of the base prefix, the
+  completed prefix and the original budget. Decoding and scratch, frame and register
+  requests are outside the ordinal sweep.
+- `refused sequence pops preserve every input cell through every result allocation`
+  (`repr_tests.zig`) and `generic and classified sequence pops agree with base at every
+  result cell and block budget` and `sequence reads and aggregate ownership agree with
+  base and exhaust at each result cell` (`engine_tests.zig`) apply the same law to
+  sequence reads and pops under classified and forced-generic dispatch.
 
 ### Values and bridge state
 
@@ -258,7 +283,15 @@ certifier, keyed by pair.
   `kci.returned`, `kci.EdgeDifferences.subtract`, `repr.Catalog.counted` and the
   base's `ops.isTail`. It derives the drop set and straightness for each edge. Edges
   in one function with the same nonempty drop set share a validated table range.
-- The KCI mutation corpus (`applied and rejected mutation counts match in each seeded class`) seeds deviations from the lowering's output and requires the validator to reject each; see `768 paired session drives agree and exercise all three deopt causes and reoptimization` and `three-way drives complete for 256 seeds and encounter requests and rejections`.
+- `check-compiled` mutates every field of the first record it visits in each KCI
+  group across the packaged images and generated programs, and samples the seeded
+  mutation classes (`applied and rejected mutation counts match in each seeded class`).
+- `check-compiled-exhaustive` runs `every record field and table extent in the W6
+  guest KCI rejects a directed mutation`: one edit at a time to every scalar, range
+  bound, table extent, source pointer and index of the W6 guest's KCI, and every
+  exchange of unequal move, drop and ownership rows. Record kinds absent from W6
+  are covered only by the seeded classes. The program, catalog and liveness facts
+  are fixed inputs to both sweeps.
 - Selection keeps the core on a lowering or validation refusal, including an
   entry, operation or call wider than `kci.operands_max`.
 - The bridge relies on its caller for state admission. `Session` restores
@@ -276,8 +309,10 @@ certifier, keyed by pair.
   built, so the peak is the current footprint plus the need to leave the base.
 - A state the compiled heap cannot hold is not refused before the
   re-optimization starts, so every `begin` projects and partly adopts it again.
-- Sequence and blob operations, conversions, moves, selects, `integer_bit_not`
-  and `boolean_not` run on the generic path. Tail calls gather arguments through scratch.
+- Sequence reads use specialized handlers for matching layouts. Other sequence
+  operations, including both pops, use the generic handler. Blob operations,
+  moves, selects, `integer_convert`, `integer_bit_not` and `boolean_not` also
+  use generic dispatch. Tail calls gather arguments through scratch.
 - A compiled session cannot snapshot or checkpoint a yielded state; the Driver
   treats outer yields as a runtime failure.
 - An instruction fault leaves the values live in its frame and its callers on

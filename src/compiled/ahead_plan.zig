@@ -9,6 +9,16 @@ const tables = @import("tables.zig");
 
 pub const Row = enum { live, stops, spills };
 
+const FusedStop = struct {
+    members: data.analysis_sets.Iterator,
+    omitted: u32,
+
+    fn next(self: *FusedStop) ?data.analysis_sets.Member {
+        const slot = self.members.next() orelse return null;
+        return if (slot == self.omitted) self.members.next() else slot;
+    }
+};
+
 pub fn derive(compiled: *const lower.Compiled, sink: anytype) @TypeOf(sink.*).Error!void {
     const image = &compiled.image;
     const pool = compiled.facts.pool;
@@ -40,7 +50,13 @@ pub fn derive(compiled: *const lower.Compiled, sink: anytype) @TypeOf(sink.*).Er
                 continue;
             }
             std.debug.assert(position < rows.len);
-            try sink.row(.stops, ip, pool.iterator(rows[position]));
+            const members = pool.iterator(rows[position]);
+            if (position != 0 and kci.instructionWidth(image.ops[ip - 1].handler) == 2) {
+                const stop: FusedStop = .{ .members = members, .omitted = image.ops[ip - 1].slot };
+                try sink.row(.stops, ip, stop);
+            } else {
+                try sink.row(.stops, ip, members);
+            }
         }
         const code = image.terminator(@intCast(bid)).code;
         if (code != .call and code != .perform) {

@@ -462,7 +462,11 @@ const Builder = struct {
             code,
             lowered,
             self.schema(destination),
-            source.immediate,
+            .{
+                .instructions = self.program.blocks[block].instructions[position..],
+                .live = self.live[block][position..],
+                .pool = self.pool,
+            },
         );
         self.sources.appendAssumeCapacity(source);
         self.ops.appendAssumeCapacity(.{

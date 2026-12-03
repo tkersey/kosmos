@@ -422,18 +422,22 @@ pub const Engine = struct {
     }
 
     pub fn run(self: *Engine, fuel: u64) Error!Outcome {
-        return self.runWithLimit(fuel, false);
+        return self.runWithLimit(fuel, false, {});
     }
 
     pub fn runHard(self: *Engine, fuel: u64) Error!Outcome {
-        return self.runWithLimit(fuel, true);
+        return self.runWithLimit(fuel, true, {});
     }
 
-    fn runWithLimit(self: *Engine, fuel: u64, hard_limit: bool) Error!Outcome {
+    pub fn runObserved(self: *Engine, fuel: u64, observer: anytype) Error!Outcome {
+        return self.runWithLimit(fuel, false, observer);
+    }
+
+    fn runWithLimit(self: *Engine, fuel: u64, hard_limit: bool, observer: anytype) Error!Outcome {
         if (self.state != .ready) return error.InvalidState;
         self.hard_limit = hard_limit;
         self.fuel = fuel;
-        const outcome = self.launch() catch |err| {
+        const outcome = self.launch(observer) catch |err| {
             if (comptime builtin.is_test) if (Test.stopped) |observe| observe(self, err);
             self.state = if (err == error.FuelExhausted) .fuel_cut else .poisoned;
             return err;
@@ -446,7 +450,7 @@ pub const Engine = struct {
         return outcome;
     }
 
-    inline fn launch(self: *Engine) Error!Outcome {
+    inline fn launch(self: *Engine, observer: anytype) Error!Outcome {
         if (comptime seam) if (self.arriving) {
             self.arriving = false;
             const function = self.frames[0].function;
@@ -456,7 +460,10 @@ pub const Engine = struct {
                 return .{ .completed = self.returned };
             }
         };
-        return if (self.ahead) |ahead| ahead(self) else self.dispatch();
+        return if (@TypeOf(observer) == void and self.ahead != null)
+            self.ahead.?(self)
+        else
+            self.dispatch(observer);
     }
 
     pub fn reply(self: *Engine, value: Native) Error!void {
@@ -577,6 +584,7 @@ pub const Engine = struct {
         };
         const lowered = blockOf(s, block);
         if ((lowered.guard or self.hard_limit) and lowered.charge > self.fuel) {
+            self.ip = lowered.ip;
             self.entering = block;
             return outOfFuel();
         }
@@ -856,7 +864,8 @@ pub const Engine = struct {
         }
     }
 
-    fn dispatch(self: *Engine) Error!Outcome {
+    fn dispatch(self: *Engine, observer: anytype) Error!Outcome {
+        @setEvalBranchQuota(10_000);
         const image = self.image.*;
         const s = &image;
         const code = image.ops;
@@ -882,11 +891,13 @@ pub const Engine = struct {
                     if (threaded_dispatch) continue :dispatch code[ip].handler;
                 },
                 .call => {
+                    if (@TypeOf(observer) != void) observer.before(self, ip);
                     ip = try self.call(s, code[ip]);
                     registers = self.window();
                     if (threaded_dispatch) continue :dispatch code[ip].handler;
                 },
                 .tail_call => {
+                    if (@TypeOf(observer) != void) observer.before(self, ip);
                     const step = try self.tailCall(s, code[ip]);
                     ip = if (comptime seam)
                         step orelse return .{ .completed = self.returned }
@@ -908,11 +919,12 @@ pub const Engine = struct {
                 .perform => return self.perform(s, registers, code[ip]),
                 .fail => return self.fail(s, ip, code[ip], registers),
                 inline else => |instruction| {
-                    const op = &code[ip];
+                    if (@TypeOf(observer) != void) observer.before(self, ip);
                     const view: Locals = .{ .words = registers };
-                    if (try self.execute(s, instruction, op, view)) |failure|
-                        return self.failAt(ip, failure);
-                    ip += 1;
+                    const width = comptime kci.instructionWidth(instruction);
+                    if (try self.execute(s, instruction, ip, view)) |failure|
+                        return self.failAt(ip + (width - 1), failure);
+                    ip += width;
                     if (threaded_dispatch) continue :dispatch code[ip].handler;
                 },
             }
@@ -943,9 +955,17 @@ pub const Engine = struct {
         self: *Engine,
         s: anytype,
         comptime instruction: kci.Handler,
-        op: anytype,
+        ip: anytype,
         view: anytype,
     ) Error!?Native {
+        errdefer self.ip = ip;
+        const op = opAt(s, ip);
+        if (comptime kci.instructionWidth(instruction) == 2) {
+            const counted = instruction == .@"sequence_get.payload_counted";
+            const args = .{ self, s, view.at(self), op, opAt(s, ip + 1), counted };
+            if (comptime isFixed(@TypeOf(s))) return @call(.always_inline, sequencePayload, args);
+            return @call(.auto, sequencePayload, args);
+        }
         errdefer self.transitions -%= @as(u64, op.refund) + 1;
         const pair = comptime kci.handler_pairs[@backingInt(instruction)];
         const registers = view.at(self);
@@ -1034,6 +1054,35 @@ pub const Engine = struct {
         return cell;
     }
 
+    inline fn opAt(s: anytype, ip: anytype) *const kci.Op {
+        if (comptime isFixed(@TypeOf(s))) return s.op(ip);
+        return &s.ops[ip];
+    }
+
+    fn sequencePayload(
+        self: *Engine,
+        s: anytype,
+        registers: [*]Word,
+        get: *const kci.Op,
+        payload: *const kci.Op,
+        comptime counted: bool,
+    ) Error!?Native {
+        const operands = listOf(s, kci.Operand, get.operands);
+        const sequence = registers[operands[0].slot];
+        const at = registers[operands[1].slot];
+        if (at >= repr.length(sequence)) {
+            errdefer self.transitions -%= @as(u64, get.refund) + 1;
+            const failure = try self.instructionFailure(s, payload, .invalid_variant);
+            self.release(s, registers, get.drops);
+            return failure;
+        }
+        const word = repr.borrowedElement(sequence, at);
+        if (counted) repr.dup(word);
+        self.release(s, registers, get.drops);
+        self.writeResult(registers, payload, word);
+        return null;
+    }
+
     fn kind(comptime class: kci.Class) repr.Kind {
         return if (class == .tag) .tag else .sum;
     }
@@ -1073,6 +1122,10 @@ pub const Engine = struct {
 
     inline fn settle(self: *Engine, s: anytype, registers: [*]Word, op: anytype, word: Word) void {
         self.release(s, registers, op.drops);
+        self.writeResult(registers, op, word);
+    }
+
+    inline fn writeResult(self: *Engine, registers: [*]Word, op: anytype, word: Word) void {
         if (op.dead) {
             self.heap.drop(self.catalog, op.schema, word);
         } else registers[op.slot] = word;
@@ -1113,19 +1166,21 @@ pub const Engine = struct {
             self.marshal(registers, operands),
         );
         switch (outcome) {
-            .fault => |fault| {
-                const image = if (comptime isFixed(@TypeOf(s))) self.image else s;
-                const source = image.sources[op.instruction].*;
-                const id = ops.failure(source, fault) orelse return error.InvalidProgram;
-                const failure = try self.values.constant(id);
-                self.transitions -%= op.refund;
-                return failure;
-            },
+            .fault => |fault| return try self.instructionFailure(s, op, fault),
             .value => |value| {
                 self.settle(s, registers, op, self.values.adopt(value));
                 return null;
             },
         }
+    }
+
+    fn instructionFailure(self: *Engine, s: anytype, op: anytype, fault: p.Fault) Error!Native {
+        const image = if (comptime isFixed(@TypeOf(s))) self.image else s;
+        const source = image.sources[op.instruction].*;
+        const id = ops.failure(source, fault) orelse return error.InvalidProgram;
+        const failure = try self.values.constant(id);
+        self.transitions -%= op.refund;
+        return failure;
     }
 
     pub inline fn truth(self: *Engine, op: anytype, registers: [*]Word) bool {
@@ -1313,7 +1368,10 @@ pub const Engine = struct {
         const base = self.end(frame);
         const callee = functionOf(s, op.target);
         if (op.guard) {
-            errdefer self.transitions -%= 1;
+            errdefer {
+                self.ip = blockOf(s, op.block).terminator();
+                self.transitions -%= 1;
+            }
             try self.reach(@as(u64, self.depth) + 2, @as(u64, base) + callee.slots);
         }
         const inputs = listOf(s, u32, callee.inputs);
@@ -1352,7 +1410,10 @@ pub const Engine = struct {
         const base = self.frames[self.depth].base;
         const callee = functionOf(s, op.target);
         if (op.guard) {
-            errdefer self.transitions -%= 1;
+            errdefer {
+                self.ip = blockOf(s, op.block).terminator();
+                self.transitions -%= 1;
+            }
             try self.reach(@as(u64, self.depth) + 1, @as(u64, base) + callee.slots);
         }
         const arguments = buffer.at(self)[0..op.operands.len];

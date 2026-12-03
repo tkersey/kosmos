@@ -38,10 +38,19 @@ test "sequence read classes require the represented option and natural widths" {
             .{ .slot = 0, .schema = row.source, .owned = false, .dup = true },
             .{ .slot = 1, .schema = row.index orelse 0, .owned = false, .dup = false },
         };
-        const class = if (row.index != null)
-            kci.classify(&catalog, 0, .sequence_get, &inputs, row.result, 0)
-        else
-            kci.classify(&catalog, 0, .sequence_length, inputs[0..1], row.result, 0);
+        const indexed = row.index != null;
+        const site: kci.Site = .{
+            .instructions = &.{.{
+                .opcode = if (indexed) .sequence_get else .sequence_length,
+                .operands = if (indexed) &.{ 0, 1 } else &.{0},
+                .destination = 2,
+            }},
+            .live = &.{ 0, 0 },
+            .pool = &.{ .allocator = a, .limit = 3 },
+        };
+        const code = kci.fromOpcode(site.instructions[0].opcode).?;
+        const operands = inputs[0..site.instructions[0].operands.len];
+        const class = kci.classify(&catalog, 0, code, operands, row.result, site);
         try std.testing.expectEqual(row.class, class);
     }
 }
@@ -231,13 +240,18 @@ const Group = enum {
 
 const Probes = struct {
     fields: *Fields,
-    seen: *std.EnumSet(Group),
+    sampled: ?*std.EnumSet(Group) = null,
+    lane: usize = 0,
+    lanes: usize = 1,
+    ordinal: usize = 0,
+    scratch: ?*std.heap.ArenaAllocator = null,
     subject: verify.Subject,
     image: *kci.Image,
 
-    fn first(self: *Probes, group: Group) bool {
-        if (self.seen.contains(group)) return false;
-        self.seen.insert(group);
+    fn visit(self: *Probes, group: Group) bool {
+        const seen = self.sampled orelse return true;
+        if (seen.contains(group)) return false;
+        seen.insert(group);
         return true;
     }
 
@@ -246,9 +260,16 @@ const Probes = struct {
     }
 
     pub fn checkReason(self: *Probes, name: []const u8, expected: ?verify.Reason) !void {
+        const lane = self.ordinal % self.lanes;
+        self.ordinal += 1;
+        if (lane != self.lane) return;
         var diagnostic: verify.Diagnostic = .{};
         self.fields.directed.applied += 1;
-        if (verify.validate(a, self.subject, &diagnostic)) |_| {
+        const allocator = if (self.scratch) |scratch| scratch.allocator() else a;
+        defer if (self.scratch) |scratch| {
+            _ = scratch.reset(.retain_capacity);
+        };
+        if (verify.validate(allocator, self.subject, &diagnostic)) |_| {
             std.debug.print("accepted KCI field {s}\n", .{name});
             try self.fields.note(name, false);
         } else |err| switch (err) {
@@ -276,7 +297,7 @@ const Probes = struct {
     }
 
     fn record(self: *Probes, comptime group: Group, row: anytype) !void {
-        if (!self.first(group)) return;
+        if (!self.visit(group)) return;
         inline for (@typeInfo(@TypeOf(row.*)).@"struct".field_names) |name| {
             const field = @tagName(group) ++ "." ++ name;
             const ptr = &@field(row, name);
@@ -288,35 +309,50 @@ const Probes = struct {
     }
 
     fn tables(self: *Probes) !void {
+        const header = self.visit(.image);
         inline for (@typeInfo(kci.Image).@"struct".field_names) |name| {
             const field = &@field(self.image, name);
-            const original = field.*;
-            if (@typeInfo(@TypeOf(original)) == .pointer) {
-                const label = "extent." ++ name;
-                if (original.len != 0 and !self.fields.counts.contains(label)) {
-                    const extended = try a.alloc(@TypeOf(original[0]), original.len + 1);
-                    defer a.free(extended);
-                    @memcpy(extended[0..original.len], original);
-                    extended[original.len] = original[0];
-                    field.* = extended;
-                    defer field.* = original;
-                    try self.check(label);
-                }
-            } else if (!self.seen.contains(.image)) try self.leaf("image." ++ name, field);
+            if (@typeInfo(@TypeOf(field.*)) == .pointer) {
+                try self.extent("extent." ++ name, field);
+            } else if (header) try self.leaf("image." ++ name, field);
         }
-        self.seen.insert(.image);
+    }
+
+    fn extent(self: *Probes, comptime name: []const u8, field: anytype) !void {
+        if (self.sampled != null and self.fields.counts.contains(name)) return;
+        const original = field.*;
+        const T = @TypeOf(original[0]);
+        const extended = try a.alloc(T, original.len + 1);
+        defer a.free(extended);
+        @memcpy(extended[0..original.len], original);
+        extended[original.len] = if (original.len != 0)
+            original[0]
+        else if (T == *const data.activation.Instruction)
+            &substitute_source
+        else
+            std.mem.zeroes(T);
+        field.* = extended;
+        defer field.* = original;
+        try self.check(name);
     }
 
     fn index(self: *Probes, comptime group: Group, range: kci.Range, indices: []u32) !void {
-        if (range.len != 0 and self.first(group))
-            try self.leaf(@tagName(group) ++ ".value", &indices[range.start]);
+        for (indices[range.start..][0..range.len]) |*value| {
+            if (!self.visit(group)) return;
+            try self.leaf(@tagName(group) ++ ".value", value);
+        }
     }
 
     fn swap(self: *Probes, comptime group: Group, slice: anytype) !void {
-        if (slice.len < 2 or std.meta.eql(slice[0], slice[1]) or !self.first(group)) return;
-        std.mem.swap(@TypeOf(slice[0]), &slice[0], &slice[1]);
-        defer std.mem.swap(@TypeOf(slice[0]), &slice[0], &slice[1]);
-        try self.check(@tagName(group));
+        for (slice, 0..) |*left, i| {
+            for (slice[i + 1 ..]) |*right| {
+                if (std.meta.eql(left.*, right.*)) continue;
+                if (!self.visit(group)) return;
+                std.mem.swap(@TypeOf(left.*), left, right);
+                defer std.mem.swap(@TypeOf(left.*), left, right);
+                try self.check(@tagName(group));
+            }
+        }
     }
 
     fn ownership(
@@ -326,7 +362,6 @@ const Probes = struct {
         comptime source: []const u8,
         comptime flag: []const u8,
     ) !void {
-        if (self.seen.contains(group)) return;
         for (rows, 0..) |*first_row, i| {
             const value = @field(first_row, source);
             if (group == .returned_dup_order and value != kci.returned) continue;
@@ -335,33 +370,39 @@ const Probes = struct {
                 const x = &@field(first_row, flag);
                 const y = &@field(next_row, flag);
                 if (@field(next_row, source) != value or x.* == y.*) continue;
-                self.seen.insert(group);
+                if (!self.visit(group)) return;
                 std.mem.swap(bool, x, y);
                 defer std.mem.swap(bool, x, y);
                 try self.check(@tagName(group));
-                return;
             }
+        }
+    }
+
+    const substitute_source: data.activation.Instruction = .{ .destination = 0, .opcode = .move };
+
+    fn sources(self: *Probes) !void {
+        const original = self.image.sources;
+        const rows = try a.dupe(@TypeOf(original[0]), original);
+        defer a.free(rows);
+        self.image.sources = rows;
+        defer self.image.sources = original;
+        for (rows, original) |*row, expected| {
+            if (!self.visit(.source)) return;
+            row.* = &substitute_source;
+            defer row.* = expected;
+            try self.check("source.instruction");
         }
     }
 
     fn run(self: *Probes, m: *mutate.Mutable) !void {
         try self.tables();
-        if (self.image.sources.len >= 2 and self.first(.source)) {
-            const sources = try a.dupe(@TypeOf(self.image.sources[0]), self.image.sources);
-            defer a.free(sources);
-            const original = self.image.sources;
-            self.image.sources = sources;
-            defer self.image.sources = original;
-            sources[0] = sources[1];
-            try self.check("source.instruction");
-        }
+        try self.sources();
         for (m.functions) |*func| {
             try self.record(.function, func);
             try self.index(.input, func.inputs, m.indices.items);
             const inputs = m.drops.items[func.input_drops.start..][0..func.input_drops.len];
             try self.swap(.input_drop_order, inputs);
-            if (func.input_drops.len != 0)
-                try self.record(.input_drop, &m.drops.items[func.input_drops.start]);
+            for (inputs) |*input| try self.record(.input_drop, input);
         }
         for (m.blocks, m.compiled.facts.live) |*b, rows| {
             if (rows.len == 0) {
@@ -386,7 +427,7 @@ const Probes = struct {
             switch (op.code) {
                 .switch_variant => try self.index(.case_index, op.list, m.indices.items),
                 .unpack_product => try self.index(.unpack_destination, op.list, m.indices.items),
-                .perform, .call => if (self.first(.spill)) try self.leaf("spill.value", &op.spill),
+                .perform, .call => if (self.visit(.spill)) try self.leaf("spill.value", &op.spill),
                 else => {},
             }
             if (op.code == .call or op.code == .tail_call) {
@@ -403,9 +444,9 @@ const Probes = struct {
             try self.ownership(.returned_dup_order, moves, "source", "dup");
             try self.swap(.drop_order, m.drops.items[edge.drops.start..][0..edge.drops.len]);
         }
-        if (m.moves.len != 0) try self.record(.move, &m.moves[0]);
-        if (m.drops.items.len != 0) try self.record(.drop, &m.drops.items[0]);
-        if (m.operands.len != 0) try self.record(.operand, &m.operands[0]);
+        for (m.moves) |*move| try self.record(.move, move);
+        for (m.drops.items) |*drop| try self.record(.drop, drop);
+        for (m.operands) |*operand| try self.record(.operand, operand);
     }
 };
 
@@ -430,7 +471,7 @@ fn corpus(compiled: *const lower.Compiled, seed: u64, per_class: u32, tally: *Ta
     bound.image = &candidate;
     var probes: Probes = .{
         .fields = &tally.fields,
-        .seen = &tally.seen,
+        .sampled = &tally.seen,
         .subject = bound,
         .image = &candidate,
     };
@@ -453,7 +494,9 @@ fn corpus(compiled: *const lower.Compiled, seed: u64, per_class: u32, tally: *Ta
                 error.InvalidTranslation => {
                     const reason = diagnostic.reason;
                     switch (class) {
-                        .wrong_class => try std.testing.expectEqual(.class, reason),
+                        .wrong_class, .forged_plain_pair, .forged_counted_pair => {
+                            try std.testing.expectEqual(.class, reason);
+                        },
                         .wrong_immediate => try std.testing.expectEqual(.immediate, reason),
                         .wrong_handler => try std.testing.expectEqual(.handler, reason),
                         else => {},
@@ -620,6 +663,105 @@ test "applied and rejected mutation counts match in each seeded class" {
     try std.testing.expect(tally.total() >= mutations_min);
     try std.testing.expectEqualSlices(u32, &tally.applied, &tally.rejected);
     for (tally.applied) |count| try std.testing.expect(count >= mutations_min / 10);
+}
+
+test "every record field and table extent in the W6 guest KCI rejects a directed mutation" {
+    if (!@import("compiled_coverage").exhaustive) return error.SkipZigTest;
+    const bytes = @import("w6.zig").image;
+    const admitted = try data.program_image.Admitted.decode(a, bytes);
+    defer admitted.deinit();
+    const compiled = try lower.compile(a, admitted, .{});
+    defer compiled.deinit();
+    var jobs: [4]MutationJob = undefined;
+    for (&jobs, 0..) |*job, lane|
+        job.* = .{ .compiled = compiled, .lane = lane, .lanes = jobs.len };
+    {
+        var threads: [jobs.len - 1]std.Thread = undefined;
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (jobs[1..], &threads) |*job, *thread| {
+            thread.* = try std.Thread.spawn(.{}, MutationJob.run, .{job});
+            started += 1;
+        }
+        jobs[0].run();
+    }
+    var total: Counts = .{};
+    var expected = imageFieldCount(&compiled.image);
+    for (jobs) |job| {
+        const counts = try job.result;
+        expected += job.pairs;
+        total.applied += counts.applied;
+        total.rejected += counts.rejected;
+    }
+    std.debug.print("W6 KCI directed {d}/{d}\n", .{ total.rejected, total.applied });
+    try std.testing.expectEqual(expected, total.applied);
+    try std.testing.expectEqual(total.applied, total.rejected);
+}
+
+const MutationJob = struct {
+    compiled: *const lower.Compiled,
+    lane: usize,
+    lanes: usize,
+    pairs: usize = 0,
+    result: anyerror!Counts = error.MissingMutationResult,
+
+    fn run(self: *MutationJob) void {
+        self.result = self.sweep();
+    }
+
+    fn sweep(self: *MutationJob) !Counts {
+        var mutable = try mutate.Mutable.init(a, self.compiled);
+        defer mutable.deinit();
+        var image = mutable.image();
+        var subject: verify.Subject = .of(self.compiled);
+        subject.image = &image;
+        var fields: Fields = .{};
+        defer fields.counts.deinit(a);
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        var probes: Probes = .{
+            .fields = &fields,
+            .subject = subject,
+            .image = &image,
+            .lane = self.lane,
+            .lanes = self.lanes,
+            .scratch = &scratch,
+        };
+        try probes.run(&mutable);
+        inline for (.{
+            "move_order",         "drop_order",         "input_drop_order",
+            "register_dup_order", "returned_dup_order", "call_owned_order",
+        }) |pair| {
+            if (fields.counts.get(pair)) |counts| self.pairs += counts.applied;
+        }
+        var diagnostic: verify.Diagnostic = .{};
+        _ = try verify.validate(a, subject, &diagnostic);
+        return fields.directed;
+    }
+};
+
+fn imageFieldCount(image: *const kci.Image) usize {
+    var total = fieldCount(kci.Image);
+    inline for (@typeInfo(kci.Image).@"struct".field_names) |name| {
+        const F = @FieldType(kci.Image, name);
+        if (@typeInfo(F) == .pointer) {
+            const rows = @field(image, name);
+            total += rows.len * fieldCount(@typeInfo(F).pointer.child);
+        }
+    }
+    for (image.functions) |function|
+        total += function.input_drops.len * fieldCount(kci.Drop);
+    for (image.ops) |op| total += @intFromBool(op.code == .call or op.code == .perform);
+    return total;
+}
+
+fn fieldCount(comptime T: type) usize {
+    if (@typeInfo(T) != .@"struct") return 1;
+    var total: usize = 0;
+    inline for (@typeInfo(T).@"struct".field_names) |name| {
+        total += 1 + @as(usize, @intFromBool(@FieldType(T, name) == kci.Range));
+    }
+    return total;
 }
 
 fn seeded(fields: *const Fields, name: []const u8) bool {

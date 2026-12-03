@@ -1424,11 +1424,11 @@ fn configureCompiled(
 ) void {
     configureCompiledBenchmark(b, options, dependencies, runtime_modules);
     configureAhead(b, options, dependencies, publication, runtime_modules);
-    const tests = b.addTest(.{ .root_module = sweptTests(b, publication, false) });
+    const tests = b.addTest(.{ .root_module = compiledTests(b, publication, .{}) });
     const run = b.addRunArtifact(tests);
     run.has_side_effects = true;
     const sweeps = b.addTest(.{
-        .root_module = sweptTests(b, publication, true),
+        .root_module = compiledTests(b, publication, .{ .lineage_sweeps = true }),
         .filters = &lineage_sweeps,
     });
     const run_sweeps = b.addRunArtifact(sweeps);
@@ -1437,6 +1437,16 @@ fn configureCompiled(
         "check-lineage-sweeps",
         "Sweep private and shared lineage checks over scratch, work and step limits",
     ).dependOn(&run_sweeps.step);
+    const exhaustive = b.addTest(.{
+        .root_module = compiledTests(b, publication, .{ .exhaustive = true }),
+        .filters = &.{"every record field and table extent in the W6 guest KCI"},
+    });
+    const run_exhaustive = b.addRunArtifact(exhaustive);
+    run_exhaustive.has_side_effects = true;
+    b.step(
+        "check-compiled-exhaustive",
+        "Mutate every record field and table extent of the W6 guest KCI",
+    ).dependOn(&run_exhaustive.step);
     const check = b.step("check-compiled", "Check the compiled base executor against the base");
     check.dependOn(&run.step);
     const typings = b.addTest(.{ .root_module = publication.sources(b, "test_typings.zig") });
@@ -1510,11 +1520,19 @@ const lineage_sweeps = [_][]const u8{
     "a lineage of 257 identity steps passes a ceiling of 257 steps",
 };
 
-fn sweptTests(b: *std.Build, publication: Publication, enabled: bool) *std.Build.Module {
+const Coverage = struct {
+    lineage_sweeps: bool = false,
+    exhaustive: bool = false,
+};
+
+fn compiledTests(b: *std.Build, publication: Publication, coverage: Coverage) *std.Build.Module {
     const module = publication.sources(b, "test_compiled.zig");
-    const selection = b.addOptions();
-    selection.addOption(bool, "enabled", enabled);
-    module.addOptions("lineage_sweeps", selection);
+    const sweeps = b.addOptions();
+    sweeps.addOption(bool, "enabled", coverage.lineage_sweeps);
+    module.addOptions("lineage_sweeps", sweeps);
+    const mutation = b.addOptions();
+    mutation.addOption(bool, "exhaustive", coverage.exhaustive);
+    module.addOptions("compiled_coverage", mutation);
     return module;
 }
 

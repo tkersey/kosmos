@@ -618,7 +618,7 @@ fn oppositeCloneClaim(
         .slot = cursor,
         .schema = @intCast(entry.layout.slots[cursor]),
         .owned = false,
-        .dup = false,
+        .dup = helper.catalog.counted(entry.layout.slots[cursor]),
     });
     const compare: kci.Code = if (valid) .less else .equal;
     const ops = [_]kci.Op{ .{

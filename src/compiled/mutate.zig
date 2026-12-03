@@ -17,6 +17,8 @@ pub const Class = enum {
     wrong_class,
     wrong_immediate,
     wrong_handler,
+    forged_plain_pair,
+    forged_counted_pair,
 };
 
 const attempts_max = 64;
@@ -196,6 +198,8 @@ pub fn apply(m: *Mutable, class: Class, random: std.Random) !?Undo {
             .wrong_class => wrongClass(m, random, &undo),
             .wrong_immediate => wrongImmediate(m, random, &undo),
             .wrong_handler => wrongHandler(m, random, &undo),
+            .forged_plain_pair => return forgePair(m, random, .payload_plain, undo),
+            .forged_counted_pair => return forgePair(m, random, .payload_counted, undo),
         };
         if (applied) return undo;
     }
@@ -481,6 +485,22 @@ fn wrongHandler(m: *Mutable, random: std.Random, undo: *Undo) bool {
     undo.op = .{ .index = site.index, .value = op };
     m.ops[site.index].handler = other;
     return true;
+}
+
+fn forgePair(m: *Mutable, random: std.Random, class: kci.Class, initial: Undo) ?Undo {
+    var index = random.uintLessThan(usize, m.ops.len);
+    for (0..m.ops.len) |_| {
+        const op = &m.ops[index];
+        if (op.code == .sequence_get and op.class != class) {
+            var undo = initial;
+            undo.op = .{ .index = @intCast(index), .value = op.* };
+            op.class = class;
+            op.handler = kci.handler(.sequence_get, class);
+            return undo;
+        }
+        index = (index + 1) % m.ops.len;
+    }
+    return null;
 }
 
 fn consumedRead(m: *Mutable, random: std.Random, undo: *Undo) bool {

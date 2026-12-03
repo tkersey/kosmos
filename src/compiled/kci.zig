@@ -230,13 +230,17 @@ pub const Class = enum(u8) {
     plain,
     counted,
     tag,
+    payload_plain,
+    payload_counted,
 };
 
 pub fn handles(comptime code: Code, comptime class: Class) bool {
     return switch (code) {
         .constant => class == .plain,
         .enum_tag => class == .enumeration,
-        .field, .sequence_get => class == .plain or class == .counted,
+        .field => class == .plain or class == .counted,
+        .sequence_get => class == .plain or class == .counted or
+            class == .payload_plain or class == .payload_counted,
         .sequence_length => class == .plain,
         .variant_tag => class == .tag or class == .counted,
         .variant_payload => class == .tag or class == .plain or class == .counted,
@@ -301,14 +305,38 @@ pub fn handler(code: Code, class: Class) Handler {
     return handlers[@backingInt(code)][@backingInt(class)];
 }
 
+pub fn instructionWidth(selected: Handler) u32 {
+    return switch (selected) {
+        .@"sequence_get.payload_plain", .@"sequence_get.payload_counted" => 2,
+        else => 1,
+    };
+}
+
+pub const Site = struct {
+    instructions: []const ir.Instruction,
+    live: []const data.analysis_sets.Root,
+    pool: *const data.analysis_sets.Pool,
+
+    fn selectsPayload(site: Site) bool {
+        std.debug.assert(site.live.len == site.instructions.len + 1);
+        if (site.instructions.len < 2) return false;
+        const slot = site.instructions[0].destination;
+        const payload = site.instructions[1];
+        return payload.opcode == .variant_payload and payload.immediate == 1 and
+            payload.operands.len == 1 and payload.operands[0] == slot and
+            !site.pool.contains(site.live[2], slot);
+    }
+};
+
 pub fn classify(
     catalog: *const repr.Catalog,
     constants: usize,
     code: Code,
     operands: []const Operand,
     result: u32,
-    immediate: u64,
+    site: Site,
 ) Class {
+    const immediate = site.instructions[0].immediate;
     return switch (code) {
         .constant => if (immediate < constants) .plain else .generic,
         .enum_tag => if (operands.len == 1 and
@@ -319,7 +347,7 @@ pub fn classify(
         .field => member(catalog, operands, immediate),
         .variant_tag, .variant_payload => alternative(catalog, code, operands, immediate),
         .product, .variant => construction(catalog, code, operands.len, result, immediate),
-        .sequence_get, .sequence_length => sequenceRead(catalog, code, operands, result, immediate),
+        .sequence_get, .sequence_length => sequenceRead(catalog, code, operands, result, site),
         inline else => |known| if (comptime ops.checked(known))
             scalar(catalog, opcode(known), operands)
         else
@@ -332,9 +360,10 @@ fn sequenceRead(
     code: Code,
     operands: []const Operand,
     result: u32,
-    immediate: u64,
+    site: Site,
 ) Class {
-    if (immediate != 0 or operands.len == 0 or operands[0].owned) return .generic;
+    if (site.instructions[0].immediate != 0 or operands.len == 0 or operands[0].owned)
+        return .generic;
     const source = operands[0].schema;
     const sequence = catalog.layouts[source];
     if (sequence.kind != .sequence) return .generic;
@@ -355,6 +384,7 @@ fn sequenceRead(
     if (option.kind != .sum or option.children.len != 2 or
         catalog.schemas[@intCast(option.children[0])] != .unit or
         option.children[1] != sequence.element) return .generic;
+    if (site.selectsPayload()) return if (sequence.referenced) .payload_counted else .payload_plain;
     return if (sequence.referenced) .counted else .plain;
 }
 

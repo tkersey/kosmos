@@ -5,12 +5,20 @@ const profile = @import("../base/profile.zig");
 const fuzz = @import("fuzz.zig");
 const a = std.testing.allocator;
 
+fn checkCuts(tally: fuzz.Tally, mode: []const u8) !void {
+    try std.testing.expect(tally.cut_trials != 0);
+    std.debug.print("compiled differential {s}: {d} allocation/fuel trials\n", .{
+        mode, tally.cut_trials,
+    });
+}
+
 pub const pinned_programs = 4096;
 
 test "4096 differential seeds cover the permitted opcodes, terminators and schema tags" {
     var tally: fuzz.Tally = .{};
     for (0..pinned_programs) |seed| try fuzz.differential(a, seed, .{}, .{}, &tally);
     try std.testing.expectEqual(@as(u64, pinned_programs), tally.programs);
+    try checkCuts(tally, "native");
     for (std.meta.tags(p.Opcode)) |opcode|
         try std.testing.expectEqual(
             profile.permitsOpcode(opcode),
@@ -56,12 +64,14 @@ test "1024 differential seeds agree with instruction classes forced generic" {
     const programs = pinned_programs / 4;
     for (0..programs) |seed| try fuzz.differential(a, seed, .{}, .{ .generic = true }, &tally);
     try std.testing.expectEqual(@as(u64, programs), tally.programs);
+    try checkCuts(tally, "generic");
 }
 
 test "4096 differential seeds agree with straight edge transfers disabled" {
     var tally: fuzz.Tally = .{};
     const scratch: fuzz.Limits = .{ .scratch = true };
     for (0..pinned_programs) |seed| try fuzz.differential(a, seed, .{}, scratch, &tally);
+    try checkCuts(tally, "scratch");
     try std.testing.expectEqual(@as(u64, pinned_programs), tally.programs);
 }
 

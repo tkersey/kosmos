@@ -128,7 +128,6 @@ const Pair = struct {
         for (0..@intCast(right.count)) |i| {
             const element = try self.native.get(right, i);
             try self.agree(try self.values.get(left, i), element);
-            self.native.release(element);
         }
     }
 };
@@ -362,4 +361,112 @@ test "base and both compiled literal accessors read the prepared typed scalar an
     try std.testing.expect(repr.unique(copy.word));
     try std.testing.expect(array.word != copy.word);
     try std.testing.expectEqual(2, repr.length(native.literal(1)));
+}
+
+const PopCase = struct {
+    const Shape = enum { counted, plain, repeated };
+    const Ownership = enum { unique, shared, borrowed };
+    const Storage = enum { pair, singleton, empty_cell, empty };
+
+    shape: Shape,
+    ownership: Ownership,
+    storage: Storage,
+
+    fn run(case: PopCase, comptime last: bool) !void {
+        const element: p.Schema = switch (case.shape) {
+            .plain => .u8,
+            .counted => .bytes,
+            .repeated => .{ .product = &.{0} },
+        };
+        const shapes = [_]p.Schema{
+            .unit,                      element,                .{ .seq = 1 },
+            .{ .product = &.{ 1, 2 } }, .{ .sum = &.{ 0, 3 } }, .{ .sum = &.{ 0, 1 } },
+            .{ .product = &.{ 2, 5 } },
+        };
+        var catalog = try repr.Catalog.init(a, &shapes, &@as([shapes.len]u64, @splat(0)));
+        defer catalog.deinit(a);
+        var heap: repr.Heap = .{ .backing = a };
+        defer heap.deinit();
+        var literals: repr.Heap = .{ .backing = a, .mortal = false };
+        defer literals.deinit();
+        var values: repr.Repr = .{ .heap = &heap, .catalog = &catalog, .schemas = &shapes };
+        const sequence = try case.makeSequence(&heap, &literals);
+        const source: repr.Native = .{
+            .word = sequence,
+            .schema = 2,
+            .owned = case.ownership != .borrowed,
+        };
+        if (case.ownership == .shared) repr.dup(sequence);
+        const cells = heap.live_cells;
+        const words = heap.live_words;
+        var snapshot: [4]repr.Word = @splat(0);
+        const extent: usize = if (sequence == 0) 0 else if (repr.repeated(sequence)) 3 else 4;
+        const raw: [*]const repr.Word = if (extent == 0) &snapshot else @ptrFromInt(sequence);
+        @memcpy(snapshot[0..extent], raw[0..extent]);
+        var refused: [3]bool = @splat(false);
+        for (0..11) |budget| {
+            const allocations = heap.statistics.allocations;
+            heap.limit_words = words + budget;
+            const opcode: p.Opcode = if (last) .sequence_pop_last else .sequence_pop;
+            const result = ops.operate(opcode, &values, .{
+                .destination = 0,
+                .opcode = opcode,
+                .operands = &.{0},
+            }, if (last) 6 else 4, &[_]repr.Native{source});
+            const claimed: usize = @intCast(heap.statistics.allocations - allocations);
+            if (result) |done| {
+                for (refused[0..claimed]) |cut| try std.testing.expect(cut);
+                values.release(done.value);
+                if (case.ownership != .unique) values.release(source);
+                try std.testing.expectEqual(0, heap.live_cells);
+                return;
+            } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+            refused[claimed] = true;
+            try std.testing.expectEqualSlices(repr.Word, snapshot[0..extent], raw[0..extent]);
+            try std.testing.expectEqual(cells, heap.live_cells);
+            try std.testing.expectEqual(words, heap.live_words);
+            if (case.shape != .plain) for (0..repr.length(sequence)) |i| {
+                const item = repr.borrowedElement(sequence, i);
+                const rc: u32 = if (case.shape == .repeated) repr.immortal else 1;
+                try std.testing.expectEqual(rc, repr.header(item).rc);
+            };
+        }
+        return error.MissingSuccessfulPop;
+    }
+
+    fn makeSequence(case: PopCase, heap: *repr.Heap, literals: *repr.Heap) !repr.Word {
+        const count: usize = switch (case.storage) {
+            .pair => 2,
+            .singleton => 1,
+            .empty_cell => 0,
+            .empty => return 0,
+        };
+        if (case.shape == .repeated) {
+            const cell = try literals.repeatedSequence(@intCast(count));
+            repr.storage(cell)[0] = try literals.product(1);
+            return cell;
+        }
+        const cell = try heap.sequence(count, 2);
+        for (repr.elements(cell)[0..count], 0..) |*slot, i| {
+            slot.* = if (case.shape == .plain) i + 1 else try heap.filled(&.{"x"});
+        }
+        return cell;
+    }
+};
+
+test "refused sequence pops preserve every input cell through every result allocation" {
+    for (std.enums.values(PopCase.Shape)) |shape| {
+        for (std.enums.values(PopCase.Ownership)) |ownership| {
+            for (std.enums.values(PopCase.Storage)) |storage| {
+                if (shape == .repeated and storage == .empty_cell) continue;
+                const case: PopCase = .{
+                    .shape = shape,
+                    .ownership = ownership,
+                    .storage = storage,
+                };
+                try case.run(false);
+                try case.run(true);
+            }
+        }
+    }
 }

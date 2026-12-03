@@ -316,28 +316,30 @@ fn sequenceOperands(
 ) !Produced(@TypeOf(r)) {
     const source = try read(slots, operands[0]);
     const items = try r.collection(source);
-    return switch (opcode) {
+    const outcome = switch (opcode) {
         .sequence_length => produced(natural(r, result, items.count)),
-        .sequence_get => sequenceGet(r, result, items, try position(r, slots, operands[1])),
-        .sequence_append => sequenceAppend(r, result, items, try read(slots, operands[1])),
-        .sequence_concat => sequenceConcat(
+        .sequence_get => try sequenceGet(r, result, items, try position(r, slots, operands[1])),
+        .sequence_append => try sequenceAppend(r, result, items, try read(slots, operands[1])),
+        .sequence_concat => try sequenceConcat(
             r,
             result,
             items,
             try r.collection(try read(slots, operands[1])),
         ),
-        .sequence_set => sequenceSet(
+        .sequence_set => try sequenceSet(
             r,
             result,
             items,
             try position(r, slots, operands[1]),
             try read(slots, operands[2]),
         ),
-        .sequence_take => sequenceTake(r, result, items, try position(r, slots, operands[1])),
-        .sequence_pop => sequencePop(r, result, source.schema, items),
-        .sequence_pop_last => sequencePopLast(r, result, source.schema, items),
+        .sequence_take => try sequenceTake(r, result, items, try position(r, slots, operands[1])),
+        .sequence_pop => try sequencePop(r, result, source.schema, items),
+        .sequence_pop_last => try sequencePopLast(r, result, source.schema, items),
         else => @compileError("not a sequence operation: " ++ @tagName(opcode)),
     };
+    r.finishCollection(source, items);
+    return outcome;
 }
 
 fn blobOperands(
@@ -523,15 +525,16 @@ pub fn sequencePop(
 ) !Produced(@TypeOf(r)) {
     const shape = r.schemas[@intCast(result)].sum;
     const present = items.count != 0;
-    const payload = if (!present) natural(r, shape[0], 0) else pair: {
-        const first = try r.get(items, 0);
-        const rest = try r.dropped(source, items, 1);
-        break :pair try r.aggregate(shape[1], .{ .fields = &.{ first, rest } });
-    };
-    return produced(try r.aggregate(result, .{
-        .tag = @intFromBool(present),
-        .fields = &.{payload},
+    if (!present) return produced(try r.aggregate(result, .{
+        .fields = &.{natural(r, shape[0], 0)},
     }));
+    const pair = try r.prepareAggregate(shape[1], 0, 2);
+    errdefer pair.cancel(r);
+    const option = try r.prepareAggregate(result, 1, 1);
+    errdefer option.cancel(r);
+    const split = try r.popParts(source, items, false);
+    const payload = try pair.finish(r, &.{ split.item.?, split.rest });
+    return produced(try option.finish(r, &.{payload}));
 }
 
 pub fn sequencePopLast(
@@ -543,10 +546,14 @@ pub fn sequencePopLast(
     const shape = r.schemas[@intCast(result)].product;
     const optional = r.schemas[@intCast(shape[1])].sum;
     const present = items.count != 0;
-    const item = if (present) try r.get(items, items.count - 1) else natural(r, optional[0], 0);
-    const remainder = try r.taken(source, items, if (present) items.count - 1 else 0);
-    const last = try r.aggregate(shape[1], .{ .tag = @intFromBool(present), .fields = &.{item} });
-    return produced(try r.aggregate(result, .{ .fields = &.{ remainder, last } }));
+    const option = try r.prepareAggregate(shape[1], @intFromBool(present), 1);
+    errdefer option.cancel(r);
+    const pair = try r.prepareAggregate(result, 0, 2);
+    errdefer pair.cancel(r);
+    const split = try r.popParts(source, items, true);
+    const item = split.item orelse natural(r, optional[0], 0);
+    const last = try option.finish(r, &.{item});
+    return produced(try pair.finish(r, &.{ split.rest, last }));
 }
 
 fn bound(shape: p.Schema, size: u64) ?p.Fault {

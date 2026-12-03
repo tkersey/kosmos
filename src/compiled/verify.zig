@@ -366,7 +366,11 @@ const Validator = struct {
             return self.fail(.destination);
         if (op.dead == self.pool.contains(after, destination)) return self.fail(.dead);
         const literals = self.program.constants.len;
-        const class = kci.classify(self.catalog, literals, code, operands, op.schema, op.immediate);
+        const class = kci.classify(self.catalog, literals, code, operands, op.schema, .{
+            .instructions = self.program.blocks[self.current].instructions[self.position..],
+            .live = self.live[self.current][self.position..],
+            .pool = self.pool,
+        });
         if (op.class != class) return self.fail(.class);
         if (op.handler != kci.handler(code, class)) return self.fail(.handler);
     }

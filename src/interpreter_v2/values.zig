@@ -264,6 +264,43 @@ pub const Values = struct {
         try encoding.prefix(writer, self.schemas[@intCast(schema)], parts.tag, parts.fields.len);
         for (parts.fields) |*field| try writer.put(try self.bytes(field));
     }
+
+    pub const Aggregate = struct {
+        schema: p.Id,
+        tag: p.Id,
+
+        pub fn cancel(_: Aggregate, _: *Values) void {}
+
+        pub fn finish(self: Aggregate, r: *Values, fields: []const g.Value) Error!g.Value {
+            return r.aggregate(self.schema, .{ .tag = self.tag, .fields = fields });
+        }
+    };
+
+    pub fn prepareAggregate(_: *Values, schema: p.Id, tag: p.Id, _: usize) Error!Aggregate {
+        return .{ .schema = schema, .tag = tag };
+    }
+
+    pub fn finishCollection(_: *Values, _: g.Value, _: Collection) void {}
+
+    pub fn popParts(
+        self: *Values,
+        schema: p.Id,
+        items: Collection,
+        comptime last: bool,
+    ) Error!struct {
+        item: ?g.Value,
+        rest: g.Value,
+    } {
+        const present = items.count != 0;
+        std.debug.assert(present or last);
+        const count = items.count - @intFromBool(present);
+        const item = if (present) try self.get(items, if (last) count else 0) else null;
+        return .{ .item = item, .rest = if (last)
+            try self.taken(schema, items, count)
+        else
+            try self.dropped(schema, items, 1) };
+    }
+
     pub fn aggregate(self: *Values, schema: p.Id, parts: Parts) Error!g.Value {
         var deferred = false;
         for (parts.fields) |field| if (field.body == .reference or field.body == .owned) {

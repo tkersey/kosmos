@@ -10,6 +10,9 @@ const kci = @import("kci.zig");
 const engine = @import("engine.zig");
 const repr = @import("repr.zig");
 const codec = @import("codec.zig");
+const builtin = @import("builtin");
+const refusal_sweep = @import("refusal_sweep.zig");
+const refusal_check = @import("refusal_check.zig");
 
 pub const Limits = struct {
     events_max: u32 = 256,
@@ -92,21 +95,27 @@ const Reference = struct {
 
     fn run(self: Reference, quantum: ?u64) base.Error!base.Observation {
         const session = self.session;
-        const slices = self.slices orelse return session.run(quantum);
+        if (self.slices == null) return session.run(quantum);
         if (session.poisoned) return error.InvalidState;
         var steps: u64 = 0;
         while (session.terminal == null and
             session.status == .active and (quantum == null or steps < quantum.?)) : (steps +|= 1)
         {
-            const pair = self.nextSlice();
-            try session.step();
-            if (pair) |index| {
-                if (session.terminal == null) {
-                    slices.completed[index] += 1;
-                } else slices.faulted[index] += 1;
-            }
+            try self.step();
         }
         return session.observe();
+    }
+
+    pub fn step(self: Reference) base.Error!void {
+        const session = self.session;
+        const slices = self.slices orelse return session.step();
+        const pair = self.nextSlice();
+        try session.step();
+        if (pair) |index| {
+            if (session.terminal == null) {
+                slices.completed[index] += 1;
+            } else slices.faulted[index] += 1;
+        }
     }
 
     fn nextSlice(self: Reference) ?usize {
@@ -134,6 +143,7 @@ pub const Tally = struct {
     yields: u64 = 0,
     deferred: u64 = 0,
     fuel_cuts: u64 = 0,
+    cut_trials: u64 = 0,
     errors: u64 = 0,
     transitions: u64 = 0,
     in_place: u64 = 0,
@@ -158,6 +168,7 @@ const Pair = struct {
     tally: *Tally,
     encoded: std.ArrayList(u8) = .empty,
     reply: std.ArrayList(u8) = .empty,
+    sweep: ?*refusal_sweep.Sweep,
 
     fn fail(self: *Pair, event: usize, comptime reason: []const u8, details: anytype) Mismatch {
         std.debug.print(
@@ -186,18 +197,45 @@ const Pair = struct {
     }
 
     fn step(self: *Pair, event: usize, fuel: u64) !bool {
+        const start = self.reference.transitions;
         const reference: Reference = .{
             .session = self.reference,
             .slices = &self.tally.coverage.slices,
         };
-        const expected: Expected = if (reference.run(null)) |observation|
-            .{ .observation = observation }
-        else |err|
-            .{ .failure = err };
-        const run = repr.decide(.segment, engine.Engine.run, .{ self.machine, fuel });
+        if (self.sweep) |sweep| sweep.begin(self.machine);
+        var probe: refusal_sweep.Probe = .{
+            .audit = refusal_check.Observer.init(self.allocator),
+            .sweep = self.sweep,
+        };
+        defer probe.audit.deinit();
+        const run = if (self.machine.ahead != null)
+            repr.decide(.segment, engine.Engine.run, .{ self.machine, fuel })
+        else
+            repr.decide(.segment, engine.Engine.runObserved, .{ self.machine, fuel, &probe });
+        if (probe.audit.failure) |err| return self.fail(
+            event,
+            "heap before instruction {?d}: {t}",
+            .{ probe.audit.ip, err },
+        );
+        if (self.sweep) |sweep| try sweep.count(self.heap.statistics.allocations);
         const actual: Actual = if (run) |decided| switch (decided) {
             .done => |outcome| .{ .outcome = outcome },
             .refused => |cause| {
+                if (self.sweep) |sweep| {
+                    const cut = try sweep.reference(reference, self.machine.transitions);
+                    if (cut != .progressed) return error.Mismatch;
+                }
+                if (self.machine.ahead == null or cause == .fuel) try refusal_check.check(
+                    self.allocator,
+                    self.machine,
+                    self.reference,
+                    cause,
+                    start,
+                    fuel,
+                );
+                if (self.machine.ahead == null and cause != .fuel)
+                    try probe.audit.unchanged(self.machine);
+                try self.sweepCuts(event, fuel);
                 if (cause == .fuel) {
                     self.machine.discardCut();
                     try self.expectEmpty();
@@ -207,6 +245,15 @@ const Pair = struct {
                 return false;
             },
         } else |err| .{ .failure = err };
+        const observed = if (self.sweep) |sweep|
+            sweep.reference(reference, null)
+        else
+            reference.run(null);
+        const expected: Expected = if (observed) |observation|
+            .{ .observation = observation }
+        else |err|
+            .{ .failure = err };
+        try self.sweepCuts(event, fuel);
         if (expected == .failure or actual == .failure) {
             if (expected != .failure or actual != .failure or expected.failure != actual.failure)
                 return self.fail(event, "errors differ: {any} vs {any}", .{ expected, actual });
@@ -219,6 +266,14 @@ const Pair = struct {
                 self.machine.transitions,
             });
         return self.compare(event, expected.observation, actual.outcome);
+    }
+
+    fn sweepCuts(self: *Pair, event: usize, fuel: u64) !void {
+        if (builtin.is_test) if (self.sweep) |sweep| {
+            const completed = self.reference.transitions - sweep.start;
+            self.tally.cut_trials += sweep.run(self.machine, completed, fuel, arguments) catch |err|
+                return self.fail(event, "allocation/fuel sweep: {t}", .{err});
+        };
     }
 
     fn compare(
@@ -250,6 +305,7 @@ const Pair = struct {
                     .{@tagName(actual)},
                 );
                 self.tally.yields += 1;
+                if (self.sweep) |sweep| try sweep.history.append(self.allocator, .yielded);
                 try self.reference.resumeYield();
                 try self.machine.resumeYield();
                 return true;
@@ -302,7 +358,6 @@ const Pair = struct {
             schema,
             &self.reply,
         );
-        try self.reference.replyBridge(self.reference.program_identity, effect, self.reply.items);
         var decoder: codec.Codec = .{ .catalog = &self.compiled.catalog, .heap = self.heap };
         defer decoder.deinit();
         const decoded = repr.decide(.segment, codec.Codec.decode, .{
@@ -313,11 +368,22 @@ const Pair = struct {
         const word = switch (try decoded) {
             .done => |word| word,
             .refused => {
+                if (!self.reference.parked() or !self.machine.isParked() or
+                    self.reference.transitions != self.machine.transitions) return error.Mismatch;
                 self.tally.deferred += 1;
                 return false;
             },
         };
+        try self.reference.replyBridge(self.reference.program_identity, effect, self.reply.items);
         try self.machine.reply(.{ .word = word, .schema = schema });
+        if (self.sweep) |sweep| {
+            const bytes = try self.allocator.dupe(u8, self.reply.items);
+            errdefer self.allocator.free(bytes);
+            try sweep.history.append(self.allocator, .{ .reply = .{
+                .effect = effect,
+                .bytes = bytes,
+            } });
+        }
         return true;
     }
 };
@@ -359,7 +425,7 @@ fn withBlobKernel(settings: generate.Settings) generate.Settings {
     return widened;
 }
 
-fn genericOps(allocator: std.mem.Allocator, ops: []const kci.Op) ![]kci.Op {
+pub fn genericOps(allocator: std.mem.Allocator, ops: []const kci.Op) ![]kci.Op {
     const copy = try allocator.dupe(kci.Op, ops);
     for (copy) |*op| {
         op.class = .generic;
@@ -404,16 +470,21 @@ pub fn differential(
     machine.ahead = if (limits.generic or limits.scratch) null else limits.ahead;
     var inputs: [8]repr.Native = undefined;
     tally.programs += 1;
-    const staged = repr.decide(.segment, arguments, .{ compiled, &heap, case.arguments, &inputs });
-    const decoded = switch (try staged) {
+    const source = case.arguments;
+    const decoding = repr.decide(.segment, arguments, .{ compiled, &heap, source, &inputs });
+    const decoded = switch (try decoding) {
         .done => |natives| natives,
         .refused => {
+            if (machine.transitions != 0 or reference.transitions != 0) return error.Mismatch;
             tally.deferred += 1;
             return;
         },
     };
     try machine.start(compiled.image.entry, decoded);
+    var sweep: refusal_sweep.Sweep = .{ .allocator = allocator, .input = case.arguments };
+    defer sweep.deinit();
     var pair: Pair = .{
+        .sweep = if (builtin.is_test and machine.ahead == null) &sweep else null,
         .allocator = allocator,
         .seed = seed,
         .random = prng.random(),

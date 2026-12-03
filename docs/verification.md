@@ -8,7 +8,11 @@ exempt from that budget and has an independent 10-minute job timeout.
 
 The native roots preserve the evaluator and language contracts:
 
-- `check-compiled` and `check-compiled-lockstep`: the [native compiled executor](compiled-base.md) and its three-way comparison.
+- `check-compiled` checks the native compiled executor, including instruction
+  refusals against base prefixes. `check-compiled-lockstep` checks the three-way
+  comparison. `check-compiled-exhaustive` is a diagnostic that mutates every
+  record field of the W6 guest's KCI. The [compiled executor checks](compiled-base.md)
+  give the allocation, fuel and mutation coverage.
 - `check-ahead-root`, `check-ahead-corpus` and `check-ahead-approval`: the [ahead-of-time form](compiled-base.md#ahead-of-time-form) of the packaged root against T, of the compiled fuzz corpus against base and T, and of an unapproved and an approved root in the shipped plain form.
 - `check-storage`: current base storage and allocation contracts.
 - `check-native`: shared native source/session/restore checks and storage tests.
