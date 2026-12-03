@@ -388,7 +388,8 @@ const Helper = struct {
         const input = entry.layout.slots[@intCast(entry.inputs[position])];
         if (self.lease) |owned| if (owned.inputs.holds(self.index, position, schema)) return true;
         if (builtin.is_test) Test.comparisons += 1;
-        if (!try Code.sameSchema(a, schemas, schema, program.schemas, input)) return false;
+        const scratch = if (self.lease) |owned| owned.allocator else a;
+        if (!try Code.sameSchema(scratch, schemas, schema, program.schemas, input)) return false;
         if (self.lease) |owned| owned.inputs.record(self.index, position, schema);
         return true;
     }
