@@ -193,17 +193,15 @@ fn endCapturePublication(failure: ?CaptureFailure) !CaptureResult {
     try expect(!meter.lost);
     var allocations: usize = 0;
     var sealed: ?usize = null;
-    var preceding: usize = 0;
+    var kept: ?usize = null;
     for (trace.items) |entry| if (!entry.released) {
-        if (sealed == null and entry.length == bytes.len) {
-            sealed = allocations;
-            try equal(length, preceding);
-        }
-        preceding = entry.length;
+        if (sealed == null and entry.length == bytes.len) sealed = allocations;
+        if (sealed == null and entry.length == length) kept = allocations;
         allocations += 1;
     };
     try equal(meter.requests - start, allocations);
-    return .{ .bytes = bytes, .output_index = sealed.? - 1, .sealed_index = sealed.? };
+    try expect(kept.? < sealed.?);
+    return .{ .bytes = bytes, .output_index = kept.?, .sealed_index = sealed.? };
 }
 
 test "failed boundary storage preserves agreement and failed digest capture cannot earn it" {
@@ -417,20 +415,34 @@ const Comparison = struct {
         }
         const input: protocol.Control = if (mode == .two_phase) .none else control;
         const options: boundary.Publish = .{ .quantum = if (mode == .two_phase) 0 else w6.quantum };
+        const outcome = try self.publishBoth(key, input, options);
+        defer a.free(outcome);
+        try self.driven.next(outcome);
+    }
+
+    fn publishBoth(
+        self: *Comparison,
+        key: ?Certification.Key,
+        input: protocol.Control,
+        options: boundary.Publish,
+    ) ![]u8 {
         const host = self.host;
         const first = try host.publish(self.residents[0], .{ .encoded = a }, input, options).result;
-        defer a.free(first.outcome.encoded);
+        errdefer a.free(first.outcome.encoded);
         defer if (first.evidence) |sealed| a.free(sealed.record);
         const next = try host.publish(self.residents[1], .{ .encoded = a }, input, options).result;
         defer a.free(next.outcome.encoded);
         defer if (next.evidence) |sealed| a.free(sealed.record);
         try bytesEqual(u8, next.outcome.encoded, first.outcome.encoded);
-        try equal(key != null, first.evidence != null and next.evidence != null);
-        if (key) |armed| for ([_]boundary.Evidence{ first.evidence.?, next.evidence.? }) |sealed| {
-            try expect(std.meta.eql(armed, sealed.key));
-        };
-        if (key != null) try self.agree(first.evidence.?.record, next.evidence.?.record);
-        try self.driven.next(first.outcome.encoded);
+        const handed = key != null and options.evidence == .handed;
+        try equal(handed, first.evidence != null and next.evidence != null);
+        if (handed) {
+            for ([_]boundary.Evidence{ first.evidence.?, next.evidence.? }) |sealed| {
+                try expect(std.meta.eql(key.?, sealed.key));
+            }
+            try self.agree(first.evidence.?.record, next.evidence.?.record);
+        }
+        return first.outcome.encoded;
     }
 
     fn checkpoint(self: Comparison) ![]u8 {
@@ -477,6 +489,85 @@ test "every W6 publication and held request agrees with digest-only capture and 
     try expect(!try Certification.fenced(compared.host, pair));
     try equal(.compiled, (try Diagnostics.physical(compared.host, compared.residents[0])).executor);
     std.debug.print("W6 retained checkpoint bytes per publication {any}\n", .{lengths});
+}
+
+const StartCapture = struct { checkpoint: usize, metadata: usize };
+
+fn startCapture(record: []const u8) !StartCapture {
+    var decoded = try attempts.read(a, record);
+    defer decoded.deinit();
+    const capsule = decoded.value.start.?;
+    var parts = try projection.decode(@import("../semantic/capsule.zig").Outer, a, capsule);
+    defer parts.deinit();
+    var split = try attempts.Start.split(a, capsule);
+    defer split.deinit(a);
+    try bytesEqual(u8, parts.value.checkpoint, split.checkpoint);
+    return .{ .checkpoint = split.checkpoint.len, .metadata = split.metadata.len };
+}
+
+fn startAddress(host: *Host, resident: boundary.Resident) !usize {
+    const held = try table(host).lease(boundary.Running, resident);
+    defer held.leave();
+    return simulation.startAddress(&held.object.resident);
+}
+
+fn startBytesWritten(host: *Host, resident: boundary.Resident) !u64 {
+    const held = try table(host).lease(boundary.Running, resident);
+    defer held.leave();
+    return simulation.startBytesWritten(&held.object.resident);
+}
+
+fn retainedAddress(host: *Host, resident: boundary.Resident) !?usize {
+    const held = try table(host).lease(boundary.Running, resident);
+    defer held.leave();
+    const bytes = simulation.boundary(&held.object.resident) orelse return null;
+    return @intFromPtr(bytes.ptr);
+}
+
+test "a start capture writes its checkpoint once and keeps a retained end without copying" {
+    var compared = try Comparison.init(w6.state);
+    defer compared.deinit();
+    var written: [2]u64 = .{ 0, 0 };
+    for (0..6) |turn| {
+        const address = try retainedAddress(compared.host, compared.residents[0]);
+        try equal(turn == 0, address == null);
+        const key = try compared.arm();
+        const outcome = try compared.publishBoth(key, compared.driven.control, .{
+            .quantum = w6.quantum,
+            .evidence = .held,
+        });
+        defer a.free(outcome);
+        const start = try startAddress(compared.host, compared.residents[0]);
+        if (address) |retained_at| try equal(retained_at, start);
+        const record = try compared.taken(key);
+        defer a.free(record);
+        const captured = try startCapture(record);
+        written[0] += captured.metadata + if (turn == 0) captured.checkpoint else 0;
+        written[1] += captured.metadata + captured.checkpoint;
+        try compared.driven.next(outcome);
+    }
+    for (compared.residents, written) |resident, expected| {
+        try equal(expected, try startBytesWritten(compared.host, resident));
+    }
+}
+
+test "a held sealed record survives an output allocation failure and is then taken whole" {
+    var compared = try Comparison.init(w6.state);
+    defer compared.deinit();
+    try compared.publish(.armed);
+    const key = try compared.arm();
+    const outcome = try compared.publishBoth(key, compared.driven.control, .{
+        .quantum = w6.quantum,
+        .evidence = .held,
+    });
+    defer a.free(outcome);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const output = failing.allocator();
+    const taken = Certification.takeRecord(compared.host, compared.residents[0], output, key);
+    try std.testing.expectError(error.OutOfMemory, taken);
+    const record = try compared.taken(key);
+    defer a.free(record);
+    try compared.driven.next(outcome);
 }
 
 test "unarmed publication checkpoint capsule and observation each require a fresh armed start" {
