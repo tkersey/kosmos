@@ -348,8 +348,12 @@ test "room for every remaining step leaves verdict, work, slicing and cursor unc
         try expectUnchangedSlicing(&fixture, fixture.record, fuels, persist);
 }
 
+fn relocatingCounter() std.testing.FailingAllocator {
+    return .init(a, .{ .resize_fail_index = 0 });
+}
+
 fn counted(fixture: *const Fixture, storage: ?[]Measured) !usize {
-    var counting = std.testing.FailingAllocator.init(a, .{});
+    var counting = relocatingCounter();
     const job = try Certification.openReplay(
         fixture.host,
         fixture.prepared,
@@ -363,35 +367,38 @@ fn counted(fixture: *const Fixture, storage: ?[]Measured) !usize {
     return counting.alloc_index - opened;
 }
 
+fn replayRequests(fixture: *const Fixture, measured: bool) !usize {
+    var job = relocatingCounter();
+    var output = relocatingCounter();
+    var replayed = try Certification.replay(
+        fixture.host,
+        fixture.prepared,
+        job.allocator(),
+        fixture.record,
+        unlimited,
+        if (measured) output.allocator() else null,
+    );
+    try equal(measured, replayed.measurement != null);
+    if (replayed.measurement) |*measurement| measurement.release(output.allocator());
+    try equal(@intFromBool(measured), output.alloc_index);
+    try equal(@intFromBool(measured), output.deallocations);
+    return job.alloc_index;
+}
+
 test "measurement adds no allocation per replayed step" {
     var fixture = try Fixture.init();
     defer fixture.deinit();
     var storage: [4]Measured = undefined;
     try equal(try counted(&fixture, null), try counted(&fixture, &storage));
     _ = try fixture.once(fixture.record, null);
-    var plain = std.testing.FailingAllocator.init(a, .{});
-    _ = try Certification.replay(
-        fixture.host,
-        fixture.prepared,
-        plain.allocator(),
-        fixture.record,
-        unlimited,
-        null,
-    );
-    var job = std.testing.FailingAllocator.init(a, .{});
-    var output = std.testing.FailingAllocator.init(a, .{});
-    var measured = try Certification.replay(
-        fixture.host,
-        fixture.prepared,
-        job.allocator(),
-        fixture.record,
-        unlimited,
-        output.allocator(),
-    );
-    measured.measurement.?.release(output.allocator());
-    try equal(plain.alloc_index, job.alloc_index);
-    try equal(1, output.alloc_index);
-    try equal(1, output.deallocations);
+    const plain = try replayRequests(&fixture, false);
+    const placement_stride_bytes = 389;
+    for (1..17) |shift| {
+        const placement = try a.alloc(u8, shift * placement_stride_bytes);
+        defer a.free(placement);
+        try equal(plain, try replayRequests(&fixture, false));
+        try equal(plain, try replayRequests(&fixture, true));
+    }
 }
 
 fn refusedRecord(fixture: *const Fixture) ![]u8 {
