@@ -379,7 +379,7 @@ jobs:
           - {lane: ahead-approval, build: check-ahead-approval, tests: 0}
           - {lane: compiled-executors, build: check-compiled -Dcompiled-group=executors, related: compiled-first, tests: 0}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     env: *lane-env
     steps: *lane-steps
   runtime-complete:

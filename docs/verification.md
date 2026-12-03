@@ -20,9 +20,9 @@ budget past its job limit (below). These jobs are required but outside that budg
 | --- | --- | --- |
 | `TigerStyle` | the source gate above | 10 minutes |
 | `Compiled exhaustive mutation` | `check-compiled-exhaustive` | 30 minutes |
-| `Qualify outside the budget / ahead` | `check-ahead-root` | 20 minutes |
-| `Qualify outside the budget / ahead-approval` | `check-ahead-approval` | 20 minutes |
-| `Qualify outside the budget / compiled-executors` | `check-compiled -Dcompiled-group=executors` | 20 minutes |
+| `Qualify outside the budget / ahead` | `check-ahead-root` | 45 minutes |
+| `Qualify outside the budget / ahead-approval` | `check-ahead-approval` | 45 minutes |
+| `Qualify outside the budget / compiled-executors` | `check-compiled -Dcompiled-group=executors` | 45 minutes |
 
 The two ahead-of-time lanes are outside the budget because each is one compilation
 longer than the budget on a hosted runner (850 s and 790 s in run 47114075922), which no
@@ -31,7 +31,11 @@ split can shorten. The third lane runs the compiled tier's mixed-executor sweep
 required, keeps every check on every run without lengthening the budget for the lanes
 that fit it. They run the same
 steps, compiler cache keys and cache saves as the budgeted lanes; only the budget gate
-does not wait for them, and their 20-minute job limit is their only time limit.
+does not wait for them, and their 45-minute job limit is their only time limit. A lane
+stopped by that limit has not qualified the commit, whatever stopped it: its tests did not
+run. The limit was 20 minutes until `ahead` compiled for 850 s, 1,053 s and then more than
+1,186 s on three successive source changes and was stopped before its tests in run
+47171981197; it stays at 45 minutes until that compilation is understood.
 `check-ahead-corpus` stays in the budget.
 
 The native roots preserve the evaluator and language contracts:
