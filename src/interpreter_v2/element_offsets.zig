@@ -4,6 +4,7 @@ const data = @import("horos_data");
 const p = data.program;
 const Error = @import("runtime_types.zig").Error;
 const EncodedOrigin = @import("store.zig").EncodedOrigin;
+const allocation = @import("allocation_budget.zig");
 
 pub const ElementOffsets = struct {
     pub const Key = struct { blob: u64, container_offset: usize, element: p.Id };
@@ -11,6 +12,7 @@ pub const ElementOffsets = struct {
     allocator: std.mem.Allocator,
     positions: std.AutoArrayHashMapUnmanaged(Key, std.ArrayList(usize)) = .empty,
     scans: u64 = 0,
+    borrowed: bool = false,
 
     pub fn deinit(self: *ElementOffsets) void {
         self.clear();
@@ -19,18 +21,28 @@ pub const ElementOffsets = struct {
     }
 
     pub fn clear(self: *ElementOffsets) void {
+        self.borrowed = true;
+        defer self.borrowed = false;
+        self.clearLists();
+    }
+
+    fn clearLists(self: *ElementOffsets) void {
         for (self.positions.values()) |*list| list.deinit(self.allocator);
         self.positions.clearRetainingCapacity();
     }
 
     pub fn release(self: *ElementOffsets) bool {
-        const held = self.positions.capacity() != 0;
-        self.clear();
+        if (self.borrowed or self.positions.capacity() == 0) return false;
+        self.borrowed = true;
+        defer self.borrowed = false;
+        self.clearLists();
         self.positions.clearAndFree(self.allocator);
-        return held;
+        return true;
     }
 
     pub fn prune(self: *ElementOffsets, alive: []const bool) void {
+        self.borrowed = true;
+        defer self.borrowed = false;
         var i = self.positions.count();
         while (i > 0) {
             i -= 1;
@@ -75,7 +87,7 @@ pub const ElementOffsets = struct {
             }
         }
         while (remaining > 0) : (remaining -= 1) {
-            _ = try reader_context.readElement(view.element, &reader);
+            _ = try reader_context.readElement(view.element, &reader, null);
             self.scans +|= 1;
         }
         return reader.position - base;
@@ -90,18 +102,24 @@ pub const ElementOffsets = struct {
     ) Error!?usize {
         const wanted = std.math.cast(usize, target) orelse return null;
         const capacity = std.math.add(usize, wanted, 1) catch return null;
-        const entry = self.positions.getOrPut(self.allocator, key) catch return null;
+        if (self.positions.get(key)) |list| {
+            if (wanted < list.items.len) return list.items[wanted];
+        }
+        const optional = allocation.optional(self.allocator);
+        self.borrowed = true;
+        defer self.borrowed = false;
+        const entry = self.positions.getOrPut(optional, key) catch return null;
         const list = entry.value_ptr;
         if (!entry.found_existing) list.* = .empty;
-        if (wanted < list.items.len) return list.items[wanted];
-        list.ensureTotalCapacity(self.allocator, capacity) catch {
+        list.ensureTotalCapacity(optional, capacity) catch {
             if (!entry.found_existing) self.positions.swapRemoveAt(entry.index);
             return null;
         };
         if (!entry.found_existing) list.appendAssumeCapacity(0);
         var reader: data.wire.Reader = .{ .input = encoded, .position = list.getLast() };
         while (list.items.len <= wanted) {
-            _ = try reader_context.readElement(key.element, &reader);
+            _ = reader_context.readElement(key.element, &reader, optional) catch |err|
+                return if (err == error.OutOfMemory) null else err;
             self.scans +|= 1;
             list.appendAssumeCapacity(reader.position);
         }

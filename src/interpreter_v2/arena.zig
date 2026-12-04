@@ -46,6 +46,15 @@ pub const Arena = struct {
     required: u64 = 0,
     grow_context: ?*anyopaque = null,
     grow: ?*const fn (*anyopaque, usize) ?[]u8 = null,
+    grow_with_demand: ?*const fn (*anyopaque, usize, *u64) ?[]u8 = null,
+    growth_demand: struct {
+        required: u64 = 0,
+        previous: u64 = 0,
+
+        pub fn discard(self: *@This()) void {
+            self.required = self.previous;
+        }
+    } = .{},
 
     pub fn init(buffer: []u8) Arena {
         var arena: Arena = .{};
@@ -271,11 +280,21 @@ pub const Arena = struct {
         return true;
     }
 
-    fn growFor(self: *Arena, request: Request) bool {
-        const grow = self.grow orelse return false;
+    fn growFor(self: *Arena, request: Request, demand: *u64) bool {
         const minimum = std.math.add(usize, request.maximum, granularity - 1) catch return false;
-        const segment = grow(self.grow_context.?, minimum) orelse return false;
-        return self.addSegment(segment);
+        const segment = if (self.grow_with_demand) |grow|
+            grow(self.grow_context.?, minimum, demand)
+        else if (self.grow) |grow|
+            grow(self.grow_context.?, minimum)
+        else
+            null;
+        return self.addSegment(segment orelse return false);
+    }
+
+    fn refuse(self: *Arena, growth: u64) ?[*]u8 {
+        self.growth_demand.previous = self.growth_demand.required;
+        self.growth_demand.required = @max(self.growth_demand.required, growth);
+        return null;
     }
 
     fn allocate(context: *anyopaque, length: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
@@ -285,10 +304,11 @@ pub const Arena = struct {
         const live_metadata = (@as(u64, self.live_blocks) +| 1) *| payload_offset;
         const demand = @as(u64, self.live_payload) +| length +| live_metadata;
         self.required = @max(self.required, demand);
-        const request = Request.init(length, alignment.toByteUnits()) orelse return null;
+        const request = Request.init(length, alignment.toByteUnits()) orelse return self.refuse(0);
         const block = self.findFit(request) orelse grown: {
-            if (!self.growFor(request)) return null;
-            break :grown self.findFit(request) orelse return null;
+            var demand_units: u64 = 0;
+            if (!self.growFor(request, &demand_units)) return self.refuse(demand_units);
+            break :grown self.findFit(request) orelse return self.refuse(0);
         };
         return self.place(block, request);
     }
@@ -873,4 +893,42 @@ test "remap does not bridge noncontiguous growth segments" {
     try std.testing.expectEqual(@intFromPtr(second.ptr), @intFromPtr(reused.ptr));
     a.free(reused);
     a.free(first);
+}
+
+test "discarding one backing refusal preserves earlier page demand" {
+    const pressure = @import("allocation_budget.zig");
+    const Observer = struct {
+        var workspace: *Arena = undefined;
+
+        fn grow(_: *anyopaque, minimum: usize, demand: *u64) ?[]u8 {
+            demand.* = 1 + (minimum - 1) / 65536;
+            return null;
+        }
+
+        fn discard() void {
+            workspace.growth_demand.discard();
+        }
+    };
+    var initial: [8]u8 align(8) = undefined;
+    var arena = Arena.init(&initial);
+    Observer.workspace = &arena;
+    arena.grow_context = &arena;
+    arena.grow_with_demand = Observer.grow;
+    var budget: pressure.Budget = .{
+        .parent = arena.allocator(),
+        .limit = std.math.maxInt(usize),
+        .discard_backing_refusal = Observer.discard,
+    };
+    const a = budget.allocator();
+    const optional = pressure.optional(a);
+    const alignment: std.mem.Alignment = .of(u8);
+    try testing.expect(optional.rawAlloc(1, alignment, @returnAddress()) == null);
+    try testing.expectEqual(0, arena.growth_demand.required);
+    try testing.expect(a.rawAlloc(65536, alignment, @returnAddress()) == null);
+    try testing.expectEqual(2, arena.growth_demand.required);
+    const oversized = std.math.maxInt(usize);
+    try testing.expect(optional.rawAlloc(oversized, alignment, @returnAddress()) == null);
+    try testing.expectEqual(2, arena.growth_demand.required);
+    try testing.expect(optional.rawAlloc(131072, alignment, @returnAddress()) == null);
+    try testing.expectEqual(2, arena.growth_demand.required);
 }

@@ -468,6 +468,9 @@ fn agreeWithinBudget(bytes: []const u8, lookup: BudgetLookup, headroom: usize) !
     var plain_store: Store = .{ .allocator = plain_budget.allocator() };
     var indexed_store: Store = .{ .allocator = indexed_budget.allocator() };
     var offsets: ElementOffsets = .{ .allocator = indexed_budget.allocator() };
+    var owner: CacheOwner = .{ .offsets = &offsets };
+    indexed_budget.domain.register(&owner.link);
+    defer indexed_budget.domain.unregister(&owner.link);
     var plain: Values = .{
         .allocator = plain_budget.allocator(),
         .schemas = &schemas,
@@ -674,4 +677,227 @@ fn measureAdmittedProbe(schemas: []const p.Schema, payload: []const u8, mode: us
     }
     try std.testing.expectEqual(0, statistics.copied_blob_bytes);
     return statistics.copied_blob_bytes;
+}
+
+const CacheOwner = struct {
+    const Owner = @import("allocation_budget.zig").Owner;
+    link: Owner = .{ .release_fn = release },
+    offsets: ?*ElementOffsets = null,
+    attempts: usize = 0,
+
+    fn release(link: *Owner) bool {
+        const self: *CacheOwner = @fieldParentPtr("link", link);
+        self.attempts += 1;
+        return if (self.offsets) |index| index.release() else false;
+    }
+};
+
+test "optional_fill_best_effort leaves demand and prior cache entries intact" {
+    const schemas = [_]p.Schema{ .u64, .{ .seq = 0 } };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var budget: Budget = .{ .parent = std.testing.allocator, .limit = std.math.maxInt(usize) };
+    const allocator = budget.allocator();
+    var store: Store = .{ .allocator = allocator };
+    defer store.deinit();
+    var owner: CacheOwner = .{};
+    budget.domain.register(&owner.link);
+    defer budget.domain.unregister(&owner.link);
+    var values: Values = .{
+        .allocator = allocator,
+        .schemas = &schemas,
+        .facts = try data.admission.schemas(arena.allocator(), &schemas),
+        .store = &store,
+        .index_elements = true,
+        .aggregate_storage = .structured,
+    };
+    const bytes = [_]u8{2} ++ std.mem.toBytes(@as(u64, 7)) ++ std.mem.toBytes(@as(u64, 41));
+    const items = try values.collection(try store.literal(&schemas, .{
+        .schema = 1,
+        .bytes = &bytes,
+    }));
+    budget.limit = budget.live;
+    budget.resetObservation();
+    const limited = try values.get(items, 1);
+    try std.testing.expectEqualDeep(Values.natural(0, 41), limited);
+    try std.testing.expect(store.cache == null);
+    try std.testing.expectEqual(0, store.projectionCount());
+    try std.testing.expectEqual(0, owner.attempts);
+    try std.testing.expectEqual(budget.live, budget.required);
+    try std.testing.expect(!budget.failed);
+    budget.limit = std.math.maxInt(usize);
+    const cache = store.ensureCache() orelse return error.OutOfMemory;
+    budget.limit = budget.live;
+    try std.testing.expectEqualDeep(limited, try values.get(items, 1));
+    try std.testing.expectEqual(0, cache.offsets.positions.count());
+    try std.testing.expectEqual(0, store.projectionCount());
+    try std.testing.expectEqual(0, owner.attempts);
+    try std.testing.expect(!budget.failed);
+    budget.limit = std.math.maxInt(usize);
+    try std.testing.expectEqualDeep(limited, try values.get(items, 1));
+    try std.testing.expectEqual(1, cache.offsets.positions.count());
+    try std.testing.expectEqual(1, store.projectionCount());
+}
+
+test "borrowed_owner_skipped while decoding into an offset list" {
+    var budget: Budget = .{ .parent = std.testing.allocator, .limit = std.math.maxInt(usize) };
+    var offsets: ElementOffsets = .{ .allocator = budget.allocator() };
+    defer offsets.deinit();
+    var owner: CacheOwner = .{ .offsets = &offsets };
+    budget.domain.register(&owner.link);
+    defer budget.domain.unregister(&owner.link);
+    const Reader = struct {
+        budget: *Budget,
+
+        pub fn readElement(
+            self: @This(),
+            _: p.Id,
+            reader: *data.wire.Reader,
+            _: ?std.mem.Allocator,
+        ) error{ InvalidState, OutOfMemory }!void {
+            self.budget.limit = self.budget.live;
+            const byte = self.budget.allocator().alloc(u8, 1) catch {
+                reader.position += 1;
+                return;
+            };
+            self.budget.allocator().free(byte);
+            return error.InvalidState;
+        }
+    };
+    try std.testing.expectEqual(2, try offsets.seek(.{
+        .origin = .{ .blob = .{ .id = 0 }, .container_offset = 0, .container_index = 0 },
+        .byte_offset = 0,
+        .element = 0,
+    }, &.{ 0, 1, 2 }, 2, Reader{ .budget = &budget }));
+    try std.testing.expectEqual(2, owner.attempts);
+    try std.testing.expectEqual(1, offsets.positions.count());
+    try std.testing.expect(offsets.release());
+    try std.testing.expectEqual(0, budget.live);
+}
+
+test "borrowed_owner_skipped during projection chain traversal" {
+    var budget: Budget = .{ .parent = std.testing.allocator, .limit = std.math.maxInt(usize) };
+    const allocator = budget.allocator();
+    var store: Store = .{ .allocator = allocator };
+    defer store.deinit();
+    var owner: CacheOwner = .{};
+    budget.domain.register(&owner.link);
+    defer budget.domain.unregister(&owner.link);
+    const source = try store.literal(&.{.bytes}, .{ .schema = 0, .bytes = "source" });
+    const payload = try store.literal(&.{.bytes}, .{ .schema = 0, .bytes = "payload" });
+    for (0..2) |i| try std.testing.expect(store.rememberProjection(.{
+        .blob = source.body.blob.id,
+        .schema = 0,
+        .field = i,
+    }, payload));
+    const root = try store.add(.{ .environment = .{ .values = &.{source}, .tail = null } });
+    try store.pending.ensureTotalCapacityPrecise(allocator, 1);
+    try store.marks.ensureTotalCapacityPrecise(allocator, store.nodes.items.len);
+    try store.blob_marks.ensureTotalCapacityPrecise(allocator, store.blobs.items.len);
+    budget.limit = budget.live;
+    try std.testing.expectError(error.OutOfMemory, store.collect(.{ .current = root }));
+    try std.testing.expectEqual(1, owner.attempts);
+    try std.testing.expectEqual(2, store.projectionCount());
+    try std.testing.expectEqual(1, store.cache.?.projection_heads.count());
+    try std.testing.expect(store.cache.?.releaseProjections());
+    try std.testing.expectEqual(0, store.cache.?.data_projections.capacity());
+    try std.testing.expectEqual(0, store.cache.?.projection_heads.capacity());
+    try std.testing.expect(store.blob_alive.items[@intCast(payload.body.blob.id)]);
+}
+
+const InterruptFill = struct {
+    budget: ?*Budget = null,
+    requests: usize = 0,
+
+    fn allocator(self: *InterruptFill) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = allocate,
+            .free = free,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+        } };
+    }
+
+    fn allocate(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *InterruptFill = @ptrCast(@alignCast(raw));
+        if (self.budget) |budget| {
+            self.budget = null;
+            const excess = budget.allocator().rawAlloc(budget.limit + 1, .of(u8), ra);
+            std.debug.assert(excess == null);
+            self.requests += 1;
+        }
+        return std.testing.allocator.rawAlloc(len, alignment, ra);
+    }
+
+    fn free(_: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        std.testing.allocator.rawFree(bytes, alignment, ra);
+    }
+};
+
+test "borrowed_owner_skipped during projection head insertion" {
+    var backing: InterruptFill = .{};
+    var budget: Budget = .{ .parent = backing.allocator(), .limit = 64 << 10 };
+    var store: Store = .{ .allocator = budget.allocator() };
+    defer store.deinit();
+    var owner: CacheOwner = .{};
+    budget.domain.register(&owner.link);
+    defer budget.domain.unregister(&owner.link);
+    const source = try store.literal(&.{.bytes}, .{ .schema = 0, .bytes = "source" });
+    const first: @import("store.zig").DataProjection = .{
+        .blob = source.body.blob.id,
+        .schema = 0,
+        .field = 0,
+    };
+    var second = first;
+    second.field = 1;
+    const scalar = Values.natural(0, 9);
+    try std.testing.expect(store.rememberProjection(first, scalar));
+    budget.limit = budget.live;
+    try std.testing.expect(!store.rememberProjection(second, source));
+    try std.testing.expectEqual(1, store.projectionCount());
+    try std.testing.expectEqual(0, store.cache.?.projection_heads.count());
+    try std.testing.expectEqual(0, owner.attempts);
+    try std.testing.expect(!budget.failed);
+    budget.limit = 64 << 10;
+    backing.budget = &budget;
+    try std.testing.expect(store.rememberProjection(second, source));
+    try std.testing.expectEqual(1, backing.requests);
+    try std.testing.expectEqual(1, owner.attempts);
+    try std.testing.expectEqualDeep(scalar, store.lookupProjection(first).?);
+    try std.testing.expectEqualDeep(source, store.lookupProjection(second).?);
+    try std.testing.expectEqualDeep(second, store.cache.?.projection_heads.get(first.blob).?);
+}
+
+test "optional offset decode spill falls back with its owner unborrowed" {
+    var budget: Budget = .{ .parent = std.testing.allocator, .limit = std.math.maxInt(usize) };
+    var offsets: ElementOffsets = .{ .allocator = budget.allocator() };
+    defer offsets.deinit();
+    var owner: CacheOwner = .{ .offsets = &offsets };
+    budget.domain.register(&owner.link);
+    defer budget.domain.unregister(&owner.link);
+    const Reader = struct {
+        budget: *Budget,
+
+        pub fn readElement(
+            self: @This(),
+            _: p.Id,
+            reader: *data.wire.Reader,
+            scratch: ?std.mem.Allocator,
+        ) error{OutOfMemory}!void {
+            if (scratch != null) self.budget.limit = self.budget.live;
+            const allocator = scratch orelse self.budget.allocator();
+            const spill = try allocator.alloc(u8, 1);
+            allocator.free(spill);
+            reader.position += 1;
+        }
+    };
+    try std.testing.expectEqual(2, try offsets.seek(.{
+        .origin = .{ .blob = .{ .id = 0 }, .container_offset = 0, .container_index = 0 },
+        .byte_offset = 0,
+        .element = 0,
+    }, &.{ 0, 1, 2 }, 2, Reader{ .budget = &budget }));
+    try std.testing.expectEqual(1, owner.attempts);
+    try std.testing.expectEqual(0, offsets.positions.count());
+    try std.testing.expectEqual(0, budget.live);
+    try std.testing.expect(!budget.failed);
 }

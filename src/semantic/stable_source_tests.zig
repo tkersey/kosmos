@@ -1665,7 +1665,7 @@ test "ownership: private index churn retains projections and allocation-free rec
     const projected = try store.literal(&.{.bytes}, .{ .schema = 0, .bytes = "projection" });
     const Projection = @typeInfo(@TypeOf(Store.rememberProjection)).@"fn".param_types[1].?;
     const key: Projection = .{ .blob = original.body.blob.id, .schema = 0, .field = 0 };
-    try store.rememberProjection(key, projected);
+    try testing.expect(store.rememberProjection(key, projected));
     const root = try store.add(.{ .environment = .{ .values = &.{original}, .tail = null } });
     const roots: horos.data.graph.Roots = .{ .current = root };
     try populatePrivateIndexChurn(&store, 0);
@@ -1673,7 +1673,7 @@ test "ownership: private index churn retains projections and allocation-free rec
     for (1..17) |generation| {
         try populatePrivateIndexChurn(&store, generation);
         try collectPrivateIndexesWithoutAllocation(&store, &failing, roots);
-        try testing.expectEqualDeep(projected, store.data_projections.get(key).?.value);
+        try testing.expectEqualDeep(projected, store.lookupProjection(key).?);
         try testing.expect(store.blob_alive.items[@intCast(projected.body.blob.id)]);
         try testing.expectEqualStrings(
             "projection",
@@ -1686,7 +1686,7 @@ test "ownership: private index churn retains projections and allocation-free rec
     }
     try store.replace(root, .{ .environment = .{ .values = &.{}, .tail = null } });
     try collectPrivateIndexesWithoutAllocation(&store, &failing, roots);
-    try testing.expect(store.data_projections.get(key) == null);
+    try testing.expect(store.lookupProjection(key) == null);
     try testing.expectEqual(130, store.free_blobs.items.len);
     for (store.free_blobs.items[0..128], 2..) |id, expected| try testing.expectEqual(expected, id);
     try testing.expectEqualSlices(usize, &.{ 0, 1 }, store.free_blobs.items[128..]);
@@ -1700,11 +1700,11 @@ fn populatePrivateIndexChurn(store: anytype, generation: usize) !void {
         const original = try store.literal(&.{.bytes}, .{ .schema = 0, .bytes = &encoded });
         std.mem.writeInt(u64, encoded[8..16], index * 2 + 1, .little);
         const projected = try store.literal(&.{.bytes}, .{ .schema = 0, .bytes = &encoded });
-        try store.rememberProjection(.{
+        try testing.expect(store.rememberProjection(.{
             .blob = original.body.blob.id,
             .schema = 0,
             .field = index,
-        }, projected);
+        }, projected));
     }
 }
 

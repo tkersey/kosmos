@@ -3,6 +3,14 @@
 const std = @import("std");
 const data = @import("horos_data");
 const g = data.graph;
+const Storage = @import("session_storage.zig").Storage;
+const Arena = std.heap.ArenaAllocator;
+pub const Projections = std.HashMapUnmanaged(
+    DataProjection,
+    CachedProjection,
+    ProjectionContext,
+    80,
+);
 pub const Error = data.graph_order.Error;
 const empty: g.Node = .{ .environment = .{ .values = &.{}, .tail = null } };
 
@@ -125,18 +133,7 @@ pub const Store = struct {
     field_owners: std.AutoHashMapUnmanaged(usize, *SharedFields) = .empty,
     shared_field_values: usize = 0,
     encoded_sequences: std.AutoHashMapUnmanaged(usize, EncodedSequence) = .empty,
-    // Derived immutable data survives only while its source blob is reachable.
-    // These edges are private storage, not checkpoint state or independent roots.
-    data_projections: std.HashMapUnmanaged(
-        DataProjection,
-        CachedProjection,
-        ProjectionContext,
-        80,
-    ) = .empty,
-    projection_heads: std.AutoHashMapUnmanaged(data.program.Id, DataProjection) = .empty,
-
-    projection_retirements: usize = 0,
-    head_retirements: usize = 0,
+    cache: ?*Storage = null,
     intern_retirements: usize = 0,
 
     fn normalizeIndex(map: anytype, retired: *usize, context: anytype) void {
@@ -145,17 +142,53 @@ pub const Store = struct {
         retired.* = 0;
     }
 
-    pub fn rememberProjection(self: *Store, key: DataProjection, value: g.Value) Error!void {
-        try self.data_projections.ensureUnusedCapacity(self.allocator, 1);
+    pub fn ensureCache(self: *Store) ?*Storage {
+        if (self.cache == null) self.cache = Storage.create(self.allocator);
+        return self.cache;
+    }
+
+    pub fn projectionCount(self: *const Store) usize {
+        const cache = self.cache orelse return 0;
+        return cache.data_projections.count();
+    }
+
+    pub fn lookupProjection(self: *const Store, key: DataProjection) ?g.Value {
+        const cache = self.cache orelse return null;
+        const entry = cache.data_projections.get(key) orelse return null;
+        return entry.value;
+    }
+
+    pub fn takeScratch(self: *Store) Arena {
+        const cache = self.cache orelse return .init(self.allocator);
+        const scratch = cache.scratch;
+        cache.scratch = .init;
+        return scratch.promote(self.allocator);
+    }
+
+    pub fn retainScratch(self: *Store, arena: *Arena) void {
+        if (arena.state.used_list == null and arena.state.free_list == null) return;
+        const cache = self.ensureCache() orelse return arena.deinit();
+        arena.child_allocator = @import("allocation_budget.zig").optional(self.allocator);
+        if (!arena.reset(.{ .retain_with_limit = 64 * 1024 })) return arena.deinit();
+        cache.scratch = arena.state;
+    }
+
+    pub fn rememberProjection(self: *Store, key: DataProjection, value: g.Value) bool {
+        const cache = self.ensureCache() orelse return false;
+        cache.projections_borrowed = true;
+        defer cache.projections_borrowed = false;
+        const optional = @import("allocation_budget.zig").optional(self.allocator);
+        cache.data_projections.ensureUnusedCapacity(optional, 1) catch return false;
         // Scalars have no retention edge. Only blob-valued projections need
         // visiting when their immutable source is marked by the collector.
         const retained = value.body == .blob;
-        if (retained) try self.projection_heads.ensureUnusedCapacity(self.allocator, 1);
-        self.data_projections.putAssumeCapacity(key, .{
+        if (retained) cache.projection_heads.ensureUnusedCapacity(optional, 1) catch return false;
+        cache.data_projections.putAssumeCapacity(key, .{
             .value = value,
-            .next = if (retained) self.projection_heads.get(key.blob) else null,
+            .next = if (retained) cache.projection_heads.get(key.blob) else null,
         });
-        if (retained) self.projection_heads.putAssumeCapacity(key.blob, key);
+        if (retained) cache.projection_heads.putAssumeCapacity(key.blob, key);
+        return true;
     }
 
     pub fn begin(self: *Store) Error!void {
@@ -230,10 +263,13 @@ pub const Store = struct {
     }
 
     pub fn rollback(self: *Store) void {
-        self.data_projections.clearRetainingCapacity();
-        self.projection_heads.clearRetainingCapacity();
-        self.projection_retirements = 0;
-        self.head_retirements = 0;
+        if (self.cache) |cache| {
+            cache.offsets.clear();
+            cache.data_projections.clearRetainingCapacity();
+            cache.projection_heads.clearRetainingCapacity();
+            cache.projection_retirements = 0;
+            cache.head_retirements = 0;
+        }
         var journal = self.journal.?;
         self.journal = null;
         var nodes = journal.nodes.iterator();
@@ -325,8 +361,7 @@ pub const Store = struct {
         self.interned.deinit(self.allocator);
         self.field_owners.deinit(self.allocator);
         self.encoded_sequences.deinit(self.allocator);
-        self.data_projections.deinit(self.allocator);
-        self.projection_heads.deinit(self.allocator);
+        if (self.cache) |cache| cache.destroy();
         self.marks.deinit(self.allocator);
         self.blob_marks.deinit(self.allocator);
         self.pending.deinit(self.allocator);
@@ -742,6 +777,7 @@ pub const Store = struct {
         try self.sweepNodes(frames);
         try self.sweepBlobs();
         try self.compactImported();
+        if (self.cache) |cache| cache.offsets.prune(self.blob_alive.items);
     }
 
     fn traceNode(self: *Store, id: u64, frames: anytype) Error!void {
@@ -768,9 +804,12 @@ pub const Store = struct {
             !self.blob_alive.items[@intCast(id)]) return error.InvalidReference;
         if (self.blob_marks.items[@intCast(id)]) return;
         self.blob_marks.items[@intCast(id)] = true;
-        var key = self.projection_heads.get(id);
+        const cache = self.cache orelse return;
+        var key: ?DataProjection = cache.projection_heads.get(id) orelse return;
+        cache.projections_borrowed = true;
+        defer cache.projections_borrowed = false;
         while (key) |selected| {
-            const cached = self.data_projections.get(selected) orelse return error.InvalidState;
+            const cached = cache.data_projections.get(selected) orelse return error.InvalidState;
             const before = self.pending.items.len;
             try data.graph_order.references(g.Value, cached.value, &self.pending, self.allocator);
             if (self.statistics) |statistics|
@@ -780,31 +819,32 @@ pub const Store = struct {
     }
 
     fn retireProjections(self: *Store) void {
+        const cache = self.cache orelse return;
         const blob_marks = self.blob_marks.items;
         // Retire cache entries before any slot can be reused. If collection
         // fails later, surviving entries still refer only to live source data.
-        var projections = self.data_projections.iterator();
+        var projections = cache.data_projections.iterator();
         while (projections.next()) |entry| if (!blob_marks[
             @intCast(
                 entry.key_ptr.blob,
             )
         ]) {
-            self.data_projections.removeByPtr(entry.key_ptr);
-            self.projection_retirements +|= 1;
+            cache.data_projections.removeByPtr(entry.key_ptr);
+            cache.projection_retirements +|= 1;
         };
-        var heads = self.projection_heads.iterator();
+        var heads = cache.projection_heads.iterator();
         while (heads.next()) |entry| if (!blob_marks[
             @intCast(
                 entry.key_ptr.*,
             )
         ]) {
-            self.projection_heads.removeByPtr(entry.key_ptr);
-            self.head_retirements +|= 1;
+            cache.projection_heads.removeByPtr(entry.key_ptr);
+            cache.head_retirements +|= 1;
         };
-        normalizeIndex(&self.data_projections, &self.projection_retirements, ProjectionContext{});
+        normalizeIndex(&cache.data_projections, &cache.projection_retirements, ProjectionContext{});
         normalizeIndex(
-            &self.projection_heads,
-            &self.head_retirements,
+            &cache.projection_heads,
+            &cache.head_retirements,
             std.hash_map.AutoContext(data.program.Id){},
         );
     }

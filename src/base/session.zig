@@ -12,7 +12,7 @@ const read = @import("../interpreter_v2/operands.zig").read;
 const profile = @import("profile.zig");
 const ops = @import("ops.zig");
 const Values = @import("../interpreter_v2/values.zig").Values;
-const ElementOffsets = @import("../interpreter_v2/element_offsets.zig").ElementOffsets;
+const Backing = @import("../interpreter_v2/allocation_budget.zig").Backing;
 const LiteralLease = @import("../interpreter_v2/literal.zig").Lease;
 const projection = @import("../interpreter_v2/value_projection.zig");
 const protocol = data.invocation;
@@ -69,8 +69,8 @@ pub const Session = struct {
     flow: data.program_image.Analysis,
     uses: data.traits.Facts,
     value_facts: data.admission.SchemaFacts,
+    backing: ?*Backing,
     store: heap.Store,
-    offsets: ElementOffsets,
     frames: bindings.Frames,
     roots: g.Roots = .{},
     status: g.Status = .active,
@@ -78,9 +78,6 @@ pub const Session = struct {
     poisoned: bool = false,
     transitions: u64 = 0,
     collection_remaining: usize = 256,
-    // Scratch contains no continuation state. Keep a small reusable block;
-    // larger temporary operations still use the ordinary fallible allocator.
-    step_scratch: std.heap.ArenaAllocator.State = .init,
     edge_values: std.ArrayList(g.Value) = .empty,
     statistics: ?*@import("../interpreter_v2/runtime_types.zig").Statistics = null,
     /// Optional observation of ordinary function entries and completed returns. This has no
@@ -105,7 +102,6 @@ pub const Session = struct {
         }
         pub fn rollback(self: *Transaction) void {
             const session = self.issuer;
-            session.offsets.clear();
             session.frames.rollback(session.store.nodes.items.len);
             session.store.rollback();
             session.roots = self.roots;
@@ -206,14 +202,13 @@ pub const Session = struct {
         self.collection_remaining -|= 1;
         if (self.terminal != null or self.status != .active or self.collection_remaining == 0) {
             try self.store.collectWith(self.roots, &self.frames);
-            self.offsets.prune(self.store.blob_alive.items);
             // Amortize a complete graph/cache scan over its physical extent.
             // Quiescent boundaries still reclaim immediately. This private
             // cadence changes neither logical work nor checkpoint contents.
             self.collection_remaining = @max(
                 256,
                 self.store.nodes.items.len +| self.store.blobs.items.len +|
-                    self.store.data_projections.count(),
+                    self.store.projectionCount(),
             );
         }
     }
@@ -228,11 +223,8 @@ pub const Session = struct {
         const op = code.instructions[frame.position];
         const layout = self.program.functions[@intCast(code.function)].layout.slots;
         const reader = try self.frames.slots.reader(frame.view);
-        var temporary = self.step_scratch.promote(self.allocator);
-        defer {
-            _ = temporary.reset(.{ .retain_with_limit = 64 * 1024 });
-            self.step_scratch = temporary.state;
-        }
+        var temporary = self.store.takeScratch();
+        defer self.store.retainScratch(&temporary);
         var values = self.representation(temporary.allocator());
         const outcome = try ops.execute(&values, op, layout[@intCast(op.destination)], reader);
         if (self.store.statistics) |stats| switch (op.opcode) {
@@ -271,7 +263,7 @@ pub const Session = struct {
             .facts = self.value_facts,
             .traits = self.uses,
             .aggregate_storage = .structured,
-            .offsets = &self.offsets,
+            .index_elements = true,
         };
     }
 
@@ -283,11 +275,8 @@ pub const Session = struct {
         frame: *bindings.Frame,
     ) Error!void {
         const reader = try self.frames.slots.reader(frame.view);
-        var temporary = self.step_scratch.promote(self.allocator);
-        defer {
-            _ = temporary.reset(.{ .retain_with_limit = 64 * 1024 });
-            self.step_scratch = temporary.state;
-        }
+        var temporary = self.store.takeScratch();
+        defer self.store.retainScratch(&temporary);
         var values = self.representation(temporary.allocator());
         var control: Control = .{
             .session = self,
@@ -457,7 +446,7 @@ pub const Session = struct {
     }
 
     fn empty(
-        allocator: std.mem.Allocator,
+        parent: std.mem.Allocator,
         prepared: *const Prepared,
         bridge: profile.Bridge,
     ) Error!Session {
@@ -465,6 +454,9 @@ pub const Session = struct {
         errdefer lease.deinit();
         const core = try @import("../interpreter_v2/prepared.zig").live(&lease);
         _ = try profile.check(core.admitted(), bridge);
+        const backing = try Backing.forResident(parent);
+        errdefer if (backing) |owned| owned.destroy();
+        const allocator = if (backing) |owned| owned.allocator() else parent;
         var flow = try core.admitted().analysis(allocator);
         errdefer flow.deinit();
         const program = core.admitted().program();
@@ -482,8 +474,8 @@ pub const Session = struct {
             .uses = core.admitted().traits(),
             .value_facts = core.admitted().schemaFacts(),
             .frames = frames,
+            .backing = backing,
             .store = .{ .allocator = allocator },
-            .offsets = .{ .allocator = allocator },
         };
     }
 
@@ -506,11 +498,15 @@ pub const Session = struct {
     ) Error!Session {
         var result = try empty(allocator, prepared, bridge);
         errdefer result.deinit();
-        var incoming = try data.state_image.decodeGraph(allocator, checkpoint_bytes);
+        var incoming = try data.state_image.decodeGraph(result.allocator, checkpoint_bytes);
         var transferred = false;
         defer if (!transferred) incoming.deinit();
         const state = incoming.state;
-        try data.state_admission.validateAdmitted(allocator, try result.prepared.admitted(), state);
+        try data.state_admission.validateAdmitted(
+            result.allocator,
+            try result.prepared.admitted(),
+            state,
+        );
         if (state.status == .unwinding or
             state.status == .cancelled or state.roots.evidence != null) return error.InvalidState;
         for (state.nodes) |node| switch (node.record) {
@@ -553,14 +549,12 @@ pub const Session = struct {
 
     pub fn deinit(self: *Session) void {
         if (self.literals) |owner| owner.release();
-        var temporary = self.step_scratch.promote(self.allocator);
-        temporary.deinit();
         self.edge_values.deinit(self.allocator);
-        self.offsets.deinit();
         self.frames.deinit();
         self.store.deinit();
         self.flow.deinit();
         self.prepared.deinit();
+        if (self.backing) |owned| owned.destroy();
         self.* = undefined;
     }
 

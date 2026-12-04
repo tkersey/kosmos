@@ -344,18 +344,24 @@ test "a poisoned W6 base checkpoint reports GuestCutUnavailable after a failed s
     defer pair.deinit();
     try pair.pump();
     const owner = &pair.reference;
-    for (0..1 << 6) |index| {
-        var transaction = try owner.begin();
-        meter.fail_at = meter.requests + index;
-        const submitted = owner.submit(.observe);
-        meter.fail_at = null;
-        try std.testing.expect(std.meta.isError(submitted));
-        if (!owner.outer.base.poisoned) {
-            transaction.rollback();
-            continue;
+    for ([_]bool{ false, true }) |sustained| {
+        for (0..1 << 6) |index| {
+            var transaction = try owner.begin();
+            meter.fail_at = meter.requests + index;
+            meter.exhaust = sustained;
+            const submitted = owner.submit(.observe);
+            meter.fail_at = null;
+            meter.exhaust = false;
+            if (submitted) |_| {
+                try std.testing.expect(!owner.outer.base.poisoned);
+            } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+            if (!owner.outer.base.poisoned) {
+                transaction.rollback();
+                continue;
+            }
+            transaction.commit();
+            return std.testing.expectError(error.GuestCutUnavailable, owner.checkpoint(a));
         }
-        transaction.commit();
-        return std.testing.expectError(error.GuestCutUnavailable, owner.checkpoint(a));
     }
     return error.Unexhausted;
 }

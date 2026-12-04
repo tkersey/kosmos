@@ -48,7 +48,7 @@ const Collection = struct {
                     const element: usize = @intCast(collection.element);
                     if (facts.exportable[element] and facts.minimum[element] == 0)
                         break :blk .{ .encoded = &.{} };
-                    if (values.offsets) |index| if (collection.encoded_origin) |origin| {
+                    if (collection.encoded_origin) |origin| if (values.offsetIndex()) |index| {
                         const view: ElementOffsets.View = .{
                             .origin = origin,
                             .byte_offset = collection.byte_offset,
@@ -109,11 +109,7 @@ const Collection = struct {
         if (values.store.statistics) |statistics| statistics.collection_range_checks +|= 1;
         if (start > self.count or count > self.count - start) return error.InvalidLength;
         const range: CheckedRange = .{ .collection = self, .start = start, .count = count };
-        return range.materialize(values) catch |failure| {
-            const index = try values.releaseOffsets(failure);
-            defer values.offsets = index;
-            return range.materialize(values);
-        };
+        return range.materialize(values);
     }
     fn find(self: Collection, values: *Values, index: u64) Error!?g.Value {
         if (values.store.statistics) |statistics| statistics.collection_index_checks +|= 1;
@@ -138,19 +134,15 @@ const Collection = struct {
             }
         else
             null;
-        if (key) |selected| if (values.store.data_projections.get(selected)) |cached| {
+        if (key) |selected| if (values.store.lookupProjection(selected)) |cached| {
             if (values.store.statistics) |statistics| statistics.element_projection_hits +|= 1;
-            return cached.value;
+            return cached;
         };
         // index < count proves that [index, index+1) is in this exact view,
         // including the maximum-u64 and zero-width element cases.
         const item: CheckedRange = .{ .collection = self, .start = index, .count = 1 };
-        const result = item.decode(values) catch |failure| retry: {
-            const offsets = try values.releaseOffsets(failure);
-            defer values.offsets = offsets;
-            break :retry try item.decode(values);
-        };
-        if (key) |selected| try values.store.rememberProjection(selected, result);
+        const result = try item.decode(values);
+        if (key) |selected| _ = values.store.rememberProjection(selected, result);
         return result;
     }
     fn decodeItem(item: Collection, values: *Values) Error!g.Value {
@@ -190,6 +182,14 @@ pub const Values = struct {
     /// Historical guest execution keeps its existing eager encoding policy.
     aggregate_storage: enum { encoded, structured } = .encoded,
     offsets: ?*ElementOffsets = null,
+    index_elements: bool = false,
+
+    fn offsetIndex(self: *Values) ?*ElementOffsets {
+        if (self.offsets) |offsets| return offsets;
+        if (!self.index_elements) return null;
+        const cache = self.store.ensureCache() orelse return null;
+        return &cache.offsets;
+    }
 
     pub fn constant(self: *Values, id: p.Id) Error!g.Value {
         if (self.prepared_literals) |entries|
@@ -209,22 +209,19 @@ pub const Values = struct {
         return .{ .schema = schema, .body = .{ .scalar = scalar_bits } };
     }
 
-    pub fn readElement(self: *Values, element: p.Id, reader: *data.wire.Reader) Error![]const u8 {
+    pub fn readElement(
+        self: *Values,
+        element: p.Id,
+        reader: *data.wire.Reader,
+        scratch: ?std.mem.Allocator,
+    ) Error![]const u8 {
         return data.admission.readValue(
-            self.allocator,
+            scratch orelse self.allocator,
             self.schemas,
             try self.schemaFacts(),
             element,
             reader,
         );
-    }
-
-    fn releaseOffsets(self: *Values, failure: Error) Error!*ElementOffsets {
-        if (failure != error.OutOfMemory) return failure;
-        const index = self.offsets orelse return failure;
-        if (!index.release()) return failure;
-        self.offsets = null;
-        return index;
     }
 
     fn schemaFacts(self: *Values) Error!data.admission.SchemaFacts {
@@ -369,9 +366,9 @@ pub const Values = struct {
             .{ .blob = value.body.blob.id, .schema = value.schema, .field = index }
         else
             null;
-        if (key) |selected| if (self.store.data_projections.get(selected)) |cached| {
+        if (key) |selected| if (self.store.lookupProjection(selected)) |cached| {
             if (self.store.statistics) |statistics| statistics.field_projection_hits +|= 1;
-            return cached.value;
+            return cached;
         };
         if (self.store.statistics) |statistics| statistics.field_projection_scans +|= 1;
         var reader: data.wire.Reader = .{ .input = try self.bytes(&value) };
@@ -391,7 +388,7 @@ pub const Values = struct {
             .schema = schema,
             .bytes = encoded,
         });
-        if (key) |selected| try self.store.rememberProjection(selected, result);
+        if (key) |selected| _ = self.store.rememberProjection(selected, result);
         return result;
     }
 

@@ -363,7 +363,7 @@ test "direct element access over an encoded collection decodes each element posi
     defer execution.deinit();
     for (0..cuts_max) |_| if (try execution.run(256) != .progressed) break;
     try std.testing.expect(try execution.observe() == .completed);
-    try std.testing.expectEqual(elements_max - 1, execution.candidate.offsets.scans);
+    try std.testing.expectEqual(elements_max - 1, execution.candidate.store.cache.?.offsets.scans);
 }
 
 const artifact = @import("../semantic/artifact.zig");
@@ -578,7 +578,8 @@ test "popping an encoded collection indexes each live container once" {
     var indexed_max: usize = 0;
     for (0..cuts_max) |_| {
         const observed = try execution.run(64);
-        indexed_max = @max(indexed_max, execution.candidate.offsets.positions.count());
+        if (execution.candidate.store.cache) |cache|
+            indexed_max = @max(indexed_max, cache.offsets.positions.count());
         if (observed != .progressed) break;
     }
     var expected: u64 = 0;
@@ -587,7 +588,7 @@ test "popping an encoded collection indexes each live container once" {
     const bytes = try execution.bytes(&result);
     try std.testing.expectEqual(expected, std.mem.readInt(u64, bytes[0..8], .little));
     try std.testing.expect(indexed_max <= 2);
-    try std.testing.expect(execution.candidate.offsets.scans <= 2 * pops_max);
+    try std.testing.expect(execution.candidate.store.cache.?.offsets.scans <= 2 * pops_max);
 }
 
 const Side = enum { reference, candidate };
@@ -2566,4 +2567,54 @@ fn expectTicketsRefused(resident: *Resident, cut: CapsuleReceipt) !void {
         .pending_digest = null,
         .ticket = cut.ticket,
     }));
+}
+
+const contract = @import("../root.zig");
+
+fn residentDirectSession(host: *contract.Host, handle: contract.Resident) !*direct.Session {
+    const boundary = @import("../boundary/host.zig");
+    const table = boundary.Access(contract.Host).objects(host);
+    const held = try table.lease(boundary.Running, handle);
+    defer held.leave();
+    const engine = @import("../interpreter_v2/resident.zig").simulation.execution(
+        &held.object.resident,
+    );
+    return &engine.realized.direct;
+}
+
+test "native Host releases parked owners in the supplied working domain" {
+    const pressure = @import("../interpreter_v2/allocation_budget.zig");
+    const host = try contract.Host.create(a, .{ .prepared = 1, .resident = 3, .runtime = 0 });
+    defer host.destroy() catch |err| std.debug.panic("{s}", .{@errorName(err)});
+    const image = try workloads.image(a, .scalar_chain);
+    defer a.free(image);
+    const input = try workloads.arguments(a, .scalar_chain, 0);
+    defer a.free(input);
+    const prepared = try host.prepare(a, image, .direct);
+    var quota: pressure.Budget = .{ .parent = a, .limit = std.math.maxInt(usize) };
+    var primary: Relocating = .{ .backing = quota.allocator() };
+    var separate: Relocating = .{ .backing = a };
+    var shared: pressure.Backing = .{ .parent = primary.allocator() };
+    const first = try host.start(prepared, shared.allocator(), input, null).result;
+    const other = try host.start(prepared, separate.allocator(), input, null).result;
+    const second = try host.start(prepared, shared.allocator(), input, null).result;
+    const parked = try residentDirectSession(host, first);
+    const unrelated = try residentDirectSession(host, other);
+    const borrower = try residentDirectSession(host, second);
+    const idle = parked.store.ensureCache() orelse return error.OutOfMemory;
+    const separate_cache = unrelated.store.ensureCache() orelse return error.OutOfMemory;
+    const live = quota.live;
+    try idle.offsets.positions.ensureTotalCapacity(parked.allocator, 16);
+    try separate_cache.offsets.positions.ensureTotalCapacity(unrelated.allocator, 16);
+    const cached = quota.live - live;
+    try std.testing.expect(cached > 0);
+    quota.limit = quota.live;
+    const bytes = try borrower.allocator.alloc(u8, cached);
+    borrower.allocator.free(bytes);
+    try std.testing.expectEqual(0, idle.offsets.positions.capacity());
+    try std.testing.expect(separate_cache.offsets.positions.capacity() >= 16);
+    try host.discardResident(first);
+    quota.limit = std.math.maxInt(usize);
+    const state = try host.checkpoint(second, a, null).result;
+    a.free(state.state);
 }

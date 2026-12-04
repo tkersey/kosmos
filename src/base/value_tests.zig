@@ -102,7 +102,7 @@ test "immutable field memoization follows live source data and rejects rollback 
     try std.testing.expectEqual(1, statistics.field_projection_scans);
     const root = try store.add(.{ .environment = .{ .values = &.{original}, .tail = null } });
     try store.collect(.{ .current = root });
-    try std.testing.expectEqual(1, store.data_projections.count());
+    try std.testing.expectEqual(1, store.projectionCount());
     try std.testing.expectEqualDeep(projected, try values.evaluate(instruction, 0, @as(
         []const data.graph.Value,
         &.{original},
@@ -120,7 +120,7 @@ fn checkProjectionReuse(
     const schemas = values.schemas;
     try store.begin();
     try store.collect(.{});
-    try std.testing.expectEqual(0, store.data_projections.count());
+    try std.testing.expectEqual(0, store.projectionCount());
     const changed = try store.literal(schemas, .{
         .schema = 1,
         .bytes = &(std.mem.toBytes(@as(u64, 7)) ++ std.mem.toBytes(@as(u64, 99))),
@@ -131,7 +131,7 @@ fn checkProjectionReuse(
         &.{changed},
     )));
     store.rollback();
-    try std.testing.expectEqual(0, store.data_projections.count());
+    try std.testing.expectEqual(0, store.projectionCount());
     try std.testing.expectEqualDeep(projected, try values.evaluate(instruction, 0, @as(
         []const data.graph.Value,
         &.{original},
@@ -237,11 +237,11 @@ fn retainedField(a: std.mem.Allocator) !void {
     try std.testing.expectEqualDeep(Values.natural(0, 41), leaf);
     const root = try store.add(.{ .environment = .{ .values = &.{original}, .tail = null } });
     try store.collect(.{ .current = root });
-    try std.testing.expectEqual(2, store.data_projections.count());
+    try std.testing.expectEqual(2, store.projectionCount());
     try std.testing.expectEqualSlices(u8, bytes[0..16], try values.bytes(&projected));
     try store.collect(.{});
-    try std.testing.expectEqual(0, store.data_projections.count());
-    try std.testing.expectEqual(0, store.projection_heads.count());
+    try std.testing.expectEqual(0, store.projectionCount());
+    try std.testing.expectEqual(0, store.cache.?.projection_heads.count());
     for (store.blob_alive.items) |alive| try std.testing.expect(!alive);
 }
 
@@ -297,7 +297,7 @@ test "encoded element memoization preserves bounds and avoids zero-width history
         &.{ original, Values.natural(1, 3) },
     ));
     try std.testing.expectEqualSlices(u8, &.{0}, try values.bytes(&absent));
-    const count = store.data_projections.count();
+    const count = store.projectionCount();
     var encoded: [10]u8 = undefined;
     var writer: data.wire.Writer = .{ .output = &encoded };
     try writer.natural(std.math.maxInt(u64));
@@ -311,5 +311,5 @@ test "encoded element memoization preserves bounds and avoids zero-width history
         }));
         try std.testing.expectEqualSlices(u8, &.{1}, try values.bytes(&found));
     }
-    try std.testing.expectEqual(count, store.data_projections.count());
+    try std.testing.expectEqual(count, store.projectionCount());
 }

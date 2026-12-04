@@ -254,7 +254,7 @@ pub const Session = struct {
         var bound = fallback;
         bound.bindLiterals(code.literalLease(), 0);
         return .{
-            .allocator = fallback.allocator,
+            .allocator = if (fallback.backing) |owned| owned.parent else fallback.allocator,
             .code = code,
             .program = code.main.program,
             .program_identity = code.image,
