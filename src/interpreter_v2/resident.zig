@@ -1301,7 +1301,9 @@ pub const Resident = struct {
         const driver = &session.driver;
         const outer = &driver.outer;
         if (!driver.closed) {
+            const phase = outer.capturePhase();
             const end = try outer.checkpointEnd(if (retain) state.session.allocator else null);
+            if (session.statistics) |stats| stats.end_capture_phases.count(phase);
             std.debug.assert(state.boundary == null);
             state.boundary = end.bytes;
             return .{ .checkpoint = end.digest };
@@ -1410,8 +1412,10 @@ pub const Resident = struct {
     ) !attempts.Start {
         if (session.driver.closed) return error.InvalidState;
         const reused = boundary.* != null;
+        const phase = session.driver.outer.capturePhase();
         const captured = try captureOuter(session, a, boundary);
         if (session.statistics) |stats| {
+            stats.start_capture_phases.count(phase);
             if (reused) {
                 stats.reused_start_captures +|= 1;
             } else stats.fresh_start_captures +|= 1;

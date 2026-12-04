@@ -18,6 +18,7 @@ const Selected = @import("code.zig").Executor;
 const Binding = @import("guest.zig").Binding;
 const Word = repr.Word;
 const Native = repr.Native;
+const CapturePhase = @import("../interpreter_v2/runtime_types.zig").CapturePhase;
 
 pub const Error = base.Error || bridge.Error || error{InvalidCompiledBridge};
 
@@ -999,6 +1000,18 @@ pub const Session = struct {
 
     pub fn checkpoint(self: *Session, allocator: std.mem.Allocator) Error![]u8 {
         return (try self.serializeCheckpoint(.{ .allocate = allocator }, null)).bytes.?;
+    }
+
+    pub fn capturePhase(self: *const Session) CapturePhase {
+        return switch (self.phase) {
+            .initial => .initial,
+            .parked => .parked,
+            .replied => .replied,
+            .stored => |stored| if (stored.replied) .stored_replied else .stored,
+            .finished => .finished,
+            .yielded => .yielded,
+            .fallback => .fallback,
+        };
     }
 
     pub fn checkpointDigest(self: *Session) Error![32]u8 {

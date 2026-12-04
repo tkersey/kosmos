@@ -548,6 +548,9 @@ test "a start capture writes its checkpoint once and keeps a retained end withou
     }
     for (compared.residents, written) |resident, expected| {
         try equal(expected, try startBytesWritten(compared.host, resident));
+        const counted = try Diagnostics.statistics(compared.host, resident);
+        try equal(6, phaseTotal(counted.start_capture_phases));
+        try equal(6, phaseTotal(counted.end_capture_phases));
     }
 }
 
@@ -568,6 +571,47 @@ test "a held sealed record survives an output allocation failure and is then tak
     const record = try compared.taken(key);
     defer a.free(record);
     try compared.driven.next(outcome);
+}
+
+fn phaseTotal(phases: anytype) u64 {
+    var total: u64 = 0;
+    const names = @typeInfo(@TypeOf(phases)).@"struct".field_names;
+    inline for (names) |name| total += @field(phases, name);
+    return total;
+}
+
+test "a fresh Host start is captured parked and certifies from those bytes" {
+    const capacity: Host.Capacities = .{ .prepared = 1, .resident = 1, .runtime = 0 };
+    const host = try Certification.createHost(a, capacity, 1);
+    defer host.destroy() catch @panic("fresh Host");
+    try Certification.attach(host, issuer);
+    var started: u64 = 0;
+    for (1..65) |seed| {
+        var program = try @import("../direct/fuzz.zig").generate(a, seed);
+        defer program.deinit(a);
+        const prepared = try host.prepare(a, program.image, .core);
+        defer host.releasePrepared(prepared) catch @panic("fresh preparation");
+        const resident = host.start(prepared, a, program.arguments, null).result catch continue;
+        defer host.discardResident(resident) catch @panic("fresh resident");
+        try Diagnostics.observeStatistics(host, resident);
+        const key: Certification.Key = .{ .issuer = issuer, .sequence = seed };
+        try Certification.arm(host, resident, key);
+        const published = try host.publish(resident, .{ .encoded = a }, .none, .{
+            .quantum = 64,
+        }).result;
+        a.free(published.outcome.encoded);
+        const sealed = published.evidence orelse return error.MissingEvidence;
+        defer a.free(sealed.record);
+        try expect(std.meta.eql(key, sealed.key));
+        const record = sealed.record;
+        try expect((try verdictOf(host, prepared, record)) == .agreement);
+        const counted = try Diagnostics.statistics(host, resident);
+        try equal(1, phaseTotal(counted.start_capture_phases));
+        try equal(1, counted.start_capture_phases.parked);
+        try equal(1, counted.fresh_start_captures);
+        started += 1;
+    }
+    try equal(64, started);
 }
 
 test "unarmed publication checkpoint capsule and observation each require a fresh armed start" {
