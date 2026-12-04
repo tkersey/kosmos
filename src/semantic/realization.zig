@@ -11,6 +11,7 @@ const compiled = @import("../compiled/session.zig");
 const repr = @import("../compiled/repr.zig");
 const Code = @import("../compiled/code.zig").Code;
 const Values = @import("../interpreter_v2/values.zig").Values;
+const encoding = @import("../interpreter_v2/value_encoding.zig");
 const Binding = @import("../compiled/guest.zig").Binding;
 const builtin = @import("builtin");
 const lineage_root = @import("lineage_root.zig");
@@ -307,8 +308,10 @@ fn reify(
         .index = 0,
         .lease = guest.lease(selected),
     });
-    defer a.free(input);
-    var helper = try base.Session.start(a, selected.helperExecutable(0), input, .{});
+    var helper = started: {
+        defer a.free(input);
+        break :started try base.Session.start(a, selected.helperExecutable(0), input, .{});
+    };
     defer helper.deinit();
     if (session.literals) |cache| {
         if (cache.matches(selected.identity())) helper.bindLiterals(cache, 1);
@@ -403,14 +406,22 @@ fn arguments(
     const program = helper.selected.helpers()[helper.index].program();
     const entry = program.functions[@intCast(program.roots.entry)];
     if (entry.inputs.len != parameters.len) return error.InvalidRecovery;
-    var bytes: std.ArrayList(u8) = .empty;
-    errdefer bytes.deinit(a);
+    var bytes: []u8 = &.{};
+    errdefer a.free(bytes);
     for (parameters, 0..) |parameter, position| {
         if (!try helper.accepts(a, schemas, parameter.schema, position))
             return error.InvalidRecovery;
-        try bytes.appendSlice(a, try values.bytes(&parameter));
+        const part = try encoding.encode(a, a, schemas, values.store, parameter);
+        if (position == 0) {
+            bytes = part;
+            continue;
+        }
+        defer a.free(part);
+        const joined = try std.mem.concat(a, u8, &.{ bytes, part });
+        a.free(bytes);
+        bytes = joined;
     }
-    return bytes.toOwnedSlice(a);
+    return bytes;
 }
 
 fn inspectAnchor(

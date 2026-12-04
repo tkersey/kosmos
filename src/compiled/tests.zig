@@ -22,4 +22,5 @@ test {
     _ = @import("certification_tests.zig");
     _ = @import("replay_outcome_tests.zig");
     _ = @import("closure_tests.zig");
+    _ = @import("cut_tests.zig");
 }
