@@ -98,15 +98,39 @@ function checkEvidence(kernel, prepared, expected) {
   return reference.length;
 }
 
+function checkSealRefusal(kernel, prepared, session, attempt, before, reference) {
+  kernel.setLimits(limits);
+  assert.deepEqual(kernel.checkpoint(session), before);
+  assert.deepEqual(kernel.drive(session, { quantum: 1 }), reference.output);
+  const verdict = kernel.replay(prepared, kernel.evidence(session, attempt));
+  assert.equal(verdict.verdict, "agreement");
+  assert.equal(verdict.sequence, attempt.sequence);
+  assert.deepEqual(kernel.checkpoint(session), reference.cut);
+  kernel.discard(session);
+}
+
 function checkCaptureLoss(kernel, prepared) {
-  let working = limits.working, reference;
-  for (let probe = 0; probe < 8; probe++) {
+  let working = limits.working, reference, refusals = 0;
+  for (let probe = 0; probe < 256; probe++) {
     const session = kernel.start(prepared, initialArgs);
     assert.equal(kernel.runtimeInfo(session).executor, "compiled");
     const attempt = { ...key, sequence: BigInt(probe + 1) };
     kernel.arm(session, attempt);
+    const before = kernel.checkpoint(session);
     kernel.setLimits({ ...limits, working });
-    const output = kernel.drive(session, { quantum: 1 });
+    let output;
+    try {
+      output = kernel.drive(session, { quantum: 1 });
+    } catch (error) {
+      assert.equal(error.code, "WORLD_CAPACITY");
+      assert.equal(error.details.arena, "working");
+      assert.ok(error.details.amount > BigInt(working));
+      assert.ok(reference);
+      checkSealRefusal(kernel, prepared, session, attempt, before, reference);
+      refusals++;
+      working -= 64;
+      continue;
+    }
     const peak = Number(kernel.usage().workingPeak);
     const record = kernel.evidence(session, attempt);
     kernel.setLimits(limits);
@@ -131,7 +155,8 @@ function checkCaptureLoss(kernel, prepared) {
       assert.throws(() => kernel.fence(verdict.pair), TypeError);
       assert.equal(kernel.runtimeInfo(prepared).fenced, false);
       assert.ok(held.has(attempt.sequence));
-      return working;
+      assert.ok(refusals > 0);
+      return { working, refusals };
     }
     assert.equal(verdict.verdict, "agreement");
     assert.equal(held.size, 0);
@@ -155,8 +180,9 @@ export async function checkRewriteLimits(bytes, fixtureTool, rewrites) {
   const prepared = checkPreparation(kernel, fields, expected);
   const cost = checkDrive(kernel, prepared, expected);
   const evidenceBytes = checkEvidence(kernel, prepared, expected);
-  const captureBudget = checkCaptureLoss(kernel, prepared);
+  const capture = checkCaptureLoss(kernel, prepared);
   kernel.releasePrepared(prepared);
   console.log(JSON.stringify({ check: "rewritten runtime limits", inputBytes: guest.length + artifact.length + 88,
-    driveBytes: expected.length, evidenceBytes, turnWork: Number(cost), captureBudget, verdict: "incomplete/capture" }));
+    driveBytes: expected.length, evidenceBytes, turnWork: Number(cost), captureBudget: capture.working,
+    sealRefusals: capture.refusals, verdict: "incomplete/capture" }));
 }
