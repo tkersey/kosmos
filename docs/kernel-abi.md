@@ -433,7 +433,7 @@ information is stripped, so the kernel bytes do not depend on the build director
 The kernel stores the packaged evaluator deflated and inflates it in working memory
 when a preparation first admits it. With Zig 0.17.1 the stripped ReleaseSafe kernel is
 about 1.8 MB with core and 2.0 MB with direct; `check-package` bounds the extracted kernel
-at 2,042,736 bytes.
+at 2,097,152 bytes.
 
 See [verification boundaries](verification.md) for the native, independent source
 and optional JavaScript checks and browser setup. Current qualification runs the

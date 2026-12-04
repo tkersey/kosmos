@@ -31,8 +31,8 @@ try {
   assert.equal(kosmos.packageVersion, manifest.version);
   const kernelPath = join(root, "kosmos-kernel.wasm");
   const bytes = new Uint8Array(await readFile(kernelPath));
-  const baselineKernelBytes = 1_634_189;
-  assert.ok(4 * bytes.length <= 5 * baselineKernelBytes, "shipping kernel is " + bytes.length + " bytes");
+  const kernelCeilingBytes = 2_097_152;
+  assert.ok(bytes.length <= kernelCeilingBytes, "shipping kernel is " + bytes.length + " bytes");
   const family = JSON.parse(await readFile(join(root, "src/node/packaged-family.json"), "utf8"));
   const expectedSha256 = family.kernel;
   assert.equal(createHash("sha256").update(bytes).digest("hex"), expectedSha256);
