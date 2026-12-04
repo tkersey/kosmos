@@ -169,6 +169,7 @@ const Options = struct {
     profile: Profile,
     use_packaged_runtime: bool,
     compile_only: bool,
+    ahead_symbols: bool,
     session_group: ?SessionGroup,
     source_group: ?SourceGroup,
     direct_group: ?DirectGroup,
@@ -276,6 +277,7 @@ fn configureOptions(b: *std.Build) Options {
         .profile = profile,
         .use_packaged_runtime = use_packaged_runtime,
         .compile_only = compile_only,
+        .ahead_symbols = aheadSymbols(b),
         .session_group = groups.session,
         .source_group = groups.source,
         .direct_group = groups.direct,
@@ -323,6 +325,14 @@ fn configureGroups(b: *std.Build) Groups {
             "Run one part of the compiled executor tests (default: the whole binary at once)",
         ),
     };
+}
+
+fn aheadSymbols(b: *std.Build) bool {
+    return b.option(
+        bool,
+        "ahead-symbols",
+        "Keep debug info in the ahead-of-time lanes' tests for stack traces (default: stripped)",
+    ) orelse false;
 }
 
 fn compiledFuzzStrict(b: *std.Build) bool {
@@ -3205,7 +3215,7 @@ fn configureAhead(
     bench.root_module.addOptions("kosmos_selection", dependencies.selection);
     b.step("ahead-bench", "Install the packaged root's ahead-of-time replay and benchmark")
         .dependOn(&b.addInstallArtifact(bench, .{}).step);
-    configureAheadChecks(b, generator, publication, packaged, roots);
+    configureAheadChecks(b, generator, publication, packaged, roots, options.ahead_symbols);
 }
 
 fn configureAheadChecks(
@@ -3214,6 +3224,7 @@ fn configureAheadChecks(
     publication: Publication,
     packaged: []const AheadRoot,
     listed: ?[]const AheadRoot,
+    symbols: bool,
 ) void {
     const root = publication.sources(b, "test_ahead.zig");
     root.addImport("ahead_registry", aheadRegistry(b, generator, packaged, true));
@@ -3254,6 +3265,7 @@ fn configureAheadChecks(
         },
     };
     for (lanes) |lane| {
+        lane.module.strip = if (symbols) null else true;
         const tests = b.addRunArtifact(b.addTest(.{ .root_module = lane.module }));
         tests.has_side_effects = true;
         b.step(lane.name, lane.description).dependOn(&tests.step);

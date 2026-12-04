@@ -34,10 +34,28 @@ that fit it. They run the same
 steps, compiler cache keys and cache saves as the budgeted lanes; only the budget gate
 does not wait for them, and their 45-minute job limit is their only time limit. A lane
 stopped by that limit has not qualified the commit, whatever stopped it: its tests did not
-run. The limit was 20 minutes until `ahead` compiled for 850 s, 1,053 s and then more than
-1,186 s on three successive source changes and was stopped before its tests in run
-47171981197; it stays at 45 minutes until that compilation is understood.
+run. The limit was 20 minutes until `ahead` was stopped before its tests in run
+47171981197 after compiling for more than 1,186 s. Its tables had not changed: the
+compile time follows the runner's CPU (799 to 850 s on a Xeon 6975P-C, more than 1,186 s
+on an EPYC 7763) and has varied by up to 31% on one CPU model with the same tables
+(1,047 to 1,379 s on an EPYC 9V74). The limit stays at 45 minutes until the tables are
+read through small copies and CI shows the new compile times.
 `check-ahead-corpus` stays in the budget.
+
+The four ahead-of-time lanes compile their tests without debug info. The ahead-of-time
+form inlines every handler at every site, and its debug info is about half of the
+compile: stripped, the `check-ahead-root` test binary compiled locally in 297 instead of
+636 CPU seconds, with a peak of 3.9 instead of 9.4 GB. A failing stripped lane names the
+test and prints its panic message, but no stack frames (`Cannot print stack trace: stack
+tracing is disabled`). To see the frames, rerun the lane with its debug info, naming the
+lane's step in place of `check-ahead-root`:
+
+```sh
+zig build check-ahead-root -Dahead-symbols=true -Doptimize=safe -Dpackaged-runtime=true
+```
+
+`-Dahead-symbols` changes only these four lanes; the product, `ahead-bench` and release
+builds keep their debug info.
 
 The native roots preserve the evaluator and language contracts:
 
