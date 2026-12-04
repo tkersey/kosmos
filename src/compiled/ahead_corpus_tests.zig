@@ -530,3 +530,20 @@ const Cut = struct {
         return seen;
     }
 };
+
+test "two registry entries with equal tables bind one set of functions" {
+    const first = comptime ahead.functions(twin(1));
+    const second = comptime ahead.functions(twin(2));
+    try std.testing.expect(first.main == second.main);
+    try std.testing.expect(first.projector == second.projector);
+    try std.testing.expect(first.main != first.projector);
+}
+
+fn twin(comptime artifact: u8) tables.Entry {
+    return .{
+        .artifact = @splat(artifact),
+        .plan = @splat(0),
+        .main = corpus[0].tables,
+        .projector = corpus[1].tables,
+    };
+}

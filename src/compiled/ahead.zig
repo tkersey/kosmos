@@ -451,6 +451,13 @@ fn shared(comptime value: tables.Tables) *const tables.Tables {
     return &frozen;
 }
 
+pub fn functions(comptime entry: tables.Entry) Pair {
+    return .{
+        .main = Skeleton(shared(entry.main), mode).run,
+        .projector = Skeleton(shared(entry.projector), mode).run,
+    };
+}
+
 pub fn bind(
     artifact: [32]u8,
     code_plan: [32]u8,
@@ -465,10 +472,7 @@ pub fn bind(
             const projector_tables = comptime shared(entry.projector);
             if (!plan.matches(main_tables, main)) return null;
             if (!plan.matches(projector_tables, projector)) return null;
-            return .{
-                .main = Skeleton(main_tables, mode).run,
-                .projector = Skeleton(projector_tables, mode).run,
-            };
+            return comptime functions(entry.*);
         }
     }
     return null;
