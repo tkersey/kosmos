@@ -446,6 +446,11 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
 
 pub const Pair = struct { main: Engine.Ahead, projector: Engine.Ahead };
 
+fn shared(comptime value: tables.Tables) *const tables.Tables {
+    const frozen = value;
+    return &frozen;
+}
+
 pub fn bind(
     artifact: [32]u8,
     code_plan: [32]u8,
@@ -456,11 +461,13 @@ pub fn bind(
         if (std.mem.eql(u8, &entry.artifact, &artifact) and
             std.mem.eql(u8, &entry.plan, &code_plan))
         {
-            if (!plan.matches(&entry.main, main)) return null;
-            if (!plan.matches(&entry.projector, projector)) return null;
+            const main_tables = comptime shared(entry.main);
+            const projector_tables = comptime shared(entry.projector);
+            if (!plan.matches(main_tables, main)) return null;
+            if (!plan.matches(projector_tables, projector)) return null;
             return .{
-                .main = Skeleton(&entry.main, mode).run,
-                .projector = Skeleton(&entry.projector, mode).run,
+                .main = Skeleton(main_tables, mode).run,
+                .projector = Skeleton(projector_tables, mode).run,
             };
         }
     }
