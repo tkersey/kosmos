@@ -15,20 +15,20 @@ const Policy = functions.ValidationPolicy;
 const Cost = construction.StepCost;
 
 const chain_costs = [_]Cost{
-    .{ .decode = 2_180_845, .fold = 3_884_754 },
-    .{ .decode = 2_181_222, .fold = 4_065_099 },
-    .{ .decode = 2_181_210, .fold = 3_500_157 },
-    .{ .decode = 18_964_779, .fold = 37_076_081 },
+    .{ .decode = 2_182_959, .fold = 3_879_740 },
+    .{ .decode = 2_183_336, .fold = 4_061_823 },
+    .{ .decode = 2_183_324, .fold = 3_495_664 },
+    .{ .decode = 18_963_405, .fold = 37_060_905 },
 };
 const special_costs = [_]Cost{
-    .{ .decode = 18_964_977, .fold = 37_072_272 },
-    .{ .decode = 11_136_860, .fold = 17_447_314 },
+    .{ .decode = 18_963_603, .fold = 37_057_596 },
+    .{ .decode = 11_137_392, .fold = 17_440_809 },
 };
 const deep_pair = [_]Cost{
-    .{ .decode = 11_137_234, .fold = 17_438_556 },
-    .{ .decode = 11_137_237, .fold = 17_438_556 },
+    .{ .decode = 11_137_766, .fold = 17_432_048 },
+    .{ .decode = 11_137_769, .fold = 17_432_048 },
 };
-const deep_inline = Cost{ .decode = 11_137_237, .fold = 17_966_742 };
+const deep_inline = Cost{ .decode = 11_137_769, .fold = 17_962_058 };
 const deep_costs = costs: {
     var result: [17]Cost = undefined;
     result[0..3].* = special_costs ++ [_]Cost{deep_inline};
@@ -42,14 +42,14 @@ fn corpus() ![8]Entry {
     const fx = try suite.fixture();
     const deep = try suite.deepFixture(fx);
     return .{
-        .{ .bytes = fx.chain[0], .costs = chain_costs[0..1], .kept = 3_072_210 },
-        .{ .bytes = fx.chain[1], .costs = chain_costs[0..2], .kept = 3_263_375 },
-        .{ .bytes = fx.chain[2], .costs = chain_costs[0..3], .kept = 3_263_598 },
-        .{ .bytes = fx.chain[3], .costs = chain_costs[0..4], .kept = 13_644_607 },
-        .{ .bytes = fx.specialized[0], .costs = special_costs[0..1], .kept = 12_774_329 },
-        .{ .bytes = fx.specialized[1], .costs = special_costs[0..2], .kept = 15_170_426 },
-        .{ .bytes = deep.inlined.child, .costs = deep_costs[0..3], .kept = 16_299_807 },
-        .{ .bytes = deep.final.child, .costs = &deep_costs, .kept = 49_846_994 },
+        .{ .bytes = fx.chain[0], .costs = chain_costs[0..1], .kept = 3_071_979 },
+        .{ .bytes = fx.chain[1], .costs = chain_costs[0..2], .kept = 3_263_531 },
+        .{ .bytes = fx.chain[2], .costs = chain_costs[0..3], .kept = 3_263_754 },
+        .{ .bytes = fx.chain[3], .costs = chain_costs[0..4], .kept = 13_642_359 },
+        .{ .bytes = fx.specialized[0], .costs = special_costs[0..1], .kept = 12_771_860 },
+        .{ .bytes = fx.specialized[1], .costs = special_costs[0..2], .kept = 15_168_139 },
+        .{ .bytes = deep.inlined.child, .costs = deep_costs[0..3], .kept = 16_297_749 },
+        .{ .bytes = deep.final.child, .costs = &deep_costs, .kept = 49_847_515 },
     };
 }
 
@@ -92,9 +92,9 @@ test "each retained lineage preserves its compact byte extent" {
 
 pub fn expectIdentityLineage(comptime depth: usize, bytes: []const u8) !void {
     const policy: Policy = .{ .steps = depth };
-    const charges: [depth]Cost = @splat(.{ .decode = 2_180_840, .fold = 3_451_575 });
+    const charges: [depth]Cost = @splat(.{ .decode = 2_182_954, .fold = 3_447_025 });
     try expectCosts(bytes, policy, &charges);
-    try std.testing.expectEqual(2_647_754, try keptBytes(bytes, policy));
+    try std.testing.expectEqual(2_647_067, try keptBytes(bytes, policy));
 }
 
 fn encode(comptime T: type, storage: Allocator, value: T) ![]const u8 {

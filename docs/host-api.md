@@ -78,7 +78,7 @@ contract and may change in any 10.x release. The laws behind these declarations 
 | `kosmos.Destination` | union | `(enum(u1)) { encoded: Allocator = 0, buffer: []u8 = 1 }` |
 | `kosmos.ProducingRoot` | union | `(enum(u1)) { build: Digest = 0, authored: semantic.lineage_root.Approved = 1 }` |
 | `kosmos.RootedCheckpoint` | struct | `{ state: []u8, producer: ProducingRoot }` |
-| `kosmos.packaged_root` | value | `ProducingRoot = .{ .build = { 139, 186, 37, 44, 200, 222, 161, 228, 182, 135, 174, 154, 206, 215, 28, 50, 201, 2, 84, 43, 11, 120, 64, 111, 176, 227, 34, 45, 192, 36, 141, 50 } }` |
+| `kosmos.packaged_root` | value | `ProducingRoot = .{ .build = { 132, 89, 141, 53, 207, 22, 52, 105, 59, 252, 129, 14, 217, 119, 125, 136, 22, 65, 136, 192, 231, 223, 40, 108, 11, 47, 94, 252, 202, 201, 181, 47 } }` |
 | `kosmos.CheckpointMode` | enum | `(u2) { none = 0, inline_state = 1, receipt = 2 }` |
 | `kosmos.Publication` | struct | `{ producer: ProducingRoot, outcome: Published, checkpoint: ?Checkpoint, trace: ?Instrumentation.Output, guest_work: u64, evidence: ?Evidence }` |
 | `kosmos.Evidence` | struct | `{ key: Diagnostics.Certification.Key, record: []u8 }` |
