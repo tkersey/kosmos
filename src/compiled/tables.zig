@@ -56,16 +56,25 @@ pub const Entry = struct {
     projector: Tables,
 };
 
+pub fn copy(comptime T: type, comptime table: []const T, comptime range: kci.Range) []const T {
+    comptime {
+        var copied: [range.len]T = undefined;
+        for (&copied, 0..) |*item, k| item.* = table[range.start + k];
+        const frozen = copied;
+        return &frozen;
+    }
+}
+
 pub fn Fixed(comptime K: *const Tables) type {
     return struct {
         pub const fixed = true;
 
         pub fn items(comptime T: type, comptime range: kci.Range) []const T {
-            return comptime range.of(T, @field(K, field(T)));
+            return comptime copy(T, @field(K, field(T)), range);
         }
 
         pub inline fn op(_: @This(), comptime ip: u32) *const kci.Op {
-            return &K.ops[ip];
+            return comptime &copy(kci.Op, K.ops, .{ .start = ip, .len = 1 })[0];
         }
 
         pub fn kind(comptime schema: p.Id) repr.Kind {

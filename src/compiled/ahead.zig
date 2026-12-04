@@ -110,7 +110,10 @@ fn membersOf(comptime K: *const tables.Tables) []const []const u32 {
         }
         const frozen = order;
         var members: [K.functions.len][]const u32 = undefined;
-        for (&members, 0..) |*member, f| member.* = frozen[starts[f]..starts[f + 1]];
+        for (&members, 0..) |*member, f| {
+            const range: kci.Range = .{ .start = starts[f], .len = starts[f + 1] - starts[f] };
+            member.* = tables.copy(u32, &frozen, range);
+        }
         const result = members;
         return &result;
     }
@@ -215,7 +218,7 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
                             continue :b label(L, K.edges[op.target].block);
                         },
                         .switch_variant => {
-                            const cases = comptime op.list.of(u32, K.indices);
+                            const cases = comptime tables.copy(u32, K.indices, op.list);
                             const case = e.variantTag(s, op, &words) catch |err|
                                 return exit.stop(err);
                             switch (case) {
@@ -425,7 +428,7 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
 
         inline fn load(e: *Engine, words: [*]Word, comptime row: kci.Range) void {
             const window = e.window();
-            inline for (comptime row.of(u32, K.rows)) |slot| words[slot] = window[slot];
+            inline for (comptime tables.copy(u32, K.rows, row)) |slot| words[slot] = window[slot];
         }
 
         inline fn store(
@@ -436,7 +439,7 @@ pub fn Skeleton(comptime K: *const tables.Tables, comptime form: Mode) type {
         ) void {
             const window = e.window();
             if (form == .trapped) @memset(window[0..K.functions[f].slots], trap_word);
-            inline for (comptime row.of(u32, K.rows)) |slot| window[slot] = words[slot];
+            inline for (comptime tables.copy(u32, K.rows, row)) |slot| window[slot] = words[slot];
         }
     };
 }
