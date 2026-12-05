@@ -1,27 +1,24 @@
 const std = @import("std");
 const horos = @import("horos");
 const data = @import("horos_data");
-const kosmos = @import("root.zig");
+const kosmos = @import("semantic/session.zig");
+const implementation = @import("runtime_sources.zig");
 const native = @import("native_baseline");
 const service = @import("semantic/service.zig");
 const projection = @import("semantic/projection.zig");
 const artifact = @import("semantic/artifact.zig");
-const Author = @import("semantic/author.zig").Author;
+const workloads = @import("semantic_workloads.zig");
+const Workload = workloads.Workload;
+const image = workloads.image;
+const arguments = workloads.arguments;
+const reply = workloads.reply;
 const protocol = data.invocation;
-
-const Workload = enum {
-    scalar,
-    scalar_chain,
-    scalar_chain_large,
-    dynamic_loop,
-    structured,
-    repeated_calls,
-    higher_order,
-    handlers,
-    multi_shot,
-    long_cleanup,
-    retained_bytes,
+const direct_runtime = struct {
+    pub const Session = @import("direct/session.zig").Session;
+    pub const Prepared = kosmos.Prepared;
+    pub const invocation = kosmos.invocation;
 };
+
 pub const Step = struct {
     control: protocol.Control,
     checkpoint: []const u8,
@@ -65,72 +62,6 @@ pub fn emit(writer: *std.Io.Writer, value: anytype) !void {
     try std.json.Stringify.value(value, .{}, writer);
     try writer.writeByte('\n');
     try writer.flush();
-}
-fn image(a: std.mem.Allocator, kind: Workload) ![]u8 {
-    var b = horos.source.Builder.init(a);
-    defer b.deinit();
-    const e = try Author.init(&b);
-    const module = switch (kind) {
-        .higher_order => try horos.source.examples.lexical(&b),
-        .handlers => try horos.source.examples.installations(&b, 12),
-        .multi_shot => try horos.source.examples.localContinuation(&b, true),
-        .retained_bytes => try horos.source.examples.blobCapture(&b),
-        .scalar => try scalarModule(e),
-        .scalar_chain, .scalar_chain_large => try scalarChainModule(e, kind),
-        .structured => try structuredModule(e),
-        .dynamic_loop, .repeated_calls => try loopModule(e, kind),
-        .long_cleanup => try cleanupModule(e),
-    };
-    var compiled = try horos.source.lower(a, module);
-    defer compiled.deinit();
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
-    errdefer a.free(bytes);
-    _ = try compiled.encode(a, bytes);
-    return bytes;
-}
-fn integerBytes(value: u64) [8]u8 {
-    var bytes: [8]u8 = undefined;
-    std.mem.writeInt(u64, &bytes, value, .little);
-    return bytes;
-}
-fn arguments(a: std.mem.Allocator, kind: Workload, sample: usize) ![]u8 {
-    const seed: u64 = 41 + @as(u64, @intCast(sample)) * 19;
-    return switch (kind) {
-        .scalar, .scalar_chain, .scalar_chain_large, .higher_order => a.dupe(
-            u8,
-            &integerBytes(seed),
-        ),
-        .dynamic_loop, .repeated_calls => a.dupe(
-            u8,
-            &(integerBytes(16 + sample * 16) ++ integerBytes(seed)),
-        ),
-        .structured => a.dupe(u8, &(integerBytes(seed) ++ integerBytes(seed + 9))),
-        .long_cleanup => a.dupe(u8, &integerBytes(8 + sample * 8)),
-        .retained_bytes => blk: {
-            const length = @as(usize, 1024) << @intCast(sample * 3);
-            var size: data.wire.Writer = .{};
-            try size.natural(length);
-            const bytes = try a.alloc(u8, size.position + length);
-            var w: data.wire.Writer = .{ .output = bytes };
-            try w.natural(length);
-            @memset(bytes[w.position..], @intCast(seed));
-            break :blk bytes;
-        },
-        else => a.dupe(u8, &.{}),
-    };
-}
-fn reply(a: std.mem.Allocator, request_bytes: []const u8, sample: usize) ![]u8 {
-    var request = try protocol.decode(protocol.Request, a, request_bytes);
-    defer request.deinit();
-    const body: []const u8 = if (std.mem.eql(
-        u8,
-        request.value.binding.semantic_identity,
-        "local/producer",
-    )) &integerBytes(41 + sample * 19) else &.{};
-    return protocol.encodeOwned(protocol.Result, a, .{
-        .request_identity = request.value.request_identity,
-        .value = body,
-    });
 }
 const RunContext = struct {
     io: std.Io,
@@ -229,7 +160,7 @@ fn bootstrap(
     trace: []const Step,
 ) !Costs {
     var m = meter(a);
-    const program = try projection.programBytes(a, guest);
+    const program = try projection.plannedBytes(a, guest);
     defer a.free(program);
     const initial = try projection.encode(service.Initial, a, .{ .arguments = input });
     defer a.free(initial);
@@ -257,7 +188,7 @@ fn switching(
     io: std.Io,
     a: std.mem.Allocator,
     prepared: *const kosmos.Prepared,
-    target: *const kosmos.RuntimeArtifact,
+    target: *const implementation.trusted.Artifact,
     checkpoint: []const u8,
 ) !i96 {
     var resident = try kosmos.Resident.restore(a, prepared, checkpoint);
@@ -269,10 +200,10 @@ fn switching(
     const Owner = struct {
         fn publish(
             _: *anyopaque,
-            _: kosmos.RuntimeCapsule.Binding,
+            _: implementation.capsule.Binding,
             _: []const u8,
             _: []const u8,
-        ) kosmos.RuntimeCapsule.SwitchDecision {
+        ) implementation.capsule.SwitchDecision {
             return .committed;
         }
     };
@@ -292,17 +223,17 @@ fn switching(
 }
 const BuiltArtifact = struct {
     bytes: []u8,
-    artifact: kosmos.RuntimeArtifact,
+    artifact: implementation.trusted.Artifact,
     admission_ns: i96 = 0,
 };
 const BenchmarkContext = struct {
     a: std.mem.Allocator,
     io: std.Io,
     output: *std.Io.Writer,
-    generic: *kosmos.RuntimeArtifact,
-    instrumented: *kosmos.RuntimeArtifact,
+    generic: *implementation.trusted.Artifact,
+    instrumented: *implementation.trusted.Artifact,
     bootstrap: *native.Prepared,
-    proposal: *const kosmos.RuntimeCompiler.RecordProposal,
+    proposal: *const implementation.runtime_compiler.RecordProposal,
 };
 const WorkloadContext = struct {
     benchmark: BenchmarkContext,
@@ -312,7 +243,7 @@ const WorkloadContext = struct {
     general: *kosmos.Prepared,
     selected: *kosmos.Prepared,
     observed: *kosmos.Prepared,
-    specialized: *kosmos.RuntimeArtifact,
+    specialized: *implementation.trusted.Artifact,
     candidate: *kosmos.Prepared,
 };
 pub fn main(init: std.process.Init) !void {
@@ -347,7 +278,7 @@ pub fn main(init: std.process.Init) !void {
         std.meta.stringToEnum(Workload, argument.?) orelse return error.InvalidBenchmarkArgument;
     var generic_meter = meter(a);
     const start = now(init.io);
-    var generic = try kosmos.RuntimeArtifact.init(
+    var generic = try implementation.trusted.Artifact.init(
         generic_meter.allocator(),
         @import("packaged_runtime").bytes,
         artifact.digest(@import("packaged_runtime").bytes),
@@ -381,11 +312,11 @@ fn measureSelected(
     a: std.mem.Allocator,
     io: std.Io,
     output: *std.Io.Writer,
-    generic: *kosmos.RuntimeArtifact,
-    instrumented: *kosmos.RuntimeArtifact,
+    generic: *implementation.trusted.Artifact,
+    instrumented: *implementation.trusted.Artifact,
     filter: ?Workload,
 ) !void {
-    var bootstrap_prepared = try native.Prepared.init(a, generic.content.value.image);
+    var bootstrap_prepared = try native.Prepared.init(a, (try generic.bundle()).image);
     defer bootstrap_prepared.deinit();
     var producer_meter = meter(a);
     var proposed = try buildProposal(&producer_meter, io, generic, output);
@@ -407,7 +338,7 @@ fn measureSelected(
 fn measureGenericConstruction(
     a: std.mem.Allocator,
     io: std.Io,
-    generic: *kosmos.RuntimeArtifact,
+    generic: *implementation.trusted.Artifact,
     output: *std.Io.Writer,
     admission_start: std.Io.Timestamp,
     generic_meter: *const kosmos.AllocationBudget,
@@ -421,8 +352,8 @@ fn measureGenericConstruction(
             .artifact_bytes = @import("packaged_runtime").bytes.len,
             .live_bytes = generic_meter.live,
             .peak_bytes = generic_meter.peak,
-            .source = std.fmt.bytesToHex(generic.content.value.manifest.source, .lower),
-            .artifact = std.fmt.bytesToHex(generic.identity, .lower),
+            .source = std.fmt.bytesToHex((try generic.bundle()).manifest.source, .lower),
+            .artifact = std.fmt.bytesToHex(try generic.identity(), .lower),
             .zig = @import("builtin").zig_version_string,
             .mode = @tagName(@import(
                 "builtin",
@@ -438,8 +369,8 @@ fn measureGenericConstruction(
     {
         var construction = meter(a);
         start = now(io);
-        const rebuilt = try kosmos.RuntimeCompiler.compile(construction.allocator(), .{
-            .horos_package = generic.content.value.manifest.compiler.horos_package,
+        const rebuilt = try implementation.runtime_compiler.compile(construction.allocator(), .{
+            .horos_package = (try generic.bundle()).manifest.compiler.horos_package,
         });
         const build_ns = elapsed(io, start);
         defer construction.allocator().free(rebuilt);
@@ -449,7 +380,7 @@ fn measureGenericConstruction(
             @import("packaged_runtime").bytes,
         )) return error.GenericBuildChanged;
         start = now(io);
-        try kosmos.RuntimeCompiler.validate(a, generic);
+        try implementation.runtime_compiler.validate(a, generic);
         try emit(output, .{
             .phase = "generic-construction",
             .construction_ns = build_ns,
@@ -462,20 +393,21 @@ fn measureGenericConstruction(
 fn buildInstrumented(
     a: std.mem.Allocator,
     io: std.Io,
-    generic: *const kosmos.RuntimeArtifact,
+    generic: *const implementation.trusted.Artifact,
     construction: *kosmos.AllocationBudget,
     output: *std.Io.Writer,
 ) !BuiltArtifact {
     var start: std.Io.Timestamp = undefined;
     start = now(io);
-    const instrumented_bytes = try kosmos.RuntimeCompiler.compile(construction.allocator(), .{
-        .horos_package = generic.content.value.manifest.compiler.horos_package,
+    const compiler = implementation.runtime_compiler;
+    const instrumented_bytes = try compiler.compile(construction.allocator(), .{
+        .horos_package = (try generic.bundle()).manifest.compiler.horos_package,
         .hooks = .{ .control = true, .storage = true },
     });
     const instrumented_compile_ns = elapsed(io, start);
     errdefer construction.allocator().free(instrumented_bytes);
     start = now(io);
-    var instrumented = try kosmos.RuntimeArtifact.init(
+    var instrumented = try implementation.trusted.Artifact.init(
         a,
         instrumented_bytes,
         artifact.digest(instrumented_bytes),
@@ -483,7 +415,7 @@ fn buildInstrumented(
     const instrumented_admission_ns = elapsed(io, start);
     errdefer instrumented.deinit();
     start = now(io);
-    try kosmos.RuntimeCompiler.validate(a, &instrumented);
+    try implementation.runtime_compiler.validate(a, &instrumented);
     try emit(output, .{
         .phase = "instrumented-construction",
         .construction_ns = instrumented_compile_ns,
@@ -491,7 +423,7 @@ fn buildInstrumented(
         .independent_validation_ns = elapsed(io, start),
         .construction_peak_bytes = construction.peak,
         .artifact_bytes = instrumented_bytes.len,
-        .artifact = std.fmt.bytesToHex(instrumented.identity, .lower),
+        .artifact = std.fmt.bytesToHex(try instrumented.identity(), .lower),
     });
     return .{ .bytes = instrumented_bytes, .artifact = instrumented };
 }
@@ -499,7 +431,7 @@ fn buildInstrumented(
 fn buildSpecialized(
     a: std.mem.Allocator,
     io: std.Io,
-    generic: *const kosmos.RuntimeArtifact,
+    generic: *const implementation.trusted.Artifact,
     construction: *kosmos.AllocationBudget,
     output: *std.Io.Writer,
     guest: *const data.program_image.Admitted,
@@ -508,17 +440,17 @@ fn buildSpecialized(
 ) !BuiltArtifact {
     var start: std.Io.Timestamp = undefined;
     start = now(io);
-    const specialized_bytes = try kosmos.RuntimeCompiler.compile(
+    const specialized_bytes = try implementation.runtime_compiler.compile(
         construction.allocator(),
         .{
-            .horos_package = generic.content.value.manifest.compiler.horos_package,
+            .horos_package = (try generic.bundle()).manifest.compiler.horos_package,
             .guest = guest,
         },
     );
     const compile_ns = elapsed(io, start);
     errdefer construction.allocator().free(specialized_bytes);
     start = now(io);
-    var specialized = try kosmos.RuntimeArtifact.init(
+    var specialized = try implementation.trusted.Artifact.init(
         a,
         specialized_bytes,
         artifact.digest(specialized_bytes),
@@ -526,7 +458,7 @@ fn buildSpecialized(
     const admission_ns = elapsed(io, start);
     errdefer specialized.deinit();
     start = now(io);
-    try kosmos.RuntimeCompiler.validate(a, &specialized);
+    try implementation.runtime_compiler.validate(a, &specialized);
     const validate_ns = elapsed(io, start);
     try emit(output, .{
         .phase = "construction",
@@ -537,9 +469,9 @@ fn buildSpecialized(
         .independent_validation_ns = validate_ns,
         .construction_peak_bytes = construction.peak,
         .artifact_bytes = specialized_bytes.len,
-        .executable_bytes = specialized.content.value.image.len,
-        .proof_bytes = specialized.content.value.evidence.len,
-        .recovery_anchors = specialized.content.value.recovery.anchors.len,
+        .executable_bytes = (try specialized.bundle()).image.len,
+        .proof_bytes = (try specialized.bundle()).evidence.len,
+        .recovery_anchors = (try specialized.bundle()).recovery.anchors.len,
     });
     try emitSpecializationShape(a, output, &specialized, kind);
     return .{ .bytes = specialized_bytes, .artifact = specialized, .admission_ns = admission_ns };
@@ -548,13 +480,13 @@ fn buildSpecialized(
 fn emitSpecializationShape(
     a: std.mem.Allocator,
     output: *std.Io.Writer,
-    specialized: *const kosmos.RuntimeArtifact,
+    specialized: *const implementation.trusted.Artifact,
     kind: Workload,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var reader: data.wire.Reader = .{ .input = specialized.content.value.evidence };
+    var reader: data.wire.Reader = .{ .input = (try specialized.bundle()).evidence };
     const evidence = try data.record.read(
         @import("semantic/compiler.zig").Evidence,
         &reader,
@@ -722,6 +654,34 @@ fn measureSample(context: WorkloadContext, sample: usize) !void {
     );
 }
 
+fn measureDirect(
+    context: WorkloadContext,
+    sample: usize,
+    input: []const u8,
+    trace_allocator: std.mem.Allocator,
+    trace: *std.ArrayList(Step),
+) !void {
+    const realized = try run(
+        direct_runtime,
+        context.benchmark.io,
+        context.benchmark.a,
+        context.general,
+        input,
+        sample,
+        trace_allocator,
+        trace,
+        false,
+    );
+    try emit(context.benchmark.output, .{
+        .phase = "execution",
+        .workload = @tagName(context.kind),
+        .sample = sample,
+        .input_bytes = input.len,
+        .realization = "direct-realization",
+        .costs = realized,
+    });
+}
+
 fn measureReplicates(
     context: WorkloadContext,
     sample: usize,
@@ -733,6 +693,7 @@ fn measureReplicates(
     const io = context.benchmark.io;
     const output = context.benchmark.output;
     const kind = context.kind;
+    try measureDirect(context, sample, input, trace_allocator, trace);
     for (0..3) |replicate| {
         inline for (.{
             "generic-base", "specialized-base", "instrumented-base", "generated-candidate",
@@ -755,111 +716,6 @@ fn measureReplicates(
         }
         try measureGuarded(context, sample, replicate, input, trace_allocator, trace);
     }
-}
-
-fn scalarModule(e: Author) !horos.source.Module {
-    const b = e.b;
-    const entry = try b.declare(&.{e.integer}, e.integer, &.{}, &.{});
-    try b.define(entry, try b.pure(try e.binary(
-        .integer_bit_xor,
-        try e.param(entry, 0),
-        try b.constant(u64, 0x12345678),
-    )));
-    return b.module(entry, e.unit);
-}
-
-fn scalarChainModule(e: Author, kind: Workload) !horos.source.Module {
-    const b = e.b;
-    const entry = try b.declare(&.{e.integer}, e.integer, &.{}, &.{});
-    var value = try e.param(entry, 0);
-    for (0..@as(usize, if (kind == .scalar_chain_large) 96 else 24)) |i| {
-        value = try e.binary(.integer_add, value, try b.constant(u64, 17 + i));
-        value = try e.binary(.integer_bit_xor, value, try b.constant(u64, 0x12345678 + i));
-    }
-    try b.define(entry, try b.pure(value));
-    return b.module(entry, e.unit);
-}
-
-fn structuredModule(e: Author) !horos.source.Module {
-    const b = e.b;
-    const pair = try b.schema(.{ .product = &.{ e.integer, e.integer } });
-    const entry = try b.declare(&.{pair}, pair, &.{}, &.{});
-    const value = try e.param(entry, 0);
-    try b.define(entry, try b.pure(try e.tuple(pair, &.{ try e.binary(
-        .integer_bit_xor,
-        try e.field(value, 0),
-        try e.field(value, 1),
-    ), try e.field(value, 0) })));
-    return b.module(entry, e.unit);
-}
-
-fn loopModule(e: Author, kind: Workload) !horos.source.Module {
-    const b = e.b;
-    const entry = try b.declare(&.{ e.integer, e.integer }, e.integer, &.{}, &.{});
-    const loop = try b.declare(&.{ e.integer, e.integer }, e.integer, &.{}, &.{});
-    const count = try e.param(loop, 0);
-    const acc = try e.param(loop, 1);
-    const step = try e.binary(.integer_bit_xor, acc, count);
-    const next = try e.call(loop, &.{
-        try e.binary(.integer_sub, count, e.one), if (kind == .dynamic_loop) step else acc,
-    });
-    const tail = if (kind == .dynamic_loop) next else blk2: {
-        const value = try b.variable(e.integer);
-        break :blk2 try b.bind(value, next, try b.pure(try e.binary(
-            .integer_bit_xor,
-            try b.reference(value),
-            count,
-        )));
-    };
-    try b.define(loop, try e.when(
-        try e.binary(.equal, count, e.zero),
-        try b.pure(acc),
-        tail,
-    ));
-    try b.define(entry, try e.call(loop, &.{
-        try e.param(entry, 0), try e.param(entry, 1),
-    }));
-    return b.module(entry, e.unit);
-}
-
-fn cleanupModule(e: Author) !horos.source.Module {
-    const b = e.b;
-    const releasing = try b.effect(.{
-        .identity = "benchmark/cleanup",
-        .payload = e.unit,
-        .result = e.unit,
-    });
-    const exit_info = try horos.source.library.cleanup.exitInfo(b, e.unit);
-    const recursive = try b.declare(&.{e.integer}, e.integer, &.{releasing}, &.{});
-    const count = try e.param(recursive, 0);
-    const body = try b.declare(&.{}, e.integer, &.{releasing}, &.{});
-    try b.define(body, try e.call(recursive, &.{try e.binary(.integer_sub, count, e.one)}));
-    const cleanup = try b.declare(&.{exit_info}, e.unit, &.{releasing}, &.{});
-    try b.define(cleanup, try b.term(.{ .perform = .{
-        .effect = releasing,
-        .payload = try b.constant(void, {}),
-    } }));
-    const body_type = try b.schema(.{ .internal = .{ .computation = .{
-        .parameters = &.{},
-        .result = e.integer,
-        .effects = &.{releasing},
-        .capture_bound = &.{e.integer},
-    } } });
-    const cleanup_type = try b.schema(.{ .internal = .{ .computation = .{
-        .parameters = &.{exit_info},
-        .result = e.unit,
-        .effects = &.{releasing},
-    } } });
-    const protected = try b.term(.{ .protect = .{
-        .body = try b.lambda(body, body_type),
-        .cleanup = try b.lambda(cleanup, cleanup_type),
-    } });
-    try b.define(recursive, try e.when(
-        try e.binary(.equal, count, e.zero),
-        try b.pure(e.zero),
-        protected,
-    ));
-    return b.module(recursive, e.unit);
 }
 
 fn runCut(
@@ -902,8 +758,8 @@ fn runCut(
             costs.trace_projection_ns += elapsed(io, start);
             costs.trace_bytes += trace_bytes.len;
             a.free(trace_bytes);
-        } else if (prepared.runtime.content.value.hooks.control or
-            prepared.runtime.content.value.hooks.storage) return error.MissingInstrumentation;
+        } else if ((try prepared.runtime.bundle()).hooks.control or
+            (try prepared.runtime.bundle()).hooks.storage) return error.MissingInstrumentation;
     }
     try measureCheckpoint(runtime, prepared, session, context, costs, index, .{
         .control = control.*,
@@ -1001,7 +857,7 @@ fn measureOuterRestore(
     costs: *Costs,
 ) !void {
     var start: std.Io.Timestamp = undefined;
-    const provenance: kosmos.RuntimeCapsule.Provenance = .{
+    const provenance: implementation.capsule.Provenance = .{
         .execution = @splat(1),
         .custody = @splat(2),
         .publication = .{
@@ -1010,7 +866,7 @@ fn measureOuterRestore(
         },
     };
     start = now(io);
-    const outer = try kosmos.RuntimeCapsule.publish(
+    const outer = try implementation.capsule.publish(
         a,
         &session.driver,
         .outer_execution,
@@ -1022,14 +878,14 @@ fn measureOuterRestore(
     const Owner = struct {
         fn claim(
             _: *anyopaque,
-            _: kosmos.RuntimeCapsule.Reference,
-            _: kosmos.RuntimeCapsule.Record,
-            _: kosmos.RuntimeCapsule.Reference,
-        ) !void {}
+            _: implementation.capsule.Reference,
+            _: implementation.capsule.Record,
+            _: implementation.capsule.Reference,
+        ) implementation.capsule.ClaimError!void {}
     };
     var owner: u8 = 0;
     start = now(io);
-    var carried = try kosmos.RuntimeCapsule.restore(
+    var carried = try implementation.capsule.restore(
         a,
         &prepared.guest,
         &prepared.runtime,
@@ -1099,28 +955,26 @@ fn bootstrapCut(
 fn buildProposal(
     resources: *kosmos.AllocationBudget,
     io: std.Io,
-    generic: *const kosmos.RuntimeArtifact,
+    generic: *const implementation.trusted.Artifact,
     output: *std.Io.Writer,
-) !projection.Owned(kosmos.RuntimeCompiler.RecordProposal) {
+) !projection.Owned(implementation.runtime_compiler.RecordProposal) {
     const storage = resources.allocator();
     var start = now(io);
-    var exported = try kosmos.RuntimeCompiler.exportSource(storage, generic);
+    var exported = try implementation.runtime_compiler.exportSource(storage, generic);
     defer exported.deinit();
     const export_ns = elapsed(io, start);
     start = now(io);
     var builder = horos.source.Builder.init(storage);
     defer builder.deinit();
-    const module = try kosmos.RuntimeTransformation.scalar(&builder);
+    const module = try implementation.transformation.scalar(&builder);
     var compiled = try horos.source.lower(storage, module);
     defer compiled.deinit();
-    const image_length = try data.program_image.encodedLength(compiled.program);
-    const image_bytes = try storage.alloc(u8, image_length);
+    const image_bytes = try compiled.encode(storage);
     defer storage.free(image_bytes);
-    _ = try compiled.encode(storage, image_bytes);
     var prepared = try @import("base/session.zig").Prepared.init(storage, image_bytes);
     defer prepared.deinit();
     const construction_ns = elapsed(io, start);
-    const input = try projection.encode(kosmos.RuntimeTransformation.Input, storage, .{
+    const input = try projection.encode(implementation.transformation.Input, storage, .{
         .module = exported.value.selected.module,
         .first_value = 0,
         .edits_max = 16,
@@ -1132,7 +986,8 @@ fn buildProposal(
     const outcome = try producer.run(null);
     if (outcome != .completed) return error.ProducerFailed;
     const result = try producer.bytes(&outcome.completed);
-    var proposed = try projection.decode(kosmos.RuntimeCompiler.RecordProposal, storage, result);
+    const Proposal = implementation.runtime_compiler.RecordProposal;
+    var proposed = try projection.decode(Proposal, storage, result);
     errdefer proposed.deinit();
     if (proposed.value.steps.len != 16) return error.MissingGeneratedEdit;
     try emit(output, .{
@@ -1159,22 +1014,24 @@ fn buildCandidate(
     construction: *kosmos.AllocationBudget,
 ) !BuiltArtifact {
     var start = now(context.io);
-    const bytes = try kosmos.RuntimeCompiler.deriveRecord(
+    const bytes = try implementation.runtime_compiler.deriveRecord(
         construction.allocator(),
         context.generic,
         guest,
         context.proposal.*,
-        .{ .horos_package = context.generic.content.value.manifest.compiler.horos_package },
+        .{ .horos_package = (try context.generic.bundle()).manifest.compiler.horos_package },
     );
     errdefer construction.allocator().free(bytes);
     const derive_ns = elapsed(context.io, start);
     start = now(context.io);
-    var candidate = try kosmos.RuntimeArtifact.init(context.a, bytes, artifact.digest(bytes));
+    const digest = artifact.digest(bytes);
+    var candidate = try implementation.trusted.Artifact.init(context.a, bytes, digest);
     errdefer candidate.deinit();
     const admission_ns = elapsed(context.io, start);
     var validation = meter(context.a);
     start = now(context.io);
-    try kosmos.RuntimeCompiler.validateAgainst(validation.allocator(), &candidate, context.generic);
+    const validated = validation.allocator();
+    try implementation.runtime_compiler.validateAgainst(validated, &candidate, context.generic);
     try emit(context.output, .{
         .phase = "generated-candidate-construction",
         .workload = @tagName(kind),
@@ -1184,9 +1041,9 @@ fn buildCandidate(
         .construction_peak_bytes = construction.peak,
         .validation_peak_bytes = validation.peak,
         .artifact_bytes = bytes.len,
-        .executable_bytes = candidate.content.value.image.len,
-        .proof_bytes = candidate.content.value.evidence.len,
-        .artifact = std.fmt.bytesToHex(candidate.identity, .lower),
+        .executable_bytes = (try candidate.bundle()).image.len,
+        .proof_bytes = (try candidate.bundle()).evidence.len,
+        .artifact = std.fmt.bytesToHex(try candidate.identity(), .lower),
     });
     return .{ .bytes = bytes, .artifact = candidate, .admission_ns = admission_ns };
 }
@@ -1205,7 +1062,7 @@ fn measureGuarded(
     const total_start = now(io);
     var costs = [_]Costs{ .{}, .{} };
     const prepared = [_]*const kosmos.Prepared{ context.general, context.candidate };
-    var statistics = [_]kosmos.Statistics{ .{}, .{} };
+    var statistics = [_]implementation.runtime_types.Statistics{ .{}, .{} };
     var side_resources = [_]kosmos.AllocationBudget{ meter(a), meter(a) };
     var start = now(io);
     var reference = try kosmos.Session.start(side_resources[0].allocator(), prepared[0], input);

@@ -5,7 +5,12 @@ const data = @import("horos_data");
 const protocol = data.invocation;
 const heap = @import("store.zig");
 const runtime = @import("../semantic/session.zig");
-pub const Error = runtime.Error;
+const execution = @import("execution.zig");
+const runtime_types = @import("runtime_types.zig");
+const Fuel = @import("../semantic/lineage_root.zig").Fuel;
+const Execution = execution.Execution;
+pub const Realization = runtime_types.Realization;
+pub const Error = execution.Error;
 pub const Outcome = struct {
     arena: std.heap.ArenaAllocator,
     record: protocol.Outcome,
@@ -17,40 +22,92 @@ pub const Outcome = struct {
 
 /// Own all mutable caller bytes before trust checks or execution.
 pub fn invoke(allocator: std.mem.Allocator, input: protocol.Input) Error!Outcome {
+    return invokeSelected(allocator, input, runtime_types.default_realization);
+}
+
+pub fn invokeSelected(
+    allocator: std.mem.Allocator,
+    input: protocol.Input,
+    realization: Realization,
+) Error!Outcome {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const owned = try heap.duplicate(protocol.Input, arena.allocator(), input);
-    return execute(allocator, owned);
+    return execute(allocator, owned, realization);
 }
 
-fn execute(allocator: std.mem.Allocator, input: protocol.Input) Error!Outcome {
+fn execute(
+    allocator: std.mem.Allocator,
+    input: protocol.Input,
+    realization: Realization,
+) Error!Outcome {
     try protocol.validate(protocol.Input, allocator, input);
-    var session = switch (input.instance) {
-        .initial_args => |args| try runtime.Session.initImage(allocator, input.image, args),
-        .state => |state| try runtime.Session.restoreImage(allocator, input.image, state),
+    var prepared = try runtime.Prepared.initRealization(allocator, input.image, realization);
+    defer prepared.deinit();
+    return invokePrepared(allocator, &prepared, input.instance, input.control, input.quantum);
+}
+
+/// Run one fresh invocation of an instance on a preparation the caller keeps.
+pub fn invokePrepared(
+    allocator: std.mem.Allocator,
+    prepared: *const runtime.Prepared,
+    instance: protocol.Instance,
+    control: protocol.Control,
+    quantum: ?u64,
+) Error!Outcome {
+    return invokeObserved(allocator, prepared, instance, control, quantum, {});
+}
+
+fn invokeObserved(
+    allocator: std.mem.Allocator,
+    prepared: *const runtime.Prepared,
+    instance: protocol.Instance,
+    control: protocol.Control,
+    quantum: ?u64,
+    probe: anytype,
+) Error!Outcome {
+    var session = switch (instance) {
+        .initial_args => |args| try Execution.start(allocator, prepared, args),
+        .state => |state| try Execution.restore(allocator, prepared, state),
     };
     defer session.deinit();
-    _ = try advance(&session, input.control, input.quantum);
+    if (@TypeOf(probe) != void) try probe.started(&session, prepared);
+    _ = try advance(&session, control, quantum);
+    if (@TypeOf(probe) != void) probe.advanced(&session);
     return finish(allocator, &session, true);
 }
 
 pub fn advance(
-    session: *runtime.Session,
+    session: anytype,
     control: protocol.Control,
     quantum: ?u64,
 ) Error!runtime.Observation {
+    var fuel: Fuel = .unbounded;
+    return advanceWithFuel(session, control, quantum, &fuel);
+}
+
+pub fn advanceWithFuel(
+    session: anytype,
+    control: protocol.Control,
+    quantum: ?u64,
+    fuel: *Fuel,
+) Error!runtime.Observation {
+    var transaction = try session.beginFueled(fuel);
+    errdefer if (transaction) |*active| active.rollback();
     switch (control) {
         .none => {},
-        .reply => |bytes| try session.answer(bytes),
-        .resume_yield => try session.resumeYield(),
-        .cancel => |reason| try session.cancel(reason),
+        .reply => |bytes| try session.answerWithFuel(bytes, fuel),
+        .resume_yield => try session.resumeYieldWithFuel(fuel),
+        .cancel => |reason| try session.cancelWithFuel(reason, fuel),
     }
-    return session.run(quantum);
+    const observed = try session.runWithFuel(quantum, fuel);
+    if (transaction) |*active| active.commit();
+    return observed;
 }
 
 pub fn finish(
     allocator: std.mem.Allocator,
-    session: *runtime.Session,
+    session: anytype,
     checkpoint: bool,
 ) Error!Outcome {
     return finishObserved(allocator, session, checkpoint, null);
@@ -60,7 +117,7 @@ pub fn finish(
 /// validation authority and does not retain any output/checkpoint backing.
 pub fn finishObserved(
     allocator: std.mem.Allocator,
-    session: *runtime.Session,
+    session: anytype,
     checkpoint: bool,
     binding: ?*?runtime.ExpectedReply,
 ) Error!Outcome {
@@ -83,11 +140,36 @@ pub const Finished = struct {
 /// The caller must admit both before committing its resident transaction.
 pub fn finishPublication(
     allocator: std.mem.Allocator,
-    session: *runtime.Session,
+    session: anytype,
     mode: CheckpointMode,
     binding: ?*?runtime.ExpectedReply,
 ) Error!Finished {
-    const observation = try session.observe();
+    var fuel: Fuel = .unbounded;
+    return finishPublicationWithFuel(allocator, session, mode, binding, &fuel);
+}
+
+pub fn finishPublicationWithFuel(
+    allocator: std.mem.Allocator,
+    session: anytype,
+    mode: CheckpointMode,
+    binding: ?*?runtime.ExpectedReply,
+    fuel: *Fuel,
+) Error!Finished {
+    var transaction = try session.beginFueled(fuel);
+    errdefer if (transaction) |*active| active.rollback();
+    const finished = try publication(allocator, session, mode, binding, fuel);
+    if (transaction) |*active| active.commit();
+    return finished;
+}
+
+fn publication(
+    allocator: std.mem.Allocator,
+    session: anytype,
+    mode: CheckpointMode,
+    binding: ?*?runtime.ExpectedReply,
+    fuel: *Fuel,
+) Error!Finished {
+    const observation = try session.observeWithFuel(fuel);
     if (binding) |output| output.* = null;
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
@@ -95,19 +177,25 @@ pub fn finishPublication(
     var sidecar: ?[]u8 = null;
     errdefer if (sidecar) |bytes| session.allocator.free(bytes);
     var pending_digest: ?[32]u8 = null;
-    if (mode == .receipt and observation != .requested) sidecar = try session.checkpoint(
+    if (mode == .receipt and observation != .requested) sidecar = try session.checkpointWithFuel(
         session.allocator,
+        fuel,
     );
+    const inline_state = mode == .inline_state;
     const result: protocol.Outcome = switch (observation) {
         .progressed => .{
-            .progressed = if (mode == .inline_state) try session.checkpoint(a) else null,
+            .progressed = if (inline_state) try session.checkpointWithFuel(a, fuel) else null,
         },
         .yielded => .{
-            .yielded = if (mode == .inline_state) try session.checkpoint(a) else null,
+            .yielded = if (inline_state) try session.checkpointWithFuel(a, fuel) else null,
         },
         .requested => blk: {
             const pending_allocator = if (mode == .inline_state) a else session.allocator;
-            var pending = try session.pendingBinding(pending_allocator, mode != .none);
+            var pending = try session.pendingBindingWithFuel(
+                pending_allocator,
+                mode != .none,
+                fuel,
+            );
             defer pending.deinit();
             if (binding) |output| output.* = runtime.ExpectedReply.fromRequest(pending.request);
             pending_digest = pending.request.binding.pending_state_digest;
@@ -120,15 +208,15 @@ pub fn finishPublication(
         .completed => |value| .{ .completed = try a.dupe(u8, try session.bytes(&value)) },
         .failed => |value| .{ .failed = .{
             .value = try a.dupe(u8, try session.bytes(&value)),
-            .cleanup_failures = try failures(a, session),
-            .cancellation = if ((try session.terminalExit()).cancellation) |reason|
+            .cleanup_failures = try failures(a, session, fuel),
+            .cancellation = if ((try session.terminalExitWithFuel(fuel)).cancellation) |reason|
                 try heap.duplicate(protocol.Reason, a, reason)
             else
                 null,
         } },
         .cancelled => |reason| .{ .cancelled = .{
             .reason = try heap.duplicate(protocol.Reason, a, reason),
-            .cleanup_failures = try failures(a, session),
+            .cleanup_failures = try failures(a, session, fuel),
         } },
     };
     return .{
@@ -138,8 +226,8 @@ pub fn finishPublication(
     };
 }
 
-fn failures(allocator: std.mem.Allocator, session: *runtime.Session) Error![]const u8 {
-    const values = (try session.terminalExit()).cleanup_failures;
+fn failures(allocator: std.mem.Allocator, session: anytype, fuel: *Fuel) Error![]const u8 {
+    const values = (try session.terminalExitWithFuel(fuel)).cleanup_failures;
     var measure: data.wire.Writer = .{};
     try measure.natural(values.len);
     for (values) |value| try measure.bytes(try session.bytes(&value));
@@ -161,11 +249,59 @@ pub fn invokeBytesWith(
     output: std.mem.Allocator,
     input: []const u8,
 ) Error![]u8 {
+    return invokeBytesSelected(allocator, output, input, runtime_types.default_realization);
+}
+
+pub fn invokeBytesSelected(
+    allocator: std.mem.Allocator,
+    output: std.mem.Allocator,
+    input: []const u8,
+    realization: Realization,
+) Error![]u8 {
     var decoded = try protocol.decode(protocol.Input, allocator, input);
     defer decoded.deinit();
-    var result = try execute(allocator, decoded.value);
+    var result = try execute(allocator, decoded.value, realization);
     defer result.deinit();
     return protocol.encodeOwned(protocol.Outcome, output, result.record);
+}
+
+pub fn invokePackaged(
+    allocator: std.mem.Allocator,
+    output: std.mem.Allocator,
+    input: []const u8,
+    selected: Realization,
+    probe: anytype,
+) Error![]u8 {
+    var decoded = try protocol.decode(protocol.Input, allocator, input);
+    defer decoded.deinit();
+    const command = decoded.value;
+    try protocol.validate(protocol.Input, allocator, command);
+    var prepared = try runtime.Prepared.initRealization(allocator, command.image, .core);
+    defer prepared.deinit();
+    const base = packagedReference(&prepared, selected);
+    var result = try invokeObserved(
+        allocator,
+        &base,
+        command.instance,
+        command.control,
+        command.quantum,
+        probe,
+    );
+    defer result.deinit();
+    return protocol.encodeOwned(protocol.Outcome, output, result.record);
+}
+
+pub fn packagedReference(
+    prepared: *const runtime.Prepared,
+    selected: Realization,
+) runtime.Prepared {
+    const qualification = @import("../direct/qualification.zig");
+    var reference = prepared.baseReference();
+    reference.realization = .core;
+    if (selected == .core) return reference;
+    qualification.check(prepared) catch return reference;
+    reference.realization = selected;
+    return reference;
 }
 
 /// The completed invocation is private until all output checks pass. Input and
@@ -173,7 +309,7 @@ pub fn invokeBytesWith(
 pub fn invokeInto(allocator: std.mem.Allocator, input: []const u8, output: []u8) Error![]const u8 {
     var decoded = try protocol.decode(protocol.Input, allocator, input);
     defer decoded.deinit();
-    var result = try execute(allocator, decoded.value);
+    var result = try execute(allocator, decoded.value, runtime_types.default_realization);
     defer result.deinit();
     return protocol.encode(protocol.Outcome, allocator, result.record, output);
 }

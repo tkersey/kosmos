@@ -28,7 +28,25 @@ pub const Statistics = struct {
 };
 
 const SharedFields = struct { values: []g.Value, references: usize = 1 };
-pub const EncodedSequence = struct { backing: g.BlobRef, start: usize, length: usize, count: u64 };
+pub const EncodedOrigin = struct {
+    blob: g.BlobRef,
+    container_offset: usize,
+    container_index: u64,
+
+    pub fn skip(self: EncodedOrigin, elements: u64) EncodedOrigin {
+        return .{
+            .blob = self.blob,
+            .container_offset = self.container_offset,
+            .container_index = self.container_index + elements,
+        };
+    }
+};
+pub const EncodedSequence = struct {
+    origin: EncodedOrigin,
+    start: usize,
+    length: usize,
+    count: u64,
+};
 pub const DataProjection = struct {
     blob: data.program.Id,
     schema: data.program.Id,
@@ -373,11 +391,12 @@ pub const Store = struct {
         schema: data.program.Id,
         sequence: EncodedSequence,
     ) Error!g.NodeRef {
-        if (sequence.backing.id >= self.blobs.items.len or
-            !self.blob_alive.items[@intCast(sequence.backing.id)]) return error.InvalidReference;
-        const bytes = self.blobs.items[@intCast(sequence.backing.id)].bytes;
-        if (sequence.start > bytes.len or sequence.length > bytes.len - sequence.start)
-            return error.InvalidLength;
+        const backing = sequence.origin.blob;
+        if (backing.id >= self.blobs.items.len or
+            !self.blob_alive.items[@intCast(backing.id)]) return error.InvalidReference;
+        const bytes = self.blobs.items[@intCast(backing.id)].bytes;
+        if (sequence.start > bytes.len or sequence.length > bytes.len - sequence.start or
+            sequence.origin.container_offset > sequence.start) return error.InvalidLength;
         try self.encoded_sequences.ensureUnusedCapacity(self.allocator, 1);
         const reference = try self.insertNode(.{ .aggregate = .{
             .schema = schema,
@@ -531,6 +550,29 @@ pub const Store = struct {
         return .{ .schema = copied.schema, .body = .{ .blob = .{ .id = id } } };
     }
 
+    pub fn admitArguments(
+        admitted: *const data.program_image.Admitted,
+        input: []const u8,
+        scratch: std.mem.Allocator,
+        literals: []data.program.Literal,
+    ) (Error || data.program_image.Error)!void {
+        const program = admitted.program();
+        const entry = program.functions[@intCast(program.roots.entry)];
+        std.debug.assert(literals.len == entry.inputs.len);
+        var reader: data.wire.Reader = .{ .input = input };
+        for (literals, entry.inputs) |*item, slot| {
+            const schema = entry.layout.slots[@intCast(slot)];
+            item.* = .{ .schema = schema, .bytes = try data.admission.readValue(
+                scratch,
+                program.schemas,
+                admitted.schemaFacts(),
+                schema,
+                &reader,
+            ) };
+        }
+        try reader.finish();
+    }
+
     /// Own one snapshot of the complete argument buffer. All typed blob slices
     /// are derived here, so no external borrowed storage can enter this backing.
     /// Result descriptors belong to scratch and are used only during Session entry.
@@ -548,20 +590,11 @@ pub const Store = struct {
         const entry = program.functions[@intCast(program.roots.entry)];
         const literals = try scratch.alloc(data.program.Literal, entry.inputs.len);
         const values = try scratch.alloc(g.Value, entry.inputs.len);
-        var reader: data.wire.Reader = .{ .input = owned };
+        try admitArguments(admitted, owned, scratch, literals);
         var blob_count: usize = 0;
-        for (literals, entry.inputs) |*item, slot| {
-            const schema = entry.layout.slots[@intCast(slot)];
-            item.* = .{ .schema = schema, .bytes = try data.admission.readValue(
-                scratch,
-                program.schemas,
-                admitted.schemaFacts(),
-                schema,
-                &reader,
-            ) };
-            if (data.scalar.width(program.schemas[@intCast(schema)]) == null) blob_count += 1;
+        for (literals) |item| {
+            if (data.scalar.width(program.schemas[@intCast(item.schema)]) == null) blob_count += 1;
         }
-        try reader.finish();
         const flags = try self.allocator.alloc(bool, blob_count);
         errdefer self.allocator.free(flags);
         @memset(flags, false);
@@ -722,7 +755,7 @@ pub const Store = struct {
         try data.graph_order.references(g.Node, node, pending, self.allocator);
         if (node == .aggregate and node.aggregate.fields.len == 0)
             if (self.encoded_sequences.get(@intCast(id))) |sequence|
-                try pending.append(self.allocator, .{ .blob = sequence.backing.id });
+                try pending.append(self.allocator, .{ .blob = sequence.origin.blob.id });
         try frames.references(id, pending, self.allocator);
         if (self.statistics) |s| {
             s.traced_nodes +|= 1;

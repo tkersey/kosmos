@@ -1,8 +1,53 @@
-import { Reader, UTF8, body, frame, field, concat, natural, copyBytes, digest, same } from "./wire.mjs";
+import { Reader, UTF8, body, frame, frameView, field, concat, natural, copyBytes, digest, same } from "./wire.mjs";
 import { decodeSchema, validateValue } from "./values.mjs";
+import { kosmosError } from "./errors.mjs";
 export { validateValue } from "./values.mjs";
 const encoder = new TextEncoder();
 const empty = new Uint8Array();
+export function recordContract(record) {
+  return UTF8.decode(new Reader(record).field());
+}
+export function decodeVerdict(input) {
+  const bytes = copyBytes(input);
+  if (bytes.length !== 130 || bytes[0] > 3) throw kosmosError("WORLD_KERNEL_PROTOCOL_INVALID", "Verdict has an unknown shape");
+  const view = new DataView(bytes.buffer);
+  const pair = bytes.subarray(34);
+  return Object.freeze({
+    verdict: ["agreement", "mismatch", "incomplete", "suspended"][bytes[0]],
+    issuer: view.getBigUint64(1, true), sequence: view.getBigUint64(9, true),
+    detail: bytes[17], step: view.getBigUint64(18, true), compiled: view.getBigUint64(26, true),
+    pair: pair.some(byte => byte !== 0) ? pair : null,
+  });
+}
+const RESULTS = ["refused", "physical", "published", "begun", "pumped"];
+const KINDS = ["progressed", "requested", "yielded", "completed", "failed", "cancelled", "needs_capacity"];
+const PUMPS = ["suspended", "closed", "event"];
+export function decodeMeasurement(input) {
+  const bytes = copyBytes(input), invalid = () => kosmosError("WORLD_KERNEL_PROTOCOL_INVALID", "Measurement has an unknown shape");
+  if (bytes.length < 101 || bytes[48] > 2) throw invalid();
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const end = bytes[48] === 0 ? null : Object.freeze({ kind: bytes[48] === 1 ? "checkpoint" : "terminal", schema: view.getBigUint64(49, true), digest: bytes.slice(57, 89) });
+  const steps = [], count = view.getUint32(97, true);
+  let at = 101;
+  for (let index = 0; index < count; index += 1) {
+    if (at + 136 > bytes.length) throw invalid();
+    const klass = bytes[at + 32], detail = bytes[at + 33], flags = bytes[at + 34], named = view.getUint32(at + 36, true);
+    if (klass >= RESULTS.length || klass === 1 || flags > 7 || bytes[at + 35] !== 0 || at + 136 + named > bytes.length) throw invalid();
+    const digest = offset => bytes.slice(at + offset, at + offset + 32);
+    const result = { kind: RESULTS[klass] };
+    if (klass === 0) result.name = UTF8.decode(bytes.subarray(at + 136, at + 136 + named));
+    if (klass === 2) Object.assign(result, { outcome: digest(40), checkpoint: flags & 2 ? digest(72) : null, trace: flags & 4 ? digest(104) : null, guestWork: view.getBigUint64(at + 24, true) });
+    if (klass === 4) {
+      if (detail >= PUMPS.length) throw invalid();
+      Object.assign(result, { pump: PUMPS[detail], event: detail === 2 ? digest(40) : null });
+    }
+    if (klass === 2 && detail >= KINDS.length) throw invalid();
+    steps.push(Object.freeze({ step: view.getBigUint64(at, true), grant: flags & 1 ? view.getBigUint64(at + 8, true) : null, work: view.getBigUint64(at + 16, true), result: Object.freeze(result), kind: klass === 2 ? KINDS[detail] : null }));
+    at += 136 + named;
+  }
+  if (at !== bytes.length) throw invalid();
+  return Object.freeze({ capture: bytes.slice(0, 32), issuer: view.getBigUint64(32, true), sequence: view.getBigUint64(40, true), end, next: view.getBigUint64(89, true), steps: Object.freeze(steps) });
+}
 export function encodeInput({ image, initialArgs, state, control = "none", value = empty, quantum = null }) {
   image = copyBytes(image);
   body("ABL_BPI3", image);
@@ -29,6 +74,11 @@ function failures(bytes) {
   if (count > BigInt(reader.bytes.length - reader.position)) throw new Error("Truncated");
   for (let i = 0n; i < count; i++) result.push(reader.field());
   reader.finish(); return result;
+}
+export function outcomeTag(bytes) {
+  const tag = frameView("ABL_PKO3", bytes)[0];
+  if (!(tag <= 6)) throw new Error("InvalidTag");
+  return tag;
 }
 export function decodeOutcome(bytes) {
   const reader = new Reader(body("ABL_PKO3", bytes));

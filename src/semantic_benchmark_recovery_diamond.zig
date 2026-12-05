@@ -41,9 +41,8 @@ const Observation = struct { value: u64, fields: u64, moves: u64, transitions: u
 
 fn execute(a: std.mem.Allocator, program: horos.data.activation.Program, flag: bool) !Observation {
     const iri = horos.data.program_image;
-    const image = try a.alloc(u8, try iri.encodedLength(program));
+    const image = try iri.encodeAlloc(a, iri.Image.unhinted(program));
     defer a.free(image);
-    _ = try iri.encode(a, program, image);
     var input: [33]u8 = undefined;
     input[0] = @intFromBool(flag);
     for ([_]u64{ 0x1155, 0xabc5, 0xcf, 0x7810 }, 0..) |n, i| {

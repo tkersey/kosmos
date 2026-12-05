@@ -1,7 +1,13 @@
 const std = @import("std");
 const horos = @import("horos");
-const runtime = @import("kosmos");
+const runtime = @import("../../src/semantic/session.zig");
+const implementation = @import("../../src/runtime_sources.zig");
 const fixture_options = @import("fixture_options");
+const realization: runtime.Realization = if (@hasDecl(fixture_options, "realization"))
+    std.meta.stringToEnum(runtime.Realization, fixture_options.realization) orelse
+        @compileError("invalid fixture realization")
+else
+    implementation.runtime_types.default_realization;
 
 pub fn main(init: std.process.Init) !void {
     var arguments = std.process.Args.Iterator.init(init.minimal.args);
@@ -21,9 +27,16 @@ pub fn main(init: std.process.Init) !void {
         var input = std.Io.File.stdin().reader(init.io, &buffer);
         const bytes = try input.interface.allocRemaining(init.gpa, .unlimited);
         defer init.gpa.free(bytes);
-        const result = try runtime.invocation.invokeBytes(init.gpa, bytes);
+        const result = try runtime.invocation.invokeBytesSelected(
+            init.gpa,
+            init.gpa,
+            bytes,
+            realization,
+        );
         defer init.gpa.free(result);
         try output.interface.writeAll(result);
+    } else if (std.mem.eql(u8, mode, "runtime")) {
+        try output.interface.writeAll(runtime.packaged_bytes);
     } else if (std.mem.eql(u8, mode, "image")) {
         const name = arguments.next() orelse return error.MissingName;
         try writeImage(init.gpa, name, &output.interface);
@@ -64,7 +77,11 @@ const PreparedPeer = struct {
         defer command.deinit();
         try data.invocation.validate(data.invocation.Input, a, command.value);
         if (self.prepared == null or !std.mem.eql(u8, self.image, command.value.image)) {
-            var prepared = try runtime.Prepared.init(a, command.value.image);
+            var prepared = try runtime.Prepared.initRealization(
+                a,
+                command.value.image,
+                realization,
+            );
             errdefer prepared.deinit();
             const image = try a.dupe(u8, command.value.image);
             if (self.prepared) |*previous| previous.deinit();
@@ -72,13 +89,13 @@ const PreparedPeer = struct {
             self.image = image;
             self.prepared = prepared;
         }
-        var session = switch (command.value.instance) {
-            .initial_args => |args| try runtime.Session.start(a, &self.prepared.?, args),
-            .state => |state| try runtime.Session.restore(a, &self.prepared.?, state),
-        };
-        defer session.deinit();
-        _ = try runtime.invocation.advance(&session, command.value.control, command.value.quantum);
-        var result = try runtime.invocation.finish(a, &session, true);
+        var result = try runtime.invocation.invokePrepared(
+            a,
+            &self.prepared.?,
+            command.value.instance,
+            command.value.control,
+            command.value.quantum,
+        );
         defer result.deinit();
         return data.invocation.encodeOwned(data.invocation.Outcome, a, result.record);
     }
@@ -169,10 +186,7 @@ fn linkedImage(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
         .symbol = "main",
     });
     defer linked.deinit();
-    const bytes = try allocator.alloc(u8, try data.program_image.encodedLength(linked.program));
-    errdefer allocator.free(bytes);
-    _ = try linked.encode(allocator, bytes);
-    return bytes;
+    return linked.encode(allocator);
 }
 
 fn specializedInvoke(a: std.mem.Allocator, io: std.Io, output: *std.Io.Writer) !void {
@@ -185,18 +199,18 @@ fn specializedInvoke(a: std.mem.Allocator, io: std.Io, output: *std.Io.Writer) !
     defer command.deinit();
     const guest = try data.program_image.Admitted.decode(a, command.value.image);
     defer guest.deinit();
-    const artifact = try runtime.RuntimeCompiler.compile(a, .{
+    const artifact = try implementation.runtime_compiler.compile(a, .{
         .guest = guest,
         .horos_package = "qualified-kernel-fixture",
     });
     defer a.free(artifact);
-    var selected = try runtime.RuntimeArtifact.init(
+    var selected = try implementation.trusted.Artifact.init(
         a,
         artifact,
-        runtime.RuntimeCapsule.reference(artifact).digest,
+        implementation.capsule.reference(artifact).digest,
     );
     defer selected.deinit();
-    try runtime.RuntimeCompiler.validate(a, &selected);
+    try implementation.runtime_compiler.validate(a, &selected);
     var prepared = try runtime.Prepared.initWithRuntime(
         a,
         command.value.image,
@@ -258,12 +272,8 @@ fn writeImage(a: std.mem.Allocator, name: []const u8, output: *std.Io.Writer) !v
         }
         compiled.program.handlers = handlers;
     }
-    const bytes = try a.alloc(
-        u8,
-        try horos.data.program_image.encodedLength(compiled.program),
-    );
+    const bytes = try compiled.encode(a);
     defer a.free(bytes);
-    _ = try compiled.encode(a, bytes);
     try output.writeAll(bytes);
 }
 

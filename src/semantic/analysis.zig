@@ -79,9 +79,9 @@ fn defineWithReplyBoundary(
         admitted_snapshot = try data.state_image.canonicalize(b.allocator(), state);
         try data.state_admission.validateAdmitted(b.allocator(), guest, admitted_snapshot.?.state);
     }
-    const encoded = try projection.programBytes(b.allocator(), guest);
+    const encoded = try projection.plannedBytes(b.allocator(), guest);
     defer b.allocator().free(encoded);
-    var projected = try projection.decode(projection.Program, b.allocator(), encoded);
+    var projected = try projection.decode(projection.PlannedProgram, b.allocator(), encoded);
     defer projected.deinit();
     const e = try Author.init(b);
     const m = try machines.define(b);
@@ -143,12 +143,12 @@ pub const example = @import("../semantic_examples.zig").example;
 fn defineEntry(
     e: Author,
     d: Definition,
-    program: projection.Program,
+    program: projection.PlannedProgram,
     snapshot: ?projection.State,
 ) !void {
     const b = e.b;
     const input = try e.param(d.entry, 0);
-    const projected = try e.literal(projection.Program, program);
+    const projected = try e.literal(projection.PlannedProgram, program);
     const machine = try b.variable(d.machine.schema);
     const initial = if (snapshot) |state| retained: {
         const hydrate = try e.call(d.machine.hydrate, &.{

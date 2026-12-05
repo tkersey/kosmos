@@ -11,7 +11,7 @@ const Author = @import("author.zig").Author;
 const Id = p.Id;
 const Error = source.Error;
 
-const Shape = struct { mask: u64, sign: u64 };
+const Shape = projection.ScalarShape;
 pub const Number = struct { negative: bool, magnitude: u64 };
 pub const RawResult = union(enum) { value: u64, fault: p.Fault };
 
@@ -22,6 +22,8 @@ pub const Definition = struct {
     interpret: Id,
     binary_raw: Id,
     unary_raw: Id,
+    binary_shaped: Id,
+    unary_shaped: Id,
     raw_result: Id,
     decode: Id,
     encode: Id,
@@ -47,6 +49,12 @@ pub fn define(b: *source.Builder) Error!Definition {
         .unary_raw = try b.declare(&.{
             opcode, schemas, schemas, e.integer,
         }, raw_result, &.{}, &.{}),
+        .binary_shaped = try b.declare(&.{
+            opcode, shape, e.integer, e.integer,
+        }, raw_result, &.{}, &.{}),
+        .unary_shaped = try b.declare(&.{
+            opcode, shape, shape, e.integer,
+        }, raw_result, &.{}, &.{}),
         .raw_result = raw_result,
         .decode = try b.declare(&.{bytes}, e.integer, &.{}, &.{}),
         .encode = try b.declare(&.{e.integer}, bytes, &.{}, &.{}),
@@ -67,8 +75,9 @@ pub fn define(b: *source.Builder) Error!Definition {
         .bits_result = try b.declare(&.{e.integer}, raw_result, &.{}, &.{}),
     };
     try g.emitRepresentation(schemas);
-    try g.emitBinary(d.binary_raw);
-    try g.emitUnary(d.unary_raw);
+    try g.emitBinary(d.binary_shaped);
+    try g.emitUnary(d.unary_shaped);
+    try g.emitDescribed(d);
     try emitByteAdapters(e, d, raw_result, bytes, result);
     const description = try b.variable(shape);
     const raw = try b.variable(e.integer);
@@ -243,8 +252,35 @@ const Generator = struct {
         result = try b.bind(a_var, try e.call(g.signed, &.{ raw_a, info }), result);
         result = try b.bind(raw_b_var, try b.pure(try e.param(function, 3)), result);
         result = try b.bind(raw_a_var, try b.pure(try e.param(function, 2)), result);
-        result = try b.bind(info_var, try e.call(g.describe, &.{try e.param(function, 1)}), result);
+        result = try b.bind(info_var, try b.pure(try e.param(function, 1)), result);
         try b.define(function, result);
+    }
+
+    fn emitDescribed(g: Generator, d: Definition) Error!void {
+        const e = g.e;
+        const b = e.b;
+        const described = try b.variable(g.shape);
+        try b.define(d.binary_raw, try b.bind(described, try e.call(g.describe, &.{
+            try e.param(d.binary_raw, 1),
+        }), try e.call(d.binary_shaped, &.{
+            try e.param(d.binary_raw, 0), try b.reference(described),
+            try e.param(d.binary_raw, 2), try e.param(d.binary_raw, 3),
+        })));
+        const info = try b.variable(g.shape);
+        const target = try b.variable(g.shape);
+        const left = try b.reference(info);
+        const op = try e.param(d.unary_raw, 0);
+        const raw = try e.param(d.unary_raw, 3);
+        const converted = try b.bind(target, try e.call(g.describe, &.{
+            try e.param(d.unary_raw, 2),
+        }), try e.call(d.unary_shaped, &.{ op, left, try b.reference(target), raw }));
+        try b.define(d.unary_raw, try b.bind(info, try e.call(g.describe, &.{
+            try e.param(d.unary_raw, 1),
+        }), try e.when(
+            try g.is(op, .integer_convert),
+            converted,
+            try e.call(d.unary_shaped, &.{ op, left, left, raw }),
+        )));
     }
 
     fn emitUnary(g: Generator, function: Id) Error!void {
@@ -266,7 +302,7 @@ const Generator = struct {
             }),
             try b.bind(
                 target_var,
-                try e.call(g.describe, &.{try e.param(function, 2)}),
+                try b.pure(try e.param(function, 2)),
                 try e.call(g.finish, &.{
                     try b.reference(target_var), try e.field(number, 0), try e.field(number, 1),
                 }),
@@ -290,7 +326,7 @@ const Generator = struct {
         }), result);
         result = try e.when(try g.is(op, .enum_tag), try e.call(g.bits_result, &.{raw}), result);
         result = try b.bind(raw_var, try b.pure(try e.param(function, 3)), result);
-        result = try b.bind(info_var, try e.call(g.describe, &.{try e.param(function, 1)}), result);
+        result = try b.bind(info_var, try b.pure(try e.param(function, 1)), result);
         try b.define(function, result);
     }
 };

@@ -471,7 +471,7 @@ fn branchGuest(b: *source.Builder) !source.Module {
 }
 
 const DisclosedInput = struct {
-    program: projection.Program,
+    program: projection.PlannedProgram,
     state: projection.State,
     branch: bool,
     first_assumption: u64 = 0,
@@ -526,9 +526,9 @@ pub fn expectDisclosedAnalysis(bundle: @import("compiler.zig").SourceBundle) !vo
     defer a.free(before);
     var snapshot = try data.state_image.decodeGraph(a, before);
     defer snapshot.deinit();
-    const projected = try projection.programBytes(a, guest);
+    const projected = try projection.plannedBytes(a, guest);
     defer a.free(projected);
-    var program = try projection.decode(projection.Program, a, projected);
+    var program = try projection.decode(projection.PlannedProgram, a, projected);
     defer program.deinit();
     for ([_]bool{ false, true }, [_]u64{ 7, 20 }) |branch, expected| {
         try expectDisclosedBranch(&prepared, .{
@@ -723,7 +723,7 @@ fn runDisclosed(
 fn expectDisclosedResume(
     prepared: *const base.Prepared,
     guest: *const data.program_image.Admitted,
-    program: projection.Program,
+    program: projection.PlannedProgram,
     state: projection.State,
 ) !void {
     var unfinished = try runDisclosed(prepared, .{

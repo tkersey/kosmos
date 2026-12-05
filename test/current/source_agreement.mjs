@@ -12,6 +12,8 @@ const requiredExamples = ["lexical","deep","recursive","choices-all","choices-fi
 const visitedSources = new Set(), visitedImages = new Set();
 requiredExamples.push("stateful-service", "swapped-service-replies", "paired-services");
 requiredExamples.push(...hyperExamples);
+requiredExamples.push("integer-array-equality", "empty-integer-array-equality");
+requiredExamples.push("byte-array-kinds", "byte-text-kinds");
 async function readFile(file, ...options) {
   const match = String(file).match(/\/source-([^/]+)\.(json|bpi3)$/);
   if (match) (match[2] === "json" ? visitedSources : visitedImages).add(match[1]);
@@ -19,13 +21,28 @@ async function readFile(file, ...options) {
 }
 
 const [kernelPath, nativePath, fixtures, oraclePath, group = "all"] = process.argv.slice(2);
-assert(["all", "first", "second"].includes(group));
-const selected = name => {
+const groups = ["first", "second", "third"];
+assert(group === "all" || groups.includes(group));
+const borrowCases = 53;
+const groupOf = name => {
   const index = requiredExamples.indexOf(name);
   assert(index >= 0, `unaccounted source fixture: ${name}`);
-  const parity = name === "queens-dfs" ? 1 : index % 2;
-  return group === "all" || name === "borrow-operands" || parity === (group === "first" ? 0 : 1);
+  return groups[index % groups.length];
 };
+const inGroup = (part, name) => part === "all" || name === "borrow-operands" || groupOf(name) === part;
+const caseInGroup = (part, index) => part === "all" || groups[index % groups.length] === part;
+const selected = name => inGroup(group, name);
+const selectedCase = index => caseInGroup(group, index);
+{
+  const units = part => [
+    ...requiredExamples.filter(name => name !== "borrow-operands" && inGroup(part, name)),
+    ...Array.from({ length: borrowCases }, (_, index) => index)
+      .filter(index => caseInGroup(part, index)).map(index => `borrow-operands/${index}`),
+  ];
+  const partitioned = groups.flatMap(units);
+  assert.equal(new Set(partitioned).size, partitioned.length, "source groups overlap");
+  assert.deepEqual(partitioned.toSorted(), units("all").toSorted(), "source groups omit a fixture");
+}
 const selectedExamples = requiredExamples.filter(selected);
 const { execute } = await import(pathToFileURL(oraclePath).href);
 const { containsServiceTrace } = await import(new URL("./service_interactions.mjs", pathToFileURL(oraclePath)));
@@ -71,13 +88,13 @@ async function compare(mode, input) {
     session = undefined;
   }
   catch (error) {
+    const reason = host.refusal();
     const native = await nativeResult;
     if (session) host.checkpoint(session, { transfer: true });
     assert.notEqual(native.status, 0);
-    const diagnostic = error.details?.diagnostic;
-    assert.ok(diagnostic, "expected a semantic rejection, not physical capacity");
-    assert.ok(native.stderr.toString().includes(diagnostic), native.stderr.toString());
-    throw new Error(diagnostic, { cause: error });
+    assert.equal(error.code, "WORLD_KERNEL_REJECTED");
+    assert.ok(reason && native.stderr.toString().includes(reason), native.stderr.toString());
+    throw error;
   }
   const native = await nativeResult;
   assert.equal(native.status, 0, native.stderr.toString());
@@ -198,8 +215,8 @@ const cleanup = JSON.parse(await readFile(new URL("./cleanup-expectations.json",
   if (selected("borrow-operands")) {
     const source = JSON.parse(await readFile(join(fixtures, "source-borrow-operands.json"), "utf8"));
     const image = new Uint8Array(await readFile(join(fixtures, "source-borrow-operands.bpi3")));
-    for (let index = 0; index < 53; index++) {
-      if (group !== "all" && index % 2 !== (group === "first" ? 0 : 1)) continue;
+    for (let index = 0; index < borrowCases; index++) {
+      if (!selectedCase(index)) continue;
       const oracle = execute(source, [index], index >= 32 ? [[], []] : []);
       const populated = index % 2 === 1, owned = index >= 12;
       const kind = owned || !populated ? "Failed" : "Completed";
@@ -237,6 +254,68 @@ const cleanup = JSON.parse(await readFile(new URL("./cleanup-expectations.json",
         }
         assert.deepEqual(trace, expectedTrace);
         assert.deepEqual(trace, oracle.trace);
+      }
+    }
+  }
+  for (const name of ["integer-array-equality", "empty-integer-array-equality"]) {
+    if (!selected(name)) continue;
+    const source = JSON.parse(await readFile(join(fixtures, `source-${name}.json`), "utf8"));
+    const image = new Uint8Array(await readFile(join(fixtures, `source-${name}.bpi3`)));
+    const left = Uint8Array.from({ length: 24 }, (_, i) => 255 - i);
+    const unequal = left.slice();
+    unequal[23] ^= 128;
+    const cases = name === "empty-integer-array-equality" ? [[[], 1]] : [
+      [[...left, ...left], 1], [[...left, ...unequal], 0],
+    ];
+    for (const [input, expected] of cases) {
+      assert.deepEqual(execute(source, input), { kind: "Completed", value: [expected], trace: [] });
+      const initialArgs = Uint8Array.from(input);
+      const afterEqual = await compare("advance", { image, initialArgs });
+      assert.equal(afterEqual.kind, "Progressed");
+      const afterReturn = await compare("advance", { image, state: afterEqual.state });
+      assert.equal(afterReturn.kind, "Completed");
+      assert.deepEqual(afterReturn.value, Uint8Array.of(expected));
+      assert.deepEqual((await compare("run", { image, initialArgs })).bytes, afterReturn.bytes);
+    }
+  }
+  {
+    const word = value => Array.from({ length: 8 }, (_, i) => Number((BigInt(value) >> BigInt(8 * i)) & 255n));
+    const sized = data => [data.length, ...data];
+    const completed = value => ({ kind: "Completed", value, trace: [] });
+    const failed = value => ({ kind: "Failed", value: [value], trace: [], cleanupFailures: [] });
+    const abcd = [0x61, 0x62, 0x63, 0x64], emoji = [0xf0, 0x9f, 0x98, 0x80, 0x61];
+    const kinds = [["byte-array-kinds", data => data, [
+      [abcd, 0, 4, completed(abcd)],
+      [emoji.slice(0, 4), 0, 4, completed(emoji.slice(0, 4))],
+      [[0xc3, 0xa9, 0xe2, 0x82], 0, 4, failed(5)],
+      [[0xed, 0xa0, 0x80, 0x61], 0, 4, failed(5)],
+      [[0xc0, 0x80, 0x61, 0x62], 0, 4, failed(5)],
+      [abcd, 0, 3, failed(1)], [abcd, 1, 4, failed(1)], [abcd, 3, 2, failed(1)], [abcd, 0, 5, failed(1)],
+    ]], ["byte-text-kinds", sized, [
+      [[0x61, 0xc3, 0xa9], 0, 3, completed(sized([0x61, 0xc3, 0xa9]))],
+      [emoji, 0, 4, completed(sized(emoji.slice(0, 4)))],
+      [emoji, 0, 5, failed(3)],
+      [[], 0, 0, completed(sized([]))],
+      [[0x61, 0xc3, 0xa9], 0, 2, failed(2)],
+      [[0xed, 0xa0, 0x80], 0, 3, failed(2)],
+      [[0xc0, 0x80], 0, 2, failed(2)],
+      [[0xf4, 0x90, 0x80, 0x80], 0, 4, failed(2)],
+      [[0x61], 2, 1, failed(1)], [[0x61], 0, 2, failed(1)],
+    ]]];
+    for (const [name, encode, cases] of kinds) {
+      if (!selected(name)) continue;
+      const source = JSON.parse(await readFile(join(fixtures, `source-${name}.json`), "utf8"));
+      const image = new Uint8Array(await readFile(join(fixtures, `source-${name}.bpi3`)));
+      for (const [data, start, end, expected] of cases) {
+        const input = [...encode(data), ...word(start), ...word(end)];
+        assert.deepEqual(execute(source, input), expected, `${name} oracle ${data} ${start} ${end}`);
+        const initialArgs = Uint8Array.from(input);
+        const run = await compare("run", { image, initialArgs });
+        assert.equal(run.kind, expected.kind, `${name} ${data} ${start} ${end}`);
+        assert.deepEqual(run.value, Uint8Array.from(expected.value));
+        let step = await compare("advance", { image, initialArgs });
+        while (step.kind === "Progressed") step = await compare("advance", { image, state: step.state });
+        assert.deepEqual(step.bytes, run.bytes);
       }
     }
   }
@@ -370,7 +449,7 @@ const cleanup = JSON.parse(await readFile(new URL("./cleanup-expectations.json",
     assert.deepEqual(newRequest.resumeSchema, oldRequest.resumeSchema);
     if (duringCleanup) {
       assert.notDeepEqual(newRequest.requestIdentity, oldRequest.requestIdentity);
-      await assert.rejects(compare("run", { image, state: rebound.state, result: obtained }), /InvalidResult/);
+      await assert.rejects(compare("run", { image, state: rebound.state, result: obtained }), error => error.details?.diagnostic === "InvalidInput");
     } else assert.deepEqual(rebound.bytes, step.bytes);
     const repeated = await compare("run", { image, state: rebound.state, cancel: "later" });
     assert.deepEqual(repeated.bytes, rebound.bytes);
@@ -393,7 +472,7 @@ const cleanup = JSON.parse(await readFile(new URL("./cleanup-expectations.json",
       if (cancel && trace.length === 1) {
         const obtained = await encodeResult(step.request, new Uint8Array());
         step = await compare("run", { image, state: step.state, cancel: "stop" });
-        await assert.rejects(compare("run", { image, state: step.state, result: obtained }), /InvalidResult/);
+        await assert.rejects(compare("run", { image, state: step.state, result: obtained }), error => error.details?.diagnostic === "InvalidInput");
         const repeated = await compare("run", { image, state: step.state, cancel: "later" });
         assert.deepEqual(repeated.bytes, step.bytes);
         step = repeated;

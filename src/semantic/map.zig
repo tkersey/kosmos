@@ -56,7 +56,7 @@ pub fn define(b: *source.Builder, element: Id) Error!Definition {
     const highest = try b.declare(&.{e.integer}, e.integer, &.{}, &.{});
     const highest_loop = try b.declare(&.{ e.integer, e.integer }, e.integer, &.{}, &.{});
     try emitHighestLoop(e, highest, highest_loop);
-    try emitGet(e, entry, branch, optional, d);
+    try emitGet(e, d, d.get, false);
     const representative = try b.declare(&.{ tree, e.integer }, e.integer, &.{}, &.{});
     try emitRepresentative(e, entry, branch, representative);
     const insert = try b.declare(&.{ tree, entry, e.integer }, tree, &.{}, &.{});
@@ -209,38 +209,37 @@ fn emitHighestLoop(e: Author, highest: Id, highest_loop: Id) Error!void {
     ));
 }
 
-fn emitGet(e: Author, entry: Id, branch: Id, optional: Id, d: Definition) Error!void {
+pub fn requiredGet(e: Author, d: Definition) Error!Id {
+    const element = e.b.schemas.items[@intCast(d.optional)].sum[1];
+    const function = try e.b.declare(&.{ d.tree, e.integer }, element, &.{}, &.{});
+    try emitGet(e, d, function, true);
+    return function;
+}
+
+fn emitGet(e: Author, d: Definition, function: Id, comptime required: bool) Error!void {
     const nil = try e.b.variable(e.unit);
-    const leaf = try e.b.variable(entry);
-    const fork = try e.b.variable(branch);
-    const key = try e.param(d.get, 1);
+    const leaf = try e.b.variable(d.entry);
+    const fork = try e.b.variable(d.branch);
+    const key = try e.param(function, 1);
     const pair = try e.b.reference(leaf);
     const node = try e.b.reference(fork);
-    const absent = try e.b.pure(try e.variant(optional, 0, e.unit_value));
-    try e.b.define(d.get, try match(e, try e.param(d.get, 0), &.{
+    const absent = if (required) try e.fail() else try e.b.pure(
+        try e.variant(d.optional, 0, e.unit_value),
+    );
+    const value = try e.field(pair, 1);
+    const present = try e.b.pure(if (required) value else try e.variant(d.optional, 1, value));
+    try e.b.define(function, try match(e, try e.param(function, 0), &.{
         .{ .variable = nil, .body = absent },
-        .{
-            .variable = leaf,
-            .body = try e.when(
-                try e.binary(.equal, key, try e.field(
-                    pair,
-                    0,
-                )),
-                try e.b.pure(try e.variant(optional, 1, try e.field(pair, 1))),
-                absent,
-            ),
-        },
-        .{
-            .variable = fork,
-            .body = try e.when(
-                try left(e, key, try e.field(
-                    node,
-                    0,
-                )),
-                try e.call(d.get, &.{ try e.field(node, 1), key }),
-                try e.call(d.get, &.{ try e.field(node, 2), key }),
-            ),
-        },
+        .{ .variable = leaf, .body = try e.when(
+            try e.binary(.equal, key, try e.field(pair, 0)),
+            present,
+            absent,
+        ) },
+        .{ .variable = fork, .body = try e.when(
+            try left(e, key, try e.field(node, 0)),
+            try e.call(function, &.{ try e.field(node, 1), key }),
+            try e.call(function, &.{ try e.field(node, 2), key }),
+        ) },
     }));
 }
 

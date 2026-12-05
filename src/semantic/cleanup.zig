@@ -7,6 +7,7 @@ const graphs = @import("graph.zig");
 const control = @import("control.zig");
 const edges = @import("edges.zig");
 const unwind = @import("unwind.zig");
+const settlement = @import("settlement.zig");
 const Author = @import("author.zig").Author;
 const Id = data.program.Id;
 const Error = source.Error;
@@ -122,8 +123,9 @@ pub fn emit(
     );
     try emitInformation(m, d, e, values, aggregate, codec, value);
     try emitRun(m, d, calls, e, graph, values, node, vals, null_value, obligation_status);
-    try emitReturned(m, d, u, e, graph, node, obligation_status);
-    try emitExitCrossing(b, m, d, u);
+    const settle = try settlement.define(m, u, e);
+    try emitReturned(m, d, u, e, graph, node, obligation_status, settle);
+    try emitExitCrossing(b, m, d, u, settle);
     _ = ref;
 }
 
@@ -132,6 +134,7 @@ fn emitExitCrossing(
     m: machines.Definition,
     d: Definition,
     u: unwind.Definition,
+    settle: settlement.Definition,
 ) Error!void {
     const e = try Author.init(b);
     const graph = try graphs.define(b, m);
@@ -146,7 +149,7 @@ fn emitExitCrossing(
     ), b);
     const null_ref = try e.literal(?g.NodeRef, null);
     try emitUnlink(m, d, e, graph, node, reason_type, null_ref);
-    try emitCrossed(m, d, u, e, graph, node, vals, obligation_status, null_ref);
+    try emitCrossed(m, d, u, e, graph, node, vals, obligation_status, null_ref, settle);
     try emitCancel(m, d, u, e, graph, node, ref, vals, exit_type, null_ref);
 }
 
@@ -668,6 +671,7 @@ fn emitReturned(
     graph: anytype,
     node: Id,
     obligation_status: Id,
+    settle: settlement.Definition,
 ) Error!void {
     const input = try e.param(d.returned, 0);
     const frame = try e.param(d.returned, 1);
@@ -683,13 +687,7 @@ fn emitReturned(
         3,
         try e.variant(obligation_status, 2, e.unit_value),
     );
-    const restored = try root(
-        e,
-        m,
-        try e.b.reference(changed),
-        "exit",
-        try some(e, try e.field(frame, 2)),
-    );
+    const attached = try e.b.variable(m.schema);
     try e.b.define(d.returned, try e.b.bind(record, try e.call(
         graph.record,
         &.{ input, obligation_ref },
@@ -697,11 +695,13 @@ fn emitReturned(
         node,
         @backingInt(g.NodeTag.obligation),
         completed,
-    ) }), try e.call(u.position, &.{
-        restored,
+    ) }), try e.b.bind(attached, try e.call(settle.returned, &.{
+        try e.b.reference(changed), try e.field(frame, 2), try e.field(frame, 1),
+    }), try e.call(u.position, &.{
+        try e.b.reference(attached),
         try e.field(frame, 1),
         try empty(e),
-    }))));
+    })))));
 }
 
 fn emitUnlink(
@@ -785,6 +785,7 @@ fn emitCrossed(
     vals: Id,
     obligation_status: Id,
     null_ref: Id,
+    settle: settlement.Definition,
 ) Error!void {
     const bindings = try crossedBindings(m, d, e, node, vals, obligation_status);
     var abandoned = try emitExitCrossingAbandoned(
@@ -832,7 +833,8 @@ fn emitCrossed(
         bindings.input,
         bindings.obligation_ref,
     );
-    const select = try emitExitCrossingSelect(e, bindings.exit, abandoned, failure);
+    const linked = try emitExitCrossingSelect(e, bindings.exit, abandoned, failure);
+    const select = try chooseCrossed(m, u, e, graph, obligation_status, settle, bindings, linked);
     try e.b.define(d.crossed, try e.b.bind(bindings.obligation_node, try e.call(
         graph.record,
         &.{ bindings.input, bindings.obligation_ref },
@@ -841,6 +843,40 @@ fn emitCrossed(
         try e.call(graph.record, &.{ bindings.input, bindings.prior_ref }),
         select,
     )));
+}
+
+fn chooseCrossed(
+    m: machines.Definition,
+    u: unwind.Definition,
+    e: Author,
+    graph: graphs.Definition,
+    obligation_status: Id,
+    settle: settlement.Definition,
+    x: CrossedBindings,
+    linked: Id,
+) Error!Id {
+    const state = try e.b.variable(obligation_status);
+    const reason = try e.field(x.exit, 0);
+    const node = try projection.schema(g.Node, e.b);
+    const failed = try e.variant(obligation_status, 3, try e.payload(reason, 1));
+    const completed = try e.variant(obligation_status, 2, e.unit_value);
+    const update = try e.replace(x.obligation, 3, try e.b.reference(state));
+    const live = try e.b.variable(e.boolean);
+    const head = try field(e, try control.roots(e, m, x.input), g.Roots, "exit");
+    var body = try e.call(u.position, &.{
+        try e.b.reference(x.finished), try e.field(x.frame, 1), try e.b.reference(x.discarded),
+    });
+    body = try e.b.bind(x.finished, try e.call(graph.replace, &.{
+        try e.b.reference(x.changed),                                   x.obligation_ref,
+        try e.variant(node, @backingInt(g.NodeTag.obligation), update),
+    }), body);
+    const merge = try e.call(settle.crossed, &.{ x.input, x.prior, x.exit });
+    body = try e.b.bind(x.changed, merge, body);
+    body = try e.b.bind(x.discarded, try e.call(u.discarded, &.{x.prior}), body);
+    const next = try e.when(try is(e, reason, 1), try e.b.pure(failed), try e.b.pure(completed));
+    body = try e.b.bind(state, next, body);
+    const present = try e.call(settle.live, &.{ x.input, x.prior_ref, head });
+    return e.b.bind(live, present, try e.when(try e.b.reference(live), linked, body));
 }
 
 fn emitCancel(
@@ -1192,7 +1228,6 @@ fn bindProtection(
         bindings.current,
         bindings.saved,
         bindings.frame,
-        try field(e, bindings.operation, T, "next"),
     }), body);
     body = try e.b.bind(prefix_pair, prefix, body);
     body = try e.b.bind(arguments, try e.call(edge.collect, &.{

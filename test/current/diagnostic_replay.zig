@@ -1,7 +1,7 @@
 const std = @import("std");
 const horos = @import("horos");
 const data = horos.data;
-const analysis = @import("kosmos").RuntimeAnalysis;
+const analysis = @import("../../src/semantic/analysis.zig");
 const fixture = @import("diagnostic_fixture");
 
 fn guestImage(a: std.mem.Allocator) ![]u8 {
@@ -9,10 +9,7 @@ fn guestImage(a: std.mem.Allocator) ![]u8 {
     defer b.deinit();
     var compiled = try horos.source.lower(a, try portableGuest(&b));
     defer compiled.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
-    errdefer a.free(image);
-    _ = try compiled.encode(a, image);
-    return image;
+    return compiled.encode(a);
 }
 
 fn portableGuest(b: *horos.source.Builder) !horos.source.Module {

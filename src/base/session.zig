@@ -10,6 +10,11 @@ const heap = @import("../interpreter_v2/store.zig");
 const bindings = @import("../interpreter_v2/activation_frames.zig");
 const read = @import("../interpreter_v2/operands.zig").read;
 const profile = @import("profile.zig");
+const ops = @import("ops.zig");
+const Values = @import("../interpreter_v2/values.zig").Values;
+const ElementOffsets = @import("../interpreter_v2/element_offsets.zig").ElementOffsets;
+const LiteralLease = @import("../interpreter_v2/literal.zig").Lease;
+const projection = @import("../interpreter_v2/value_projection.zig");
 const protocol = data.invocation;
 pub const Prepared = @import("../interpreter_v2/prepared.zig").Prepared;
 pub const Error = @import(
@@ -35,22 +40,43 @@ pub const Pending = struct {
         self.* = undefined;
     }
 };
+pub const Counter = struct { functions: []const p.Id, count: *u64 };
+pub const Reply = struct { pending: p.Id, effect: p.Id, bytes: []const u8 };
+
+pub fn admitReply(
+    allocator: std.mem.Allocator,
+    program: ir.Program,
+    facts: data.admission.SchemaFacts,
+    reply: Reply,
+) Error!p.Literal {
+    if (reply.pending != reply.effect) return error.InvalidBridge;
+    const effect = program.effects[@intCast(reply.effect)];
+    const literal: p.Literal = .{ .schema = effect.result, .bytes = reply.bytes };
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    try data.admission.value(scratch.allocator(), program.schemas, facts, literal);
+    return literal;
+}
+
 pub const Session = struct {
     pub const ExecutionError = Error;
     allocator: std.mem.Allocator,
     program: ir.Program,
     program_identity: [32]u8,
-    prepared: *@import("../interpreter_v2/prepared.zig").Core,
+    literals: ?LiteralLease = null,
+    literal_role: usize = 0,
+    prepared: Prepared,
     flow: data.program_image.Analysis,
     uses: data.traits.Facts,
     value_facts: data.admission.SchemaFacts,
     store: heap.Store,
+    offsets: ElementOffsets,
     frames: bindings.Frames,
     roots: g.Roots = .{},
     status: g.Status = .active,
     terminal: ?g.NodeRef = null,
     poisoned: bool = false,
-    transitions: usize = 0,
+    transitions: u64 = 0,
     collection_remaining: usize = 256,
     // Scratch contains no continuation state. Keep a small reusable block;
     // larger temporary operations still use the ordinary fallible allocator.
@@ -59,23 +85,27 @@ pub const Session = struct {
     statistics: ?*@import("../interpreter_v2/runtime_types.zig").Statistics = null,
     /// Optional observation of ordinary function entries and completed returns. This has no
     /// effect on control, values or grants and is never serialized.
-    entry_counter: ?struct { functions: []const p.Id, count: *u64 } = null,
-    return_counter: ?struct { functions: []const p.Id, count: *u64 } = null,
+    entry_counter: ?Counter = null,
+    return_counter: ?Counter = null,
 
     pub const Transaction = struct {
+        issuer: *Session,
         roots: g.Roots,
         status: g.Status,
         terminal: ?g.NodeRef,
         poisoned: bool,
-        transitions: usize,
+        transitions: u64,
         collection_remaining: usize,
 
-        pub fn commit(self: *Transaction, session: *Session) void {
+        pub fn commit(self: *Transaction) void {
+            const session = self.issuer;
             session.store.commit();
             session.frames.commit();
             self.* = undefined;
         }
-        pub fn rollback(self: *Transaction, session: *Session) void {
+        pub fn rollback(self: *Transaction) void {
+            const session = self.issuer;
+            session.offsets.clear();
             session.frames.rollback(session.store.nodes.items.len);
             session.store.rollback();
             session.roots = self.roots;
@@ -89,11 +119,12 @@ pub const Session = struct {
     };
 
     pub fn begin(self: *Session) Error!Transaction {
-        if (self.poisoned) return error.InvalidState;
+        if (self.poisoned or self.transacting()) return error.InvalidState;
         try self.store.begin();
         errdefer self.store.rollback();
         try self.frames.begin(self.store.nodes.items.len);
         return .{
+            .issuer = self,
             .roots = self.roots,
             .status = self.status,
             .terminal = self.terminal,
@@ -101,6 +132,19 @@ pub const Session = struct {
             .transitions = self.transitions,
             .collection_remaining = self.collection_remaining,
         };
+    }
+
+    pub fn transacting(self: *const Session) bool {
+        return self.store.journal != null;
+    }
+
+    pub fn parked(self: *const Session) bool {
+        return !self.poisoned and self.terminal == null and self.status == .parked;
+    }
+
+    pub fn request(self: *const Session) Error!@FieldType(g.Node, "pending") {
+        const node = try self.store.get(self.roots.pending orelse return error.InvalidState);
+        return if (node == .pending) node.pending else error.InvalidState;
     }
 
     pub fn observe(self: *Session) Error!Observation {
@@ -114,9 +158,7 @@ pub const Session = struct {
             .active => .progressed,
             .yielded => .yielded,
             .parked => blk: {
-                const pending = (try self.store.get(
-                    self.roots.pending orelse return error.InvalidState,
-                )).pending;
+                const pending = try self.request();
                 break :blk .{ .requested = .{
                     .effect = pending.effect,
                     .payload = pending.payload,
@@ -164,6 +206,7 @@ pub const Session = struct {
         self.collection_remaining -|= 1;
         if (self.terminal != null or self.status != .active or self.collection_remaining == 0) {
             try self.store.collectWith(self.roots, &self.frames);
+            self.offsets.prune(self.store.blob_alive.items);
             // Amortize a complete graph/cache scan over its physical extent.
             // Quiescent boundaries still reclaim immediately. This private
             // cadence changes neither logical work nor checkpoint contents.
@@ -190,26 +233,18 @@ pub const Session = struct {
             _ = temporary.reset(.{ .retain_with_limit = 64 * 1024 });
             self.step_scratch = temporary.state;
         }
-        var values: @import("../interpreter_v2/values.zig").Values = .{
-            .allocator = temporary.allocator(),
-            .schemas = self.program.schemas,
-            .store = &self.store,
-            .facts = self.value_facts,
-            .traits = self.uses,
-            .aggregate_storage = .structured,
-        };
-        const outcome = try @import(
-            "../interpreter_v2/data_instruction.zig",
-        ).execute(self, op, layout[@intCast(op.destination)], reader, &values);
+        var values = self.representation(temporary.allocator());
+        const outcome = try ops.execute(&values, op, layout[@intCast(op.destination)], reader);
         if (self.store.statistics) |stats| switch (op.opcode) {
             .field => stats.base_field_evaluations +|= 1,
             .move => stats.base_move_slot_reads +|= 1,
             else => {},
         };
         switch (outcome) {
-            .failed => |failure| try self.finishTerminal(.{
-                .reason = .{ .failure = failure },
-            }),
+            .fault => |fault| try self.finishTerminal(.{ .reason = .{
+                .failure = try values.constant(ops.failure(op, fault) orelse
+                    return error.InvalidProgram),
+            } }),
             .value => |value| {
                 frame.position += 1;
                 try self.frames.apply(
@@ -221,6 +256,23 @@ pub const Session = struct {
                 try self.frames.update(current.id, frame.*);
             },
         }
+    }
+
+    fn representation(self: *Session, allocator: std.mem.Allocator) Values {
+        return .{
+            .allocator = allocator,
+            .schemas = self.program.schemas,
+            .constants = self.program.constants,
+            .prepared_literals = if (self.literals) |cache|
+                cache.roles[self.literal_role]
+            else
+                null,
+            .store = &self.store,
+            .facts = self.value_facts,
+            .traits = self.uses,
+            .aggregate_storage = .structured,
+            .offsets = &self.offsets,
+        };
     }
 
     fn executeControl(
@@ -236,66 +288,103 @@ pub const Session = struct {
             _ = temporary.reset(.{ .retain_with_limit = 64 * 1024 });
             self.step_scratch = temporary.state;
         }
-        const scratch = temporary.allocator();
-        switch (code.terminator) {
-            .return_value => |slot| {
-                const value = try read(reader, slot);
-                if (saved.parent) |parent| {
-                    try self.resumeContinuation(parent, value);
-                } else try self.finishTerminal(.{ .reason = .{ .normal = value } });
-            },
-            .fail => |slot| try self.finishTerminal(.{ .reason = .{
-                .failure = try read(reader, slot),
-            } }),
-            .jump => |edge| try self.jump(current, saved, frame, edge, null),
-            .yield_value => |edge| {
-                try self.jump(current, saved, frame, edge, null);
-                self.status = .yielded;
-            },
-            .branch => |branch| {
-                const condition = try read(reader, branch.condition);
-                try self.jump(
-                    current,
-                    saved,
-                    frame,
-                    if (condition.body.scalar[0] == 1) branch.when_true else branch.when_false,
-                    null,
-                );
-            },
-            .call => |call| {
-                try self.executeCall(current, saved, frame, call, reader, scratch);
-            },
-            .perform => |operation| {
-                try self.perform(current, saved, frame.*, operation, reader);
-            },
-            .switch_variant, .unpack_product => try self.aggregateControl(
-                current,
-                saved,
-                frame,
-                code.terminator,
-                reader,
-                scratch,
-            ),
-            .apply,
-            .handle,
-            .resume_value,
-            .resume_with,
-            .resume_computation,
-            .dispose,
-            .protect,
-            .with_region,
-            => return error.UnsupportedTransition,
-        }
+        var values = self.representation(temporary.allocator());
+        var control: Control = .{
+            .session = self,
+            .current = current,
+            .saved = saved,
+            .frame = frame,
+            .scratch = temporary.allocator(),
+        };
+        try ops.transfer(&control, &values, self.program, code.terminator, reader);
     }
+
+    const Control = struct {
+        session: *Session,
+        current: g.NodeRef,
+        saved: g.Control,
+        frame: *bindings.Frame,
+        scratch: std.mem.Allocator,
+
+        pub fn caller(self: *const Control) ?g.NodeRef {
+            return self.saved.parent;
+        }
+
+        pub fn resumeCaller(self: *Control, parent: g.NodeRef, value: g.Value) Error!void {
+            return self.session.resumeContinuation(parent, value);
+        }
+
+        pub fn complete(self: *Control, value: g.Value) Error!void {
+            return self.session.finishTerminal(.{ .reason = .{ .normal = value } });
+        }
+
+        pub fn fail(self: *Control, value: g.Value) Error!void {
+            return self.session.finishTerminal(.{ .reason = .{ .failure = value } });
+        }
+
+        pub fn jump(self: *Control, edge: ir.Edge, returned: ?g.Value) Error!void {
+            return self.session.jump(self.current, self.saved, self.frame, edge, returned);
+        }
+
+        pub fn yielded(self: *Control) void {
+            self.session.status = .yielded;
+        }
+
+        pub fn call(
+            self: *Control,
+            operation: @FieldType(ir.Terminator, "call"),
+            slots: anytype,
+            tail: bool,
+        ) Error!void {
+            const session = self.session;
+            const arguments = try session.collectArguments(
+                self.scratch,
+                slots,
+                operation.arguments,
+            );
+            return session.executeCall(
+                self.current,
+                self.saved,
+                self.frame,
+                operation,
+                arguments,
+                tail,
+            );
+        }
+
+        pub fn perform(self: *Control, operation: ir.Perform, payload: g.Value) Error!void {
+            return self.session.perform(self.current, self.saved, self.frame.*, operation, payload);
+        }
+
+        pub fn slotSchema(self: *const Control, slot: p.Id) p.Id {
+            const program = self.session.program;
+            const block = program.blocks[@intCast(self.saved.block)];
+            return program.functions[@intCast(block.function)].layout.slots[@intCast(slot)];
+        }
+
+        pub fn consume(self: *Control, slot: p.Id, schema: p.Id) Error!void {
+            if (!self.session.uses.copy[@intCast(schema)])
+                try self.session.frames.clear(self.frame, slot);
+        }
+
+        pub fn scope(self: *Control, block: p.Id) Error!void {
+            const custody = self.session.program.blocks[@intCast(block)].custody;
+            return self.session.frames.scope(self.frame, custody);
+        }
+
+        pub fn bind(self: *Control, slot: p.Id, value: g.Value) Error!void {
+            return self.session.frames.write(self.frame, slot, value);
+        }
+    };
+
     fn perform(
         self: *Session,
         current: g.NodeRef,
         saved: g.Control,
         frame: bindings.Frame,
-        operation: @FieldType(ir.Terminator, "perform"),
-        reader: anytype,
+        operation: ir.Perform,
+        payload: g.Value,
     ) Error!void {
-        const payload = try read(reader, operation.payload);
         const captured = try self.captureContinuation(
             current,
             saved,
@@ -318,11 +407,9 @@ pub const Session = struct {
         saved: g.Control,
         frame: *bindings.Frame,
         call: @FieldType(ir.Terminator, "call"),
-        reader: anytype,
-        scratch: std.mem.Allocator,
+        arguments: []const g.Value,
+        tail: bool,
     ) Error!void {
-        const arguments = try self.collectArguments(scratch, reader, call.arguments);
-        const tail = self.isTail(call.next);
         if (tail and self.frames.canRestart(frame.*, call.function)) {
             const entry = self.program.functions[@intCast(call.function)].entry;
             try self.frames.restart(
@@ -374,16 +461,21 @@ pub const Session = struct {
         prepared: *const Prepared,
         bridge: profile.Bridge,
     ) Error!Session {
-        const core = try prepared.acquire();
-        errdefer core.release();
+        var lease = try prepared.clone();
+        errdefer lease.deinit();
+        const core = try @import("../interpreter_v2/prepared.zig").live(&lease);
         _ = try profile.check(core.admitted(), bridge);
         var flow = try core.admitted().analysis(allocator);
         errdefer flow.deinit();
         const program = core.admitted().program();
-        const frames = try bindings.Frames.init(allocator, flow.facts.pool, core.frameLayouts());
+        const frames = try bindings.Frames.init(
+            allocator,
+            flow.facts.pool,
+            try @import("../interpreter_v2/prepared.zig").frameLayouts(&lease),
+        );
         return .{
             .allocator = allocator,
-            .prepared = core,
+            .prepared = lease,
             .program = program,
             .program_identity = core.admitted().identity(),
             .flow = flow,
@@ -391,6 +483,7 @@ pub const Session = struct {
             .value_facts = core.admitted().schemaFacts(),
             .frames = frames,
             .store = .{ .allocator = allocator },
+            .offsets = .{ .allocator = allocator },
         };
     }
 
@@ -417,7 +510,7 @@ pub const Session = struct {
         var transferred = false;
         defer if (!transferred) incoming.deinit();
         const state = incoming.state;
-        try data.state_admission.validateAdmitted(allocator, result.prepared.admitted(), state);
+        try data.state_admission.validateAdmitted(allocator, try result.prepared.admitted(), state);
         if (state.status == .unwinding or
             state.status == .cancelled or state.roots.evidence != null) return error.InvalidState;
         for (state.nodes) |node| switch (node.record) {
@@ -451,19 +544,42 @@ pub const Session = struct {
         return result;
     }
 
+    pub fn bindLiterals(self: *Session, owner: ?LiteralLease, role: usize) void {
+        const next = if (owner) |cache| cache.retain() else null;
+        if (self.literals) |old| old.release();
+        self.literals = next;
+        self.literal_role = role;
+    }
+
     pub fn deinit(self: *Session) void {
+        if (self.literals) |owner| owner.release();
         var temporary = self.step_scratch.promote(self.allocator);
         temporary.deinit();
         self.edge_values.deinit(self.allocator);
+        self.offsets.deinit();
         self.frames.deinit();
         self.store.deinit();
         self.flow.deinit();
-        self.prepared.release();
+        self.prepared.deinit();
         self.* = undefined;
     }
 
     pub fn checkpoint(self: *Session, allocator: std.mem.Allocator) Error![]u8 {
-        return (try self.serializeCheckpoint(.{ .allocate = allocator }, null)).bytes.?;
+        return self.checkpointOn(self.allocator, allocator);
+    }
+
+    pub fn checkpointOn(
+        self: *Session,
+        working: std.mem.Allocator,
+        allocator: std.mem.Allocator,
+    ) Error![]u8 {
+        return (try self.serializeOn(working, .{ .allocate = allocator }, null)).bytes.?;
+    }
+
+    pub fn checkpointDigest(self: *Session) Error![32]u8 {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        _ = try self.serializeOn(self.allocator, .none, &hasher);
+        return hasher.finalResult();
     }
 
     pub fn serializeCheckpoint(
@@ -471,24 +587,29 @@ pub const Session = struct {
         destination: data.state_image.Destination,
         hasher: ?*std.crypto.hash.sha2.Sha256,
     ) Error!data.state_image.Serialization {
+        return self.serializeOn(self.allocator, destination, hasher);
+    }
+
+    fn serializeOn(
+        self: *Session,
+        working: std.mem.Allocator,
+        destination: data.state_image.Destination,
+        hasher: ?*std.crypto.hash.sha2.Sha256,
+    ) Error!data.state_image.Serialization {
         if (self.poisoned) return error.InvalidState;
         if (self.statistics) |statistics| statistics.state_projections +|= 1;
-        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        var scratch = std.heap.ArenaAllocator.init(working);
         defer scratch.deinit();
-        const a = scratch.allocator();
-        const count = self.store.nodes.items.len;
-        const nodes = try a.alloc(data.process_state.Node, count);
-        for (self.store.nodes.items, self.store.alive.items, 0..) |node, alive, id| {
-            // A reachable dead handle must fail graph shape checks, never become
-            // a plausible empty semantic object in a checkpoint.
-            nodes[id] = if (alive) .{
-                .record = node,
-                .activation = try self.frames.project(id, a),
-            } else .{ .record = .{
-                .control = .{ .block = std.math.maxInt(u64) },
-            } };
-        }
-        const roots = self.roots;
+        var reached = try self.reachable(scratch.allocator(), working);
+        defer reached.deinit();
+        return data.state_image.serialize(working, reached.state, destination, hasher);
+    }
+
+    pub fn reachable(
+        self: *Session,
+        arena: std.mem.Allocator,
+        transient: std.mem.Allocator,
+    ) Error!projection.Reachable {
         var status: data.process_state.Status = @fromBackingInt(@intCast(@backingInt(self.status)));
         if (self.terminal != null) {
             status = switch ((try self.terminalExit()).reason) {
@@ -497,17 +618,20 @@ pub const Session = struct {
                 else => return error.InvalidState,
             };
         }
-
-        const public_state = try @import(
-            "../interpreter_v2/value_projection.zig",
-        ).projectOrdinary(a, self.program.schemas, &self.store, data.process_state.State{
-            .program_identity = self.program_identity,
-            .status = status,
-            .roots = roots,
-            .nodes = nodes,
-            .blobs = self.store.blobs.items,
-        });
-        return data.state_image.serialize(self.allocator, public_state, destination, hasher);
+        return projection.projectReachable(
+            arena,
+            transient,
+            self.program.schemas,
+            self.value_facts.exportable,
+            &self.store,
+            &self.frames,
+            .{
+                .program_identity = self.program_identity,
+                .status = status,
+                .roots = self.roots,
+                .nodes = &.{},
+            },
+        );
     }
 
     pub fn terminalExit(self: *const Session) Error!g.Exit {
@@ -528,34 +652,13 @@ pub const Session = struct {
         var temporary = std.heap.ArenaAllocator.init(self.allocator);
         defer temporary.deinit();
         const scratch = temporary.allocator();
-        const values = try self.store.importArguments(self.prepared.admitted(), input, scratch);
+        const values = try self.store.importArguments(try self.prepared.admitted(), input, scratch);
         try self.enter(self.program.roots.entry, values, null, null, null);
         try self.store.compactImported();
     }
 
     pub fn bytes(self: *Session, value: *const g.Value) Error![]const u8 {
-        const values: @import("../interpreter_v2/values.zig").Values = .{
-            .allocator = self.allocator,
-            .schemas = self.program.schemas,
-            .store = &self.store,
-            .facts = self.value_facts,
-            .traits = self.uses,
-            .aggregate_storage = .structured,
-        };
-        return values.bytes(value);
-    }
-
-    pub fn instructionFailure(
-        self: *Session,
-        instruction: ir.Instruction,
-        fault: p.Fault,
-    ) Error!g.Value {
-        for (instruction.failures) |failure| if (failure.kind == fault)
-            return self.store.literal(
-                self.program.schemas,
-                self.program.constants[@intCast(failure.value)],
-            );
-        return error.InvalidProgram;
+        return self.representation(self.allocator).bytes(value);
     }
 
     pub fn resumeYield(self: *Session) Error!void {
@@ -572,10 +675,9 @@ pub const Session = struct {
         allocator: std.mem.Allocator,
         materialize: bool,
     ) Error!Pending {
-        if (self.poisoned or self.terminal != null or
-            self.status != .parked) return error.InvalidState;
+        if (!self.parked()) return error.InvalidState;
         if (self.statistics) |statistics| statistics.pending_bindings +|= 1;
-        const operation = (try self.store.get(self.roots.pending.?)).pending;
+        const operation = try self.request();
         const effect = self.program.effects[@intCast(operation.effect)];
         var hasher = protocol.stateDigestHasher();
         const serialized = try self.serializeCheckpoint(
@@ -607,11 +709,14 @@ pub const Session = struct {
     pub fn answer(self: *Session, input: []const u8) Error!void {
         var expected = try self.pendingBinding(self.allocator, false);
         defer expected.deinit();
-        try @import("../interpreter_v2/response.zig").answer(
-            self,
-            input,
-            expected.request.request_identity,
-        );
+        var response = try data.invocation.decode(data.invocation.Result, self.allocator, input);
+        defer response.deinit();
+        if (self.statistics) |statistics| statistics.expected_binding_checks +|= 1;
+        const identity = response.value.request_identity;
+        if (!std.mem.eql(u8, &expected.request.request_identity, &identity))
+            return error.InvalidResult;
+        const effect = (try self.request()).effect;
+        return self.replyBridge(self.program_identity, effect, response.value.value);
     }
 
     /// Closed, in-process framing under exclusive base ownership. The caller
@@ -625,22 +730,13 @@ pub const Session = struct {
         bytes_value: []const u8,
     ) Error!void {
         if (!std.mem.eql(u8, &image, &self.program_identity)) return error.InvalidBridge;
-        if (self.poisoned or self.terminal != null or
-            self.status != .parked) return error.InvalidState;
-        const pending = (try self.store.get(
-            self.roots.pending orelse return error.InvalidState,
-        )).pending;
-        if (pending.effect != effect_id) return error.InvalidBridge;
-        const effect = self.program.effects[@intCast(effect_id)];
-        var scratch = std.heap.ArenaAllocator.init(self.allocator);
-        defer scratch.deinit();
-        const literal: p.Literal = .{ .schema = effect.result, .bytes = bytes_value };
-        try data.admission.value(
-            scratch.allocator(),
-            self.program.schemas,
-            self.value_facts,
-            literal,
-        );
+        if (!self.parked()) return error.InvalidState;
+        const pending = try self.request();
+        const literal = try admitReply(self.allocator, self.program, self.value_facts, .{
+            .pending = pending.effect,
+            .effect = effect_id,
+            .bytes = bytes_value,
+        });
         errdefer self.poisoned = true;
         const value = try self.store.literal(self.program.schemas, literal);
         try self.resumeContinuation(pending.continuation, value);
@@ -657,13 +753,6 @@ pub const Session = struct {
         const values = try allocator.alloc(g.Value, operands.len);
         for (values, operands) |*value, slot| value.* = try read(reader, slot);
         return values;
-    }
-
-    fn isTail(self: *Session, edge: ir.Edge) bool {
-        const target = self.program.blocks[@intCast(edge.block)];
-        return target.instructions.len == 0 and target.terminator == .return_value and
-            edge.assignments.len == 1 and edge.assignments[0].source == .returned and
-            edge.assignments[0].destination == target.terminator.return_value;
     }
 
     fn enter(
@@ -714,21 +803,6 @@ pub const Session = struct {
         }
     }
 
-    fn retainedSlots(self: *Session, edge: ir.Edge) Error!data.analysis_sets.Root {
-        const after = self.flow.facts.live[@intCast(edge.block)][0];
-        var root = after;
-        for (edge.assignments) |assignment| root = try self.flow.facts.pool.remove(
-            root,
-            assignment.destination,
-        );
-        for (edge.assignments) |assignment| {
-            if (assignment.source == .slot and
-                self.flow.facts.pool.contains(after, assignment.destination))
-                root = try self.flow.facts.pool.insert(root, assignment.source.slot);
-        }
-        return root;
-    }
-
     fn captureContinuation(
         self: *Session,
         current: g.NodeRef,
@@ -737,7 +811,8 @@ pub const Session = struct {
         edge: ir.Edge,
     ) Error!g.NodeRef {
         var frame = original;
-        try self.frames.prune(&frame, try self.retainedSlots(edge));
+        const facts = self.flow.facts;
+        try self.frames.prune(&frame, try ops.retained(facts.pool, facts.live, edge));
         try self.store.replace(current, .{ .continuation = .{
             .source_block = control.block,
             .parent = control.parent,
@@ -800,7 +875,9 @@ pub const Session = struct {
 
     pub fn resumeContinuation(self: *Session, reference: g.NodeRef, value: g.Value) Error!void {
         const saved = (try self.store.get(reference)).continuation;
-        const next = nextEdge(self.program.blocks[@intCast(saved.source_block)].terminator).?;
+        const next = ops.continuation(
+            self.program.blocks[@intCast(saved.source_block)].terminator,
+        ).?;
         // Consume the existing continuation, keeping its frame custody.
         // Multi-shot activation reaches this path only after cloning its capture.
         const current = reference;
@@ -816,67 +893,4 @@ pub const Session = struct {
         self.roots.current = current;
         self.roots.evidence = saved.evidence;
     }
-
-    fn aggregateControl(
-        self: *Session,
-        current: g.NodeRef,
-        control: g.Control,
-        frame: *bindings.Frame,
-        term: ir.Terminator,
-        reader: anytype,
-        scratch: std.mem.Allocator,
-    ) Error!void {
-        var values: @import("../interpreter_v2/values.zig").Values = .{
-            .allocator = scratch,
-            .schemas = self.program.schemas,
-            .store = &self.store,
-            .facts = self.value_facts,
-            .traits = self.uses,
-            .aggregate_storage = .structured,
-        };
-        switch (term) {
-            .switch_variant => |selected| {
-                const parts = try values.split(try read(reader, selected.value));
-                const layout = self.program.functions[
-                    @intCast(self.program.blocks[@intCast(control.block)].function)
-                ].layout.slots;
-                if (!self.uses.copy[@intCast(layout[@intCast(selected.value)])])
-                    try self.frames.clear(frame, selected.value);
-                try self.jump(
-                    current,
-                    control,
-                    frame,
-                    selected.cases[@intCast(parts.tag)],
-                    parts.fields[0],
-                );
-            },
-            .unpack_product => |unpack| {
-                const value = try read(reader, unpack.value);
-                const parts = try values.split(value);
-                if (!self.uses.copy[
-                    @intCast(
-                        value.schema,
-                    )
-                ]) try self.frames.clear(frame, unpack.value);
-                try self.frames.scope(
-                    frame,
-                    self.program.blocks[@intCast(unpack.next.block)].custody,
-                );
-                for (parts.fields, unpack.destinations) |field, slot| try self.frames.write(
-                    frame,
-                    slot,
-                    field,
-                );
-                try self.jump(current, control, frame, unpack.next, null);
-            },
-            else => unreachable,
-        }
-    }
 };
-fn nextEdge(term: ir.Terminator) ?ir.Edge {
-    return switch (term) {
-        .call => |op| op.next,
-        .perform => |op| op.next,
-        else => null,
-    };
-}

@@ -4,8 +4,10 @@ import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, chmod, stat, rename, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inventory, sha256, verifyInventory, readVerifiedFile,
-  withVerifiedInventory } from "../../src/node/runtime-bundle.mjs";
-import runtimeProfile from "../../src/node/runtime-profile.json" with { type: "json" };
+  withVerifiedInventory, verifyBundle } from "../../src/node/runtime-bundle.mjs";
+import { acquireBundle } from "../../src/node/runtime-acquire.mjs";
+import { Kernel } from "../../src/embedding/index.mjs";
+import { kernel } from "./wasm_fixture.mjs";
 
 import { reserveOutput } from "../../src/node/runtime-output.mjs";
 async function area(t) { const root=await mkdtemp(join(tmpdir(), "kosmos output ")); t.after(()=>rm(root,{recursive:true,force:true})); return root; }
@@ -193,24 +195,56 @@ test("manifest modes must describe the canonical delivery representation", async
   }
 });
 
+const releaseManifest = "3029ed3c2307f888eb06b9c3a54469e91d8998eaf6b196b5e735d9b52ae75e18";
+const releaseKernel = "e6a982f3f13790e3dec7a5e26770549a6be8d0cb5e97a25cd97cead993f2b394";
+
+async function release600(t) {
+  const root = join(await area(t), "World 6.0.0");
+  const archive = join(import.meta.dirname, "release-6.0.0", "world-runtime-bundle.tar.gz");
+  await acquireBundle(archive, "4dd2d571e3c0443013be97da6163871109faa7c603b037614d16b6b83797b8e8", releaseManifest, root);
+  const manifest = await verifyInventory(root, releaseManifest);
+  async function seal() {
+    manifest.files = (await inventory(root)).filter(file => file.path !== "manifest.json");
+    const bytes = JSON.stringify(manifest);
+    await writeFile(join(root, "manifest.json"), bytes);
+    return sha256(bytes);
+  }
+  return { root, manifest, seal };
+}
+
+test("published World 6.0.0 bundle verifies and resumes in fresh historical processes", async t => {
+  const { root } = await release600(t);
+  for (const smoke of [false, true]) {
+    assert.deepEqual(await verifyBundle(root, releaseManifest, smoke),
+      { manifestSha256: releaseManifest, kernelSha256: releaseKernel, files: 38, smoke });
+  }
+});
+
+test("current and historical kernels require their own loader", async t => {
+  const f = await release600(t);
+  const path = join(f.root, f.manifest.kernel.path);
+  await assert.rejects(Kernel.create({ bytes: await readFile(path), expectedSha256: releaseKernel }),
+    { code: "WORLD_KERNEL_PROFILE_INVALID" });
+  const bytes = kernel();
+  await writeFile(path, bytes);
+  Object.assign(f.manifest.kernel, { bytes: bytes.length, sha256: sha256(bytes) });
+  await assert.rejects(verifyBundle(f.root, await f.seal()), { code: "WORLD_KERNEL_PROFILE_INVALID" });
+});
+
+test("bound manifest cannot substitute historical verification or smoke code", async t => {
+  const f = await release600(t);
+  const path = join(f.root, "runtime/src/node/runtime-smoke.mjs");
+  await writeFile(path, "export async function runSmoke() {}");
+  await assert.rejects(verifyBundle(f.root, await f.seal(), true), { code: "WORLD_BUNDLE_INCOMPATIBLE" });
+});
+
 test("unsupported profile and unexecuted qualification cannot pass", async t => {
-  const { verifyBundle, requiredChecks } = await import("../../src/node/runtime-bundle.mjs");
-  const f = await fixture(t);
-  await assert.rejects(verifyBundle(f.root, f.hash), { code: "WORLD_BUNDLE_INCOMPATIBLE" });
-  f.manifest.kernel = { abi: 3, path: "runtime/world-kernel.wasm" };
-  f.manifest.packageVersion = "6.0.0";
-  f.manifest.build = { target: runtimeProfile.target, kernelMode: runtimeProfile.kernelMode, zig: runtimeProfile.zig,
-    hostMode: runtimeProfile.hostMode, stackBytes: runtimeProfile.stackBytes, maximumMemoryBytes: runtimeProfile.maximumMemoryBytes,
-    defaults: {...runtimeProfile.defaults}, backend: runtimeProfile.wasmBackend, linker: runtimeProfile.wasmLinker,
-    cpu: runtimeProfile.cpu, features: [...runtimeProfile.features], toolchain: {version:runtimeProfile.zig,executableIdentity:{sha256:"d".repeat(64)},libraryInventorySha256:"e".repeat(64)} };
-  f.manifest.source = {repository:"https://github.com/tkersey/world",commit:"a".repeat(40),tree:"b".repeat(40),clean:true,
-    dependency:{...runtimeProfile.boundary,lockSha256:"c".repeat(64)}};
-  await writeFile(join(f.root,"runtime/package.json"), JSON.stringify({name:"@tkersey/world",version:"6.0.0",type:"module",exports:{".":"./src/embedding/index.mjs"},bin:{world:"./bin/world.mjs"}}));
-  f.manifest.requiredChecks = requiredChecks;
-  await writeFile(join(f.root, "qualification.json"), JSON.stringify({ checks: requiredChecks.map(name => ({ name, status: "skipped" })) }));
-  f.manifest.files = (await inventory(f.root)).filter(file => file.path !== "manifest.json");
-  await assert.rejects(verifyBundle(f.root, await f.seal()), { code: "WORLD_BUNDLE_INCOMPLETE" });
+  const f = await release600(t);
   const valid = structuredClone(f.manifest);
+  const qualification = JSON.parse(await readFile(join(f.root, "qualification.json")));
+  qualification.checks.find(row => valid.requiredChecks.includes(row.name)).status = "skipped";
+  await writeFile(join(f.root, "qualification.json"), JSON.stringify(qualification));
+  await assert.rejects(verifyBundle(f.root, await f.seal()), { code: "WORLD_BUNDLE_INCOMPLETE" });
   for (const mutate of [
     m => {m.build.zig="0.17.0-dev.1";}, m => {m.build.hostMode="unknown";}, m => {m.build.kernelMode="fast";},
     m => {m.build.target="wasm64-freestanding";}, m => {m.build.stackBytes++;}, m => {m.build.maximumMemoryBytes++;},
@@ -231,9 +265,10 @@ test("worker entry detection survives ancestor aliases and importing stays inert
   const { pathToFileURL } = await import("node:url");
   const root = await mkdtemp(join(tmpdir(), "kosmos worker alias "));
   t.after(() => rm(root, {recursive:true,force:true}));
-  const repo = resolve(import.meta.dirname,"../..");
-  await symlink(repo,join(root,"source alias"),"dir");
-  for(const source of [repo,join(root,"source alias")]){
+  const release = await release600(t);
+  const runtime = resolve(release.root, "runtime");
+  await symlink(runtime,join(root,"source alias"),"dir");
+  for(const source of [runtime,join(root,"source alias")]){
     const worker=join(source,"src/node/runtime-smoke.mjs");
     const result=spawnSync(process.execPath,[worker,join(root,"missing bundle"),"0".repeat(64),"start"],{encoding:"utf8",timeout:30000});
     assert.notEqual(result.status,0,"a direct worker must execute and reject the missing kernel, never silently skip");

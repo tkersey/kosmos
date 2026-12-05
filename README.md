@@ -2,17 +2,23 @@
 
 Formerly World; see the [rename notes](docs/rename.md).
 
-Kosmos executes complete Horos programs through a Horos-authored semantic core
-on a first-order native or import-free wasm32 base. Computations, handlers,
-retained control and cleanup are program data. The environment supplies typed
-external results. See [executable semantics](docs/executable-semantics.md) for
+Kosmos executes complete Horos programs, native or as import-free wasm32. Its
+reference realization is a Horos-authored semantic core on a first-order base;
+the default direct realization executes the same programs natively with the same
+canonical checkpoints, outcomes, requests and guest work, and qualification runs
+both in lockstep. The direct realization is pinned to the packaged core it was
+qualified against; every other interpreter artifact, including one Protean
+rewrites, runs on the semantic core. Computations, handlers, retained control
+and cleanup are program data. The environment supplies typed external results. See
+[executable semantics](docs/executable-semantics.md) for realization selection,
 the runtime artifacts, specialization, reconstruction, and trusted boundaries.
 
-[Request-checked replay](docs/diagnostic-replay.md) runs supplied transcripts as
-offline ordinary programs and composes scoped views with finite runtime comparisons.
+The in-repository [request-checked replay](docs/diagnostic-replay.md) example runs
+supplied transcripts as offline ordinary programs and composes scoped views with
+finite runtime comparisons; its program builder is internal.
 
-Kosmos `9.3.0` requires exact Zig `0.17.1`; source builds use published Horos 8.1.0.
-It consumes BPI3 programs and PST3 states through ABI 3. See the
+Kosmos `10.0.0` requires exact Zig `0.17.1`; source builds use Horos 9.0.0 at commit `b5e28c1`.
+It consumes BPI3 programs and PST3 states through ABI 7. See the
 [ABI contract](docs/kernel-abi.md) and [verification boundaries](docs/verification.md).
 Current source/package identities are selected by the consuming lock; published
 release bytes remain unchanged.
@@ -38,35 +44,51 @@ The same entry point loads directly in a real browser Worker without Node import
 or a bundler. Inputs and returned buffers have explicit ownership; old image,
 checkpoint and envelope families reject.
 
-`prepare`, `start`/`restore`, `drive`, `checkpoint`, `close`, and
-`releasePrepared` expose prepared/resident execution through the same evaluator.
-Resident checkpoints are explicit; `checkpoint(session, { transfer: true })`
-exports and releases only after successful output publication. `close` requires
-terminal control. Cancellation and cleanup are executable operations, not physical
-handle destruction. Use `setLimits` to select input, working and output budgets.
+`prepare`, `start`/`restore`, `drive`, `checkpoint`, `close`, `discard` and
+`releasePrepared` expose prepared/resident execution through the same evaluator;
+one kernel instance holds many preparations and residents. Resident checkpoints
+are explicit; `checkpoint(session, { transfer: true })` exports and releases only
+after successful output publication. `close` requires terminal control, and
+`discard` gives up a resident in any state.
+Drive cancellation and cleanup to completion when the guest must execute them. Use `setLimits` to
+select input, working and output budgets.
 
-Native consumers import `kosmos.Session`, `kosmos.Prepared`, `kosmos.Resident`, and
-`kosmos.invocation`. Execution admits ordinary bytes through Horos's data
-module. Build-time artifact generation uses Horos authoring and specialization.
+Native consumers create a `kosmos.Host` with fixed capacities and call its
+operations with `Prepared`, `Resident`, `RuntimeArtifact` and `Experiment`
+handles; `Capacities.experiment` defaults to 0. Every call resolves its handle,
+so a stale, released, forged or foreign handle is refused with `InvalidHandle`.
+Results are values or bytes in the caller's allocator. The allocator of an
+operation that creates an object stays valid until `Host.destroy` returns; any
+other allocator serves only its call; using a Host after `destroy` is a contract
+violation. The [host algebra](docs/executable-semantics.md#host-algebra) states
+what each operation means and the
+[ownership boundary](docs/executable-semantics.md#ownership-boundary) the rest,
+and the generated [host API reference](docs/host-api.md) names every operation
+and value. The stable contract is the Host, its handles and value types, and
+functions that take and return values; `kosmos.Diagnostics` and `kosmos.Programs`
+are public but outside it and may change in any 9.x release.
+Execution admits ordinary bytes through Horos's data module.
+Build-time artifact generation uses Horos authoring and specialization.
 
-`Resident.publish(destination, control, options)` is the native publication
-transaction. Destinations select a record, encoded bytes, or a caller buffer.
+`host.publish(resident, destination, control, options)` is the native publication
+transaction. Destinations select encoded bytes in the caller's allocator or a
+caller buffer, whose written length the publication returns.
 Checkpoint mode `.none` streams the pending-state digest without allocating
 checkpoint output; `.inline_state` preserves existing PKO3 state fields;
-`.receipt` returns a separate owning `Checkpoint`, including terminal states.
-The outcome and receipt are produced before the same commit fence. Existing
-`drive`, `driveEncoded`, and `driveInto` delegate to it.
+`.receipt` returns a separate `Checkpoint`, including terminal states.
+The outcome and receipt are produced before the same commit fence.
 
-Move a receipt out with `Publication.takeCheckpoint()` before destroying its
-publication. Its bytes are immutable and remain caller-owned after
-`Resident.transferCheckpoint(receipt)`. Transfer checks the exact issuer and
-committed generation, then retires the Resident without another serialization.
-Successful drives stale earlier receipts; failed drives preserve them. Ordinary
-checkpoint inspection does not change generation. `takeCheckpoint` remains the
-fresh-snapshot fallback, and `close` remains terminal-only. A receipt retains
-one complete checkpoint buffer plus its small owner and shared identity cell.
-Receipts use the Resident's allocator, which must outlive them; temporary
-outcome allocators can be released independently. A receipt establishes local custody only, not durable
+A publication's `checkpoint` is the receipt. A receipt is caller-owned bytes and a ticket naming the state and
+committed generation that issued it. `host.transferCheckpoint(resident, receipt)`
+transfers only when the ticket names that resident's live state, then retires the
+resident without another serialization, so a transfer happens once. Successful
+drives stale earlier receipts; failed drives preserve them. Ordinary checkpoint
+inspection does not change generation. `takeCheckpoint` remains the
+fresh-snapshot fallback, `close` remains terminal-only, and `releaseResident`
+releases a resident that has committed nothing since it was created. Receipt
+bytes are allocated with the resident's allocator and released by the caller
+with it; an outcome allocator serves only its publication. The ticket does not
+bind the bytes. A receipt establishes local custody only, not durable
 storage commit or exclusive execution of copied snapshots.
 
 ## Build, package and command line
@@ -93,11 +115,16 @@ captured by Zig and admitted against the selected package hash; the native build
 uses `tar` to unpack that authenticated snapshot for compilation. No interpreter,
 JS/WASM archive or script-generated metadata is a native prerequisite.
 The ordinary `kosmos` module, `check-storage`, and `build-runtime` require only
-the original Horos package. Add the public module to the application's root
-module in the consuming build.
+the pinned Horos package. The public build interface takes `target` and `optimize`
+and exports `kosmos`, `kosmos_recovery`, `horos` and `horos_data`. Take both
+Horos modules from this dependency so every compiler, type and decoder uses the
+same package instance.
 
 ```zig
+const dependency = b.dependency("kosmos", .{ .target = target, .optimize = optimize });
 app.root_module.addImport("kosmos", dependency.module("kosmos"));
+app.root_module.addImport("horos", dependency.module("horos"));
+app.root_module.addImport("horos_data", dependency.module("horos_data"));
 ```
 
 To include the checked recovery compiler, select its sibling under the same
@@ -107,8 +134,13 @@ local import name.
 app.root_module.addImport("kosmos", dependency.module("kosmos_recovery"));
 ```
 
-Both modules share the same public session and artifact types, so an application
-can use the checked compiler with libraries that import ordinary `kosmos`.
+Both modules compile ordinary artifacts by default. Set
+`.scalar_field_reuse = true` in `kosmos_recovery.Compiler.Options` for checked
+lowering. The recovery module reads
+the artifact's compiler policy to select the validator and source exporter.
+`Compiler.exportSource` returns the approved root digest and `source.transport`
+for a `kosmos.source-lower/3` artifact or `source.lowering` for ordinary artifacts.
+Select one of the two Kosmos modules in a compilation.
 The recovery module authenticates the `horos_recovery` pin in `build.zig.zon`.
 For an offline checked build, run `zig build prefetch-recovery -p /path/to/packages`
 from the Kosmos source directory while online. This populates the directory with
@@ -118,17 +150,8 @@ recovery compiler has its own pin. After the first fetch, builds re-authenticate
 the copy in Zig's global package cache against that hash without network access.
 If `-Dhoros-source` supplies the ordinary compiler outside that directory, you
 can supply the checked compiler with `-Dhoros-recovery-source=/absolute/source`.
-The compiler defaults to ordinary lowering and its original package identity.
-Set `scalar_field_reuse` to select checked lowering for one compilation. The
-checked compiler records its authenticated recovery package identity. An explicit
-`horos_package` value supplies the ordinary compiler label on the legacy path.
-
-```zig
-const bytes = try kosmos.RuntimeCompiler.compile(a, .{
-    .scalar_field_reuse = true,
-});
-defer a.free(bytes);
-```
+The compiler binds its authenticated Horos package. The ordinary pin is
+`Compiler.horos_package`.
 
 `check-native` and `check-storage` use shared native build roots. `check-source`
 compares 44 source examples with the independent higher-order oracle and actual

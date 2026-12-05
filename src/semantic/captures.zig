@@ -11,7 +11,15 @@ const Id = data.program.Id;
 const Error = source.Error;
 const g = data.graph;
 const p = data.program;
-pub const Definition = struct { take: Id, taken: Id, activate: Id, prepare: Id, prepared: Id };
+pub const Definition = struct {
+    take: Id,
+    taken: Id,
+    activate: Id,
+    dispose: Id,
+    prepare: Id,
+    prepared: Id,
+    exits: @import("capture_exits.zig").Definition,
+};
 
 pub fn define(b: *source.Builder, m: machines.Definition) Error!Definition {
     const cache = try b.specialization(Definition, "kosmos.semantic.captures/1", m.schema);
@@ -32,9 +40,17 @@ pub fn define(b: *source.Builder, m: machines.Definition) Error!Definition {
         .activate = try b.declare(&.{ m.schema, capture, ref_type }, m.schema, &.{}, &.{}),
         .prepare = try b.declare(&.{ m.schema, capture, ref_type }, prepared, &.{}, &.{}),
         .prepared = prepared,
+        .dispose = try b.declare(&.{ m.schema, capture, ref_type }, m.schema, &.{}, &.{}),
+        .exits = try @import("capture_exits.zig").define(b, m),
     };
     try emitTake(m, e, graph, clone, node, ref_type, d);
     try emitActivate(e, graph, node, optional_ref, d);
+    const marked = try b.variable(m.schema);
+    try b.define(d.dispose, try b.bind(marked, try e.call(d.exits.attach, &.{
+        try e.param(d.dispose, 0), try e.param(d.dispose, 1), try b.constant(bool, true),
+    }), try e.call(d.activate, &.{
+        try b.reference(marked), try e.param(d.dispose, 1), try e.param(d.dispose, 2),
+    })));
     const replace_links = try b.declare(&.{
         m.schema, ref_type, optional_ref, e.integer,
     }, m.schema, &.{}, &.{});

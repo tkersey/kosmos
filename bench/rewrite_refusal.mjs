@@ -1,0 +1,35 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { Kernel } from "../src/embedding/kernel.mjs";
+import { prepareRuntime } from "./rewrite_prepare.mjs";
+
+const [shippedPath, diagnosticPath, guestPath, artifactPath] = process.argv.slice(2);
+const [bytes, guest, artifact] = await Promise.all([shippedPath, guestPath, artifactPath].map(p => readFile(p)));
+const sha256 = source => createHash("sha256").update(source).digest("hex");
+const d = sha256(artifact);
+const kernel = await Kernel.create({ bytes, expectedSha256: sha256(bytes) });
+kernel.setLimits({ input: guest.length + artifact.length + 88, working: 128 << 20, output: 65536 });
+kernel.attachOwner(1n);
+const prepared = prepareRuntime(kernel, guest, artifact, d);
+const refusal = kernel.refusal();
+const info = kernel.runtimeInfo(prepared);
+console.log(JSON.stringify({ kernel: "shipped", artifact: d, executor: info.executor, refusal }));
+kernel.releasePrepared(prepared);
+
+const { instance } = await WebAssembly.instantiate(await readFile(diagnosticPath));
+const probe = instance.exports;
+const length = guest.length + artifact.length;
+const ptr = probe.probe_buffer(length);
+if (!ptr) throw new Error("Diagnostic probe staging failed");
+const input = new Uint8Array(probe.memory.buffer, ptr, length);
+input.set(guest);
+input.set(artifact, guest.length);
+const result = probe.probe_refusal(guest.length);
+if (!result) throw new Error("Diagnostic probe returned no selection");
+const view = new Uint8Array(probe.memory.buffer, result, 1024);
+const end = view.indexOf(0);
+if (end < 0) throw new Error("Unterminated diagnostic");
+const observation = JSON.parse(new TextDecoder().decode(view.subarray(0, end)));
+console.log(JSON.stringify({ kernel: "wasm-probe", artifact: d, ...observation }));
+const selected = Object.hasOwn(observation.selection, "refused") ? "base" : Object.keys(observation.selection)[0];
+if (!info.owner || info.executor !== selected) throw new Error("Diagnostic and shipped executor selections disagree");

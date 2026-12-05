@@ -44,7 +44,7 @@ pub fn storage(b: *source.Builder, machine: machines.Definition) source.Error!Id
     const e = try Author.init(b);
     const entry = try b.declare(&.{machine.schema}, e.boolean, &.{}, &.{});
     const walk = try b.declare(&.{
-        machine.nodes.sequence, e.integer, e.integer,
+        machine.nodes.sequence, e.integer, e.integer, machine.program,
     }, e.boolean, &.{}, &.{});
     const node_refs = try references.define(data.process_state.Node, b);
     const blob_refs = try references.defineBlobs(data.process_state.Node, b);
@@ -65,7 +65,12 @@ pub fn storage(b: *source.Builder, machine: machines.Definition) source.Error!Id
     const visit = try b.bind(node_list, try e.call(
         machine.nodes.to_sequence,
         &.{nodes},
-    ), try e.call(walk, &.{ try b.reference(node_list), try e.field(nodes, 0), blob_count }));
+    ), try e.call(walk, &.{
+        try b.reference(node_list),
+        try e.field(nodes, 0),
+        blob_count,
+        try machine.field(e, input, .program),
+    }));
     var checked = try b.bind(valid_roots, try e.call(bounded_nodes, &.{
         try b.reference(roots), try e.field(nodes, 0), e.zero,
     }), try e.when(try b.reference(valid_roots), visit, invalid));
@@ -155,7 +160,8 @@ fn emitWalk(
     const blob_list = try e.b.variable(blob_refs.refs.table);
     const valid_nodes = try e.b.variable(e.boolean);
     const valid_blobs = try e.b.variable(e.boolean);
-    const next = try e.call(walk, &.{ try e.field(pair, 1), node_count, blob_count });
+    const program = try e.param(walk, 3);
+    const next = try e.call(walk, &.{ try e.field(pair, 1), node_count, blob_count, program });
     var inspect = try e.b.bind(valid_blobs, try e.call(bounded_blobs, &.{
         try e.b.reference(blob_list), blob_count, e.zero,
     }), try e.when(try e.b.reference(valid_blobs), next, invalid));
@@ -172,8 +178,8 @@ fn emitWalk(
     ), inspect);
     inspect = try e.b.bind(public, try e.call(machine.node_to_public, &.{node}), inspect);
     const checked = try e.b.bind(valid_frame, try e.call(
-        machine.frames.valid,
-        &.{try e.payload(frame, 1)},
+        try emitFrameValid(machine, e),
+        &.{ program, node },
     ), try e.when(try e.b.reference(valid_frame), inspect, invalid));
     const select = try e.when(try e.binary(.equal, try e.b.primitive(
         e.integer,
@@ -188,4 +194,46 @@ fn emitWalk(
             .{ .variable = found, .body = select },
         },
     } }));
+}
+
+fn emitFrameValid(machine: machines.Definition, e: Author) source.Error!Id {
+    const b = e.b;
+    const check = try b.declare(&.{
+        machine.program, machine.nodes.element,
+    }, e.boolean, &.{}, &.{});
+    const code = try e.field(
+        try e.param(check, 0),
+        machines.index(projection.PlannedProgram, "code"),
+    );
+    const node = try e.param(check, 1);
+    const record = try e.field(node, 0);
+    const blocks = try e.field(code, machines.index(data.activation.Program, "blocks"));
+    const block = try b.variable(e.integer);
+    const at = try b.reference(block);
+    const function = try e.required(
+        try e.field(code, machines.index(data.activation.Program, "functions")),
+        try e.field(try e.required(blocks, at), machines.index(data.activation.Block, "function")),
+    );
+    const layout = try e.field(
+        try e.field(function, machines.index(data.activation.Function, "layout")),
+        machines.index(data.activation.Layout, "slots"),
+    );
+    const width = try b.primitive(e.integer, .sequence_length, &.{layout}, 0);
+    const count = try b.primitive(e.integer, .sequence_length, &.{blocks}, 0);
+    const bounded = try e.when(try e.binary(.less, at, count), try e.call(
+        machine.frames.valid,
+        &.{ try e.payload(try e.field(node, 1), 1), width },
+    ), try b.pure(try b.constant(bool, false)));
+    const tag = try b.primitive(e.integer, .variant_tag, &.{record}, 0);
+    const source_block = try e.when(
+        try e.binary(.equal, tag, e.zero),
+        try b.pure(try e.field(try e.payload(record, 0), 0)),
+        try b.pure(try e.field(try e.payload(record, 1), 0)),
+    );
+    try b.define(check, try e.when(
+        try e.binary(.less, e.one, tag),
+        try b.pure(try b.constant(bool, false)),
+        try b.bind(block, source_block, bounded),
+    ));
+    return check;
 }

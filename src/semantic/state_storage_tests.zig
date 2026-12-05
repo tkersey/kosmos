@@ -39,9 +39,9 @@ test "first-order storage retains actual cyclic multi-shot and cleanup guest sta
         defer a.free(guest_image);
         const admitted = try data.program_image.Admitted.decode(a, guest_image);
         defer admitted.deinit();
-        const program_projection = try projection.programBytes(a, admitted);
+        const program_projection = try projection.plannedBytes(a, admitted);
         defer a.free(program_projection);
-        var program = try projection.decode(projection.Program, a, program_projection);
+        var program = try projection.decode(projection.PlannedProgram, a, program_projection);
         defer program.deinit();
         try std.testing.expectEqualDeep(admitted.program(), program.value.code);
         try std.testing.expectEqualDeep(admitted.traits(), program.value.uses);
@@ -110,4 +110,44 @@ fn expectNextTransition(
     const next_restored = try restored_guest.checkpoint(a);
     defer a.free(next_restored);
     try std.testing.expectEqualSlices(u8, next, next_restored);
+}
+
+test "instruction kill rows retain exactly the slots live after each write" {
+    var guest_builder = source.Builder.init(a);
+    defer guest_builder.deinit();
+    const image = try support.encode(try source.examples.cloned(&guest_builder));
+    defer a.free(image);
+    const guest = try data.program_image.Admitted.decode(a, image);
+    defer guest.deinit();
+    const bytes = try projection.plannedBytes(a, guest);
+    defer a.free(bytes);
+    var program = try projection.decode(projection.PlannedProgram, a, bytes);
+    defer program.deinit();
+    try std.testing.expectEqual(program.value.code.blocks.len, program.value.kill.len);
+    var positions: usize = 0;
+    for (program.value.code.blocks, program.value.live, program.value.kill) |block, live, drops| {
+        if (live.len == 0) {
+            try std.testing.expectEqual(@as(usize, 0), drops.len);
+            continue;
+        }
+        try std.testing.expectEqual(block.instructions.len, drops.len);
+        for (block.instructions, drops, 0..) |inst, kill, at| {
+            positions += 1;
+            const before = live[at];
+            const after = live[at + 1];
+            var count: usize = 0;
+            for (before) |slot| {
+                const dropped = std.mem.indexOfScalar(u64, after, slot) == null;
+                const removed = std.mem.indexOfScalar(u64, kill, slot) != null;
+                try std.testing.expectEqual(dropped, removed);
+                count += @intFromBool(dropped);
+            }
+            const dest = inst.destination;
+            const dead = std.mem.indexOfScalar(u64, after, dest) == null;
+            try std.testing.expectEqual(dead, std.mem.indexOfScalar(u64, kill, dest) != null);
+            if (dead and std.mem.indexOfScalar(u64, before, dest) == null) count += 1;
+            try std.testing.expectEqual(count, kill.len);
+        }
+    }
+    try std.testing.expect(positions > 0);
 }

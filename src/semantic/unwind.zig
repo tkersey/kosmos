@@ -201,8 +201,8 @@ fn emitDrain(
     discarded: Id,
     cursor: Id,
     current_values: Id,
-    root_ref: Id,
-    root_exit: Id,
+    exit_ref: Id,
+    exit: Id,
 ) Error!Id {
     return try e.b.bind(
         changed,
@@ -210,11 +210,11 @@ fn emitDrain(
             graph.replace,
             &.{
                 input,
-                try e.b.reference(root_ref),
+                exit_ref,
                 try e.variant(
                     node_type,
                     @backingInt(g.NodeTag.exit),
-                    try e.replace(root_exit, machines.index(g.Exit, "discarded"), try empty(e)),
+                    try e.replace(exit, machines.index(g.Exit, "discarded"), try empty(e)),
                 ),
             },
         ),
@@ -510,7 +510,7 @@ fn emitDispose(
     const captured = try e.b.variable(m.schema);
     const activated = try e.b.variable(m.schema);
     const token = try e.field(try e.b.reference(taken), 1);
-    var body = try e.b.bind(activated, try e.call(captures.activate, &.{
+    var body = try e.b.bind(activated, try e.call(captures.dispose, &.{
         try e.b.reference(captured), token, current,
     }), try e.call(d.begin, &.{
         try e.b.reference(activated),
@@ -524,7 +524,6 @@ fn emitDispose(
         current,
         saved,
         frame,
-        try e.field(operation, 1),
     }), body);
     body = try e.b.bind(taken, try e.call(
         captures.take,
@@ -804,14 +803,9 @@ fn walkUnwindControl(
         }
         walk = try e.when(try is(e, selected_record, @backingInt(kind)), body, walk);
     }
-    walk = try e.when(try is(
-        e,
-        selected_record,
-        @backingInt(g.NodeTag.protection),
-    ), try e.call(d.cleanup.run, &.{ bindings.input, try e.payload(
-        selected_record,
-        @backingInt(g.NodeTag.protection),
-    ), bindings.exit_ref, bindings.root_exit }), walk);
+    const protection = try e.payload(selected_record, @backingInt(g.NodeTag.protection));
+    const run = try runProtection(d, e, bindings, protection);
+    walk = try e.when(try is(e, selected_record, @backingInt(g.NodeTag.protection)), run, walk);
     walk = try e.when(try is(
         e,
         selected_record,
@@ -825,6 +819,24 @@ fn walkUnwindControl(
         &.{ bindings.input, try e.payload(bindings.cursor, 1) },
     ), walk);
     return walk;
+}
+
+fn runProtection(d: Definition, e: Author, bindings: UnwindBindings, protection: Id) Error!Id {
+    const reason = try e.field(bindings.exit, 0);
+    const stop = try e.payload(try field(e, bindings.exit, g.Exit, "stop"), 1);
+    const target = try field(e, protection, @FieldType(g.Node, "protection"), "return_to");
+    const after = try e.payload(target, 1);
+    const returning = try e.binary(.equal, try e.field(stop, 0), try e.field(after, 0));
+    const local = try e.b.variable(e.boolean);
+    const selection = try e.when(try is(e, reason, 0), try e.b.pure(returning), try e.b.pure(
+        try is(e, reason, 2),
+    ));
+    const exit = try e.b.primitive(try projection.schema(g.Exit, e.b), .select, &.{
+        try e.b.reference(local), bindings.exit, bindings.root_exit,
+    }, 0);
+    return e.b.bind(local, selection, try e.call(d.cleanup.run, &.{
+        bindings.input, protection, bindings.exit_ref, exit,
+    }));
 }
 
 fn finishUnwind(
@@ -873,7 +885,7 @@ fn unwindBindings(
     const root_ref = try e.b.variable(ref_type);
     const root_node = try e.b.variable(node_type);
     const root_exit = try e.payload(try e.b.reference(root_node), @backingInt(g.NodeTag.exit));
-    const discarded = try field(e, root_exit, g.Exit, "discarded");
+    const discarded = try field(e, exit, g.Exit, "discarded");
     const changed = try e.b.variable(m.schema);
     const drain = try emitDrain(
         d,
@@ -885,8 +897,8 @@ fn unwindBindings(
         discarded,
         cursor,
         current_values,
-        root_ref,
-        root_exit,
+        exit_ref,
+        exit,
     );
     return .{
         .input = input,
@@ -944,7 +956,7 @@ fn disposeToken(
         const frame = try graphs.record(e, .disposal_return, &.{
             try e.field(head, 0), cursor, tail,
         });
-        var body = try e.b.bind(changed, try e.call(captures.activate, &.{
+        var body = try e.b.bind(changed, try e.call(captures.dispose, &.{
             try e.field(try e.b.reference(after), 0),
             token,
             try e.field(try e.b.reference(after), 1),

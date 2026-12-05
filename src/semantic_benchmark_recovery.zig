@@ -1,7 +1,9 @@
 const std = @import("std");
 const data = @import("horos_data");
 const native = @import("native_baseline");
-const kosmos = @import("recovery_root.zig");
+const kosmos = @import("semantic/session.zig");
+const implementation = @import("runtime_sources.zig");
+const recovery_compiler = @import("semantic/recovery_compiler.zig");
 const bench = @import("semantic_benchmark.zig");
 const artifact = @import("semantic/artifact.zig");
 const packaged = @import("semantic_packaged.zig");
@@ -110,7 +112,7 @@ fn compileOptions(
     context: Context,
     kind: Realization,
     optimized: bool,
-) kosmos.RuntimeCompiler.Options {
+) recovery_compiler.Options {
     return .{
         .guest = if (kind == .specialized) context.guest else null,
         .horos_package = packaged.horos_package,
@@ -125,21 +127,21 @@ const ConstructionTiming = struct {
     independent_validation_ns: i96,
 };
 
-fn timeConstruction(context: Context, options: kosmos.RuntimeCompiler.Options) !ConstructionTiming {
+fn timeConstruction(context: Context, options: recovery_compiler.Options) !ConstructionTiming {
     const a = context.a;
     var start = bench.now(context.io);
-    const bytes = try kosmos.RuntimeCompiler.compile(a, options);
+    const bytes = try recovery_compiler.compile(a, options);
     const compile_ns = bench.elapsed(context.io, start);
     defer a.free(bytes);
     const expected = artifact.digest(bytes);
     start = bench.now(context.io);
-    var admitted = try kosmos.RuntimeArtifact.init(a, bytes, expected);
+    var admitted = try implementation.trusted.Artifact.init(a, bytes, expected);
     const admission_ns = bench.elapsed(context.io, start);
     defer admitted.deinit();
     start = bench.now(context.io);
-    try kosmos.RuntimeCompiler.validate(a, &admitted);
+    try recovery_compiler.validate(a, &admitted);
     return .{
-        .artifact = admitted.identity,
+        .artifact = admitted.identity(),
         .compile_ns = compile_ns,
         .admission_ns = admission_ns,
         .independent_validation_ns = bench.elapsed(context.io, start),
@@ -158,17 +160,18 @@ fn buildMetered(context: Context, kind: Realization, optimized: bool) !Built {
             .policy = options.policy,
         },
     ) else null;
-    const bytes = if (built) |checked| checked.bytes else try kosmos.RuntimeCompiler.compile(
+    const bytes = if (built) |checked| checked.bytes else try recovery_compiler.compile(
         construction.allocator(),
         options,
     );
     defer construction.allocator().free(bytes);
-    var admitted = try kosmos.RuntimeArtifact.init(context.a, bytes, artifact.digest(bytes));
+    const digest = artifact.digest(bytes);
+    var admitted = try implementation.trusted.Artifact.init(context.a, bytes, digest);
     defer admitted.deinit();
     var validation = bench.meter(context.a);
-    try kosmos.RuntimeCompiler.validate(validation.allocator(), &admitted);
+    try recovery_compiler.validate(validation.allocator(), &admitted);
     if (validation.live != 0) return error.LeakedValidation;
-    const bundle = admitted.content.value;
+    const bundle = try admitted.bundle();
     const proof = if (optimized) try recoveryShape(context.a, bundle.evidence) else null;
     const rule = if (proof) |p| p.rule else "legacy_structural";
     try bench.emit(context.output, .{
@@ -179,8 +182,8 @@ fn buildMetered(context: Context, kind: Realization, optimized: bool) !Built {
         .optimized = optimized,
         .compiler_policy = bundle.manifest.compiler.policy,
         .horos_package = bundle.manifest.compiler.horos_package,
-        .artifact = std.fmt.bytesToHex(admitted.identity, .lower),
-        .image = std.fmt.bytesToHex(admitted.program.identity(), .lower),
+        .artifact = std.fmt.bytesToHex(try admitted.identity(), .lower),
+        .image = std.fmt.bytesToHex(admitted.program().identity(), .lower),
         .artifact_bytes = bytes.len,
         .image_bytes = bundle.image.len,
         .evidence_bytes = bundle.evidence.len,
@@ -212,7 +215,7 @@ fn measureConstruction(context: Context, kind: Realization) ![2]Built {
     for (orders, samples, 0..) |pair, timings, replicate| {
         for (pair, timings, 0..) |selected, sample, order| {
             const runtime = &built[@intFromBool(selected)].prepared.runtime;
-            if (!std.mem.eql(u8, &runtime.identity, &sample.artifact))
+            if (!std.mem.eql(u8, &runtime.identity(), &sample.artifact))
                 return error.ConstructionArtifactChanged;
             try bench.emit(context.output, .{
                 .phase = "recovery-construction-timing",
@@ -221,7 +224,7 @@ fn measureConstruction(context: Context, kind: Realization) ![2]Built {
                 .replicate = replicate,
                 .order = order,
                 .artifact = std.fmt.bytesToHex(sample.artifact, .lower),
-                .horos_package = runtime.content.value.manifest.compiler.horos_package,
+                .horos_package = (try runtime.bundle()).manifest.compiler.horos_package,
                 .compile_ns = sample.compile_ns,
                 .admission_ns = sample.admission_ns,
                 .independent_validation_ns = sample.independent_validation_ns,
@@ -240,7 +243,7 @@ fn recoveryShape(a: Allocator, bytes: []const u8) !ProofShape {
     var decoded = try current.source.recovery_optimization.decode(
         a,
         recovery,
-        kosmos.RuntimeCompiler.recovery_limits,
+        recovery.recovery_limits,
     );
     defer decoded.deinit();
     return .{
@@ -274,7 +277,7 @@ fn measurePair(context: Context, kind: Realization) !void {
             const built = &builds[@intFromBool(selected)];
             const sample = try timed(context, &built.prepared);
             const observed = sample.observed;
-            const manifest = built.prepared.runtime.content.value.manifest;
+            const manifest = (try built.prepared.runtime.bundle()).manifest;
             try bench.emit(context.output, .{
                 .phase = "recovery-execution",
                 .realization = @tagName(kind),
@@ -283,7 +286,7 @@ fn measurePair(context: Context, kind: Realization) !void {
                 .horos_package = manifest.compiler.horos_package,
                 .replicate = replicate,
                 .order = order,
-                .artifact = std.fmt.bytesToHex(built.prepared.runtime.identity, .lower),
+                .artifact = std.fmt.bytesToHex(built.prepared.runtime.identity(), .lower),
                 .checked_cuts = observed.checked_cuts,
                 .guest_work = observed.guest_work,
                 .answer = observed.answer,
@@ -298,14 +301,14 @@ fn measurePair(context: Context, kind: Realization) !void {
         const built = &builds[@intFromBool(selected)];
         const measured = try counted(context, &built.prepared);
         const observed = measured.observed;
-        const manifest = built.prepared.runtime.content.value.manifest;
+        const manifest = (try built.prepared.runtime.bundle()).manifest;
         try bench.emit(context.output, .{
             .phase = "recovery-counters",
             .realization = @tagName(kind),
             .optimized = selected,
             .effective_rule = built.effective_rule,
             .horos_package = manifest.compiler.horos_package,
-            .artifact = std.fmt.bytesToHex(built.prepared.runtime.identity, .lower),
+            .artifact = std.fmt.bytesToHex(built.prepared.runtime.identity(), .lower),
             .checked_cuts = observed.checked_cuts,
             .guest_work = observed.guest_work,
             .answer = observed.answer,
@@ -350,7 +353,7 @@ fn counted(context: Context, prepared: *const kosmos.Prepared) !struct {
     observed: Observations,
 } {
     var m = bench.meter(context.a);
-    var stats: kosmos.Statistics = .{};
+    var stats: implementation.runtime_types.Statistics = .{};
     var cost: Counters = .{};
     var observed: Observations = .{};
     {
@@ -361,11 +364,11 @@ fn counted(context: Context, prepared: *const kosmos.Prepared) !struct {
             const fields = stats.storage.base_field_evaluations;
             const moves = stats.storage.base_move_slot_reads;
             const guest_before = session.transitions;
-            const base_before = session.driver.outer.transitions;
+            const base_before = session.driver.outer.transitions();
             _ = try kosmos.invocation.advance(&session, step.control, 256);
             cost.field_evaluations += stats.storage.base_field_evaluations - fields;
             cost.move_slot_reads += stats.storage.base_move_slot_reads - moves;
-            cost.base_work += session.driver.outer.transitions -% base_before;
+            cost.base_work += session.driver.outer.transitions() -% base_before;
             try checkCut(context, &session, step, session.transitions -% guest_before, &observed);
         }
         cost.resident_peak_bytes = m.peak;

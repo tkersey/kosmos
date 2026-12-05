@@ -78,6 +78,7 @@ pub fn defineWithHooks(
     const life = try @import("lifecycle.zig").define(b, m);
     const step = try @import("step.zig").define(b, m);
     const active = if (staged) try @import("staged.zig").define(b, m, step) else step.active;
+    const run = try @import("step.zig").defineRun(b, m, step, active);
     const collector = try @import("collect.zig").define(b, m);
     const observe = try @import("observe.zig").define(b, m);
     const command_type = try projection.schema(Command, b);
@@ -101,10 +102,10 @@ pub fn defineWithHooks(
     }, state, &.{effect}, &.{});
     try emitPublish(e, m, loop, publish);
     try emitLoop(e, command_type, effect, loop, dispatch);
-    const commit = try b.declare(&.{ m.schema, m.schema }, m.schema, &.{}, &.{});
+    const commit = try b.declare(&.{ m.schema, m.schema, e.integer }, m.schema, &.{}, &.{});
     const control_commit = try b.declare(&.{ m.schema, m.schema }, m.schema, &.{}, &.{});
     try emitCommits(e, m, commit, control_commit);
-    const entry = try emitService(e, m, life, step, active, collector, observe, .{
+    const entry = try emitService(e, m, life, run, collector, observe, .{
         .entry = undefined,
         .effect = effect,
         .state = state,
@@ -190,31 +191,39 @@ fn defineWithHooksCollect(
 
 fn defineWithHooksRun(
     e: Author,
-    active: anytype,
+    run: @import("step.zig").Run,
     input: Id,
     advance: Id,
-    next: Id,
+    state: Id,
+    remaining: Id,
     commit: Id,
-    after: Id,
     program: Id,
     quantum: Id,
-    stepped: Id,
-    committed: Id,
+    machine: Id,
 ) Error!Id {
-    return try e.b.bind(
-        stepped,
-        try e.call(active, &.{
-            input,
-        }),
-        try e.b.bind(
-            committed,
-            try e.call(commit, &.{
-                input,
-                after,
-            }),
-            try e.call(advance, &.{ program, next, quantum }),
-        ),
+    const b = e.b;
+    const budget = try b.variable(e.integer);
+    const ran = try b.variable(run.result);
+    const committed = try b.variable(machine);
+    const outcome = try b.reference(ran);
+    const left = try e.binary(
+        .integer_sub,
+        quantum,
+        try e.field(input, @backingInt(machines.Field.work)),
     );
+    const next = try e.tuple(state, &.{
+        try b.reference(committed),
+        try e.binary(.integer_sub, remaining, try e.field(outcome, 1)),
+    });
+    return try b.bind(budget, try e.when(
+        try e.binary(.less, left, remaining),
+        try b.pure(left),
+        try b.pure(remaining),
+    ), try b.bind(ran, try e.call(run.run, &.{ input, try b.reference(budget) }), try b.bind(
+        committed,
+        try e.call(commit, &.{ input, try e.field(outcome, 0), try e.field(outcome, 1) }),
+        try e.call(advance, &.{ program, next, quantum }),
+    )));
 }
 
 fn defineWithHooksSettle(e: Author, collect: Id, tag: anytype, retain: Id) Error!Id {
@@ -292,8 +301,7 @@ fn emitPublish(e: Author, m: anytype, loop: Id, publish: Id) Error!void {
 fn emitAdvance(
     e: Author,
     m: anytype,
-    step: anytype,
-    active: anytype,
+    run: @import("step.zig").Run,
     collector: anytype,
     state: Id,
     interval: Id,
@@ -310,9 +318,6 @@ fn emitAdvance(
     const remaining = try e.field(saved, 1);
     const quantum = try e.param(advance, 2);
     const collected = try e.b.variable(m.schema);
-    const stepped = try e.b.variable(step.result);
-    const committed = try e.b.variable(m.schema);
-    const after = try e.payload(try e.b.reference(stepped), 0);
     const collect = try defineWithHooksCollect(
         e,
         collector,
@@ -324,25 +329,21 @@ fn emitAdvance(
         quantum,
         collected,
     );
-    const next = try e.tuple(state, &.{
-        try e.b.reference(committed), try e.binary(.integer_sub, remaining, e.one),
-    });
     // The actual predecessor is a retained call argument until the source
     // transition commits. It is shared storage, never a shadow execution.
-    const run = try defineWithHooksRun(
+    const steps = try defineWithHooksRun(
         e,
-        active,
+        run,
         input,
         advance,
-        next,
+        state,
+        remaining,
         commit,
-        after,
         program,
         quantum,
-        stepped,
-        committed,
+        m.schema,
     );
-    const work = try e.when(try e.binary(.equal, remaining, e.zero), collect, run);
+    const work = try e.when(try e.binary(.equal, remaining, e.zero), collect, steps);
     const tag = try statusTag(e, m, input);
     const idle = try e.b.pure(saved);
     const live = try e.when(try e.binary(.equal, tag, try e.b.constant(
@@ -557,7 +558,7 @@ fn emitCommits(e: Author, m: machines.Definition, commit: Id, control_commit: Id
         const after = try e.param(function, 1);
         const prior_work = try m.field(e, before, .work);
         const expected = if (kind == 0)
-            try e.binary(.integer_add, prior_work, e.one)
+            try e.binary(.integer_add, prior_work, try e.param(function, 2))
         else
             prior_work;
         try e.b.define(function, try e.when(try e.binary(
@@ -657,15 +658,14 @@ fn emitService(
     e: Author,
     m: machines.Definition,
     life: anytype,
-    step: anytype,
-    active: Id,
+    run: @import("step.zig").Run,
     collector: anytype,
     observe: Id,
     d: Definition,
     cut_type: Id,
     interval: Id,
 ) Error!Id {
-    try emitAdvance(e, m, step, active, collector, d.state, interval, d.advance, d.commit);
+    try emitAdvance(e, m, run, collector, d.state, interval, d.advance, d.commit);
     try emitDispatch(
         e,
         m,

@@ -148,7 +148,7 @@ nonregular files and empty source selection. CI runs these probes without
 retaining generated fixtures.
 
 Runtime qualification runs concurrently with TigerStyle. `Runtime qualification
-budget` checks the runtime lanes against 600 seconds from workflow start without
+budget` checks the runtime lanes against the budget in `docs/verification.md` from workflow start without
 waiting for TigerStyle. The existing `Complete qualification` check then requires
 both the runtime budget gate and TigerStyle to succeed. The dedicated TigerStyle
 job checks the exact PR head and remains active for main pushes and manual runs.

@@ -286,7 +286,6 @@ fn emitPerform(
         current,
         control,
         frame,
-        operation,
         captured,
         local.handler,
         local.clause,
@@ -430,14 +429,13 @@ fn emitPerformTail(
     current: Id,
     control: Id,
     frame: Id,
-    operation: Id,
     captured: Id,
     handler: Id,
     clause: Id,
     state_and_payload: Id,
 ) Error!Id {
     return try e.b.bind(captured, try e.call(calls.capture, &.{
-        input, current, control, frame, try field(e, operation, ir.Perform, "next"),
+        input, current, control, frame,
     }), try e.call(calls.enter, &.{
         try e.b.reference(captured),
         try field(e, clause, ir.Clause, "function"),
@@ -731,7 +729,6 @@ fn bindInstalledHandler(
         current,
         control,
         frame,
-        try field(e, operation, T, "next"),
     }), install);
     const handler_record = try emitInstallHandlerRecord(e, control, operation, T, state);
     install = try e.b.bind(handler, try e.call(
@@ -787,7 +784,7 @@ fn externalEffect(
         try e.literal(data.process_state.Status, .parked),
     ));
     const external = try e.b.bind(captured, try e.call(ctx.calls.capture, &.{
-        input, current, control, frame, try field(e, operation, ir.Perform, "next"),
+        input, current, control, frame,
     }), try e.b.bind(pending, try e.call(ctx.graph.append, &.{
         try e.b.reference(captured), pending_record,
     }), try e.b.pure(parked)));
@@ -814,15 +811,26 @@ fn generalEffect(
         capture_terms.bodies,
         capture_terms.token_value,
     );
+    const clause_machine = try e.b.variable(ctx.m.schema);
     var general = try emitPerformGeneral(
         ctx.calls,
         e,
         local_effect.attachment,
         local_effect.handler,
         local_effect.clause,
-        capture_terms.changed,
+        clause_machine,
         args,
     );
+    const captured_machine = try e.b.reference(capture_terms.changed);
+    const split = try e.call(ctx.tokens.exits.split, &.{
+        captured_machine,                        current, try e.b.reference(local_effect.selected),
+        try e.field(local_effect.attachment, 2),
+    });
+    general = try e.b.bind(clause_machine, try e.when(
+        try e.b.reference(capture_terms.multi),
+        try e.b.pure(captured_machine),
+        split,
+    ), general);
     var suspended = try e.replace(local_effect.attachment, 2, try e.literal(?g.NodeRef, null));
     suspended = try e.replace(suspended, 3, try e.literal(@FieldType(
         @FieldType(g.Node, "attachment"),
@@ -953,12 +961,15 @@ fn resumeOperation(
         capture_ref,
         body_result,
     );
-    body_result = try e.b.bind(captured, try e.call(ctx.calls.capture, &.{
+    const caller = try e.b.variable(ctx.m.schema);
+    body_result = try e.b.bind(captured, try e.call(ctx.tokens.exits.attach, &.{
+        try e.b.reference(caller), token, try e.b.constant(bool, false),
+    }), body_result);
+    body_result = try e.b.bind(caller, try e.call(ctx.calls.capture, &.{
         try e.field(try e.b.reference(taken), 0),
         current,
         control,
         frame,
-        try field(e, operation, T, "next"),
     }), body_result);
     if (tag == .resume_with) body_result = try e.b.bind(state, try e.call(ctx.edge.collect, &.{
         frame, try field(e, operation, T, "state"),
@@ -1062,7 +1073,7 @@ fn bindCapturedEffect(
     general = try e.b.bind(capture_terms.token_value, capture_terms.choose_value, general);
     general = try e.b.bind(capture_terms.token, capture_terms.choose_token, general);
     general = try e.b.bind(captured, try e.call(ctx.calls.capture, &.{
-        input, current, control, frame, try field(e, operation, ir.Perform, "next"),
+        input, current, control, frame,
     }), general);
     general = try e.b.bind(capture_terms.multi, try e.b.pure(capture_terms.is_multi), general);
     general = try e.b.bind(capture_terms.bodies, try e.call(ctx.edge.collect, &.{

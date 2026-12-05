@@ -3,6 +3,7 @@ const runtime = @import("../runtime_sources.zig");
 const old = @import("horos");
 const current = @import("horos_recovery");
 const artifact = runtime.artifact;
+const trusted = runtime.trusted;
 const backend = @import("recovery_backend.zig");
 const legacy = runtime.compiler;
 const roles = @import("recovery_roles.zig");
@@ -11,42 +12,19 @@ const opt = current.source.recovery_optimization;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 
-pub const RecoverySourceBundle = struct {
-    realization: artifact.Digest,
-    image: artifact.Digest,
-    emitter: artifact.Digest,
-    guest: ?artifact.Digest,
-    requirements: artifact.Requirements,
-    bridge: old.data.program.Effect,
-    generic: legacy.SourceModule,
-    selected: legacy.SourceModule,
-    helpers: [4]legacy.SourceHelper,
-    generic_entries: legacy.SourceEntries,
-    selected_entries: legacy.SourceEntries,
-    generic_roles: [9]legacy.SourceRole,
-    selected_roles: []const legacy.SourceRole,
-    generic_pure_entries: [6]legacy.PureEntry,
-    parameters: []const old.source.RecoveryBinding,
-    anchors: []const artifact.Anchor,
-    branch_returns: []const u64,
-    template_entries: []const u64,
-    evidence: struct {
-        recovery: opt.Evidence,
-        derivation: ?legacy.Derivation,
-    },
-};
+pub const RecoverySourceBundle = @import("exported_source.zig").Transport;
 
 pub const ExportedRecoverySource = struct {
     arena: Arena,
     value: RecoverySourceBundle,
-    retained: artifact.Admitted,
+    retained: trusted.Retained,
     definition: legacy.SourceDefinition,
     transport: opt.Decoded,
 
     pub fn deinit(self: *ExportedRecoverySource) void {
         self.transport.deinit();
         self.definition.deinit();
-        self.retained.deinit();
+        trusted.release(&self.retained);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -54,23 +32,22 @@ pub const ExportedRecoverySource = struct {
 
 pub fn exportRecoverySource(
     a: Allocator,
-    candidate: *const artifact.Admitted,
+    candidate: *const trusted.Artifact,
 ) !ExportedRecoverySource {
-    var owned = try candidate.clone();
-    defer owned.deinit();
-    var retained = try backend.independentCopy(a, &owned);
-    errdefer retained.deinit();
-    const bundle = retained.content.value;
+    var retained = try backend.independentCopy(a, try trusted.view(candidate));
+    errdefer trusted.release(&retained);
+    const view = try trusted.kept(&retained);
+    const bundle = view.bundle();
     var definition = try legacy.SourceDefinition.init(a, bundle.guest != null, bundle.hooks);
     errdefer definition.deinit();
     var inputs = try backend.Inputs.init(a, &definition);
     defer inputs.arena.deinit();
     var remaining = backend.limits.source_work;
-    var validated = try backend.validateDefined(a, &remaining, &retained, &definition, &inputs);
+    var validated = try backend.validateDefined(a, &remaining, view, &definition, &inputs);
     defer a.free(validated.parameters);
     errdefer validated.proof.deinit();
     const parts = try records.evidenceParts(
-        retained.content.value.evidence,
+        bundle.evidence,
         bundle.guest != null,
         backend.limits,
     );
@@ -82,12 +59,12 @@ pub fn exportRecoverySource(
     var export_work = backend.limits.source_work;
     const value = sourceBundle(
         arena.allocator(),
-        &retained,
+        view,
         &definition,
         inputs.roots,
         validated.parameters,
         parts.derivation,
-        validated.proof.evidence,
+        parts.recovery,
         &export_work,
     ) catch |err| {
         if (err == error.OutOfMemory and cap.exhausted) return error.Capacity;
@@ -105,12 +82,12 @@ pub fn exportRecoverySource(
 
 fn sourceBundle(
     storage: Allocator,
-    retained: *const artifact.Admitted,
+    retained: trusted.View,
     definition: *legacy.SourceDefinition,
     roots: roles.Roots,
     bindings: []const current.source.RecoveryBinding,
     derivation_bytes: ?[]const u8,
-    recovery: opt.Evidence,
+    transport: []const u8,
     work: *u64,
 ) !RecoverySourceBundle {
     const derivation: ?legacy.Derivation = if (derivation_bytes) |bytes|
@@ -118,7 +95,7 @@ fn sourceBundle(
     else
         null;
     const functions: []const Function = if (derivation) |d| d.functions else &.{};
-    const bundle = retained.content.value;
+    const bundle = retained.bundle();
     const pure = try pureEntries(definition);
     const original = definition.module();
     const generic = try legacy.sourceModule(original);
@@ -134,7 +111,7 @@ fn sourceBundle(
         .schema = checked.schema,
     };
     return .{
-        .realization = retained.identity,
+        .realization = retained.identity(),
         .image = bundle.manifest.image,
         .emitter = bundle.manifest.source,
         .guest = bundle.guest,
@@ -159,8 +136,8 @@ fn sourceBundle(
         .branch_returns = bundle.branch_returns,
         .template_entries = bundle.template_entries,
         .evidence = .{
+            .transport = try storage.dupe(u8, transport),
             .derivation = derivation,
-            .recovery = recovery,
         },
     };
 }
@@ -183,10 +160,10 @@ fn readDerivation(storage: Allocator, bytes: []const u8, work: *u64) !legacy.Der
 
 fn helperSources(
     definition: *const legacy.SourceDefinition,
-    retained: *const artifact.Admitted,
+    retained: trusted.View,
 ) ![4]legacy.SourceHelper {
     var helpers: [4]legacy.SourceHelper = undefined;
-    for (definition.helpers, retained.helpers, &helpers, 0..) |entry, image, *helper, i| {
+    for (definition.helpers, retained.helpers(), &helpers, 0..) |entry, image, *helper, i| {
         helper.* = .{
             .role = @fromBackingInt(@intCast(i)),
             .source = try legacy.sourceModule(definition.builder.module(entry, definition.failure)),

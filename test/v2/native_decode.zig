@@ -1,7 +1,8 @@
 //! The baseline generator is fixed to Horos 4.0.0 / Kosmos 7.0.0.
 const std = @import("std");
 const horos = @import("horos");
-const kosmos = @import("kosmos");
+const kosmos = @import("hosted.zig");
+const invocation = @import("../../src/interpreter_v2/invocation.zig");
 const a = std.testing.allocator;
 
 fn digest(bytes: []const u8) [32]u8 {
@@ -20,9 +21,8 @@ test "predecessor large checkpoint recovery" {
     try builder.define(entry, try builder.term(.{ .yield_then = returned }));
     var compiled = try horos.program.compile(a, builder.module(entry, unit));
     defer compiled.deinit();
-    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
+    const image = try compiled.encode(a);
     defer a.free(image);
-    _ = try compiled.encode(a, image);
     try std.testing.expectEqual(52, image.len);
     var frozen_image: [52]u8 = undefined;
     _ = try std.fmt.hexToBytes(
@@ -106,9 +106,8 @@ test "public Prepared and ERS3 reply admission accept large native bytes" {
     } }));
     var compiled = try horos.program.compile(a, b.module(entry, unit));
     defer compiled.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const image = try compiled.encode(a);
     defer a.free(image);
-    _ = try compiled.encode(a, image);
     var prepared = try kosmos.Prepared.init(a, image);
     defer prepared.deinit();
     var resident = try kosmos.Resident.start(a, &prepared, &.{});
@@ -153,9 +152,8 @@ test "native execution can grow beyond the old decoder allowance before checkpoi
     })));
     var compiled = try horos.program.compile(a, b.module(entry, unit));
     defer compiled.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const image = try compiled.encode(a);
     defer a.free(image);
-    _ = try compiled.encode(a, image);
     var prepared = try kosmos.Prepared.init(a, image);
     defer prepared.deinit();
     const size = 34 << 20;
@@ -191,9 +189,8 @@ test "large bytes in parked multi-shot template survive transfer and repeated ac
     const module = try largeTemplateModule(&b);
     var compiled = try horos.program.compile(a, module);
     defer compiled.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const image = try compiled.encode(a);
     defer a.free(image);
-    _ = try compiled.encode(a, image);
     var prepared = try kosmos.Prepared.init(a, image);
     defer prepared.deinit();
     const size = 65 << 20;
@@ -250,7 +247,7 @@ fn checkPredecessorCheckpoint(
     try std.testing.expect(yielded.record == .yielded);
     const checkpoint = try resident.takeCheckpoint(a);
     defer a.free(checkpoint);
-    try std.testing.expectError(error.InvalidState, resident.drive(a, .none, .{}));
+    try std.testing.expectError(error.InvalidHandle, resident.drive(a, .none, .{}));
     try std.testing.expectEqual(length, checkpoint.len);
     var expected_hash: [32]u8 = undefined;
     _ = try std.fmt.hexToBytes(&expected_hash, hash);
@@ -282,18 +279,13 @@ fn checkLargeInvocations(
         .instance = .{ .state = checkpoint },
         .control = .resume_yield,
     };
-    {
-        var typed = try kosmos.invocation.invoke(a, input);
-        defer typed.deinit();
-        try std.testing.expectEqualSlices(u8, argument, typed.record.completed);
-    }
     const encoded = try horos.data.invocation.encodeOwned(
         horos.data.invocation.Input,
         a,
         input,
     );
     defer a.free(encoded);
-    const output = try kosmos.invocation.invokeBytes(a, encoded);
+    const output = try invocation.invokeBytesSelected(a, a, encoded, .direct);
     defer a.free(output);
     var decoded = try horos.data.invocation.decode(
         horos.data.invocation.Outcome,
@@ -322,9 +314,8 @@ fn checkLargeConstant(value: []const u8) !void {
             .opcode = .constant,
         }}, .terminator = .{ .return_value = 0 } }},
     };
-    const image = try a.alloc(u8, try data.program_image.encodedLength(program));
+    const image = try data.program_image.encodeAlloc(a, data.program_image.Image.unhinted(program));
     defer a.free(image);
-    _ = try data.program_image.encode(a, program, image);
     var prepared = try kosmos.Prepared.init(a, image);
     defer prepared.deinit();
     var resident = try kosmos.Resident.start(a, &prepared, &.{});

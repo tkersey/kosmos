@@ -1,9 +1,5 @@
-//! Exercise the public Kosmos module independently of the low-level Session module.
+//! Exercise the public Kosmos module as a native consumer sees it.
 test {
-    _ = @import("resident_binding.zig");
-    _ = @import("native_decode.zig");
     _ = @import("publication.zig");
-    _ = @import("control_provenance.zig");
-    _ = @import("control_provenance_alias.zig");
-    _ = @import("implicit_disposal.zig");
+    _ = @import("host.zig");
 }
