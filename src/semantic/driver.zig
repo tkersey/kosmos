@@ -46,7 +46,6 @@ const CompiledTransaction = if (compiled_code.supported) compiled.Session.Transa
 const StorageStatistics = @FieldType(@FieldType(base.Session, "store"), "statistics");
 const EntryCounter = @FieldType(base.Session, "entry_counter");
 const ReturnCounter = @FieldType(base.Session, "return_counter");
-const CapturePhase = @import("../interpreter_v2/runtime_types.zig").CapturePhase;
 
 pub const Outer = union(enum) {
     base: base.Session,
@@ -137,12 +136,6 @@ pub const Outer = union(enum) {
             .base => {},
             .compiled => |*session| try session.retire(),
         }
-    }
-    pub fn capturePhase(self: *const Outer) CapturePhase {
-        return switch (self.*) {
-            .base => .base,
-            .compiled => |*session| session.capturePhase(),
-        };
     }
     pub fn executing(self: *const Outer) compiled_code.Executor {
         return switch (self.*) {

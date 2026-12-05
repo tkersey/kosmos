@@ -158,8 +158,6 @@ const State = struct {
     evidence: ?Settled = null,
     boundary: ?[]u8 = null,
     reuse_disabled: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
-    start_bytes_written: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
-    start_address: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
     fn takeBoundary(state: *State) ?[]u8 {
         const bytes = state.boundary;
@@ -263,18 +261,6 @@ pub const simulation = if (builtin.is_test) struct {
     pub fn generation(resident: *Resident) u64 {
         std.debug.assert(resident.live);
         return resident.owner().generation;
-    }
-    pub fn boundary(resident: *Resident) ?[]const u8 {
-        std.debug.assert(resident.live);
-        return resident.owner().boundary;
-    }
-    pub fn startBytesWritten(resident: *Resident) u64 {
-        std.debug.assert(resident.live);
-        return resident.owner().start_bytes_written;
-    }
-    pub fn startAddress(resident: *Resident) usize {
-        std.debug.assert(resident.live);
-        return resident.owner().start_address;
     }
 } else struct {};
 
@@ -1257,11 +1243,8 @@ pub const Resident = struct {
         const state = try self.enter();
         defer self.leave();
         const session = state.session.currentCore() orelse return error.InvalidState;
-        var fresh: ?[]u8 = null;
-        var outer = try captureOuter(session, arena, &fresh);
-        defer outer.deinit(arena);
         return .{
-            .outer = try outer.capsule(arena),
+            .outer = try captureOuter(session, arena, null),
             .closed = session.driver.closed,
             .transitions = session.transitions,
             .generation = state.generation,
@@ -1309,9 +1292,7 @@ pub const Resident = struct {
         const driver = &session.driver;
         const outer = &driver.outer;
         if (!driver.closed) {
-            const phase = outer.capturePhase();
             const end = try outer.checkpointEnd(if (retain) state.session.allocator else null);
-            if (session.statistics) |stats| stats.end_capture_phases.count(phase);
             std.debug.assert(state.boundary == null);
             state.boundary = end.bytes;
             return .{ .checkpoint = end.digest };
@@ -1384,7 +1365,7 @@ pub const Resident = struct {
     fn opened(self: *Resident) !*State {
         const state = try self.enterFor(.opening);
         errdefer self.leave();
-        var boundary = state.takeBoundary();
+        const boundary = state.takeBoundary();
         defer if (boundary) |bytes| state.session.allocator.free(bytes);
         const attempt = state.attempt orelse return state;
         if (attempt.started) {
@@ -1393,15 +1374,9 @@ pub const Resident = struct {
         }
         const session = state.session.currentCore() orelse return error.InvalidState;
         const keeper = attempt.startAllocator();
-        const reused = boundary != null;
-        attempt.start = capture(session, keeper, &boundary) catch |err| start: {
+        attempt.start = capture(session, keeper, boundary) catch |err| start: {
             if (attempts.physical(err)) return err;
             break :start null;
-        };
-        if (builtin.is_test) if (attempt.start) |captured| {
-            if (!reused) state.start_bytes_written += captured.checkpoint.len;
-            state.start_bytes_written += captured.metadata.len;
-            state.start_address = @intFromPtr(captured.checkpoint.ptr);
         };
         attempt.artifact = try session.driver.selected.identity();
         attempt.transitions = session.transitions;
@@ -1416,49 +1391,42 @@ pub const Resident = struct {
     fn capture(
         session: *runtime.Session,
         a: std.mem.Allocator,
-        boundary: *?[]u8,
-    ) !attempts.Start {
+        boundary: ?[]const u8,
+    ) ![]u8 {
         if (session.driver.closed) return error.InvalidState;
-        const reused = boundary.* != null;
-        const phase = session.driver.outer.capturePhase();
-        const captured = try captureOuter(session, a, boundary);
+        const bytes = try captureOuter(session, a, boundary);
         if (session.statistics) |stats| {
-            stats.start_capture_phases.count(phase);
-            if (reused) {
+            if (boundary != null) {
                 stats.reused_start_captures +|= 1;
             } else stats.fresh_start_captures +|= 1;
         }
-        return captured;
+        return bytes;
     }
 
     fn captureOuter(
         session: *runtime.Session,
         a: std.mem.Allocator,
-        boundary: *?[]u8,
-    ) !attempts.Start {
+        boundary: ?[]const u8,
+    ) ![]u8 {
         const driver = &session.driver;
+        const scratch = session.allocator;
         if (driver.transaction_active) return error.InvalidState;
-        const outer = boundary.* orelse try driver.outer.checkpoint(a);
-        errdefer if (boundary.* == null) a.free(outer);
-        if (builtin.is_test and boundary.* != null) {
-            const fresh = try driver.outer.checkpoint(session.allocator);
-            defer session.allocator.free(fresh);
+        const outer = boundary orelse try driver.outer.checkpoint(scratch);
+        defer if (boundary == null) scratch.free(outer);
+        if (builtin.is_test and boundary != null) {
+            const fresh = try driver.outer.checkpoint(scratch);
+            defer scratch.free(fresh);
             if (!std.mem.eql(u8, outer, fresh)) @panic("stale certification boundary");
         }
-        const metadata = try @import("../semantic/projection.zig").encode(
-            capsules.OuterMetadata,
-            a,
-            .{
-                .initial = driver.initial,
-                .command = driver.command,
-                .operation = driver.operation,
-                .last_cut = driver.last_cut,
-                .outer_revision = driver.revision,
-                .guest_revision = driver.guest_revision,
-            },
-        );
-        boundary.* = null;
-        return .{ .checkpoint = outer, .metadata = metadata };
+        return @import("../semantic/projection.zig").encode(capsules.Outer, a, .{
+            .checkpoint = outer,
+            .initial = driver.initial,
+            .command = driver.command,
+            .operation = driver.operation,
+            .last_cut = driver.last_cut,
+            .outer_revision = driver.revision,
+            .guest_revision = driver.guest_revision,
+        });
     }
 
     fn noted(

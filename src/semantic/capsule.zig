@@ -515,14 +515,6 @@ pub const Outer = struct {
     outer_revision: u64,
     guest_revision: u64,
 };
-pub const OuterMetadata = struct {
-    initial: []const u8,
-    command: []const u8,
-    operation: ?driver.Operation,
-    last_cut: ?service.Cut,
-    outer_revision: u64,
-    guest_revision: u64,
-};
 
 fn restoreOuterExecution(
     a: std.mem.Allocator,

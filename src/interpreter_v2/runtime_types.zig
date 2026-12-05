@@ -35,44 +35,12 @@ pub const Observation = union(enum) {
     cancelled: data.invocation.Reason,
 };
 
-pub const CapturePhase = enum {
-    base,
-    fallback,
-    initial,
-    parked,
-    replied,
-    stored,
-    stored_replied,
-    finished,
-    yielded,
-};
-
-pub const CapturePhases = struct {
-    base: u64 = 0,
-    fallback: u64 = 0,
-    initial: u64 = 0,
-    parked: u64 = 0,
-    replied: u64 = 0,
-    stored: u64 = 0,
-    stored_replied: u64 = 0,
-    finished: u64 = 0,
-    yielded: u64 = 0,
-
-    pub fn count(self: *CapturePhases, phase: CapturePhase) void {
-        switch (phase) {
-            inline else => |tag| @field(self, @tagName(tag)) +|= 1,
-        }
-    }
-};
-
 /// Work counters are observations, never serialized state or execution limits.
 pub const Statistics = struct {
     /// Counts include failed attempts and are never restored by rollback.
     state_projections: u64 = 0,
     fresh_start_captures: u64 = 0,
     reused_start_captures: u64 = 0,
-    start_capture_phases: CapturePhases = .{},
-    end_capture_phases: CapturePhases = .{},
     pending_bindings: u64 = 0,
     expected_binding_checks: u64 = 0,
     reused_expected_bindings: u64 = 0,

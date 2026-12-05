@@ -90,97 +90,6 @@ pub const Record = struct {
         return .{ .closed = self.end orelse return error.InvalidCapsule };
     }
 };
-const RecordHead = struct { contract: []const u8, key: Key, artifact: Digest, pair: ?Pair };
-const RecordTail = struct {
-    expected: ?ExpectedReply,
-    reply: ?ExpectedReply,
-    view: bool,
-    transitions: u64,
-    steps: []const Step,
-    end: ?End,
-    open: bool,
-    lost: bool,
-    compiled: u64,
-};
-comptime {
-    assert(splits(Record, RecordHead, "start", ?[]const u8, RecordTail));
-    assert(splits(capsules.Outer, struct {}, "checkpoint", []const u8, capsules.OuterMetadata));
-}
-
-fn splits(
-    comptime Whole: type,
-    comptime Head: type,
-    comptime name: []const u8,
-    comptime Split: type,
-    comptime Tail: type,
-) bool {
-    const whole = @typeInfo(Whole).@"struct";
-    const head = @typeInfo(Head).@"struct";
-    const tail = @typeInfo(Tail).@"struct";
-    const at = head.field_names.len;
-    if (whole.field_names.len != at + 1 + tail.field_names.len) return false;
-    if (!std.mem.eql(u8, whole.field_names[at], name)) return false;
-    if (whole.field_types[at] != Split) return false;
-    for (head.field_names, head.field_types, 0..) |field, T, index| {
-        if (!std.mem.eql(u8, whole.field_names[index], field)) return false;
-        if (whole.field_types[index] != T) return false;
-    }
-    for (tail.field_names, tail.field_types, at + 1..) |field, T, index| {
-        if (!std.mem.eql(u8, whole.field_names[index], field)) return false;
-        if (whole.field_types[index] != T) return false;
-    }
-    return true;
-}
-
-pub const Start = struct {
-    checkpoint: []u8,
-    metadata: []u8,
-
-    pub fn deinit(self: *Start, a: std.mem.Allocator) void {
-        a.free(self.checkpoint);
-        a.free(self.metadata);
-        self.* = undefined;
-    }
-
-    pub fn split(a: std.mem.Allocator, outer: []const u8) !Start {
-        var reader: data.wire.Reader = .{ .input = outer };
-        const length = std.math.cast(usize, try reader.natural()) orelse
-            return error.InvalidCapsule;
-        if (length > outer.len - reader.position) return error.InvalidCapsule;
-        const end = reader.position + length;
-        const checkpoint = try a.dupe(u8, outer[reader.position..end]);
-        errdefer a.free(checkpoint);
-        return .{ .checkpoint = checkpoint, .metadata = try a.dupe(u8, outer[end..]) };
-    }
-
-    pub fn capsule(self: Start, a: std.mem.Allocator) ![]u8 {
-        const bytes = try a.alloc(u8, try self.encodedLength());
-        errdefer a.free(bytes);
-        var writer: data.wire.Writer = .{ .output = bytes };
-        try self.encode(&writer);
-        assert(writer.position == bytes.len);
-        return bytes;
-    }
-
-    fn encodedLength(self: Start) !usize {
-        var measure: data.wire.Writer = .{};
-        try self.encode(&measure);
-        return measure.position;
-    }
-
-    fn encode(self: Start, output: *data.wire.Writer) !void {
-        try output.natural(self.checkpoint.len);
-        try output.put(self.checkpoint);
-        try output.put(self.metadata);
-    }
-
-    fn encodeOptional(start: ?Start, output: *data.wire.Writer) !void {
-        const present = start orelse return output.natural(0);
-        try output.natural(1);
-        try output.natural(try present.encodedLength());
-        try present.encode(output);
-    }
-};
 
 pub const Field = enum { result, work, outcome, checkpoint, trace, guest_work, event, end };
 pub const Reason = enum { open, start, capture, restore, origin };
@@ -228,7 +137,7 @@ pub const Attempt = struct {
     lost: bool = false,
     artifact: Digest = @splat(0),
     pair: ?Pair = null,
-    start: ?Start = null,
+    start: ?[]const u8 = null,
     expected: ?ExpectedReply = null,
     reply: ?ExpectedReply = null,
     view: bool = false,
@@ -256,7 +165,7 @@ pub const Attempt = struct {
         self.lost = value.lost;
         self.artifact = value.artifact;
         self.pair = value.pair;
-        self.start = try Start.split(a, value.start.?);
+        self.start = try a.dupe(u8, value.start.?);
         self.expected = value.expected;
         self.reply = value.reply;
         self.view = value.view;
@@ -268,7 +177,7 @@ pub const Attempt = struct {
 
     pub fn destroy(self: *Attempt) void {
         const a = self.arena.child_allocator;
-        if (self.start) |*start| start.deinit(a);
+        if (self.start) |bytes| a.free(bytes);
         self.arena.deinit();
         a.destroy(self);
     }
@@ -289,15 +198,12 @@ pub const Attempt = struct {
 
     pub fn seal(self: *Attempt, output: std.mem.Allocator, open: bool) ![]u8 {
         assert(self.started);
-        const scratch = output;
-        const head = try projection.encode(RecordHead, scratch, .{
+        return projection.encode(Record, output, .{
             .contract = contract,
             .key = self.key,
             .artifact = self.artifact,
             .pair = self.pair,
-        });
-        defer scratch.free(head);
-        const tail = try projection.encode(RecordTail, scratch, .{
+            .start = self.start,
             .expected = self.expected,
             .reply = self.reply,
             .view = self.view,
@@ -308,18 +214,6 @@ pub const Attempt = struct {
             .lost = self.lost,
             .compiled = self.compiled,
         });
-        defer scratch.free(tail);
-        var measure: data.wire.Writer = .{};
-        try Start.encodeOptional(self.start, &measure);
-        const length = try std.math.add(usize, head.len, measure.position);
-        const bytes = try output.alloc(u8, try std.math.add(usize, length, tail.len));
-        errdefer output.free(bytes);
-        var writer: data.wire.Writer = .{ .output = bytes };
-        try writer.put(head);
-        try Start.encodeOptional(self.start, &writer);
-        try writer.put(tail);
-        assert(writer.position == bytes.len);
-        return bytes;
     }
 };
 
