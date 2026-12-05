@@ -98,13 +98,9 @@ pub fn kosmos_initialize(identity: u64) callconv(.c) u32 {
     heap.cursor = @intFromPtr(&__heap_base);
     workspace = Arena.init(&initial_working);
     workspace.grow_context = &heap;
-    workspace.grow_with_demand = Pages.grow;
+    workspace.grow = Pages.grow;
     input_budget = .{ .parent = workspace.allocator(), .limit = options.input_capacity };
-    working_budget = .{
-        .parent = workspace.allocator(),
-        .limit = options.working_capacity,
-        .discard_backing_refusal = Pages.discardRefusal,
-    };
+    working_budget = .{ .parent = workspace.allocator(), .limit = options.working_capacity };
     output_budget = .{ .parent = workspace.allocator(), .limit = options.output_capacity };
     host = @import("boundary/host.zig").createHost(
         Host,
@@ -141,7 +137,8 @@ fn enter(identity: u64) bool {
     input_budget.resetObservation();
     working_budget.resetObservation();
     output_budget.resetObservation();
-    workspace.growth_demand = .{};
+    heap.failed = false;
+    heap.required_pages = @wasmMemorySize(0);
     return true;
 }
 fn takeInput(length: u64) ![]const u8 {
@@ -303,12 +300,9 @@ fn refused(err: kosmos.Error) u32 {
     };
 }
 fn capacity() u32 {
-    const required: protocol.Capacity = if (workspace.growth_demand.required != 0) .{
+    const required: protocol.Capacity = if (heap.failed) .{
         .arena = .memory,
-        .memory_pages = .{
-            .bytes = @max(workspace.growth_demand.required, @wasmMemorySize(0)),
-            .provenance = .lower_bound,
-        },
+        .memory_pages = .{ .bytes = heap.required_pages, .provenance = .lower_bound },
     } else if (input_budget.failed) .{
         .arena = .input,
         .input = .{ .bytes = input_budget.required, .provenance = .lower_bound },
@@ -335,20 +329,20 @@ fn capacity() u32 {
 
 const Pages = struct {
     cursor: usize = 0,
-    fn discardRefusal() void {
-        workspace.growth_demand.discard();
-    }
-    fn grow(context: *anyopaque, minimum: usize, demand_pages: *u64) ?[]u8 {
+    required_pages: u64 = 0,
+    failed: bool = false,
+    fn grow(context: *anyopaque, minimum: usize) ?[]u8 {
         const self: *Pages = @ptrCast(@alignCast(context));
         const start = (@as(u64, self.cursor) + 15) & ~@as(u64, 15);
         const length = (@as(u64, minimum) + 65535) & ~@as(u64, 65535);
         const end = start + length;
         const pages = (end + 65535) / 65536;
+        self.required_pages = @max(self.required_pages, pages);
         if (end > std.math.maxInt(usize) or (pages > @wasmMemorySize(0) and @wasmMemoryGrow(
             0,
             @intCast(pages - @wasmMemorySize(0)),
         ) == -1)) {
-            demand_pages.* = pages;
+            self.failed = true;
             return null;
         }
         self.cursor = @intCast(end);

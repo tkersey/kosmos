@@ -5,7 +5,6 @@ const builtin = @import("builtin");
 const data = @import("horos_data");
 const protocol = data.invocation;
 const heap = @import("store.zig");
-const Backing = @import("allocation_budget.zig").Backing;
 const Statistics = @import("runtime_types.zig").Statistics;
 const capsules = @import("../semantic/capsule.zig");
 const runtime = @import("../semantic/session.zig");
@@ -148,7 +147,6 @@ pub const RuntimeObservation = struct {
 
 const State = struct {
     session: Execution,
-    backing: ?*Backing,
     expected: ?runtime.ExpectedReply = null,
     issuer: u64,
     generation: u64 = 0,
@@ -368,13 +366,10 @@ pub const Resident = struct {
         _ = try Execution.admit(prepared);
         const issuer = try serials.reserve();
         errdefer issuer.cancel();
-        const backing = try Backing.forResident(allocator);
-        errdefer if (backing) |owned| owned.destroy();
-        const working = if (backing) |owned| owned.allocator() else allocator;
-        const session = try @call(.auto, entrance, .{ working, prepared } ++ input);
+        const session = try @call(.auto, entrance, .{ allocator, prepared } ++ input);
         // No fallible work follows successful custody consumption.
         var result: Resident = .{};
-        result.owner().* = .{ .session = session, .backing = backing, .issuer = issuer.issue() };
+        result.owner().* = .{ .session = session, .issuer = issuer.issue() };
         result.live = true;
         return result;
     }
@@ -705,7 +700,7 @@ pub const Resident = struct {
         const bytes = finished.checkpoint orelse return null;
         finished.checkpoint = null;
         return .{
-            .allocator = if (state.backing) |owned| owned.parent else state.session.allocator,
+            .allocator = state.session.allocator,
             .state = bytes,
             .producer = producer,
             .pending_digest = finished.pending_digest,
@@ -1104,10 +1099,7 @@ pub const Resident = struct {
         const session = access.session();
         var transaction = try session.begin();
         errdefer transaction.rollback();
-        var result = try session.pumpWithFuel(fuel);
-        if (state.backing) |owned| if (result == .event) {
-            result.event.arena.child_allocator = owned.parent;
-        };
+        const result = try session.pumpWithFuel(fuel);
         transaction.commit();
         access.commit();
         state.generation = generation;
@@ -1517,7 +1509,6 @@ pub const Resident = struct {
         dropEvidence(state);
         state.dropBoundary();
         state.session.deinit();
-        if (state.backing) |owned| owned.destroy();
         state.expected = null;
         self.live = false;
     }

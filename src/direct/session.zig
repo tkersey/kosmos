@@ -9,7 +9,7 @@ const bindings = @import("../interpreter_v2/activation_frames.zig");
 const runtime_types = @import("../interpreter_v2/runtime_types.zig");
 const preparation = @import("../interpreter_v2/prepared.zig");
 const Values = @import("../interpreter_v2/values.zig").Values;
-const Backing = @import("../interpreter_v2/allocation_budget.zig").Backing;
+const ElementOffsets = @import("../interpreter_v2/element_offsets.zig").ElementOffsets;
 const control = @import("control.zig");
 const unwind = @import("unwind.zig");
 const advance = @import("advance.zig");
@@ -34,9 +34,9 @@ pub const Session = struct {
     flow: data.program_image.Analysis,
     uses: data.traits.Facts,
     value_facts: data.admission.SchemaFacts,
-    backing: ?*Backing,
     store: heap.Store,
     frames: bindings.Frames,
+    offsets: ElementOffsets,
     roots: g.Roots = .{},
     status: g.Status = .active,
     terminal: ?g.NodeRef = null,
@@ -82,6 +82,7 @@ pub const Session = struct {
         }
         pub fn rollback(self: *Transaction) void {
             const session = self.issuer;
+            session.offsets.clear();
             session.frames.rollback(session.store.nodes.items.len);
             session.store.rollback();
             session.roots = self.roots;
@@ -125,14 +126,11 @@ pub const Session = struct {
         return result;
     }
 
-    fn empty(parent: std.mem.Allocator, prepared: *const Prepared) Error!Session {
+    fn empty(allocator: std.mem.Allocator, prepared: *const Prepared) Error!Session {
         try qualification.check(prepared);
         var lease = try prepared.guest.clone();
         errdefer lease.deinit();
         const core = try preparation.live(&lease);
-        const backing = try Backing.forResident(parent);
-        errdefer if (backing) |owned| owned.destroy();
-        const allocator = if (backing) |owned| owned.allocator() else parent;
         var flow = try core.admitted().analysis(allocator);
         errdefer flow.deinit();
         const frames = try bindings.Frames.init(
@@ -149,8 +147,8 @@ pub const Session = struct {
             .uses = core.admitted().traits(),
             .value_facts = core.admitted().schemaFacts(),
             .frames = frames,
-            .backing = backing,
             .store = .{ .allocator = allocator },
+            .offsets = .{ .allocator = allocator },
         };
     }
 
@@ -161,15 +159,11 @@ pub const Session = struct {
     ) Error!Session {
         var result = try empty(allocator, prepared);
         errdefer result.deinit();
-        var incoming = try data.state_image.decodeGraph(result.allocator, checkpoint_bytes);
+        var incoming = try data.state_image.decodeGraph(allocator, checkpoint_bytes);
         var transferred = false;
         defer if (!transferred) incoming.deinit();
         const state = incoming.state;
-        try data.state_admission.validateAdmitted(
-            result.allocator,
-            try result.prepared.admitted(),
-            state,
-        );
+        try data.state_admission.validateAdmitted(allocator, try result.prepared.admitted(), state);
         try result.store.importOwned(&incoming);
         transferred = true;
         try result.restoreFrames(state);
@@ -199,11 +193,11 @@ pub const Session = struct {
             owned.deinit();
             self.allocator.destroy(owned);
         }
+        self.offsets.deinit();
         self.frames.deinit();
         self.store.deinit();
         self.flow.deinit();
         self.prepared.deinit();
-        if (self.backing) |owned| owned.destroy();
         self.* = undefined;
     }
 
@@ -232,7 +226,7 @@ pub const Session = struct {
             .store = &self.store,
             .facts = self.value_facts,
             .traits = self.uses,
-            .index_elements = true,
+            .offsets = &self.offsets,
         };
     }
 

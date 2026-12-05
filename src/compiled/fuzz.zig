@@ -1166,7 +1166,7 @@ const Drive = struct {
     ) !void {
         const actual = self.refusals(session);
         const unmatched = where ++ ": no base run here fails for capacity";
-        const expected = try self.poisonedBase(false) orelse try self.poisonedBase(true) orelse
+        const expected = try self.poisonedBase() orelse
             return self.fail(event, .poisoned, unmatched, context);
         const differs = where ++ ": refusals {any}, the base's {any}";
         if (!std.meta.eql(expected, actual))
@@ -1174,19 +1174,15 @@ const Drive = struct {
         self.tally.poisoned += 1;
     }
 
-    fn poisonedBase(self: *Drive, exhaust: bool) !?Refusals {
+    fn poisonedBase(self: *Drive) !?Refusals {
         for (0..sweep_max) |index| {
             var meter: Meter = .{ .parent = self.allocator };
             var twin = try self.reopen(meter.allocator());
             defer twin.deinit();
             meter.fail_at = meter.requests + index;
-            meter.exhaust = exhaust;
             const settled = settle(Reference{ .session = &twin }, self.chosen.quantum);
-            meter.fail_at = null;
-            meter.exhaust = false;
             if (meter.failures == 0) return null;
-            if (settled == .failure and settled.failure == error.OutOfMemory and twin.poisoned)
-                return self.refusals(&twin);
+            if (settled == .failure and twin.poisoned) return self.refusals(&twin);
         }
         return null;
     }

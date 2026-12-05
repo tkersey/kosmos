@@ -749,8 +749,7 @@ const Simulator = struct {
         };
         var blobs: usize = 0;
         for (session.store.blob_alive.items) |alive| blobs += @intFromBool(alive);
-        const cache = session.store.cache orelse return;
-        if (cache.offsets.positions.count() > blobs * containers_per_blob)
+        if (session.offsets.positions.count() > blobs * containers_per_blob)
             return self.violated(.element_index, "the index outgrew the live containers");
     }
 

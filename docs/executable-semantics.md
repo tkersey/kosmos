@@ -597,33 +597,12 @@ Element access over an encoded collection uses the session's `ElementOffsets`
 index. Its key is the immutable backing blob, the byte offset of the encoded
 container within it and the element schema, and each key holds one position list
 for that live container. The views that pops and slices derive from a container
-share its list. While that list is retained, sequential access decodes each
-element position once. Collection drops the entries of dead blobs and rollback
-clears the index. Checkpoints omit the index and project
+share its list, so each element position is decoded once while its blob lives
+and sequential access is linear in the collection rather than quadratic.
+Collection drops the entries of dead blobs and rollback clears the index; it is
+physical state only and never appears in a checkpoint. Checkpoints project
 encoded values with the session's admitted schema facts and never re-derive them
 from the schema catalog.
-
-When a mandatory working allocation exceeds its byte budget or the backing
-allocator refuses it, Kosmos releases idle element-offset lists and their map
-capacity, both projection tables, and retained base step scratch. A release
-visits the sessions registered with that working allocator. The kernel uses
-one working budget for all residents, including parked ones. Native residents
-created with an ordinary caller allocator each have their own release domain.
-An index being filled or traversed and scratch in use by a step stay live.
-If release frees storage, the allocator recomputes demand and tries that same
-allocation once. Optional index and projection fills may be skipped.
-The store allocates its cache record on first use and keeps that record until
-destruction. A store that uses no caches pays no registration bytes.
-
-A byte-quota refusal occurs before the backing allocator sees the request.
-A backing refusal has already consumed one call to that allocator. A native
-allocator that denies a particular call number can therefore distinguish an
-automatic retry from release forced before the first call.
-
-Release allocates no memory and performs no graph collection. Blob payloads
-formerly retained by a projection can remain live until ordinary collection.
-If the remaining working storage or physical backing is insufficient, the
-request can still refuse. The allocator performs no guest work or publication.
 
 The direct realization has no outer execution. A successful `beginAdvance`,
 `pump`, `publishCapsule`, `runtimeBinding` or `runtimeObservation` moves the

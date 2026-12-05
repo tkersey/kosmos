@@ -201,8 +201,6 @@ const Reviewed = struct { file: []const u8, function: []const u8 };
 const reviewed = [_]Reviewed{
     .{ .file = "repr.zig", .function = "allocator" },
     .{ .file = "allocation_budget.zig", .function = "allocator" },
-    .{ .file = "allocation_budget.zig", .function = "fromAllocator" },
-    .{ .file = "allocation_budget.zig", .function = "view" },
     .{ .file = "profile.zig", .function = "admit" },
     .{ .file = "activation_slots.zig", .function = "packedGrowthFailure" },
     .{ .file = "frame_layouts.zig", .function = "allocationAttempt" },
