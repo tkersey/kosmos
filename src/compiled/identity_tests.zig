@@ -70,15 +70,15 @@ fn expectHex(expected: *const [64]u8, digest: [32]u8) !void {
 test "the core and compiler digests are Kosmos 10.0.0's on every target" {
     const packaged = @import("../semantic_packaged.zig");
     const core = source_identity.digest();
-    try expectHex("8bb83e3d3b675720b8f16a8478e9b574e0fa5e55b26f3132d1e07eb25f182908", core);
+    try expectHex("42edb37803d63d732632d860a28f43575cf9bab56d99eedc6a744c032de29431", core);
     var artifact: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(packaged.bytes, &artifact, .{});
-    try expectHex("026fa841454a25207f13129e6ffcc9d00957f2a93e10d1c7b6e6c7263f4225cc", artifact);
+    try expectHex("d8398d71312f65841c1986a4746c3ae6d477937f8697ecdeae49b9b1a9814fca", artifact);
     const horos = @import("compiler_options").horos_package;
     try std.testing.expectEqualStrings(
         "horos-9.0.0-flclaAocYACbKaGyQz0Nmq36XpoBbGXdrnAUegDZPnyg",
         horos,
     );
     const compiler = identity.over(core, &identity.embedded, horos, "");
-    try expectHex("8af9a05f77e8c5f8897d936fd21741cf0a63f46f19943a3c93d051b4515e3436", compiler);
+    try expectHex("e9d3848de72ea5a81a5eceff22facb2a32c21067dbf051f8817cfd0ad127f8ac", compiler);
 }
