@@ -19,7 +19,6 @@ export class Kernel {
   static async create() { return new Kernel(); }
   setLimits() { this.#print = 0n; }
   attachOwner() { this.#print = 0n; }
-  metered() { return null; }
   refusal() { return ""; }
   usage() { return {}; }
   fingerprint() { return this.#print; }

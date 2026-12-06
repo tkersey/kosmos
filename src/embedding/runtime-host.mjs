@@ -5,15 +5,14 @@ import { copyBytes, hex, u64 } from "./wire.mjs";
 
 const operations = {
   prepare: [["guest", "artifact"], []],
-  start: [["prepared"], ["initialArgs", "allowance"]],
-  restore: [["prepared", "state"], ["allowance"]],
-  drive: [["session"], ["control", "value", "quantum", "checkpoint", "allowance"]],
-  checkpoint: [["session"], ["transfer", "allowance"]],
+  start: [["prepared"], ["initialArgs"]],
+  restore: [["prepared", "state"], []],
+  drive: [["session"], ["control", "value", "quantum", "checkpoint"]],
+  checkpoint: [["session"], ["transfer"]],
   close: [["session"], []],
   discard: [["session"], []],
   release: [["prepared"], []],
   runtimeInfo: [["handle"], []],
-  metered: [["session"], []],
   replay: [["prepared", "record"], ["budget"]],
 };
 
@@ -79,9 +78,9 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     return { id: null, session: null, turns: 0, open: new Map(), blocked: 0, children: [], records: [], head: 0, failedAt: null, failure: null };
   }
 
-  function retain(token, identity, meter = null, line = descent()) {
+  function retain(token, identity, line = descent()) {
     const id = crypto.randomUUID();
-    const entry = { id, token, identity, meter, busy: false, pending: null, line, hold: null, failure: null };
+    const entry = { id, token, identity, busy: false, pending: null, line, hold: null, failure: null };
     line.session = entry;
     handles.set(id, entry);
     return id;
@@ -155,11 +154,9 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
   }
 
   function recorded(entry, operation) {
-    return charged(entry, () => {
-      const output = operation();
-      if (tracking(entry.line)) remember(entry, kernel.fingerprint());
-      return output;
-    });
+    const output = operation();
+    if (tracking(entry.line)) remember(entry, kernel.fingerprint());
+    return output;
   }
 
   function attempt(sequence, turn, line, pair) {
@@ -225,14 +222,6 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
     return entry;
   }
 
-  function charged(entry, operation) {
-    try {
-      return operation();
-    } finally {
-      entry.meter = kernel.metered();
-    }
-  }
-
   async function admit(request) {
     const guest = copyBytes(request.guest);
     const artifact = copyBytes(request.artifact);
@@ -265,10 +254,10 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
 
   function restore(request) {
     const { token, identity } = lookup(request.prepared, "prepared");
-    const session = kernel.restore(token, request.state, request);
+    const session = kernel.restore(token, request.state);
     const records = lineage.size === 0 ? [] : matching(kernel.fingerprint());
     const line = descent();
-    const id = retain(session, identity, kernel.metered(), line);
+    const id = retain(session, identity, line);
     for (const record of records) {
       if (failed(record)) {
         doomed.add(line.session);
@@ -363,7 +352,7 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
   }
 
   async function drive(entry, request) {
-    if (!capture) return charged(entry, () => kernel.drive(entry.token, request));
+    if (!capture) return kernel.drive(entry.token, request);
     if (request.value !== undefined && typeof request.value !== "string") request.value = copyBytes(request.value);
     entry.busy = true;
     try {
@@ -390,11 +379,8 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
       line.open.set(line.turns, attempt(key.sequence, line.turns, line, pairText(turn.pair)));
       entry.pending = turn;
       try {
-        turn.output = charged(entry, () => {
-          const output = kernel.drive(entry.token, request);
-          turn.print = kernel.fingerprint();
-          return output;
-        });
+        turn.output = kernel.drive(entry.token, request);
+        turn.print = kernel.fingerprint();
       } catch (error) {
         turn.error = error;
       }
@@ -412,13 +398,11 @@ async function create({ kernel: { bytes, sha256: expectedSha256 }, approve, owne
         return prepare(request);
       case "runtimeInfo":
         return kernel.runtimeInfo(lookup(request.handle).token);
-      case "metered":
-        return lookup(request.session, "session").meter;
       case "replay":
         return kernel.replayBytes(lookup(request.prepared, "prepared").token, request.record, request.budget);
       case "start": {
         const { token, identity } = lookup(request.prepared, "prepared");
-        return retain(kernel.start(token, request.initialArgs, request), identity, kernel.metered());
+        return retain(kernel.start(token, request.initialArgs), identity);
       }
       case "restore":
         return restore(request);

@@ -51,7 +51,7 @@ test('static ABI admission accepts the exact interface and rejects altered types
   assert.deepEqual(privateTable.tables, [{ type: 'funcref', minimum: 1, maximum: null }]);
   assert.equal(privateTable.elementSegments, 1);
   assert.equal(admitted.importCount, 0);
-  assert.equal(admitted.exportCount, 38);
+  assert.equal(admitted.exportCount, 35);
   for(const change of [{wrongType:true},{extraExport:true},{missingExport:true},{imports:true},{start:true},{shared:true},
     {table:'imported'},{table:'exported'},{maximumPages:4097},
     {rename:(name)=>name==='memory'?'\uFEFFmemory':name},

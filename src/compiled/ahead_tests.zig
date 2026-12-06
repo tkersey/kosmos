@@ -108,7 +108,6 @@ const Lockstep = struct {
     quantum: u64,
     rows: ?Rows,
     budget: ?u64 = null,
-    cut_grant: ?u64 = null,
     stops: ?*Stops = null,
     replied: usize = 0,
     observed: bool = false,
@@ -161,19 +160,9 @@ const Lockstep = struct {
                 continue;
             }
             try self.events(&left, &right);
-            if (self.cut_grant) |grant| if (left == .event) try self.probe(grant);
             return;
         }
         return error.Runaway;
-    }
-
-    fn probe(self: *Lockstep, grant: u64) !void {
-        for ([_]*driver.Driver{ &self.fixed, &self.tier }) |owner| {
-            var fuel: lineage_root.Fuel = .init(grant);
-            const bytes = owner.checkpointWithFuel(a, &fuel) catch continue;
-            a.free(bytes);
-        }
-        if (self.stops) |stops| try stops.settled();
     }
 
     fn events(_: *Lockstep, left: *driver.Pump, right: *driver.Pump) !void {
@@ -236,23 +225,20 @@ const Lockstep = struct {
     }
 };
 
-const Grants = struct { pump: ?u64 = null, cut: ?u64 = null };
-
 fn drive(shared: *const core.Prepared, quantum: u64, rows: bool) !Lockstep {
-    return driveWith(shared, quantum, rows, .{}, null);
+    return driveWith(shared, quantum, rows, null, null);
 }
 
 fn driveWith(
     shared: *const core.Prepared,
     quantum: u64,
     rows: bool,
-    grants: Grants,
+    budget: ?u64,
     stops: ?*Stops,
 ) !Lockstep {
     var lockstep = try Lockstep.init(shared, quantum, rows);
     errdefer lockstep.deinit();
-    lockstep.budget = grants.pump;
-    lockstep.cut_grant = grants.cut;
+    lockstep.budget = budget;
     lockstep.stops = stops;
     try lockstep.pump();
     for (0..w6.exchanges_max * 64) |_| {
@@ -514,7 +500,7 @@ test "W6 on ahead-of-time code makes no code allocator request and T's resident 
     try std.testing.expectEqual(meters[0].peak, meters[1].peak);
 }
 
-test "finite W6 publication and projection grants meter exactly under ahead-of-time code" {
+test "W6 publication and projection work match base under ahead-of-time code" {
     try metering.matchedPublication(a, identity.ahead(identity.digest()));
 }
 
@@ -638,7 +624,7 @@ fn observed(machine: *const engine.Engine, err: engine.Error) void {
     };
 }
 
-test "W6 fuel stops in both roles leave T's rows at a resumable block under small grants" {
+test "W6 pump stops leave T's rows at a resumable block under small slices" {
     var shared = try prepared();
     defer shared.deinit();
     var stops = try Stops.init(shared.plan.?.code.?);
@@ -647,19 +633,13 @@ test "W6 fuel stops in both roles leave T's rows at a resumable block under smal
     defer watching = null;
     engine.Test.stopped = observed;
     defer engine.Test.stopped = null;
-    for ([_]u64{ 1, 2, 3, 7, 64, 65, 1000 }) |grant| {
-        var pumped = try driveWith(&shared, w6.quantum, false, .{ .pump = grant }, &stops);
+    for ([_]u64{ 1, 2, 3, 7, 64, 65, 1000 }) |slice| {
+        var pumped = try driveWith(&shared, w6.quantum, false, slice, &stops);
         defer pumped.deinit();
-        var cut = try driveWith(&shared, w6.quantum, false, .{ .cut = grant }, &stops);
-        defer cut.deinit();
     }
-    std.debug.print("W6 fuel stops: main {d}, projector {d}, {d} slots\n", .{
-        stops.counts[0],
-        stops.counts[1],
-        stops.slots,
-    });
+    std.debug.print("W6 pump stops: {d}, {d} slots\n", .{ stops.counts[0], stops.slots });
     try std.testing.expect(stops.counts[0] > 0);
-    try std.testing.expect(stops.counts[1] > 0);
+    try std.testing.expectEqual(0, stops.counts[1]);
 }
 
 test "a plan compares the faults and stops of unreachable blocks" {

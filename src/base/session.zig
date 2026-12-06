@@ -598,6 +598,20 @@ pub const Session = struct {
     ) Error!data.state_image.Serialization {
         if (self.poisoned) return error.InvalidState;
         if (self.statistics) |statistics| statistics.state_projections +|= 1;
+        return self.serializeReached(working, destination, hasher);
+    }
+
+    pub fn stateLength(self: *Session) Error!u64 {
+        if (self.poisoned) return error.InvalidState;
+        return (try self.serializeReached(self.allocator, .none, null)).length;
+    }
+
+    fn serializeReached(
+        self: *Session,
+        working: std.mem.Allocator,
+        destination: data.state_image.Destination,
+        hasher: ?*std.crypto.hash.sha2.Sha256,
+    ) Error!data.state_image.Serialization {
         var scratch = std.heap.ArenaAllocator.init(working);
         defer scratch.deinit();
         var reached = try self.reachable(scratch.allocator(), working);

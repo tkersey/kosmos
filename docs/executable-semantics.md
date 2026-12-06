@@ -697,12 +697,14 @@ release of a held request.
 Consecutive armed attempts can reuse the preceding end's canonical checkpoint bytes
 while the resident gate preserves the outer state, with all other start fields read live.
 `advanceReplay` returns a cumulative transition count and an optional verdict.
-A positive grant admits one trial when a step remains. Each additional trial
-in that advance must fit the remaining grant. Zero-work steps each
-consume one unit of scheduling fuel. The maximum base transitions in one
-advance is the larger of its fuel and `nextReplayWork`. Fuel one admits at most
-one trial. If the estimated work runs out before the original grant, the job
-returns to the step boundary and grows the trial allowance. The next slice can
+A positive budget admits one trial when a step remains. Each additional trial
+in that advance must fit the remaining budget. Zero-work steps each
+consume one unit of the budget. The maximum base transitions in one
+advance is the larger of its budget and `nextReplayWork`. A budget of one admits
+at most one trial. Replay rebuilds each step's bound exactly: a pump step runs
+its recorded slice and any other step the Kosmos call bound of the restored
+state at that step. If the estimated work runs out before that bound, the job
+returns to the step boundary and doubles the trial estimate. The next slice can
 continue from that boundary. The cumulative work counts completed record steps.
 The slice transition count includes interrupted trials. CPU time for decoding,
 hashing, allocation, restoration and individual transitions varies with the input.
@@ -711,8 +713,8 @@ Replay can return what it measured. `advanceReplay` takes optional caller storag
 for `Measured` records and `replay` takes an optional allocator. Each completed
 non-physical step writes one record before Kosmos compares it, and the comparison
 reads that record, so a mismatch at step k returns exactly the operand that
-disagreed. A record holds the step index, its captured grant, the measured base
-work, the result digests and, for a publication, the outcome kind read from the
+disagreed. A record holds the step index, the slice of a pump step, the measured
+base work, the result digests and, for a publication, the outcome kind read from the
 head of the bytes whose digest is the outcome. Refusal names are static error
 names and outlive the job. Captured physical steps and abandoned trials give no
 record. A call stops at a step boundary when its storage is full; storage of at
@@ -734,7 +736,7 @@ After an advance returns a verdict or an operational error, only abandonment is
 permitted. To retry an operational error, restore the last settled cursor or
 open the original record again.
 
-The wasm kernel emits `kosmos.certification/4`. Its record can cross to a native
+The wasm kernel emits `kosmos.certification/5`. Its record can cross to a native
 host that admits the same guest and KAR and replays on that interpreter's base
 executor. Every record names the artifact digest of the interpreter that ran the
 turn, and a pair, when present, must name the same artifact. Agreement retains
@@ -742,9 +744,10 @@ the producing compiler and code digests and its compiled segment count. A
 disagreement on a turn that ran on base is a mismatch naming no pair, which
 cannot fence. An incomplete verdict for origin means the replaying interpreter
 is not the record's artifact, whether or not the turn ran compiled. Both hosts
-encode the same 130-byte verdict. `kosmos.certification/3` records named their
+encode the same 130-byte verdict. `kosmos.certification/4` records carried the
+host's allowance for each step, `kosmos.certification/3` records named their
 interpreter only through the pair, and the older `kosmos.certification/2` layout
-used an optional digest for the end; both are refused. Route by the record's
+used an optional digest for the end; all are refused. Route by the record's
 leading contract string before selecting a reader.
 
 Build the native peer with `zig build build-rewrite-tool`. Run
@@ -901,12 +904,23 @@ with each other, and persist the guest work of a publication or of the cut event
 of the same advance. A host that compares these counters between two runs must
 drive both in one form. The driving-mode matrix pins both forms' counters.
 
-Authored execution requires a finite base-transition allowance for each executing
-Host call. The guest quantum can be unbounded. Metered calls return `result` and
-`remaining` together, including on failure. A caller can pass the remainder to the
-next call. A failed transactional publication retains its predecessor and charges
-the base transitions already executed. `pump` and `pumpExperiment` can suspend
-at a finite prefix and resume under a new allowance.
+No Host call takes a base-transition allowance. Kosmos bounds every call on an
+authored root that cannot pause at `authoredCallLimit(bytes)`, 2^22 + 1024 × bytes
+base transitions. `bytes` is the length of the call's input for start, restore and
+restoreCapsule, and the canonical length of the resident's outer state when the
+call begins for every other call; replay derives the same bound from the same
+state. Bookkeeping grows with that state (realize, the costliest, measured about
+58 base transitions per outer byte), so the bound scales with it and still stops
+a looping helper. A call that reaches its bound fails with `Limit`. A failed
+transactional call retains its predecessor and charges the base transitions
+already executed. Internal steps of one call share its bound. Packaged and built
+roots are unbounded. `pump` and `pumpExperiment` run exactly the host's slice,
+never refuse for budget and resume on the next call, so pumped guest work is
+never bounded. A one-shot `publish` with a nonzero quantum runs its guest steps
+inside the call, so its guest work counts against the bound.
+`Diagnostics.statistics` reports `call_transitions` and `peak_call_transitions`,
+the sum and largest base work of the resident's Host calls, outside the stable
+contract.
 
 ## Two checkpoint levels
 

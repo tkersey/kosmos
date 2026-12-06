@@ -13,7 +13,6 @@ const release = @embedFile("../../test/direct/release-9.3.0/semantic-core.kar");
 const guest = @embedFile("../../test/direct/release-9.3.0/loop.bpi3");
 const input = std.mem.toBytes(std.mem.nativeToLittle(u64, 37));
 const publications_max = 4096;
-const grant: u64 = 1 << 40;
 
 fn blob(out: *std.ArrayList(u8), bytes: []const u8) !void {
     var length: [8]u8 = undefined;
@@ -37,7 +36,7 @@ fn transcript(fenced: bool, quantum: u64, out: *std.ArrayList(u8)) !void {
         .compiler = fixed,
         .code = @splat(0),
     });
-    const resident = try host.start(prepared, a, &input, grant).result;
+    const resident = try host.start(prepared, a, &input);
     defer host.discardResident(resident) catch @panic("plain resident");
     const executing = (try Certification.executing(host, resident)) orelse
         return error.MissingPair;
@@ -48,8 +47,7 @@ fn transcript(fenced: bool, quantum: u64, out: *std.ArrayList(u8)) !void {
         const published = try host.publish(resident, .{ .encoded = a }, control, .{
             .quantum = quantum,
             .checkpoint = .receipt,
-            .base_transitions = grant,
-        }).result;
+        });
         defer a.free(published.outcome.encoded);
         defer if (published.checkpoint) |receipt| a.free(receipt.state);
         const receipt = published.checkpoint orelse return error.MissingReceipt;

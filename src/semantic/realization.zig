@@ -166,19 +166,18 @@ fn served(
         .base => return null,
         .compiled => |*session| session,
     };
-    var work: compiled.Session.ProjectionWork = .{ .grant = fuel.remaining };
-    defer work.release(session);
-    const args = .{ a, session, selected, guest, &work };
+    if (fuel.bounded()) return null;
+    var transitions: u64 = 0;
+    const args = .{ a, session, selected, guest, &transitions };
     const attempt = repr.decide(.cut, compiledCut, args) catch |err| {
-        fuel.burn(work.transitions);
+        fuel.burn(transitions);
         return err;
     };
     if (attempt == .done) if (attempt.done) |cut| {
-        fuel.burn(work.transitions);
+        fuel.burn(transitions);
         return cut;
     };
-    session.discarded_transitions +|= work.transitions;
-    if (attempt == .refused) try work.retry(session, attempt.refused);
+    session.discarded_transitions +|= transitions;
     return null;
 }
 
@@ -187,7 +186,7 @@ fn compiledCut(
     session: *compiled.Session,
     selected: trusted.View,
     guest: Guest,
-    work: *compiled.Session.ProjectionWork,
+    transitions: *u64,
 ) !?data.state_image.Owned {
     var metered: repr.Metered = .{ .parent = owner };
     const a = metered.allocator();
@@ -222,7 +221,7 @@ fn compiledCut(
     var projected: std.ArrayList(u8) = .empty;
     defer projected.deinit(a);
     const native: repr.Native = .{ .word = machine, .schema = machine_schema, .owned = false };
-    if (try session.project(a, native, &projected, work) != .projected) return null;
+    if (try session.project(a, native, &projected, transitions) != .projected) return null;
     var canonical = try admitProjection(a, guest.admitted, projected.items);
     session.cuts += 1;
     canonical.arena.child_allocator = owner;

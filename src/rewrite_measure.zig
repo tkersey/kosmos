@@ -170,15 +170,15 @@ const Run = struct {
 
     fn open(self: Run, checkpoint: ?[]const u8) !boundary.Resident {
         if (checkpoint == null and !self.restore)
-            return self.host.start(self.prepared, self.a, self.initial, null).result;
+            return self.host.start(self.prepared, self.a, self.initial);
         const state = checkpoint orelse self.initial;
-        return self.host.restore(self.prepared, self.a, state, boundary.packaged_root, null).result;
+        return self.host.restore(self.prepared, self.a, state, boundary.packaged_root);
     }
 
     fn startingCheckpoint(self: Run) ![]u8 {
         const resident = try self.open(null);
         defer self.host.discardResident(resident) catch @panic("benchmark checkpoint resident");
-        const rooted = try self.host.checkpoint(resident, self.a, null).result;
+        const rooted = try self.host.checkpoint(resident, self.a);
         errdefer self.a.free(rooted.state);
         if (self.restore and !std.mem.eql(u8, rooted.state, self.initial))
             return error.StartingCheckpointMismatch;
@@ -206,7 +206,7 @@ const Run = struct {
             .{ .encoded = self.a },
             replies.control,
             .{ .quantum = self.quantum, .checkpoint = .inline_state },
-        ).result;
+        );
         defer self.a.free(publication.outcome.encoded);
         if (publication.evidence) |sealed| self.a.free(sealed.record);
         if (armed and publication.evidence == null) return error.MissingEvidence;

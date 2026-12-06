@@ -52,16 +52,7 @@ pub fn fingerprint(bytes: []const u8) u64 {
 
 pub const Call = struct {
     objects: std.mem.Allocator,
-    allowance: ?u64,
-    remaining: ?u64 = null,
-    work: u64 = 0,
     checkpoint: ?[]const u8 = null,
-
-    fn take(self: *Call, metered: anytype) @TypeOf(metered.result) {
-        self.remaining = metered.remaining;
-        self.work = metered.work;
-        return metered.result;
-    }
 };
 
 pub const Staged = struct {
@@ -137,9 +128,8 @@ pub const Operations = struct {
         prepared: kosmos.Prepared,
         allocator: std.mem.Allocator,
         input: []const u8,
-        call: *Call,
     ) kosmos.Error!kosmos.Resident {
-        return call.take(host.start(prepared, allocator, input, call.allowance));
+        return host.start(prepared, allocator, input);
     }
 
     pub fn restore(
@@ -150,8 +140,7 @@ pub const Operations = struct {
         call: *Call,
     ) kosmos.Error!kosmos.Resident {
         const producer = kosmos.packaged_root;
-        const restored = host.restore(prepared, allocator, state, producer, call.allowance);
-        const resident = try call.take(restored);
+        const resident = try host.restore(prepared, allocator, state, producer);
         call.checkpoint = state;
         return resident;
     }
@@ -162,7 +151,7 @@ pub const Operations = struct {
         output: std.mem.Allocator,
         call: *Call,
     ) kosmos.Error![]u8 {
-        const published = try call.take(host.checkpoint(resident, output, call.allowance));
+        const published = try host.checkpoint(resident, output);
         call.checkpoint = published.state;
         return published.state;
     }
@@ -173,7 +162,7 @@ pub const Operations = struct {
         output: std.mem.Allocator,
         call: *Call,
     ) kosmos.Error![]u8 {
-        const published = try call.take(host.takeCheckpoint(resident, output, call.allowance));
+        const published = try host.takeCheckpoint(resident, output);
         call.checkpoint = published.state;
         return published.state;
     }
@@ -186,12 +175,11 @@ pub const Operations = struct {
         options: Drive,
         call: *Call,
     ) ![]u8 {
-        const published = try call.take(host.publish(resident, .{ .encoded = output }, control, .{
+        const published = try host.publish(resident, .{ .encoded = output }, control, .{
             .quantum = options.quantum,
             .checkpoint = if (options.checkpoint) .inline_state else .none,
-            .base_transitions = call.allowance,
             .evidence = .held,
-        }));
+        });
         const encoded = published.outcome.encoded;
         call.checkpoint = outcomeCheckpoint(encoded);
         return encoded;
@@ -268,7 +256,6 @@ pub const Operations = struct {
             measure,
         );
         defer if (replayed.measurement) |*owned| owned.release(objects);
-        call.work = replayed.work;
         const verdict = try encodeVerdict(output, replayed.verdict);
         const measured = replayed.measurement orelse return verdict;
         defer output.free(verdict);
@@ -367,10 +354,10 @@ fn refusalName(result: Certification.Result) []const u8 {
 
 fn encodeMeasured(bytes: []u8, record: *const Certification.Measured) usize {
     std.mem.writeInt(u64, bytes[0..8], record.step, .little);
-    std.mem.writeInt(u64, bytes[8..16], record.grant orelse 0, .little);
+    std.mem.writeInt(u64, bytes[8..16], record.slice orelse 0, .little);
     std.mem.writeInt(u64, bytes[16..24], record.work, .little);
     bytes[32] = @backingInt(std.meta.activeTag(record.result));
-    bytes[34] = @intFromBool(record.grant != null);
+    bytes[34] = @intFromBool(record.slice != null);
     switch (record.result) {
         .refused, .begun => {},
         .physical => unreachable,

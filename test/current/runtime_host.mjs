@@ -6,7 +6,6 @@ import { isMainThread, workerData } from "node:worker_threads";
 
 const limits = { input: 2 << 20, working: 144 << 20, output: 2 << 20 };
 const initialArgs = Uint8Array.of(30, 0, 0, 0, 0, 0, 0, 0);
-const allowance = 1n << 40n;
 const owner = 5n;
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 const pairBytes = pair => new Uint8Array(Buffer.from(pair.artifact + pair.compiler + pair.code, "hex"));
@@ -40,7 +39,6 @@ export async function runRecursive(kosmos, kernel, fields, issuer, peer) {
     return runtimeSha256;
   };
   const outcomes = [];
-  const meters = [];
   let compiled = 0n, records = 0, lastSequence = -1n, replay, replayPrepared;
   if (issuer !== undefined) {
     replay = await kosmos.Kernel.create({ bytes: kernel.bytes, expectedSha256: kernel.sha256 });
@@ -56,7 +54,7 @@ export async function runRecursive(kosmos, kernel, fields, issuer, peer) {
     lastSequence = event.key.sequence;
     assert.deepEqual(event.pair, executing.pair);
     assert.ok(event.record.byteLength > 0);
-    assert.equal(kosmos.recordContract(event.record), "kosmos.certification/4");
+    assert.equal(kosmos.recordContract(event.record), "kosmos.certification/5");
     const bytes = replay.replayBytes(replayPrepared, event.record);
     if (peer) peer.compare(String(event.key.sequence), event, bytes);
     const verdict = kosmos.decodeVerdict(bytes);
@@ -72,17 +70,13 @@ export async function runRecursive(kosmos, kernel, fields, issuer, peer) {
   const host = await kosmos.RuntimeHost.create({ kernel, limits, approve, ...capture });
   const prepared = await host.handle({ op: "prepare", ...fields });
   const planned = await host.handle({ op: "runtimeInfo", handle: prepared });
-  const session = await host.handle({ op: "start", prepared, initialArgs, allowance });
+  const session = await host.handle({ op: "start", prepared, initialArgs });
   executing = await host.handle({ op: "runtimeInfo", handle: session });
   await host.handle({ op: "release", prepared });
   let kind;
   do {
     assert.ok(outcomes.length < 4096);
-    const bytes = await host.handle({ op: "drive", session, quantum: 7, allowance, checkpoint: true });
-    const meter = await host.handle({ op: "metered", session });
-    assert.ok(meter.work > 0n);
-    assert.equal(meter.remainder + meter.work, allowance);
-    meters.push(meter.work);
+    const bytes = await host.handle({ op: "drive", session, quantum: 7, checkpoint: true });
     outcomes.push(bytes);
     if (issuer !== undefined) assert.equal(records, outcomes.length);
     kind = kosmos.decodeOutcome(bytes).kind;
@@ -90,7 +84,7 @@ export async function runRecursive(kosmos, kernel, fields, issuer, peer) {
   assert.equal(kind, "completed");
   await host.handle({ op: "close", session });
   if (replay) replay.releasePrepared(replayPrepared);
-  return { planned, executing, compiled, outcomes, meters, records };
+  return { planned, executing, compiled, outcomes, records };
 }
 
 function checkCompiled(run) {
@@ -251,7 +245,6 @@ export async function checkRewritten(kosmos, kernel, directory, guest, resource,
   assert.equal(base.executing.executor, "base");
   assert.equal(base.compiled, 0n);
   assert.deepEqual(base.outcomes, first.outcomes);
-  assert.deepEqual(base.meters, first.meters);
   await checkFence(kosmos, kernel, c1);
   await checkFencedCapture(kosmos, kernel, c1);
   const { checkCapture } = await import("./runtime_host_capture.mjs");

@@ -35,7 +35,7 @@ fn loopInitialize(definition: *compiler.SourceDefinition) !void {
     try selfLoop(&definition.builder, life.initialize);
 }
 
-test "authored initialization obeys the Host base transition allowance" {
+test "a looping authored initialization is refused at the Kosmos call bound" {
     const image = try askImage();
     defer a.free(image);
     var root = try roots.compileEdited(loopInitialize);
@@ -193,7 +193,40 @@ fn reply(resident: *facade.Resident) ![]u8 {
     });
 }
 
-test "unfueled entries refuse an authored root before any work and build roots need no fuel" {
+test "Host calls on an authored root need no allowance and stay within the Kosmos bound" {
+    const image = try askImage();
+    defer a.free(image);
+    var root = try roots.compileEdited(unchanged);
+    defer root.deinit();
+    try @import("semantic_root_host_tests.zig").expectWithinBound(&root, image);
+}
+
+test "a looping authored projector is refused at the Kosmos call bound" {
+    const metering = @import("compiled/metering.zig");
+    const bytes = try metering.loopingProjector(a);
+    defer a.free(bytes);
+    const refusal = try metering.authoredRefusal(a, bytes);
+    try std.testing.expectEqual(refusal.bound, refusal.work);
+    try std.testing.expect(refusal.bound > lineage_root.authored_call_base);
+}
+
+test "pumping a looping authored advance never refuses for budget" {
+    const image = try askImage();
+    defer a.free(image);
+    var root = try roots.compileEdited(loopAdvance);
+    defer root.deinit();
+    try @import("semantic_root_host_tests.zig").expectPumpUnbounded(&root, image);
+}
+
+test "a packaged root runs one call past the authored bound" {
+    const image = try spinImage();
+    defer a.free(image);
+    const count = std.mem.toBytes(@as(u64, 1 << 40));
+    const host_tests = @import("semantic_root_host_tests.zig");
+    try host_tests.expectPackagedUnbounded(image, &count, 1 << 17);
+}
+
+test "unfueled internal entries refuse an authored root and build roots need no fuel" {
     const image = try askImage();
     defer a.free(image);
     var root = try roots.compileEdited(unchanged);
@@ -203,7 +236,6 @@ test "unfueled entries refuse an authored root before any work and build roots n
     try std.testing.expectError(error.FuelRequired, facade.Resident.start(a, &prepared, &input));
     var resident = try parkedResident(&prepared);
     defer resident.discard();
-    try @import("semantic_root_host_tests.zig").expectDebit(&root, image);
     var witness = try Witness.take(&resident);
     try std.testing.expectError(error.FuelRequired, resident.drive(a, .none, .{ .quantum = 1 }));
     try std.testing.expectError(error.FuelRequired, resident.checkpoint(a));
@@ -630,6 +662,22 @@ pub fn deepImage() ![]u8 {
         ),
     ));
     try b.define(entry, try e.call(deep, &.{try e.param(entry, 0)}));
+    return support.encode(b.module(entry, e.unit));
+}
+
+fn spinImage() ![]u8 {
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const entry = try b.declare(&.{e.integer}, e.integer, &.{}, &.{});
+    const spin = try b.declare(&.{e.integer}, e.integer, &.{}, &.{});
+    const count = try e.param(spin, 0);
+    try b.define(spin, try e.when(
+        try e.binary(.equal, count, e.zero),
+        try b.pure(count),
+        try e.call(spin, &.{try e.binary(.integer_sub, count, e.one)}),
+    ));
+    try b.define(entry, try e.call(spin, &.{try e.param(entry, 0)}));
     return support.encode(b.module(entry, e.unit));
 }
 

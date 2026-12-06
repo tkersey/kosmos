@@ -14,4 +14,4 @@ const pointer = handoff_buffer(packet.length);
 assert.notEqual(pointer, 0);
 new Uint8Array(memory.buffer, pointer, packet.length).set(packet);
 check(receive_handoff(pointer, packet.length));
-console.log("Finite wasm32 publication and native-to-wasm32 mid-operation handoff passed");
+console.log("wasm32 publication parity, native-to-wasm32 handoff and authored refusal parity passed");

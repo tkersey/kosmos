@@ -136,6 +136,7 @@ pub const Execution = struct {
         const selected = try admit(prepared);
         if (@TypeOf(root) != void and !lineage_root.same(root, prepared.root))
             return error.RootMismatch;
+        std.debug.assert(prepared.root != .authored or selected == .core);
         switch (selected) {
             .core => return .{
                 .allocator = allocator,

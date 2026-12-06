@@ -8,7 +8,7 @@ const authority = Symbol("admitted kernel");
 const empty = new Uint8Array();
 
 export class Kernel {
-  #guest; #module; #identity; #tokens = new WeakMap(); #meter = null;
+  #guest; #module; #identity; #tokens = new WeakMap();
   static async create({ bytes, expectedSha256, instanceId }) {
     const module = await compileKernelWasm(bytes, expectedSha256);
     const instance = await WebAssembly.instantiate(module, {});
@@ -41,7 +41,6 @@ export class Kernel {
     });
   }
   #stage(bytes) {
-    this.#meter = null;
     const owned = copyBytes(bytes);
     this.#status(this.#guest.world_prepare_input(this.#identity, BigInt(owned.length)));
     wasmRange(this.#guest.memory, this.#guest.world_input_ptr(), BigInt(owned.length), "input").set(owned);
@@ -59,30 +58,17 @@ export class Kernel {
     if (!entry || !entry.live || entry.kind !== kind) throw kosmosError("WORLD_HANDLE_INVALID", "Handle is released or belongs to another kernel");
     return entry;
   }
-  #allow(allowance) {
-    this.#meter = null;
-    if (allowance === null || allowance === undefined) return;
-    this.#status(this.#guest.world_prepare_allowance(this.#identity, u64(allowance)));
-  }
-  #metering(call) {
-    this.#meter = null;
-    try {
-      return call();
-    } finally {
-      this.#meter = Object.freeze({ remainder: this.#guest.world_remainder(), work: this.#guest.world_work() });
-    }
-  }
   #call(name, values) {
     const roles = KERNEL_ROLES[name];
     if (roles.length !== Object.keys(values).length || !roles.every(role => Object.hasOwn(values, role))) throw new TypeError(`${name} roles differ from the ABI table`);
-    this.#status(this.#metering(() => this.#guest[name](...roles.map(role => values[role]))));
+    this.#status(this.#guest[name](...roles.map(role => values[role])));
   }
   setLimits({ input, working, output }) {
     this.#status(this.#guest.world_set_limits(this.#identity, u64(input), u64(working), u64(output)));
   }
   invoke(command) {
     const length = this.#stage(command);
-    this.#status(this.#metering(() => this.#guest.world_invoke(this.#identity, length)));
+    this.#status(this.#guest.world_invoke(this.#identity, length));
     return this.#bytes();
   }
   prepare(image) {
@@ -95,15 +81,13 @@ export class Kernel {
     this.#call("world_release_prepared", { instance: this.#identity, prepared: entry.handle });
     entry.live = false;
   }
-  start(token, args = empty, { allowance = null } = {}) {
+  start(token, args = empty) {
     const entry = this.#handle(token, "prepared"), length = this.#stage(args);
-    this.#allow(allowance);
     this.#call("world_start", { instance: this.#identity, prepared: entry.handle, input: length });
     return this.#token("session", this.#guest.world_handle());
   }
-  restore(token, state, { allowance = null } = {}) {
+  restore(token, state) {
     const entry = this.#handle(token, "prepared"), length = this.#stage(state);
-    this.#allow(allowance);
     this.#call("world_restore", { instance: this.#identity, prepared: entry.handle, input: length });
     return this.#token("session", this.#guest.world_handle());
   }
@@ -172,13 +156,10 @@ export class Kernel {
     const length = this.#stage(owned);
     this.#call("world_fence", { instance: this.#identity, input: length });
   }
-  metered() {
-    return this.#meter;
-  }
   fingerprint() {
     return BigInt.asUintN(64, this.#guest.world_fingerprint());
   }
-  drive(token, { control = "none", value = empty, quantum = null, checkpoint = false, allowance = null } = {}) {
+  drive(token, { control = "none", value = empty, quantum = null, checkpoint = false } = {}) {
     const entry = this.#handle(token, "session");
     const tag = KERNEL_CONTROLS.findIndex(([name]) => name === control);
     if (typeof control !== "string" || tag < 0 || typeof checkpoint !== "boolean") throw new TypeError("invalid drive options");
@@ -186,14 +167,12 @@ export class Kernel {
     if (!KERNEL_CONTROLS[tag][1] && bytes.length) throw new TypeError("control takes no payload");
     const limit = quantum === null ? 0n : u64(quantum);
     const length = this.#stage(bytes);
-    this.#allow(allowance);
     this.#call("world_drive", { instance: this.#identity, resident: entry.handle, control: tag, "quantum.present": quantum === null ? 0 : 1, quantum: limit, checkpoint: checkpoint ? 1 : 0, input: length });
     return this.#bytes();
   }
-  checkpoint(token, { transfer = false, allowance = null } = {}) {
+  checkpoint(token, { transfer = false } = {}) {
     if (typeof transfer !== "boolean") throw new TypeError("transfer must be Boolean");
     const entry = this.#handle(token, "session");
-    this.#allow(allowance);
     this.#call(transfer ? "world_take_checkpoint" : "world_checkpoint", { instance: this.#identity, resident: entry.handle });
     const bytes = this.#bytes();
     if (transfer) entry.live = false;

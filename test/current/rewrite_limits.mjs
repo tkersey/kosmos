@@ -56,21 +56,7 @@ function checkDrive(kernel, prepared, expected) {
   kernel.setLimits(limits);
   assert.deepEqual(kernel.runtimeInfo(session), info);
   assert.deepEqual(publish(), expected);
-  const cost = kernel.metered().work;
   kernel.discard(session);
-
-  const limited = kernel.start(prepared, initialArgs);
-  assert.deepEqual(kernel.checkpoint(limited), before);
-  assert.ok(cost > 1n);
-  const metered = allowance => kernel.drive(limited, { ...drive, allowance });
-  assert.throws(() => metered(cost - 1n),
-    error => error.code === "WORLD_KERNEL_REJECTED" && error.details.diagnostic === "Limit");
-  assert.deepEqual(kernel.checkpoint(limited), before);
-  assert.deepEqual(kernel.runtimeInfo(limited), info);
-  assert.deepEqual(metered(cost), expected);
-  assert.deepEqual(kernel.metered(), { remainder: 0n, work: cost });
-  kernel.discard(limited);
-  return cost;
 }
 
 function checkEvidence(kernel, prepared, expected) {
@@ -178,11 +164,11 @@ export async function checkRewriteLimits(bytes, fixtureTool, rewrites) {
     input: encodeInput({ image: guest, initialArgs, quantum: drive.quantum }),
   }));
   const prepared = checkPreparation(kernel, fields, expected);
-  const cost = checkDrive(kernel, prepared, expected);
+  checkDrive(kernel, prepared, expected);
   const evidenceBytes = checkEvidence(kernel, prepared, expected);
   const capture = checkCaptureLoss(kernel, prepared);
   kernel.releasePrepared(prepared);
   console.log(JSON.stringify({ check: "rewritten runtime limits", inputBytes: guest.length + artifact.length + 88,
-    driveBytes: expected.length, evidenceBytes, turnWork: Number(cost), captureBudget: capture.working,
+    driveBytes: expected.length, evidenceBytes, captureBudget: capture.working,
     sealRefusals: capture.refusals, verdict: "incomplete/capture" }));
 }

@@ -210,7 +210,7 @@ certifier, keyed by pair.
 
 - `W6 agrees with T at every park in both roles' traces, events and stored exit rows`,
   `W6 quanta 1, 2, 3, 7, 63, 64 and 65 agree with T at every park`,
-  `W6 fuel stops in both roles leave T's rows at a resumable block under small grants`
+  `W6 pump stops leave T's rows at a resumable block under small slices`
   (`ahead_tests.zig`)
 - `one mutated element of any compiled-in table refuses to bind`,
   `a changed lowered element, artifact or plan digest declines both roles to T`,
@@ -218,7 +218,7 @@ certifier, keyed by pair.
   `a plan compares the faults and stops of unreachable blocks` (`ahead_tests.zig`)
 - `binding allocates nothing: preparation requests equal a build without compiled-in roots`,
   `W6 on ahead-of-time code makes no code allocator request and T's resident requests` (`ahead_tests.zig`)
-- `finite W6 publication and projection grants meter exactly under ahead-of-time code` (`ahead_tests.zig`)
+- `W6 publication and projection work match base under ahead-of-time code` (`ahead_tests.zig`)
 - `the compiled fuzz corpus agrees with base under ahead-of-time code and covers each exit`,
   `every exit leaves T's validated live rows in the window under ahead-of-time code`,
   `the shipped plain form agrees with base on the compiled fuzz corpus`,

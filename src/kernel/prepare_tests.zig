@@ -28,13 +28,13 @@ test "a supplied runtime occupies only its prepared slot and outlives the tempor
     try std.testing.expectEqual(0, (try kosmos.Diagnostics.census(host)).runtime);
     const excess = wire.admitAndPrepare(host, a, guest, runtime, identity, &.{});
     try std.testing.expectError(error.RegistryFull, excess);
-    const resident = try host.start(prepared, a, &@as([8]u8, @splat(0)), null).result;
+    const resident = try host.start(prepared, a, &@as([8]u8, @splat(0)));
     try host.releasePrepared(prepared);
     const replacement = try wire.admitAndPrepare(host, a, guest, runtime, identity, &.{});
     try std.testing.expectError(error.InvalidHandle, host.releasePrepared(prepared));
     try host.releasePrepared(replacement);
     for (handles) |handle| try host.releasePrepared(handle);
-    const result = try host.publish(resident, .{ .encoded = a }, .none, .{}).result;
+    const result = try host.publish(resident, .{ .encoded = a }, .none, .{});
     defer a.free(result.outcome.encoded);
     try host.close(resident);
 }
@@ -80,11 +80,9 @@ test "profile 6 meters calls and certifies a staged runtime through the owner ad
     const planned = try describe(host, .prepared, @backingInt(prepared));
     try std.testing.expectEqual(1, planned[2]);
     try std.testing.expectEqual(0b101, planned[3]);
-    const grant: u64 = 1 << 40;
-    var call: wire.Call = .{ .objects = a, .allowance = grant };
+    var call: wire.Call = .{ .objects = a };
     const input = std.mem.toBytes(std.mem.nativeToLittle(u64, 37));
-    const resident = try wire.Operations.start(host, prepared, a, &input, &call);
-    try std.testing.expect(call.work != 0 and call.remaining.? == grant - call.work);
+    const resident = try wire.Operations.start(host, prepared, a, &input);
     try std.testing.expectEqual(1, (try describe(host, .resident, @backingInt(resident)))[2]);
     var compiled: u64 = 0;
     var finished = false;
@@ -93,19 +91,18 @@ test "profile 6 meters calls and certifies a staged runtime through the owner ad
         if (sequence == 4096) return error.TooManyPublications;
         const key: wire.Key = .{ .issuer = 9, .sequence = sequence };
         try wire.Operations.arm(host, resident, key);
-        call = .{ .objects = a, .allowance = grant };
+        call = .{ .objects = a };
         const options: wire.Drive = .{ .quantum = 16 };
         const outcome = try wire.Operations.drive(host, resident, a, .none, options, &call);
         defer a.free(outcome);
-        try std.testing.expectEqual(grant - call.work, call.remaining.?);
         var decoded = try protocol.decode(protocol.Outcome, a, outcome);
         defer decoded.deinit();
         finished = decoded.value != .progressed;
         const evidence = try wire.Operations.evidence(host, resident, key, a);
         defer a.free(evidence);
         try std.testing.expect(evidence.len != 0);
-        call = .{ .objects = a, .allowance = null };
-        const budget: wire.Budget = .{ .budget = grant, .measure = 0 };
+        call = .{ .objects = a };
+        const budget: wire.Budget = .{ .budget = 1 << 40, .measure = 0 };
         const verdict = try wire.Operations.replay(host, prepared, budget, evidence, a, &call);
         defer a.free(verdict);
         try std.testing.expectEqual(wire.verdict_bytes, verdict.len);
@@ -123,8 +120,7 @@ test "profile 6 meters calls and certifies a staged runtime through the owner ad
     try wire.Operations.fence(host, planned[36..132]);
     const fenced = try describe(host, .prepared, @backingInt(prepared));
     try std.testing.expectEqual(0b111, fenced[3]);
-    call = .{ .objects = a, .allowance = null };
-    const later = try wire.Operations.start(host, prepared, a, &input, &call);
+    const later = try wire.Operations.start(host, prepared, a, &input);
     try std.testing.expectEqual(0, (try describe(host, .resident, @backingInt(later)))[2]);
     try host.discardResident(later);
 }
@@ -184,7 +180,7 @@ fn expectMeasuredReplay(
     evidence: []const u8,
     verdict: []const u8,
 ) !void {
-    var call: wire.Call = .{ .objects = a, .allowance = null };
+    var call: wire.Call = .{ .objects = a };
     const refused: wire.Budget = .{ .budget = std.math.maxInt(u64), .measure = 2 };
     const invalid = wire.Operations.replay(host, prepared, refused, evidence, a, &call);
     try std.testing.expectError(error.InvalidInput, invalid);
@@ -228,7 +224,7 @@ test "a packaged root runs direct on its preparation and its resident in every d
     for ([_]wire.Realization{ .direct, .lockstep }) |realization| {
         const prepared = try wire.Operations.prepare(host, a, guest, realization);
         defer host.releasePrepared(prepared) catch |err| std.debug.panic("{t}", .{err});
-        const resident = try host.start(prepared, a, &@as([8]u8, @splat(0)), null).result;
+        const resident = try host.start(prepared, a, &@as([8]u8, @splat(0)));
         defer host.discardResident(resident) catch |err| std.debug.panic("{t}", .{err});
         const planned = try describe(host, .prepared, @backingInt(prepared));
         const running = try describe(host, .resident, @backingInt(resident));

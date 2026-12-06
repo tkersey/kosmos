@@ -20,7 +20,7 @@ fn drive(lane: w6.Lane, counted: bool) !Drive {
     defer host.destroy() catch |err| std.debug.panic("{t}", .{err});
     const prepared = try w6.prepareLane(host, a, w6.image, lane);
     defer host.releasePrepared(prepared) catch |err| std.debug.panic("{t}", .{err});
-    const resident = try host.restore(prepared, a, w6.state, boundary.packaged_root, null).result;
+    const resident = try host.restore(prepared, a, w6.state, boundary.packaged_root);
     defer host.discardResident(resident) catch |err| std.debug.panic("{t}", .{err});
     if (counted) try Diagnostics.observeGuestCensus(host, resident);
     try Diagnostics.observeStatistics(host, resident);
@@ -32,7 +32,7 @@ fn drive(lane: w6.Lane, counted: bool) !Drive {
         const publication = try host.publish(resident, .{ .encoded = a }, control, .{
             .quantum = w6.quantum,
             .checkpoint = .receipt,
-        }).result;
+        });
         defer a.free(publication.outcome.encoded);
         const cut = publication.checkpoint orelse return error.MissingCheckpoint;
         defer a.free(cut.state);

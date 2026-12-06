@@ -30,35 +30,13 @@ pub const Publish = struct {
     quantum: ?u64 = null,
     checkpoint: @FieldType(residents.Publish, "checkpoint") = .none,
     trace_buffer: ?[]u8 = null,
-    base_transitions: ?u64 = null,
     evidence: Custody = .handed,
 };
 pub const Custody = residents.Custody;
 pub const ProducingRoot = lineage_root.Root;
 pub const packaged_root = lineage_root.packaged();
 pub const RootedCheckpoint = struct { state: []u8, producer: ProducingRoot };
-
-fn Metered(comptime T: type) type {
-    return struct {
-        result: errors.Error!T,
-        remaining: ?u64,
-        work: u64,
-    };
-}
-
-fn metered(
-    comptime operation: anytype,
-    arguments: anytype,
-    limit: ?u64,
-) Metered(@typeInfo(@typeInfo(@TypeOf(operation)).@"fn".return_type.?).error_union.payload) {
-    var fuel: Fuel = .{ .remaining = limit };
-    const result = @call(.auto, operation, arguments ++ .{&fuel});
-    return .{
-        .result = result,
-        .remaining = fuel.remaining,
-        .work = fuel.work,
-    };
-}
+pub const authoredCallLimit = lineage_root.authoredCallLimit;
 
 pub const CheckpointMode = @FieldType(Publish, "checkpoint");
 pub const Ticket = residents.Ticket;
@@ -155,7 +133,15 @@ pub const ExperimentStatus = struct {
 pub const Running = struct {
     resident: residents.Resident,
     counters: runtime_types.Statistics,
+    authored: bool,
 
+    fn entered(resident: residents.Resident, fuel: *const Fuel) Running {
+        return .{
+            .resident = resident,
+            .counters = charged(.{}, fuel),
+            .authored = fuel.bounded(),
+        };
+    }
     fn start(
         allocator: std.mem.Allocator,
         prepared: *const session.Prepared,
@@ -163,7 +149,7 @@ pub const Running = struct {
         fuel: *Fuel,
     ) !Running {
         const resident = try residents.Resident.startWithFuel(allocator, prepared, arguments, fuel);
-        return .{ .resident = resident, .counters = .{} };
+        return .entered(resident, fuel);
     }
     fn restore(
         allocator: std.mem.Allocator,
@@ -179,7 +165,7 @@ pub const Running = struct {
             producer,
             fuel,
         );
-        return .{ .resident = r, .counters = .{} };
+        return .entered(r, fuel);
     }
     fn restoreCapsule(
         allocator: std.mem.Allocator,
@@ -197,10 +183,16 @@ pub const Running = struct {
             verifier,
             fuel,
         );
-        return .{ .resident = resident, .counters = .{} };
+        return .entered(resident, fuel);
     }
     pub fn statistics(self: *const Running) runtime_types.Statistics {
         return self.counters;
+    }
+    fn callFuel(self: *Running) !Fuel {
+        return if (self.authored) self.resident.callFuel() else .unbounded;
+    }
+    fn charge(self: *Running, fuel: *const Fuel) void {
+        self.counters = charged(self.counters, fuel);
     }
     pub fn discard(self: *Running) void {
         self.resident.discard();
@@ -784,26 +776,16 @@ pub fn HostOf(comptime compiler: type) type {
             prepared: Prepared,
             allocator: std.mem.Allocator,
             arguments: []const u8,
-            base_transitions: ?u64,
-        ) Metered(Resident) {
-            const args = .{ self, prepared, allocator, arguments };
-            return metered(startMetered, args, base_transitions);
-        }
-        fn startMetered(
-            self: *Self,
-            prepared: Prepared,
-            allocator: std.mem.Allocator,
-            arguments: []const u8,
-            fuel: *Fuel,
         ) errors.Error!Resident {
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
             defer held.leave();
             const selected = try held.run(self.ownerState().executable(held.object));
+            var fuel = Fuel.of(held.object.root, arguments.len);
             return held.create(
                 Running,
                 Running.start,
-                .{ allocator, &selected, arguments, fuel },
+                .{ allocator, &selected, arguments, &fuel },
             );
         }
         pub fn restore(
@@ -812,24 +794,13 @@ pub fn HostOf(comptime compiler: type) type {
             allocator: std.mem.Allocator,
             state: []const u8,
             producer: ProducingRoot,
-            base_transitions: ?u64,
-        ) Metered(Resident) {
-            const args = .{ self, prepared, allocator, state, producer };
-            return metered(restoreMetered, args, base_transitions);
-        }
-        fn restoreMetered(
-            self: *Self,
-            prepared: Prepared,
-            allocator: std.mem.Allocator,
-            state: []const u8,
-            producer: ProducingRoot,
-            fuel: *Fuel,
         ) errors.Error!Resident {
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
             defer held.leave();
             const selected = try held.run(self.ownerState().executable(held.object));
-            const args = .{ allocator, &selected, state, producer, fuel };
+            var fuel = Fuel.of(held.object.root, state.len);
+            const args = .{ allocator, &selected, state, producer, &fuel };
             return held.create(Running, Running.restore, args);
         }
         pub fn restoreCapsule(
@@ -840,20 +811,6 @@ pub fn HostOf(comptime compiler: type) type {
             verifier: Capsule.Verifier,
             origin: ?RuntimeArtifact,
             policy: functions.ValidationPolicy,
-            base_transitions: ?u64,
-        ) Metered(Resident) {
-            const args = .{ self, prepared, allocator, bytes, verifier, origin, policy };
-            return metered(restoreCapsuleMetered, args, base_transitions);
-        }
-        fn restoreCapsuleMetered(
-            self: *Self,
-            prepared: Prepared,
-            allocator: std.mem.Allocator,
-            bytes: []const u8,
-            verifier: Capsule.Verifier,
-            origin: ?RuntimeArtifact,
-            policy: functions.ValidationPolicy,
-            fuel: *Fuel,
         ) errors.Error!Resident {
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
@@ -869,7 +826,8 @@ pub fn HostOf(comptime compiler: type) type {
             )) return errors.checked(error.UnapprovedRoot);
             if (origin != null) try self.authorize(allocator, source, policy);
             const selected = try held.run(self.ownerState().executable(held.object));
-            const arguments = .{ allocator, &selected, source, bytes, verifier, fuel };
+            var fuel = Fuel.of(prepared_root, bytes.len);
+            const arguments = .{ allocator, &selected, source, bytes, verifier, &fuel };
             return held.create(Running, Running.restoreCapsule, arguments);
         }
 
@@ -879,21 +837,12 @@ pub fn HostOf(comptime compiler: type) type {
             destination: Destination,
             control: Control,
             options: Publish,
-        ) Metered(Publication) {
-            const args = .{ self, resident, destination, control, options };
-            return metered(publishMetered, args, options.base_transitions);
-        }
-        fn publishMetered(
-            self: *Self,
-            resident: Resident,
-            destination: Destination,
-            control: Control,
-            options: Publish,
-            fuel: *Fuel,
         ) errors.Error!Publication {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
             try held.run(self.ownerState().gate(&held.object.resident));
+            var fuel = try held.run(held.object.callFuel());
+            defer held.object.charge(&fuel);
             const selected: residents.Destination = switch (destination) {
                 .encoded => |allocator| .{ .encoded = allocator },
                 .buffer => |buffer| .{ .buffer = buffer },
@@ -909,7 +858,7 @@ pub fn HostOf(comptime compiler: type) type {
                 selected,
                 control,
                 physical,
-                fuel,
+                &fuel,
             ));
             return .{
                 .producer = published.producer,
@@ -932,35 +881,25 @@ pub fn HostOf(comptime compiler: type) type {
             resident: Resident,
             control: Control,
             guest_quantum: u64,
-            base_transitions: ?u64,
-        ) Metered(void) {
-            const args = .{ self, resident, control, guest_quantum };
-            return metered(beginAdvanceMetered, args, base_transitions);
-        }
-        fn beginAdvanceMetered(
-            self: *Self,
-            resident: Resident,
-            control: Control,
-            guest_quantum: u64,
-            fuel: *Fuel,
         ) errors.Error!void {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
             try held.run(self.ownerState().gate(&held.object.resident));
+            var fuel = try held.run(held.object.callFuel());
+            defer held.object.charge(&fuel);
             return held.run(held.object.resident.beginAdvanceWithFuel(
                 control,
                 guest_quantum,
-                fuel,
+                &fuel,
             ));
         }
-        pub fn pump(self: *Self, resident: Resident, base_quantum: u64) Metered(Pump) {
-            return metered(pumpResident, .{ self, resident }, base_quantum);
-        }
-        fn pumpResident(self: *Self, resident: Resident, fuel: *Fuel) errors.Error!Pump {
+        pub fn pump(self: *Self, resident: Resident, slice: u64) errors.Error!Pump {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
             try held.run(self.ownerState().gate(&held.object.resident));
-            var progress = try held.run(held.object.resident.pumpWithFuel(fuel));
+            var fuel = Fuel.init(slice);
+            defer held.object.charge(&fuel);
+            var progress = try held.run(held.object.resident.pumpWithFuel(&fuel));
             defer progress.deinit();
             return switch (progress) {
                 .suspended => .suspended,
@@ -976,21 +915,14 @@ pub fn HostOf(comptime compiler: type) type {
             self: *Self,
             resident: Resident,
             output: std.mem.Allocator,
-            base_transitions: ?u64,
-        ) Metered(RootedCheckpoint) {
-            return metered(checkpointMetered, .{ self, resident, output }, base_transitions);
-        }
-        fn checkpointMetered(
-            self: *Self,
-            resident: Resident,
-            output: std.mem.Allocator,
-            fuel: *Fuel,
         ) errors.Error!RootedCheckpoint {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
             const resident_held = &held.object.resident;
             const producer = try held.run(resident_held.producingRoot());
-            const state = try held.run(resident_held.checkpointWithFuel(output, fuel));
+            var fuel = try held.run(held.object.callFuel());
+            defer held.object.charge(&fuel);
+            const state = try held.run(resident_held.checkpointWithFuel(output, &fuel));
             return .{ .state = state, .producer = producer };
         }
         pub fn residentRealization(self: *Self, resident: Resident) errors.Error!Realization {
@@ -1009,42 +941,25 @@ pub fn HostOf(comptime compiler: type) type {
             const retain = residents.Resident.retainRuntime;
             return held.create(trusted.Artifact, retain, .{&held.object.resident});
         }
-        pub fn runtimeBinding(
-            self: *Self,
-            resident: Resident,
-            base_transitions: ?u64,
-        ) Metered(Capsule.Binding) {
-            return metered(runtimeBindingMetered, .{ self, resident }, base_transitions);
-        }
-        fn runtimeBindingMetered(
-            self: *Self,
-            resident: Resident,
-            fuel: *Fuel,
-        ) errors.Error!Capsule.Binding {
+        pub fn runtimeBinding(self: *Self, resident: Resident) errors.Error!Capsule.Binding {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            return held.run(held.object.resident.runtimeBindingWithFuel(fuel));
+            var fuel = try held.run(held.object.callFuel());
+            defer held.object.charge(&fuel);
+            return held.run(held.object.resident.runtimeBindingWithFuel(&fuel));
         }
         pub fn runtimeObservation(
             self: *Self,
             resident: Resident,
             output: std.mem.Allocator,
-            base_transitions: ?u64,
-        ) Metered(RuntimeObservation) {
-            const args = .{ self, resident, output };
-            return metered(runtimeObservationMetered, args, base_transitions);
-        }
-        fn runtimeObservationMetered(
-            self: *Self,
-            resident: Resident,
-            output: std.mem.Allocator,
-            fuel: *Fuel,
         ) errors.Error!RuntimeObservation {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
+            var fuel = try held.run(held.object.callFuel());
+            defer held.object.charge(&fuel);
             const observed = try held.run(held.object.resident.runtimeObservationWithFuel(
                 output,
-                fuel,
+                &fuel,
             ));
             return .{
                 .observation = observed.observation,
@@ -1058,27 +973,17 @@ pub fn HostOf(comptime compiler: type) type {
             output: std.mem.Allocator,
             kind: Capsule.Kind,
             provenance: Capsule.Provenance,
-            base_transitions: ?u64,
-        ) Metered(CapsuleReceipt) {
-            const args = .{ self, resident, output, kind, provenance };
-            return metered(publishCapsuleMetered, args, base_transitions);
-        }
-        fn publishCapsuleMetered(
-            self: *Self,
-            resident: Resident,
-            output: std.mem.Allocator,
-            kind: Capsule.Kind,
-            provenance: Capsule.Provenance,
-            fuel: *Fuel,
         ) errors.Error!CapsuleReceipt {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
             const resident_held = &held.object.resident;
+            var fuel = try held.run(held.object.callFuel());
+            defer held.object.charge(&fuel);
             const receipt = try held.run(resident_held.publishCapsuleWithFuel(
                 output,
                 kind,
                 provenance,
-                fuel,
+                &fuel,
             ));
             return .{ .capsule = receipt.capsule, .ticket = receipt.ticket };
         }
@@ -1090,20 +995,6 @@ pub fn HostOf(comptime compiler: type) type {
             provenance: Capsule.Provenance,
             publisher: Capsule.SwitchOwner,
             policy: functions.ValidationPolicy,
-            base_transitions: ?u64,
-        ) Metered(Capsule.SwitchDecision) {
-            const args = .{ self, resident, expected, target, provenance, publisher, policy };
-            return metered(realizeMetered, args, base_transitions);
-        }
-        fn realizeMetered(
-            self: *Self,
-            resident: Resident,
-            expected: Capsule.Binding,
-            target: RuntimeArtifact,
-            provenance: Capsule.Provenance,
-            publisher: Capsule.SwitchOwner,
-            policy: functions.ValidationPolicy,
-            fuel: *Fuel,
         ) errors.Error!Capsule.SwitchDecision {
             const table = self.objects();
             const held = try table.lease(Running, resident);
@@ -1112,6 +1003,8 @@ pub fn HostOf(comptime compiler: type) type {
             const resident_held = &held.object.resident;
             try self.authorize(self.ownerState().registry_allocator, selected, policy);
             const owner = self.ownerState();
+            var fuel = try held.run(held.object.callFuel());
+            defer held.object.charge(&fuel);
             return held.run(resident_held.realizeWithFuel(
                 expected,
                 selected,
@@ -1119,7 +1012,7 @@ pub fn HostOf(comptime compiler: type) type {
                 publisher,
                 owner.permits(),
                 &owner.ledger.plans,
-                fuel,
+                &fuel,
             ));
         }
         pub fn resolveRealization(
@@ -1135,21 +1028,14 @@ pub fn HostOf(comptime compiler: type) type {
             self: *Self,
             resident: Resident,
             output: std.mem.Allocator,
-            base_transitions: ?u64,
-        ) Metered(RootedCheckpoint) {
-            return metered(takeCheckpointMetered, .{ self, resident, output }, base_transitions);
-        }
-        fn takeCheckpointMetered(
-            self: *Self,
-            resident: Resident,
-            output: std.mem.Allocator,
-            fuel: *Fuel,
         ) errors.Error!RootedCheckpoint {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
             const resident_held = &held.object.resident;
             const producer = try held.run(resident_held.producingRoot());
-            const state = try held.run(resident_held.takeCheckpointWithFuel(output, fuel));
+            var fuel = try held.run(held.object.callFuel());
+            errdefer held.object.charge(&fuel);
+            const state = try held.run(resident_held.takeCheckpointWithFuel(output, &fuel));
             held.retire();
             return .{ .state = state, .producer = producer };
         }
@@ -1220,33 +1106,22 @@ pub fn HostOf(comptime compiler: type) type {
             experiment: Experiment,
             control: ExperimentControl,
             guest_quantum: u64,
-            base_transitions: ?u64,
-        ) Metered(void) {
-            const args = .{ self, experiment, control, guest_quantum };
-            return metered(beginExperimentMetered, args, base_transitions);
-        }
-        fn beginExperimentMetered(
-            self: *Self,
-            experiment: Experiment,
-            control: ExperimentControl,
-            guest_quantum: u64,
-            fuel: *Fuel,
         ) errors.Error!void {
             const held = try self.objects().lease(Trial, experiment);
             defer held.leave();
-            return held.run(held.object.experiment.beginWithFuel(control, guest_quantum, fuel));
+            const trial = &held.object.experiment;
+            var fuel = try held.run(trial.execution.callFuel());
+            return held.run(trial.beginWithFuel(control, guest_quantum, &fuel));
         }
         pub fn pumpExperiment(
             self: *Self,
             experiment: Experiment,
-            base_quantum: u64,
-        ) Metered(ExperimentPump) {
-            return metered(pumpTrial, .{ self, experiment }, base_quantum);
-        }
-        fn pumpTrial(self: *Self, experiment: Experiment, fuel: *Fuel) errors.Error!ExperimentPump {
+            slice: u64,
+        ) errors.Error!ExperimentPump {
             const held = try self.objects().lease(Trial, experiment);
             defer held.leave();
-            return switch (try held.run(held.object.experiment.pumpWithFuel(fuel))) {
+            var fuel = Fuel.init(slice);
+            return switch (try held.run(held.object.experiment.pumpWithFuel(&fuel))) {
                 .suspended => .suspended,
                 .complete => |segment| .{ .complete = segmentOf(segment) },
             };
@@ -1485,12 +1360,12 @@ pub fn Certification(comptime Host: type) type {
         pub fn advanceReplay(
             host: *Host,
             replay_job: Replay,
-            fuel: u64,
+            budget: u64,
             measured: ?[]Measured,
         ) errors.Error!Advanced {
             const held = try Access(Host).objects(host).lease(attempts.Job, replay_job);
             defer held.leave();
-            return result(held.object.advance(fuel, measured));
+            return result(held.object.advance(budget, measured));
         }
 
         pub fn saveReplay(
@@ -1646,6 +1521,13 @@ fn selection(selected: Realization) runtime_types.Realization {
     return switch (selected) {
         inline else => |tag| @field(runtime_types.Realization, @tagName(tag)),
     };
+}
+
+fn charged(counters: runtime_types.Statistics, fuel: *const Fuel) runtime_types.Statistics {
+    var result = counters;
+    result.call_transitions +|= fuel.work;
+    result.peak_call_transitions = @max(result.peak_call_transitions, fuel.work);
+    return result;
 }
 
 fn checkpointOf(receipt: residents.Checkpoint) Checkpoint {

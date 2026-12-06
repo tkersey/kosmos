@@ -208,8 +208,7 @@ pub fn residentRunOn(
         storage,
         capture.initial,
         boundary.packaged_root,
-        null,
-    ).result;
+    );
     try host.discardResident(warm);
     const restore_started = std.Io.Clock.awake.now(io);
     const resident = try host.restore(
@@ -217,8 +216,7 @@ pub fn residentRunOn(
         storage,
         capture.initial,
         boundary.packaged_root,
-        null,
-    ).result;
+    );
     const restore_ns = since(io, restore_started);
     try host.releasePrepared(prepared);
     var result = try publishAll(io, a, storage, capture, host, resident, restore_ns, published);
@@ -274,7 +272,7 @@ fn publishAll(
             .{ .encoded = a },
             control,
             .{ .quantum = quantum, .checkpoint = .receipt },
-        ).result;
+        );
         const drive_ns = since(io, started);
         if (result.publications == 0) result.first_drive_ns = drive_ns;
         result.drive_ns += drive_ns;

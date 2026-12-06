@@ -6,7 +6,6 @@ const w6 = @import("w6.zig");
 const Host = w6.Public.Host;
 const a = std.testing.allocator;
 const unlimited = std.math.maxInt(usize);
-const grant = 1 << 40;
 const publications = 11;
 
 const Claim = struct {
@@ -41,8 +40,7 @@ const History = struct {
 
     fn start(self: *History, host: *Host, prepared: boundary.Prepared) !void {
         const allocator = self.budget.allocator();
-        const result = host.restore(prepared, allocator, w6.state, boundary.packaged_root, grant);
-        self.resident = try result.result;
+        self.resident = try host.restore(prepared, allocator, w6.state, boundary.packaged_root);
     }
 
     fn restoreOuter(self: *History, host: *Host, prepared: boundary.Prepared) !void {
@@ -50,7 +48,7 @@ const History = struct {
             .execution = @splat(1),
             .custody = @splat(2),
             .publication = null,
-        }, grant).result;
+        });
         defer a.free(receipt.capsule);
         var claim: Claim = .{ .expected = capsule.reference(receipt.capsule) };
         const verifier: capsule.Verifier = .{ .context = &claim, .claim = Claim.take };
@@ -63,9 +61,12 @@ const History = struct {
             verifier,
             null,
             .{},
-            grant,
-        ).result;
+        );
         try std.testing.expect(claim.consumed);
+    }
+
+    fn callWork(self: *const History, host: *Host) !u64 {
+        return (try w6.Public.Diagnostics.statistics(host, self.resident.?)).call_transitions;
     }
 
     fn publish(
@@ -77,30 +78,24 @@ const History = struct {
     ) !w6.Published {
         self.budget.resetObservation();
         self.budget.limit = limit;
-        const options: boundary.Publish = .{
-            .quantum = w6.quantum,
-            .checkpoint = .receipt,
-            .base_transitions = grant,
-        };
+        const options: boundary.Publish = .{ .quantum = w6.quantum, .checkpoint = .receipt };
         const dest: boundary.Destination = .{ .encoded = a };
-        var call = host.publish(self.resident.?, dest, control, options);
-        try std.testing.expectEqual(grant - call.work, call.remaining.?);
-        const published = call.result catch |err| retry: {
+        var before = try self.callWork(host);
+        const published = host.publish(self.resident.?, dest, control, options) catch |err| retry: {
             if (err != error.OutOfMemory) return err;
             try std.testing.expect(self.budget.failed and self.budget.required > limit);
             const physical = try w6.Public.Diagnostics.physical(host, self.resident.?);
             try std.testing.expectEqual(.base, physical.executor);
             self.failed = true;
-            self.failed_work = @max(self.failed_work, call.work);
+            self.failed_work = @max(self.failed_work, try self.callWork(host) - before);
             self.budget.limit = unlimited;
             self.budget.resetObservation();
-            call = host.publish(self.resident.?, dest, control, options);
-            break :retry try call.result;
+            before = try self.callWork(host);
+            break :retry try host.publish(self.resident.?, dest, control, options);
         };
         defer a.free(published.outcome.encoded);
         defer if (published.checkpoint) |receipt| self.budget.allocator().free(receipt.state);
-        try std.testing.expectEqual(grant - call.work, call.remaining.?);
-        self.work[index] = call.work;
+        self.work[index] = try self.callWork(host) - before;
         if (index != 0) self.peak = @max(self.peak, self.budget.peak);
         return .{
             .outcome = w6.sha256(published.outcome.encoded),

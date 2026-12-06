@@ -6,7 +6,6 @@ const session = @import("../semantic/session.zig");
 const Resident = @import("../interpreter_v2/resident.zig").Resident;
 const Fuel = @import("../semantic/lineage_root.zig").Fuel;
 const Host = w6.Public.Host;
-const grant_max = std.math.maxInt(u64);
 const guest = @embedFile("../../test/direct/release-9.3.0/loop.bpi3");
 const input = std.mem.toBytes(std.mem.nativeToLittle(u64, 37));
 const provenance: capsules.Provenance = .{
@@ -16,10 +15,11 @@ const provenance: capsules.Provenance = .{
 };
 pub const Handoff = struct { capsule: []u8, expected: [32]u8 };
 
-fn pump(host: *Host, resident: boundary.Resident, grant: u64) !void {
-    const outcome = host.pump(resident, grant);
-    if (try outcome.result != .suspended or outcome.work != grant or outcome.remaining != 0)
-        return error.WrongFrontier;
+fn pump(host: *Host, resident: boundary.Resident, slice: u64) !void {
+    const before = (try w6.Public.Diagnostics.statistics(host, resident)).call_transitions;
+    const outcome = try host.pump(resident, slice);
+    const after = (try w6.Public.Diagnostics.statistics(host, resident)).call_transitions;
+    if (outcome != .suspended or after - before != slice) return error.WrongFrontier;
     if ((try w6.Public.Diagnostics.physical(host, resident)).executor != .base)
         return error.ActiveCompiledTransfer;
 }
@@ -29,7 +29,7 @@ fn receipt(
     host: *Host,
     resident: boundary.Resident,
 ) !boundary.CapsuleReceipt {
-    return host.publishCapsule(resident, a, .outer_execution, provenance, grant_max).result;
+    return host.publishCapsule(resident, a, .outer_execution, provenance);
 }
 
 fn start(
@@ -39,12 +39,12 @@ fn start(
 ) !boundary.Resident {
     const prepared = try w6.prepareLane(host, a, guest, lane);
     defer host.releasePrepared(prepared) catch @panic("lost preparation");
-    const resident = try host.start(prepared, a, &input, grant_max).result;
+    const resident = try host.start(prepared, a, &input);
     errdefer host.discardResident(resident) catch @panic("lost resident");
     const executor = (try w6.Public.Diagnostics.physical(host, resident)).executor;
     if (lane == .compiled and executor != .compiled) return error.MissingCompiledStart;
     if (lane == .base and executor != .base) return error.MissingBaseStart;
-    try host.beginAdvance(resident, .none, 256, grant_max).result;
+    try host.beginAdvance(resident, .none, 256);
     try pump(host, resident, 5);
     return resident;
 }
@@ -98,11 +98,11 @@ pub fn receive(a: std.mem.Allocator, bytes: []const u8) ![32]u8 {
     defer held.leave();
     var claim: Claim = .{ .expected = capsules.reference(bytes) };
     const verifier: capsules.Verifier = .{ .context = &claim, .claim = Claim.claim };
-    var fuel: Fuel = .init(grant_max);
+    var fuel: Fuel = .unbounded;
     var resident = try Resident.restoreCapsuleWithFuel(a, held.object, bytes, verifier, &fuel);
     defer resident.discard();
     if (!claim.consumed) return error.MissingClaim;
-    var repeated_fuel: Fuel = .init(grant_max);
+    var repeated_fuel: Fuel = .unbounded;
     if (Resident.restoreCapsuleWithFuel(a, held.object, bytes, verifier, &repeated_fuel)) |value| {
         var unexpected = value;
         unexpected.discard();
@@ -114,7 +114,7 @@ pub fn receive(a: std.mem.Allocator, bytes: []const u8) ![32]u8 {
     if (progress != .suspended or allowance.work != 2 or allowance.remaining != 0)
         return error.WrongFrontier;
     if ((try resident.physical()).executor != .base) return error.ActiveCompiledTransfer;
-    var observed: Fuel = .init(grant_max);
+    var observed: Fuel = .unbounded;
     const observation = try resident.publishCapsuleWithFuel(
         a,
         .outer_execution,

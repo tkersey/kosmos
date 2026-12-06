@@ -186,7 +186,6 @@ const Settled = union(enum) {
 };
 const Armed = struct {
     attempt: *attempts.Attempt,
-    grant: ?u64,
     work: u64,
     segments: u64,
     sealing: bool = false,
@@ -442,7 +441,6 @@ pub const Resident = struct {
         const expected = state.expected;
         var armed: Armed = .{
             .attempt = active,
-            .grant = fuel.remaining,
             .work = fuel.work,
             .segments = compiledSegments(state),
         };
@@ -459,7 +457,7 @@ pub const Resident = struct {
                     .checkpoint = options.checkpoint,
                 },
             } else |copy_error| copy_error;
-            noted(active, input, armed.grant, fuel.work -% armed.work, attempts.failure(a, err));
+            noted(active, input, fuel.work -% armed.work, attempts.failure(a, err));
             if (!attempts.physical(err)) settle(state, active);
             return err;
         };
@@ -576,7 +574,6 @@ pub const Resident = struct {
                         .quantum = options.quantum,
                         .checkpoint = options.checkpoint,
                     } },
-                    .grant = armed.grant,
                     .work = work -% armed.work,
                     .result = result,
                 });
@@ -799,6 +796,12 @@ pub const Resident = struct {
         const state = try self.enter();
         defer self.leave();
         return state.session.producingRoot();
+    }
+    pub fn callFuel(self: *Resident) !Fuel {
+        const state = try self.enterFor(.artifact);
+        defer self.leave();
+        const core = state.session.currentCore() orelse return .unbounded;
+        return core.driver.callFuel();
     }
     pub fn realization(self: *Resident) Refusal!@import("execution.zig").Realization {
         const state = try self.enter();
@@ -1028,7 +1031,6 @@ pub const Resident = struct {
         const state = try self.opened();
         defer self.leave();
         const attempt = state.attempt;
-        const grant = fuel.remaining;
         const work = fuel.work;
         const segments = compiledSegments(state);
         const result = beginEntered(state, control, guest_quantum, fuel);
@@ -1039,11 +1041,11 @@ pub const Resident = struct {
             .begin = .{ .control = copy, .quantum = guest_quantum },
         } else |err| err;
         result catch |err| {
-            noted(active, input, grant, fuel.work -% work, attempts.failure(a, err));
+            noted(active, input, fuel.work -% work, attempts.failure(a, err));
             if (!attempts.physical(err)) settle(state, active);
             return err;
         };
-        noted(active, input, grant, fuel.work -% work, .begun);
+        noted(active, input, fuel.work -% work, .begun);
     }
 
     fn beginEntered(
@@ -1073,10 +1075,10 @@ pub const Resident = struct {
         return self.pumpWithFuel(&fuel);
     }
     pub fn pumpWithFuel(self: *Resident, fuel: *Fuel) !runtime.Session.Pump {
+        const slice = fuel.remaining.?;
         const state = try self.opened();
         defer self.leave();
         const attempt = state.attempt;
-        const grant = fuel.remaining;
         const work = fuel.work;
         const segments = compiledSegments(state);
         const result = pumpEntered(state, fuel);
@@ -1084,11 +1086,11 @@ pub const Resident = struct {
         active.compiled +|= compiledSegments(state) -% segments;
         const a = active.allocator();
         const progress = result catch |err| {
-            noted(active, .pump, grant, fuel.work -% work, attempts.failure(a, err));
+            noted(active, .{ .pump = slice }, fuel.work -% work, attempts.failure(a, err));
             return err;
         };
         const observed = attempts.pumped(state.session.allocator, &progress);
-        noted(active, .pump, grant, fuel.work -% work, observed);
+        noted(active, .{ .pump = slice }, fuel.work -% work, observed);
         return progress;
     }
 
@@ -1424,7 +1426,6 @@ pub const Resident = struct {
     fn noted(
         attempt: *attempts.Attempt,
         input: anyerror!attempts.Input,
-        grant: ?u64,
         work: u64,
         result: anyerror!attempts.Result,
     ) void {
@@ -1433,7 +1434,6 @@ pub const Resident = struct {
                 attempt.lost = true;
                 return;
             },
-            .grant = grant,
             .work = work,
             .result = result catch {
                 attempt.lost = true;

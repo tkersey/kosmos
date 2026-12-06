@@ -14,7 +14,7 @@ const a = std.testing.allocator;
 const issuer = 9;
 
 fn restore(host: *Host, prepared: boundary.Prepared) !boundary.Resident {
-    return host.restore(prepared, a, w6.state, boundary.packaged_root, null).result;
+    return host.restore(prepared, a, w6.state, boundary.packaged_root);
 }
 
 fn tier() [32]u8 {
@@ -38,7 +38,7 @@ fn armedRecord(host: *Host, resident: boundary.Resident, sequence: u64) ![]u8 {
     try Certification.arm(host, resident, key);
     const published = try host.publish(resident, .{ .encoded = a }, .none, .{
         .quantum = w6.quantum,
-    }).result;
+    });
     defer a.free(published.outcome.encoded);
     const sealed = published.evidence orelse return error.MissingEvidence;
     std.debug.assert(std.meta.eql(sealed.key, key));
@@ -181,7 +181,7 @@ test "a T fence retires ahead-of-time code from running residents whose records 
     try std.testing.expect(try Certification.fenced(host, pairOf(artifact, fixed())));
     const published = try host.publish(resident, .{ .encoded = a }, .none, .{
         .quantum = w6.quantum,
-    }).result;
+    });
     defer a.free(published.outcome.encoded);
     try std.testing.expectEqual(.base, (try Diagnostics.physical(host, resident)).executor);
     try std.testing.expectEqual(null, try Certification.executing(host, resident));
@@ -231,7 +231,7 @@ const Custody = struct {
 fn expectTierPair(host: *Host, resident: boundary.Resident) !void {
     const published = try host.publish(resident, .{ .encoded = a }, .none, .{
         .quantum = w6.quantum,
-    }).result;
+    });
     defer a.free(published.outcome.encoded);
     try std.testing.expectEqual(.compiled, (try Diagnostics.physical(host, resident)).executor);
     const executing = (try Certification.executing(host, resident)).?;
@@ -245,11 +245,11 @@ fn restoredFrom(
     kind: Capsule.Kind,
     custody: *Custody,
 ) !boundary.Resident {
-    const receipt = try host.publishCapsule(resident, a, kind, provenance, null).result;
+    const receipt = try host.publishCapsule(resident, a, kind, provenance);
     defer a.free(receipt.capsule);
     try host.transferCapsule(resident, receipt, kind);
     const verifier = custody.verifier();
-    return host.restoreCapsule(prepared, a, receipt.capsule, verifier, null, .{}, null).result;
+    return host.restoreCapsule(prepared, a, receipt.capsule, verifier, null, .{});
 }
 
 test "with only the ahead-of-time pair fenced, capsule restore and rehydration run T's pair" {
@@ -269,7 +269,7 @@ test "with only the ahead-of-time pair fenced, capsule restore and rehydration r
         try std.testing.expectEqual(claims, custody.claimed);
         try expectTierPair(host, resident);
     }
-    const binding = try host.runtimeBinding(resident, null).result;
+    const binding = try host.runtimeBinding(resident);
     const runtime = try host.retainRuntime(prepared);
     defer host.releaseRuntime(runtime) catch @panic("continuation runtime");
     const decision = try host.realize(
@@ -279,8 +279,7 @@ test "with only the ahead-of-time pair fenced, capsule restore and rehydration r
         provenance,
         custody.owner(),
         .{},
-        null,
-    ).result;
+    );
     try std.testing.expectEqual(.committed, decision);
     try std.testing.expectEqual(1, custody.switched);
     try expectTierPair(host, resident);

@@ -26,6 +26,7 @@ pub const Destination = boundary.Destination;
 pub const ProducingRoot = boundary.ProducingRoot;
 pub const RootedCheckpoint = boundary.RootedCheckpoint;
 pub const packaged_root = boundary.packaged_root;
+pub const authoredCallLimit = boundary.authoredCallLimit;
 pub const CheckpointMode = boundary.CheckpointMode;
 pub const Publication = boundary.Publication;
 pub const Evidence = boundary.Evidence;

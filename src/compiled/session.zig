@@ -1191,35 +1191,17 @@ pub const Session = struct {
 
     pub const Projection = enum { projected, rejected };
 
-    pub const ProjectionWork = struct {
-        grant: ?u64,
-        transitions: u64 = 0,
-        anchor: ?Snapshot = null,
-
-        pub fn release(self: *ProjectionWork, session: *Session) void {
-            if (self.anchor) |*anchor| session.release(anchor);
-        }
-
-        pub fn retry(self: *ProjectionWork, session: *Session, cause: engine.Cause) Error!void {
-            if (self.anchor) |*anchor| {
-                defer self.anchor = null;
-                try session.deopt(anchor, cause);
-            }
-        }
-    };
-
     pub fn project(
         self: *Session,
         allocator: std.mem.Allocator,
         machine_value: Native,
         out: *std.ArrayList(u8),
-        work: *ProjectionWork,
+        transitions: *u64,
     ) (Error || error{InvalidRecovery})!Projection {
         const helper = self.code.roleImage(.projector) orelse return .rejected;
         const entry = helper.program.functions[@intCast(helper.program.roots.entry)];
         if (entry.inputs.len != 1) return error.InvalidState;
         const input = entry.layout.slots[@intCast(entry.inputs[0])];
-        if (work.grant != null) work.anchor = try self.intervalStart(true);
         const projector = &self.executor.?.projector.?;
         try projector.prepareScratch();
         const heap = &self.executor.?.heap;
@@ -1234,11 +1216,8 @@ pub const Session = struct {
                 .schema = input,
                 .owned = false,
             }});
-            defer work.transitions = projector.transitions;
-            break :outcome if (work.grant) |grant|
-                try projector.runHard(grant)
-            else
-                try projector.run(std.math.maxInt(u64));
+            defer transitions.* = projector.transitions;
+            break :outcome try projector.run(std.math.maxInt(u64));
         };
         switch (outcome) {
             .completed => |result| {

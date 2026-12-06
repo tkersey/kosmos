@@ -397,11 +397,11 @@ const Fixture = struct {
         const storage = if (round == 0) meter.allocator() else context.a;
         const start = clock.now(context.io);
         const origin = @import("src/boundary/host.zig").packaged_root;
-        const resident = try host.restore(prepared, storage, self.states[i], origin, null).result;
+        const resident = try host.restore(prepared, storage, self.states[i], origin);
         const restore_ns = benchmark.since(context.io, start);
         const allocations: ?usize = if (round == 0) meter.allocations else null;
         defer host.discardResident(resident) catch @panic("W6 restore resident");
-        const binding = try host.runtimeBinding(resident, null).result;
+        const binding = try host.runtimeBinding(resident);
         if (!std.mem.eql(u8, &binding.artifact.digest, &artifact_id)) return error.WrongOrigin;
         const next = self.stream.publications[i];
         const drive_ns = try setup.advance(

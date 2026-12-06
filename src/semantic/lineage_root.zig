@@ -9,19 +9,30 @@ const policy = artifact.authored_policy;
 pub const Approved = struct { identity: artifact.Digest, bytes: u64, source: artifact.Digest };
 pub const Root = union(enum) { build: artifact.Digest, authored: Approved };
 
+pub const authored_call_base: u64 = 1 << 22;
+pub const authored_call_per_byte: u64 = 1 << 10;
+
+pub fn authoredCallLimit(state_bytes: u64) u64 {
+    return authored_call_base +| authored_call_per_byte *| state_bytes;
+}
+
 pub const Fuel = struct {
     remaining: ?u64,
     work: u64 = 0,
-    missing_grant: bool = false,
 
     pub const unbounded: Fuel = .{ .remaining = null };
 
     pub fn init(transitions: u64) Fuel {
         return .{ .remaining = transitions };
     }
+    pub fn of(root: Root, state_bytes: u64) Fuel {
+        return if (root == .authored) authored(state_bytes) else unbounded;
+    }
+    pub fn authored(state_bytes: u64) Fuel {
+        return init(authoredCallLimit(state_bytes));
+    }
     pub fn admit(self: *const Fuel, root: Root) error{FuelRequired}!void {
-        if (root == .authored and (self.remaining == null or self.missing_grant))
-            return error.FuelRequired;
+        if (root == .authored and self.remaining == null) return error.FuelRequired;
     }
     pub fn bounded(self: *const Fuel) bool {
         return self.remaining != null;

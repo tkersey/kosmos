@@ -71,7 +71,7 @@ fn publish(
     quantum: ?u64,
 ) !Published {
     const options: kosmos.Publish = .{ .quantum = quantum, .checkpoint = .receipt };
-    return .read(try host.publish(resident, .{ .encoded = a }, control, options).result);
+    return .read(try host.publish(resident, .{ .encoded = a }, control, options));
 }
 
 fn reply(request: []const u8, value: u64) ![]u8 {
@@ -90,7 +90,7 @@ fn expectSum(published: Published, expected: u64) !void {
 }
 
 fn pumpToCut(host: *Host, resident: kosmos.Resident) !kosmos.Cut {
-    for (0..1024) |_| switch (try host.pump(resident, 1 << 10).result) {
+    for (0..1024) |_| switch (try host.pump(resident, 1 << 10)) {
         .cut => |cut| return cut,
         .suspended => {},
         else => return error.UnexpectedPump,
@@ -155,16 +155,15 @@ const Example = struct {
             self.prepared,
             a,
             &number(40),
-            null,
-        ).result);
-        const resident = try self.host.start(self.prepared, a, &number(40), null).result;
+        ));
+        const resident = try self.host.start(self.prepared, a, &number(40));
         const running = try self.host.residentRuntime(resident);
         try expectEqual(self.identity, try self.host.artifactIdentity(running));
         try self.host.releaseRuntime(running);
         try expectEqual(.direct, try self.host.residentRealization(resident));
         self.requested = try publish(self.host, resident, .none, null);
         self.answer = try reply(self.requested.outcome.value.requested.request, 2);
-        const held = (try self.host.checkpoint(resident, a, null).result).state;
+        const held = (try self.host.checkpoint(resident, a)).state;
         defer a.free(held);
         try std.testing.expectEqualSlices(u8, self.state(), held);
         try self.host.transferCheckpoint(resident, self.requested.receipt.?);
@@ -212,9 +211,8 @@ const Example = struct {
             a,
             self.state(),
             self.producer(),
-            null,
-        ).result;
-        const taken = (try host.takeCheckpoint(restored, a, null).result).state;
+        );
+        const taken = (try host.takeCheckpoint(restored, a)).state;
         defer a.free(taken);
         try std.testing.expectEqualSlices(u8, self.state(), taken);
         const scope: kosmos.Views.Scope = .{
@@ -235,10 +233,10 @@ const Example = struct {
 
     fn switching(self: *Example) !void {
         const host = self.host;
-        const restored = try host.restore(self.core, a, self.state(), self.producer(), null).result;
-        const observed = try host.runtimeObservation(restored, a, null).result;
+        const restored = try host.restore(self.core, a, self.state(), self.producer());
+        const observed = try host.runtimeObservation(restored, a);
         a.free(observed.observation);
-        const binding = try host.runtimeBinding(restored, null).result;
+        const binding = try host.runtimeBinding(restored);
         try expectEqual(binding.guest_revision, observed.binding.guest_revision);
         var uncertain: Owner = .{ .decision = .uncertain };
         const runtime = self.runtime;
@@ -250,12 +248,11 @@ const Example = struct {
             provenance,
             owner,
             .{},
-            null,
-        ).result;
+        );
         try expectEqual(.uncertain, switched);
         var committed: Owner = .{ .decision = .committed };
         try expectEqual(.committed, try host.resolveRealization(restored, committed.owner()));
-        try host.beginAdvance(restored, .{ .reply = self.answer }, 1 << 20, null).result;
+        try host.beginAdvance(restored, .{ .reply = self.answer }, 1 << 20);
         try expectEqual(.completed, (try pumpToCut(host, restored)).status);
         var completed = try publish(host, restored, .none, 0);
         defer completed.deinit();
@@ -265,8 +262,8 @@ const Example = struct {
 
     fn capsules(self: *Example) !void {
         const host = self.host;
-        const holder = try host.restore(self.core, a, self.state(), self.producer(), null).result;
-        const cut = try host.publishCapsule(holder, a, .guest_cut, provenance, null).result;
+        const holder = try host.restore(self.core, a, self.state(), self.producer());
+        const cut = try host.publishCapsule(holder, a, .guest_cut, provenance);
         defer a.free(cut.capsule);
         try host.transferCapsule(holder, cut, .guest_cut);
         const envelope = try Capsule.read(self.arena.allocator(), cut.capsule);
@@ -278,11 +275,10 @@ const Example = struct {
             self.verifier(),
             null,
             .{},
-            null,
-        ).result;
-        try host.beginAdvance(moved, .{ .reply = self.answer }, 1 << 20, null).result;
-        try expect(try host.pump(moved, 1).result == .suspended);
-        const outer = try host.publishCapsule(moved, a, .outer_execution, provenance, null).result;
+        );
+        try host.beginAdvance(moved, .{ .reply = self.answer }, 1 << 20);
+        try expect(try host.pump(moved, 1) == .suspended);
+        const outer = try host.publishCapsule(moved, a, .outer_execution, provenance);
         defer a.free(outer.capsule);
         const pending_command = (try Capsule.read(self.arena.allocator(), outer.capsule)).command;
         const command = try Capsule.readCommand(self.arena.allocator(), pending_command);
@@ -299,8 +295,7 @@ const Example = struct {
             self.verifier(),
             null,
             .{},
-            null,
-        ).result;
+        );
         try host.releaseResident(copy);
         _ = try pumpToCut(host, moved);
         var resumed = try publish(host, moved, .none, 0);
@@ -319,7 +314,7 @@ const Example = struct {
             self.producer(),
         );
         try finish(host, experiment);
-        try host.beginExperiment(experiment, .{ .answer = &number(2) }, 1 << 20, null).result;
+        try host.beginExperiment(experiment, .{ .answer = &number(2) }, 1 << 20);
         try finish(host, experiment);
         const segment = try host.experimentSegment(experiment, a);
         defer for ([_][]u8{ segment.checkpoint, segment.observation }) |bytes| a.free(bytes);
@@ -359,7 +354,7 @@ const Example = struct {
         try expectEqual(self.identity, try host.approvedRootIdentity(runtime));
         try self.residentSwitches(candidate, digestOf(derived));
         const rewritten = try host.prepareWithRuntime(a, self.image, candidate, .{});
-        const trial = try host.start(rewritten, a, &number(40), null).result;
+        const trial = try host.start(rewritten, a, &number(40));
         var pending = try publish(host, trial, .none, null);
         defer pending.deinit();
         const answer = try reply(pending.outcome.value.requested.request, 2);
@@ -406,10 +401,10 @@ const Example = struct {
         target: kosmos.Digest,
     ) !void {
         const host = self.host;
-        const resident = try host.restore(self.core, a, self.state(), self.producer(), null).result;
+        const resident = try host.restore(self.core, a, self.state(), self.producer());
         for ([_]Capsule.SwitchDecision{ .rejected, .committed }) |decision| {
             var decided: Owner = .{ .decision = decision };
-            const binding = try host.runtimeBinding(resident, null).result;
+            const binding = try host.runtimeBinding(resident);
             const owner = decided.owner();
             const switched = try host.realize(
                 resident,
@@ -418,8 +413,7 @@ const Example = struct {
                 provenance,
                 owner,
                 .{},
-                null,
-            ).result;
+            );
             try expectEqual(decision, switched);
             const running = try host.residentRuntime(resident);
             const expected = if (decision == .committed) target else self.identity;
@@ -437,7 +431,7 @@ const Example = struct {
 };
 
 fn finish(host: *Host, experiment: kosmos.Experiment) !void {
-    for (0..1024) |_| switch (try host.pumpExperiment(experiment, 1 << 10).result) {
+    for (0..1024) |_| switch (try host.pumpExperiment(experiment, 1 << 10)) {
         .suspended => {},
         .complete => |segment| {
             a.free(segment.observation);

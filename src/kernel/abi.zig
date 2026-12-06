@@ -23,9 +23,6 @@ pub const fixed = [_]Fixed{
     .{ .name = "world_working_live", .Signature = fn () callconv(.c) u64 },
     .{ .name = "world_working_peak", .Signature = fn () callconv(.c) u64 },
     .{ .name = "world_invoke", .Signature = fn (u64, u64) callconv(.c) u32 },
-    .{ .name = "world_prepare_allowance", .Signature = fn (u64, u64) callconv(.c) u32 },
-    .{ .name = "world_remainder", .Signature = fn () callconv(.c) u64 },
-    .{ .name = "world_work", .Signature = fn () callconv(.c) u64 },
 };
 
 pub const operations = [_][]const u8{

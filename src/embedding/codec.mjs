@@ -42,7 +42,7 @@ export function decodeMeasurement(input) {
       Object.assign(result, { pump: PUMPS[detail], event: detail === 2 ? digest(40) : null });
     }
     if (klass === 2 && detail >= KINDS.length) throw invalid();
-    steps.push(Object.freeze({ step: view.getBigUint64(at, true), grant: flags & 1 ? view.getBigUint64(at + 8, true) : null, work: view.getBigUint64(at + 16, true), result: Object.freeze(result), kind: klass === 2 ? KINDS[detail] : null }));
+    steps.push(Object.freeze({ step: view.getBigUint64(at, true), slice: flags & 1 ? view.getBigUint64(at + 8, true) : null, work: view.getBigUint64(at + 16, true), result: Object.freeze(result), kind: klass === 2 ? KINDS[detail] : null }));
     at += 136 + named;
   }
   if (at !== bytes.length) throw invalid();

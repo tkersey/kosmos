@@ -13,7 +13,6 @@ const Capsule = boundary.Capsule;
 const a = std.testing.allocator;
 const issuer = 11;
 const publications = 6;
-const fuels = [_]u64{ 0, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233 };
 pub const quanta = [_]u64{ 1, 7, 64, 256 };
 
 pub const Setup = enum { base, compiled, decided };
@@ -23,13 +22,6 @@ const provenance: Capsule.Provenance = .{
     .execution = @splat(3),
     .custody = @splat(4),
     .publication = null,
-};
-
-const Restored = struct {
-    resident: ?boundary.Resident,
-    work: u64,
-    remaining: ?u64,
-    refusal: ?anyerror,
 };
 
 pub const Fixture = struct {
@@ -74,24 +66,7 @@ pub const Fixture = struct {
 
     pub fn restore(self: *Fixture) !boundary.Resident {
         const origin = boundary.packaged_root;
-        return self.host.restore(self.prepared, a, w6.state, origin, null).result;
-    }
-
-    fn restored(self: *Fixture, fuel: ?u64) !Restored {
-        const origin = boundary.packaged_root;
-        const metered = self.host.restore(self.prepared, a, w6.state, origin, fuel);
-        const resident = metered.result catch |err| return .{
-            .resident = null,
-            .work = metered.work,
-            .remaining = metered.remaining,
-            .refusal = err,
-        };
-        return .{
-            .resident = resident,
-            .work = metered.work,
-            .remaining = metered.remaining,
-            .refusal = null,
-        };
+        return self.host.restore(self.prepared, a, w6.state, origin);
     }
 
     pub fn discard(self: *Fixture, resident: boundary.Resident) void {
@@ -106,19 +81,18 @@ pub const Fixture = struct {
         return Certification.describeResident(self.host, resident);
     }
 
-    pub fn transcript(self: *Fixture, quantum: u64, fuel: ?u64) ![32]u8 {
+    pub fn transcript(self: *Fixture, quantum: u64) ![32]u8 {
         const resident = try self.restore();
         defer self.discard(resident);
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         for (0..publications) |_| {
-            const metered = self.host.publish(resident, .{ .encoded = a }, .none, .{
+            const before = try self.callWork(resident);
+            const outcome = self.host.publish(resident, .{ .encoded = a }, .none, .{
                 .quantum = quantum,
-                .base_transitions = fuel,
             });
-            hash.update(std.mem.asBytes(&metered.work));
-            const remaining: u64 = metered.remaining orelse std.math.maxInt(u64);
-            hash.update(std.mem.asBytes(&remaining));
-            const published = metered.result catch |err| {
+            const work = try self.callWork(resident) - before;
+            hash.update(std.mem.asBytes(&work));
+            const published = outcome catch |err| {
                 hash.update(@errorName(err));
                 break;
             };
@@ -129,24 +103,19 @@ pub const Fixture = struct {
         return hash.finalResult();
     }
 
-    fn cost(self: *Fixture) !u64 {
-        const resident = try self.restore();
-        defer self.discard(resident);
-        const metered = self.host.publish(resident, .{ .encoded = a }, .none, .{ .quantum = 7 });
-        a.free((try metered.result).outcome.encoded);
-        return metered.work;
+    fn callWork(self: *Fixture, resident: boundary.Resident) !u64 {
+        return (try w6.Public.Diagnostics.statistics(self.host, resident)).call_transitions;
     }
 
-    pub fn publishWithin(self: *Fixture, resident: boundary.Resident, grant: ?u64) !void {
+    pub fn publishWithin(self: *Fixture, resident: boundary.Resident) !void {
         const published = try self.host.publish(resident, .{ .encoded = a }, .none, .{
             .quantum = 7,
-            .base_transitions = grant,
-        }).result;
+        });
         a.free(published.outcome.encoded);
     }
 
     fn pumpToCut(self: *Fixture, resident: boundary.Resident) !void {
-        for (0..1 << 16) |_| switch (try self.host.pump(resident, 64).result) {
+        for (0..1 << 16) |_| switch (try self.host.pump(resident, 64)) {
             .suspended => {},
             .cut => return,
             .observation, .projection, .closed => return error.TestUnexpectedResult,
@@ -175,7 +144,7 @@ pub const Fixture = struct {
     fn realized(self: *Fixture, target: boundary.RuntimeArtifact) !boundary.Resident {
         const resident = try self.restore();
         errdefer self.discard(resident);
-        const binding = try self.host.runtimeBinding(resident, null).result;
+        const binding = try self.host.runtimeBinding(resident);
         var switched: u32 = 0;
         const owner: Capsule.SwitchOwner = .{ .context = &switched, .publish = committed };
         const decision = try self.host.realize(
@@ -185,13 +154,12 @@ pub const Fixture = struct {
             provenance,
             owner,
             .{},
-            null,
-        ).result;
+        );
         try std.testing.expectEqual(.committed, decision);
         try std.testing.expectEqual(1, switched);
         const published = try self.host.publish(resident, .{ .encoded = a }, .none, .{
             .quantum = 7,
-        }).result;
+        });
         a.free(published.outcome.encoded);
         return resident;
     }
@@ -246,65 +214,9 @@ test "executor row: an ordinary rewritten child runs compiled with nothing bound
     try expectSame(planned, try child.running(resident));
     for (quanta) |quantum| {
         try std.testing.expectEqual(
-            try reference.transcript(quantum, null),
-            try child.transcript(quantum, null),
+            try reference.transcript(quantum),
+            try child.transcript(quantum),
         );
-    }
-}
-
-test "executor row: fuel never changes the decision and low-fuel runs equal base" {
-    const rows = .{
-        .{ Setup.decided, Runtime.root },
-        .{ Setup.compiled, Runtime.root },
-        .{ Setup.decided, Runtime.child },
-    };
-    inline for (rows) |row| {
-        var fixture = try Fixture.init(row[0], row[1]);
-        defer fixture.deinit();
-        var reference = try Fixture.init(.base, row[1]);
-        defer reference.deinit();
-        const decided = try fixture.planned();
-        try std.testing.expect(decided.pair != null);
-        for (fuels) |fuel| {
-            const expected = try reference.restored(fuel);
-            defer if (expected.resident) |resident| reference.discard(resident);
-            const actual = try fixture.restored(fuel);
-            defer if (actual.resident) |resident| fixture.discard(resident);
-            try std.testing.expectEqual(expected.refusal, actual.refusal);
-            try std.testing.expectEqual(expected.work, actual.work);
-            try std.testing.expectEqual(expected.remaining, actual.remaining);
-            if (actual.resident) |resident| try expectSame(decided, try fixture.running(resident));
-            try expectSame(decided, try fixture.planned());
-            try std.testing.expectEqual(
-                try reference.transcript(7, fuel),
-                try fixture.transcript(7, fuel),
-            );
-        }
-    }
-}
-
-test "executor row: an unfinishable hard grant keeps the executor and its attempt agrees" {
-    var reference = try Fixture.init(.base, .root);
-    defer reference.deinit();
-    const full = try reference.cost();
-    inline for (.{ Setup.decided, Setup.compiled }) |setup| {
-        var fixture = try Fixture.init(setup, .root);
-        defer fixture.deinit();
-        const resident = try fixture.restore();
-        defer fixture.discard(resident);
-        const decided = try fixture.planned();
-        try expectSame(decided, try fixture.running(resident));
-        for ([_]u64{ 1, full / 2, full - 1 }, 1..) |grant, sequence| {
-            const key: Certification.Key = .{ .issuer = issuer, .sequence = sequence };
-            try Certification.arm(fixture.host, resident, key);
-            try std.testing.expectError(error.Limit, fixture.publishWithin(resident, grant));
-            try expectSame(decided, try fixture.running(resident));
-            const verdict = try fixture.settled(resident, key, false);
-            try std.testing.expect(verdict == .agreement);
-            try std.testing.expectEqual(decided.pair, verdict.agreement.pair);
-        }
-        try fixture.publishWithin(resident, null);
-        try expectSame(decided, try fixture.running(resident));
     }
 }
 
@@ -317,14 +229,14 @@ test "executor row: a fence that moves a resident off its attempt's pair closes 
         const opened = try fixture.running(resident);
         const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
         try Certification.arm(fixture.host, resident, key);
-        try fixture.host.beginAdvance(resident, .none, 7, null).result;
-        try std.testing.expect(try fixture.host.pump(resident, 64).result == .suspended);
+        try fixture.host.beginAdvance(resident, .none, 7);
+        try std.testing.expect(try fixture.host.pump(resident, 64) == .suspended);
         try Certification.importFence(fixture.host, opened.pair.?);
         try fixture.pumpToCut(resident);
         const published = try fixture.host.publish(resident, .{ .encoded = a }, .none, .{
             .quantum = 0,
             .evidence = .held,
-        }).result;
+        });
         a.free(published.outcome.encoded);
         const moved = try fixture.running(resident);
         const planned = try fixture.planned();
@@ -397,7 +309,7 @@ test "a decision after a committed fence the host has not yet seen honours the f
     const reopened = try fixture.restore();
     defer fixture.discard(reopened);
     try std.testing.expectEqual(.base, (try fixture.running(reopened)).executor);
-    try fixture.publishWithin(resident, null);
+    try fixture.publishWithin(resident);
     try std.testing.expectEqual(.base, (try fixture.running(resident)).executor);
 }
 
@@ -417,6 +329,6 @@ test "an uncommitted or rolled-back fence never reaches a decision" {
     const resident = try follower.restore();
     defer follower.discard(resident);
     try std.testing.expectEqual(.compiled, (try follower.running(resident)).executor);
-    try follower.publishWithin(resident, null);
+    try follower.publishWithin(resident);
     try std.testing.expectEqual(.compiled, (try follower.running(resident)).executor);
 }

@@ -14,7 +14,7 @@ const capsules = @import("capsule.zig");
 const Fuel = lineage_root.Fuel;
 const ExpectedReply = runtime_types.ExpectedReply;
 
-pub const contract = "kosmos.certification/4";
+pub const contract = "kosmos.certification/5";
 pub const Digest = [32]u8;
 pub const End = union(enum) {
     checkpoint: Digest,
@@ -28,7 +28,7 @@ pub const Mode = invocation.CheckpointMode;
 pub const Input = union(enum) {
     publish: struct { control: protocol.Control, quantum: ?u64, checkpoint: Mode },
     begin: struct { control: protocol.Control, quantum: u64 },
-    pump,
+    pump: u64,
 };
 pub const Published = struct {
     outcome: Digest,
@@ -44,9 +44,9 @@ pub const Result = union(enum) {
     begun,
     pumped: Pumped,
 };
-pub const Step = struct { input: Input, grant: ?u64, work: u64, result: Result };
+pub const Step = struct { input: Input, work: u64, result: Result };
 pub const Kind = std.meta.Tag(protocol.Outcome);
-pub const Measured = struct { step: u64, grant: ?u64, work: u64, result: Result, kind: ?Kind };
+pub const Measured = struct { step: u64, slice: ?u64, work: u64, result: Result, kind: ?Kind };
 pub const Binding = struct { capture: Digest, key: Key };
 pub const Position = struct { next: u64, steps: u64 };
 pub const Measurement = struct {
@@ -229,7 +229,7 @@ fn copyStep(a: std.mem.Allocator, step: Step) !Step {
             .control = try copyControl(a, value.control),
             .quantum = value.quantum,
         } },
-        .pump => .pump,
+        .pump => step.input,
     };
     result.result = switch (step.result) {
         .refused => |name| .{ .refused = try a.dupe(u8, name) },
@@ -466,7 +466,7 @@ pub const Job = struct {
         const step = self.record.value.steps[self.next];
         if (step.result == .physical) return 0;
         const estimated = self.trial orelse (step.work +| 1);
-        return @min(step.grant orelse std.math.maxInt(u64), estimated);
+        return if (step.input == .pump) @min(step.input.pump, estimated) else estimated;
     }
 
     pub fn position(self: *const Job) !Position {
@@ -511,14 +511,14 @@ pub const Job = struct {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
         const arena = scratch.allocator();
-        const limited = step.grant == null or bound < step.grant.?;
+        const cap = try self.stepFuel(step);
+        const limited = bound < (cap.remaining orelse std.math.maxInt(u64));
         const before = if (limited) try self.resident.replayState(arena) else null;
-        var fuel: Fuel = .{ .remaining = bound, .missing_grant = step.grant == null };
+        var fuel = if (limited) Fuel.init(bound) else cap;
         var local: Measured = undefined;
         const measured = sink.slot(&local);
         try self.measure(arena, step, &fuel, measured);
         if (limited and fuel.work == bound and interrupted(measured.result)) {
-            if (bound == std.math.maxInt(u64)) return error.Overflow;
             self.resident.discard();
             self.resident = try residents.Resident.restoreReplayState(
                 self.allocator,
@@ -530,6 +530,13 @@ pub const Job = struct {
         return fuel.work;
     }
 
+    fn stepFuel(self: *Job, step: Step) !Fuel {
+        return switch (step.input) {
+            .pump => |slice| .init(slice),
+            .publish, .begin => self.resident.callFuel(),
+        };
+    }
+
     fn measure(
         self: *Job,
         arena: std.mem.Allocator,
@@ -539,7 +546,7 @@ pub const Job = struct {
     ) !void {
         out.* = .{
             .step = self.next,
-            .grant = step.grant,
+            .slice = if (step.input == .pump) step.input.pump else null,
             .work = 0,
             .result = .begun,
             .kind = null,
@@ -606,7 +613,7 @@ pub const Job = struct {
             }
             var scratch = std.heap.ArenaAllocator.init(self.allocator);
             defer scratch.deinit();
-            var fuel: Fuel = .{ .remaining = step.grant };
+            var fuel = try self.stepFuel(step);
             var local: Measured = undefined;
             const measured = sink.slot(&local);
             try self.measure(scratch.allocator(), step, &fuel, measured);

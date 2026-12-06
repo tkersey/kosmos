@@ -102,7 +102,7 @@ function matchOutputs(actual, expected) {
 function coverage(record, input, cut) {
   const reader = new Reader(record);
   const word = () => new DataView(reader.take(8).buffer).getBigUint64(0, true);
-  if (UTF8.decode(reader.field()) !== "kosmos.certification/4" ||
+  if (UTF8.decode(reader.field()) !== "kosmos.certification/5" ||
       word() !== BigInt(input.issuer) || word() !== BigInt(cut + 1)) throw new Error("wrong certification record");
   reader.take(32);
   if (!reader.optional(() => reader.take(96))) throw new Error("missing compiled pair");
@@ -119,7 +119,6 @@ function coverage(record, input, cut) {
   const quantum = reader.optional(word);
   const checkpointMode = new DataView(reader.take(4).buffer).getUint32(0, true);
   if (quantum !== BigInt(input.quantum) || checkpointMode !== 1) throw new Error("wrong recorded publish options");
-  reader.optional(word);
   word();
   if (reader.natural() !== 2n) throw new Error("expected published result");
   const digest = () => reader.take(32);

@@ -2,27 +2,34 @@
 const std = @import("std");
 const w6 = @import("w6.zig");
 const boundary = @import("../boundary/host.zig");
+const artifact = @import("../semantic/artifact.zig");
+const compiler = @import("../semantic/compiler.zig");
+const Author = @import("../semantic/author.zig").Author;
 
 const Host = w6.Public.Host;
-const grant = std.math.maxInt(u64);
+const Diagnostics = w6.Public.Diagnostics;
+const guest = @embedFile("../../test/direct/release-9.3.0/loop.bpi3");
+const input = std.mem.toBytes(std.mem.nativeToLittle(u64, 37));
 
-pub fn matchedPublication(a: std.mem.Allocator, compiler: [32]u8) !void {
+fn callWork(host: *Host, resident: boundary.Resident) !u64 {
+    return (try Diagnostics.statistics(host, resident)).call_transitions;
+}
+
+pub fn matchedPublication(a: std.mem.Allocator, compiler_digest: [32]u8) !void {
     const host = try Host.create(a, .{ .prepared = 2, .resident = 2, .runtime = 0 });
     defer host.destroy() catch @panic("busy test host");
     const base = try w6.prepareLane(host, a, w6.image, .base);
     defer host.releasePrepared(base) catch @panic("base preparation");
     const compiled = try w6.prepareLane(host, a, w6.image, .compiled);
     defer host.releasePrepared(compiled) catch @panic("compiled preparation");
-    const left = host.restore(base, a, w6.state, boundary.packaged_root, grant);
-    const reference = try left.result;
+    const reference = try host.restore(base, a, w6.state, boundary.packaged_root);
     defer host.discardResident(reference) catch @panic("base resident");
-    const right = host.restore(compiled, a, w6.state, boundary.packaged_root, grant);
-    const candidate = try right.result;
+    const candidate = try host.restore(compiled, a, w6.state, boundary.packaged_root);
     defer host.discardResident(candidate) catch @panic("compiled resident");
-    const pair = try w6.Public.Diagnostics.Certification.executing(host, candidate) orelse
+    const pair = try Diagnostics.Certification.executing(host, candidate) orelse
         return error.MissingExecutingPair;
-    if (!std.mem.eql(u8, &pair.compiler, &compiler)) return error.UnexpectedCompiler;
-    if (left.work != right.work or left.remaining != right.remaining) return error.RestoreWork;
+    if (!std.mem.eql(u8, &pair.compiler, &compiler_digest)) return error.UnexpectedCompiler;
+    if (try callWork(host, reference) != try callWork(host, candidate)) return error.RestoreWork;
     try comparePublication(a, host, reference, candidate);
     try compareProjection(a, host, reference, candidate);
 }
@@ -33,25 +40,21 @@ fn comparePublication(
     reference: boundary.Resident,
     candidate: boundary.Resident,
 ) !void {
-    const before = try w6.Public.Diagnostics.physical(host, candidate);
-    const options: boundary.Publish = .{
-        .quantum = w6.quantum,
-        .checkpoint = .receipt,
-        .base_transitions = grant,
-    };
-    const left = host.publish(reference, .{ .encoded = a }, .none, options);
-    const expected = try left.result;
+    const before = try Diagnostics.physical(host, candidate);
+    const work = try callWork(host, reference);
+    const options: boundary.Publish = .{ .quantum = w6.quantum, .checkpoint = .receipt };
+    const expected = try host.publish(reference, .{ .encoded = a }, .none, options);
     defer a.free(expected.outcome.encoded);
     defer a.free(expected.checkpoint.?.state);
-    const right = host.publish(candidate, .{ .encoded = a }, .none, options);
-    const actual = try right.result;
+    const actual = try host.publish(candidate, .{ .encoded = a }, .none, options);
     defer a.free(actual.outcome.encoded);
     defer a.free(actual.checkpoint.?.state);
-    const after = try w6.Public.Diagnostics.physical(host, candidate);
+    const after = try Diagnostics.physical(host, candidate);
     if (after.executor != .compiled or after.segments <= before.segments or
         after.projections <= before.projections) return error.ExpectedCompiledPublication;
-    if (expected.guest_work != actual.guest_work or left.work == 0 or
-        left.work != right.work or left.remaining != right.remaining) return error.PublishWork;
+    const left = try callWork(host, reference);
+    if (expected.guest_work != actual.guest_work or left == work or
+        left != try callWork(host, candidate)) return error.PublishWork;
     if (!std.mem.eql(u8, expected.outcome.encoded, actual.outcome.encoded) or
         !std.mem.eql(u8, expected.checkpoint.?.state, actual.checkpoint.?.state))
         return error.PublicationMismatch;
@@ -63,35 +66,66 @@ fn compareProjection(
     reference: boundary.Resident,
     candidate: boundary.Resident,
 ) !void {
-    const left = host.checkpoint(reference, a, grant);
-    const expected = (try left.result).state;
+    const work = try callWork(host, reference);
+    const expected = (try host.checkpoint(reference, a)).state;
     defer a.free(expected);
-    if (left.work <= 1) return error.ExpectedHelperWork;
-    const exact = host.checkpoint(candidate, a, left.work);
-    const actual = (try exact.result).state;
+    const left = try callWork(host, reference);
+    if (left - work <= 1) return error.ExpectedHelperWork;
+    const actual = (try host.checkpoint(candidate, a)).state;
     defer a.free(actual);
-    if (exact.remaining != 0 or exact.work != left.work or !std.mem.eql(u8, expected, actual))
+    if (left != try callWork(host, candidate) or !std.mem.eql(u8, expected, actual))
         return error.ProjectionMismatch;
-    const short = left.work - 1;
-    const base = host.checkpoint(reference, a, short);
-    try requireLimit(a, base.result);
-    const before = try w6.Public.Diagnostics.physical(host, candidate);
-    const replayed = host.checkpoint(candidate, a, short);
-    try requireLimit(a, replayed.result);
-    const after = try w6.Public.Diagnostics.physical(host, candidate);
-    if (base.work != short or replayed.work != short or base.remaining != replayed.remaining or
-        after.discarded_transitions <= before.discarded_transitions or
-        after.conversion_bytes <= before.conversion_bytes) return error.ProjectionFallback;
-    const retried = host.checkpoint(candidate, a, left.work);
-    const funded = (try retried.result).state;
-    defer a.free(funded);
-    if (retried.work != left.work or retried.remaining != 0 or !std.mem.eql(u8, expected, funded))
-        return error.ProjectionRetry;
 }
 
-fn requireLimit(a: std.mem.Allocator, result: anytype) !void {
-    if (result) |cut| {
-        a.free(cut.state);
-        return error.AcceptedShortGrant;
+pub const Refusal = struct { work: u64, bound: u64 };
+
+pub fn loopingProjector(a: std.mem.Allocator) ![]u8 {
+    const packaged = @import("packaged_runtime").bytes;
+    var build = try artifact.Admitted.init(a, packaged, artifact.digest(packaged));
+    defer build.deinit();
+    var exported = try compiler.exportSource(a, &build);
+    defer exported.deinit();
+    var definition = try compiler.SourceDefinition.init(a, false, .{});
+    defer definition.deinit();
+    const b = &definition.builder;
+    const e = try Author.init(b);
+    const helper = definition.helpers[0];
+    const count = b.functions.items[@intCast(helper)].parameters.len;
+    var arguments: [4]u64 = undefined;
+    for (arguments[0..count], 0..) |*argument, index| argument.* = try e.param(helper, index);
+    b.functions.items[@intCast(helper)].body = try e.call(helper, arguments[0..count]);
+    var helpers: [4]u64 = undefined;
+    for (exported.value.helpers, &helpers) |source, *entry| entry.* = source.source.module.entry;
+    return compiler.compileRoot(a, .{
+        .module = definition.module(),
+        .roles = exported.value.generic_roles,
+        .entries = exported.value.generic_entries,
+        .helpers = helpers,
+    }, .{ .horos_package = build.content.value.manifest.compiler.horos_package });
+}
+
+pub fn boundOf(host: *Host, resident: boundary.Resident) !u64 {
+    const held = try boundary.Access(Host).objects(host).lease(boundary.Running, resident);
+    defer held.leave();
+    return (try held.object.resident.callFuel()).remaining.?;
+}
+
+pub fn authoredRefusal(a: std.mem.Allocator, root: []const u8) !Refusal {
+    const host = try Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 0 });
+    defer host.destroy() catch @panic("busy authored host");
+    const identity = artifact.digest(root);
+    const admit = boundary.Access(Host).admitAndPrepare;
+    const prepared = try admit(host, a, guest, root, identity, &.{identity});
+    defer host.releasePrepared(prepared) catch @panic("lost authored preparation");
+    const resident = try host.start(prepared, a, &input);
+    defer host.discardResident(resident) catch @panic("lost authored resident");
+    try host.beginAdvance(resident, .none, 16);
+    while (try host.pump(resident, 1 << 16) == .suspended) {}
+    const bound = try boundOf(host, resident);
+    if (host.checkpoint(resident, a)) |accepted| {
+        a.free(accepted.state);
+        return error.AcceptedLoopingProjector;
     } else |err| if (err != error.Limit) return err;
+    const statistics = try Diagnostics.statistics(host, resident);
+    return .{ .work = statistics.peak_call_transitions, .bound = bound };
 }

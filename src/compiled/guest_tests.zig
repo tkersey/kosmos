@@ -295,7 +295,7 @@ test "a live resident retains its guest and plan after Host cache eviction" {
         const first = try host.prepare(a, w6.image, .core);
         defer host.releasePrepared(first) catch @panic("lost original preparation");
         const origin = @import("../boundary/host.zig").packaged_root;
-        break :acquired try host.restore(first, a, w6.state, origin, null).result;
+        break :acquired try host.restore(first, a, w6.state, origin);
     };
     defer host.discardResident(resident) catch @panic("lost surviving resident");
     const alternate = try host.admitRuntime(a, bytes, artifact.digest(bytes));
@@ -304,16 +304,16 @@ test "a live resident retains its guest and plan after Host cache eviction" {
     defer host.releasePrepared(second) catch @panic("lost alternate preparation");
     try std.testing.expect(try w6.Public.Diagnostics.selection(host, second) == .compiled);
     const before = try w6.Public.Diagnostics.physical(host, resident);
-    const binding = try host.runtimeBinding(resident, null).result;
+    const binding = try host.runtimeBinding(resident);
     try std.testing.expectEqual(try root.identity(), binding.artifact.digest);
-    const checkpoint = (try host.checkpoint(resident, a, null).result).state;
+    const checkpoint = (try host.checkpoint(resident, a)).state;
     defer a.free(checkpoint);
     try std.testing.expectEqualSlices(u8, w6.state, checkpoint);
     const decodes = guest.Test.decodes;
     const encodes = guest.Test.encodes;
     const published = try host.publish(resident, .{ .encoded = a }, .none, .{
         .quantum = 1,
-    }).result;
+    });
     defer a.free(published.outcome.encoded);
     try std.testing.expectEqual(1, published.guest_work);
     const after = try w6.Public.Diagnostics.physical(host, resident);

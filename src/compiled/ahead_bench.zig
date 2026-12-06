@@ -183,9 +183,8 @@ const Driver = struct {
             self.a,
             self.guest.initial,
             boundary.packaged_root,
-            null,
-        ).result;
-        return try self.host.start(self.prepared, self.a, self.guest.initial, null).result;
+        );
+        return try self.host.start(self.prepared, self.a, self.guest.initial);
     }
 
     fn drive(self: *Driver, comptime timed: bool, sink: *Transcript) !Timing {
@@ -210,7 +209,7 @@ const Driver = struct {
             const publication = try self.host.publish(resident, destination, self.control, .{
                 .quantum = 256,
                 .checkpoint = .receipt,
-            }).result;
+            });
             if (timed) {
                 const end = std.Io.Clock.awake.now(self.io);
                 elapsed += @intCast(start.durationTo(end).nanoseconds);
@@ -267,7 +266,7 @@ const Driver = struct {
             .execution = @splat(1),
             .custody = @splat(2),
             .publication = null,
-        }, null).result;
+        });
         defer self.a.free(receipt.capsule);
         try sink.raw.writer.writeInt(u64, self.transitions[index + 1], .little);
         try blob(&sink.raw.writer, receipt.capsule);

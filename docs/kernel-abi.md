@@ -40,9 +40,6 @@ when supplied.
 | world_working_live | none | i64 |
 | world_working_peak | none | i64 |
 | world_invoke | instance, length:i64 | status |
-| world_prepare_allowance | instance, amount:i64 | status |
-| world_remainder | none | i64 |
-| world_work | none | i64 |
 | world_prepare | instance, length:i64 | status |
 | world_release_prepared | instance, prepared:i64 | status |
 | world_start | instance, prepared, length:i64 | status |
@@ -158,19 +155,16 @@ ABI 4 replaced the singleton handles with `world_handle` and the checkpoint
 transfer flag with `world_take_checkpoint`. ABI 5 replaces `world_abandon`
 with `world_discard` and adds the two refusal accessors. Profile 6 is the
 released 9.4.0 profile. Profile 7, released with 10.0.0, adds `measure` to
-`world_replay`. Both are numbered above every development profile and have no
+`world_replay` and removes profile 6's `world_prepare_allowance`, `world_remainder`
+and `world_work`. Both are numbered above every development profile and have no
 revision export. A loader accepts exactly the profile 7 export set and version.
 
-## Profile 6 work, runtimes and the publication owner
+## Work, runtimes and the publication owner
 
-`world_prepare_allowance` stages a finite base-transition allowance for the next
-operation. The operation consumes it whether or not it succeeds. Without a staged
-allowance the call is unmetered. After every operation `world_work` reads the
-semantic work it charged and `world_remainder` reads the allowance it left,
-including after a refusal or physical capacity; a refusal before execution
-returns the whole allowance. Start, restore, drive, checkpoint and
-take_checkpoint charge base-equivalent work. Replay reports its own verification
-work. Allowance exhaustion rejects with `Limit`.
+No operation takes a base-transition allowance. Kosmos bounds each start,
+restore, drive, checkpoint and take_checkpoint on an authored root itself, as
+on native (`docs/executable-semantics.md`), and rejects a call that reaches the
+bound with `Limit`. Packaged roots are unbounded. Replay keeps its `budget`.
 
 `world_prepare_runtime` stages one record: a little-endian u64 length and the
 BPI3 guest, a u64 length and the runtime artifact, its expected 32-byte SHA-256,
@@ -205,8 +199,8 @@ exhausted budget restarts from the record. `measure` 1 appends the measurement
 after the verdict: the 32-byte capture digest, issuer, sequence, the end (tag 0
 none, 1 checkpoint, 2 terminal; schema; digest), `next` and a u32 record count,
 then one 136-byte record per measured step followed by its refusal name. A record
-holds the step, grant, work, guest work, result tag, outcome or pump kind, flags
-(grant, checkpoint and trace present), the name length and three digests. Other
+holds the step, the pump slice, work, guest work, result tag, outcome or pump kind,
+flags (slice, checkpoint and trace present), the name length and three digests. Other
 values above 1 are refused. `world_fence` imports an
 owner-authenticated 96-byte pair. A fenced pair stops rewritten selection for
 later preparations and moves each live resident of that pair to base at its next
@@ -285,14 +279,13 @@ Handle IDs are transferable strings scoped to the issuing host.
 | `op` | Required fields besides `op` | Optional fields | Result |
 |---|---|---|---|
 | `prepare` | guest, artifact | | prepared ID |
-| `start` | prepared | initialArgs, allowance | session ID |
-| `restore` | prepared, state | allowance | session ID |
-| `drive` | session | control, value, quantum, checkpoint, allowance | encoded outcome |
-| `checkpoint` | session | transfer, allowance | checkpoint bytes (transfer retires the session) |
+| `start` | prepared | initialArgs | session ID |
+| `restore` | prepared, state | | session ID |
+| `drive` | session | control, value, quantum, checkpoint | encoded outcome |
+| `checkpoint` | session | transfer | checkpoint bytes (transfer retires the session) |
 | `close`, `discard` | session | | void |
 | `release` | prepared | | void |
 | `runtimeInfo` | handle | | executor, artifact, pair, fenced, owner |
-| `metered` | session | | `{ remainder, work }` of the session's last start, restore, drive or checkpoint, or null |
 | `replay` | prepared, record | budget | 130-byte base replay verdict |
 
 Releasing a preparation preserves live sessions and their runtime and guest
@@ -313,7 +306,7 @@ with `WORLD_CAPACITY`. The sink receives
 `{ record, key, runtimeSha256, guestSha256, pair }`. The pair identifies the executing code at the start of the turn, accounting for
 any imported fence. A base turn without an executing pair carries null.
 `recordContract(record)` reads the leading contract string for routing.
-The current replay contract is `kosmos.certification/4`. Authenticate the
+The current replay contract is `kosmos.certification/5`. Authenticate the
 record, guest, KAR and replayer verdict in the embedder.
 
 With `holdRequests`, an armed drive that publishes an external request keeps its
@@ -399,9 +392,7 @@ within a host, or across hosts with distinct issuers.
 The wrapper's prepared/session tokens belong to the actual Kernel object through
 a private WeakMap; copied, released and cross-instance tokens reject.
 `checkpoint(token, { transfer: true })` calls take_checkpoint and `discard(token)`
-calls `world_discard`. `Kernel.metered()` reports `world_remainder` and
-`world_work` of the last operation that reached the kernel, and null when the
-last operation stopped before its kernel call. `Kernel.fingerprint()` reads
+calls `world_discard`. `Kernel.fingerprint()` reads
 `world_fingerprint` as an unsigned BigInt and returns `0n` when the last
 command supplied no checkpoint. `Kernel.refusal()` reads the diagnostic text.
 Returned bytes are detached copies. Shared mutable input buffers and forged

@@ -5,6 +5,8 @@ const metering = @import("src/compiled/metering.zig");
 
 pub const emitHandoff = handoff.produce;
 pub const compilerDigest = identity.digest;
+pub const loopingProjector = metering.loopingProjector;
+pub const authoredRefusal = metering.authoredRefusal;
 
 test {
     _ = @import("src/compiled/tests.zig");
@@ -38,9 +40,19 @@ fn handoffBuffer(length: usize) callconv(.c) usize {
 fn receiveHandoff(pointer: [*]u8, length: usize) callconv(.c) u64 {
     const packet = pointer[0..length];
     defer std.heap.wasm_allocator.free(packet);
-    if (length <= 64) return failure(error.TruncatedHandoff);
+    if (length <= 88) return failure(error.TruncatedHandoff);
     if (std.mem.eql(u8, packet[0..32], &identity.digest())) return failure(error.SameCompiler);
-    const actual = handoff.receive(std.heap.wasm_allocator, packet[64..]) catch |err|
+    const split = std.math.cast(usize, std.mem.readInt(u64, packet[80..88], .little)) orelse
+        return failure(error.TruncatedHandoff);
+    if (split > length - 88) return failure(error.TruncatedHandoff);
+    const actual = handoff.receive(std.heap.wasm_allocator, packet[88..][0..split]) catch |err|
         return failure(err);
-    return if (std.mem.eql(u8, packet[32..64], &actual)) 0 else failure(error.ContinuationMismatch);
+    if (!std.mem.eql(u8, packet[32..64], &actual)) return failure(error.ContinuationMismatch);
+    const artifact = packet[88 + split ..];
+    const refusal = metering.authoredRefusal(std.heap.wasm_allocator, artifact) catch |err|
+        return failure(err);
+    if (refusal.work != std.mem.readInt(u64, packet[64..72], .little) or
+        refusal.bound != std.mem.readInt(u64, packet[72..80], .little))
+        return failure(error.AuthoredRefusalMismatch);
+    return 0;
 }

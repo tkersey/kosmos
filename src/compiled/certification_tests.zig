@@ -14,7 +14,7 @@ const a = std.testing.allocator;
 const issuer = 7;
 
 pub fn restore(host: *Host, prepared: boundary.Prepared) !boundary.Resident {
-    return host.restore(prepared, a, w6.state, boundary.packaged_root, null).result;
+    return host.restore(prepared, a, w6.state, boundary.packaged_root);
 }
 
 pub const Driven = struct {
@@ -66,7 +66,7 @@ fn publishArmed(
     try Certification.arm(host, resident, key);
     const published = try host.publish(resident, .{ .encoded = a }, driven.control, .{
         .quantum = w6.quantum,
-    }).result;
+    });
     defer a.free(published.outcome.encoded);
     const sealed = published.evidence orelse return error.MissingEvidence;
     defer owner.free(sealed.record);
@@ -131,7 +131,7 @@ const CaptureResident = struct {
         const prepared = try host.prepare(a, w6.image, .core);
         errdefer host.releasePrepared(prepared) catch @panic("capture preparation");
         const root = boundary.packaged_root;
-        const resident = try host.restore(prepared, allocator, w6.state, root, null).result;
+        const resident = try host.restore(prepared, allocator, w6.state, root);
         errdefer host.discardResident(resident) catch @panic("capture resident");
         try Diagnostics.observeStatistics(host, resident);
         return .{ .host = host, .prepared = prepared, .resident = resident };
@@ -283,7 +283,7 @@ test "rewritten execution waits for an attached publication owner" {
     try Certification.detach(host);
     const published = try host.publish(owned, .{ .encoded = a }, .none, .{
         .quantum = w6.quantum,
-    }).result;
+    });
     defer a.free(published.outcome.encoded);
     const physical = try Diagnostics.physical(host, owned);
     try std.testing.expectEqual(.base, physical.executor);
@@ -339,9 +339,9 @@ const Comparison = struct {
         const prepared = try host.prepare(a, w6.image, .core);
         errdefer host.releasePrepared(prepared) catch @panic("comparison preparation");
         const root = boundary.packaged_root;
-        const candidate = try host.restore(prepared, a, state, root, null).result;
+        const candidate = try host.restore(prepared, a, state, root);
         errdefer host.discardResident(candidate) catch @panic("comparison candidate");
-        const reference = try host.restore(prepared, a, state, root, null).result;
+        const reference = try host.restore(prepared, a, state, root);
         errdefer host.discardResident(reference) catch @panic("comparison reference");
         const self: Comparison = .{
             .host = host,
@@ -409,8 +409,8 @@ const Comparison = struct {
         if (mode == .two_phase) {
             var cuts: [2]boundary.Pump = undefined;
             for (self.residents, &cuts) |resident, *cut| {
-                try self.host.beginAdvance(resident, control, w6.quantum, null).result;
-                cut.* = try self.host.pump(resident, std.math.maxInt(u64)).result;
+                try self.host.beginAdvance(resident, control, w6.quantum);
+                cut.* = try self.host.pump(resident, std.math.maxInt(u64));
                 try expect(cut.* == .cut);
             }
             try std.testing.expectEqualDeep(cuts[0], cuts[1]);
@@ -418,10 +418,10 @@ const Comparison = struct {
         const input: protocol.Control = if (mode == .two_phase) .none else control;
         const options: boundary.Publish = .{ .quantum = if (mode == .two_phase) 0 else w6.quantum };
         const host = self.host;
-        const first = try host.publish(self.residents[0], .{ .encoded = a }, input, options).result;
+        const first = try host.publish(self.residents[0], .{ .encoded = a }, input, options);
         defer a.free(first.outcome.encoded);
         defer if (first.evidence) |sealed| a.free(sealed.record);
-        const next = try host.publish(self.residents[1], .{ .encoded = a }, input, options).result;
+        const next = try host.publish(self.residents[1], .{ .encoded = a }, input, options);
         defer a.free(next.outcome.encoded);
         defer if (next.evidence) |sealed| a.free(sealed.record);
         try bytesEqual(u8, next.outcome.encoded, first.outcome.encoded);
@@ -434,9 +434,9 @@ const Comparison = struct {
     }
 
     fn checkpoint(self: Comparison) ![]u8 {
-        const first = try self.host.checkpoint(self.residents[0], a, null).result;
+        const first = try self.host.checkpoint(self.residents[0], a);
         errdefer a.free(first.state);
-        const next = try self.host.checkpoint(self.residents[1], a, null).result;
+        const next = try self.host.checkpoint(self.residents[1], a);
         defer a.free(next.state);
         try bytesEqual(u8, next.state, first.state);
         return first.state;
@@ -448,7 +448,7 @@ const Comparison = struct {
             const rejected = self.host.publish(resident, .{ .encoded = a }, .{ .reply = wrong }, .{
                 .quantum = w6.quantum,
             });
-            try std.testing.expectError(error.InvalidInput, rejected.result);
+            try std.testing.expectError(error.InvalidInput, rejected);
         }
         const bytes = try self.taken(key);
         defer a.free(bytes);
@@ -500,14 +500,13 @@ test "unarmed publication checkpoint capsule and observation each require a fres
             a,
             .outer_execution,
             provenance,
-            null,
-        ).result;
+        );
         a.free(receipt.capsule);
     }
     try compared.publish(.armed);
     try compared.counts(4, 0);
     for (compared.residents) |resident| {
-        const observed = try compared.host.runtimeObservation(resident, a, null).result;
+        const observed = try compared.host.runtimeObservation(resident, a);
         a.free(observed.observation);
     }
     try compared.publish(.armed);
@@ -588,7 +587,7 @@ test "a matched-start difference fences the pair without intercepting a committe
     try std.testing.expectEqual(.compiled, (try Diagnostics.physical(host, resident)).executor);
     const answered = try host.publish(resident, .{ .encoded = a }, driven.control, .{
         .quantum = w6.quantum,
-    }).result;
+    });
     defer a.free(answered.outcome.encoded);
     const physical = try Diagnostics.physical(host, resident);
     try std.testing.expectEqual(.base, physical.executor);
@@ -622,7 +621,7 @@ test "a two-phase turn certifies as one attempt and an open turn yields no verdi
     defer host.discardResident(resident) catch @panic("turn resident");
     const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
     try Certification.arm(host, resident, key);
-    try host.beginAdvance(resident, .none, w6.quantum, null).result;
+    try host.beginAdvance(resident, .none, w6.quantum);
     const open = (try Certification.takeRecord(host, resident, a, key)).?;
     defer a.free(open);
     const pending = try verdictOf(host, prepared, open);
@@ -633,12 +632,12 @@ test "a two-phase turn certifies as one attempt and an open turn yields no verdi
     var pumps: usize = 0;
     while (progress == .suspended) : (pumps += 1) {
         if (pumps == w6.exchanges_max) return error.TooManyPumps;
-        progress = try host.pump(resident, 1 << 32).result;
+        progress = try host.pump(resident, 1 << 32);
     }
     try std.testing.expect(progress == .cut);
     const finished = try host.publish(resident, .{ .encoded = a }, .none, .{
         .quantum = 0,
-    }).result;
+    });
     defer a.free(finished.outcome.encoded);
     const record = finished.evidence.?.record;
     defer a.free(record);
@@ -902,12 +901,12 @@ test "every slicing and durable cursor preserves the complete certification resu
     defer host.discardResident(resident) catch @panic("slice resident");
     const key: Certification.Key = .{ .issuer = issuer, .sequence = 5 };
     try Certification.arm(host, resident, key);
-    try host.beginAdvance(resident, .none, 1, null).result;
-    try std.testing.expect((try host.pump(resident, 3).result) == .suspended);
-    const cut = try host.pump(resident, std.math.maxInt(u64)).result;
+    try host.beginAdvance(resident, .none, 1);
+    try std.testing.expect((try host.pump(resident, 3)) == .suspended);
+    const cut = try host.pump(resident, std.math.maxInt(u64));
     try std.testing.expect(cut == .cut);
     const destination: boundary.Destination = .{ .encoded = a };
-    const publication = try host.publish(resident, destination, .none, .{ .quantum = 0 }).result;
+    const publication = try host.publish(resident, destination, .none, .{ .quantum = 0 });
     defer a.free(publication.outcome.encoded);
     const record = publication.evidence.?.record;
     defer a.free(record);
@@ -951,7 +950,7 @@ test "an understated unbounded publication retains the unsliced field order and 
     var value = decoded.value;
     var steps = [_]attempts.Step{value.steps[0]};
     const step = &steps[0];
-    try std.testing.expectEqual(null, step.grant);
+    try std.testing.expect(step.input == .publish);
     const original = try Certification.replay(
         host,
         prepared,
@@ -1040,7 +1039,7 @@ fn sealedPublish(
     options: boundary.Publish,
     key: Certification.Key,
 ) !Sealed {
-    const published = try host.publish(resident, .{ .encoded = a }, control, options).result;
+    const published = try host.publish(resident, .{ .encoded = a }, control, options);
     errdefer a.free(published.outcome.encoded);
     const sealed = published.evidence orelse return error.MissingEvidence;
     try expect(std.meta.eql(sealed.key, key));
@@ -1068,12 +1067,12 @@ const Parked = struct {
         for (0..w6.publications_max) |_| {
             const published = try host.publish(live, .{ .encoded = a }, driven.control, .{
                 .quantum = w6.quantum,
-            }).result;
+            });
             defer a.free(published.outcome.encoded);
             try driven.next(published.outcome.encoded);
             if (driven.requested) break;
         } else return error.MissingRequest;
-        const parked = try host.checkpoint(live, a, null).result;
+        const parked = try host.checkpoint(live, a);
         errdefer a.free(parked.state);
         const reply = try a.dupe(u8, driven.control.reply);
         return .{ .host = host, .prepared = prepared, .state = parked.state, .reply = reply };
@@ -1095,12 +1094,12 @@ const Parked = struct {
 
     fn cut(self: *Parked, resident: boundary.Resident) !void {
         const reply: protocol.Control = .{ .reply = self.reply };
-        try self.host.beginAdvance(resident, reply, w6.quantum, null).result;
+        try self.host.beginAdvance(resident, reply, w6.quantum);
         var progress: boundary.Pump = .suspended;
         var pumps: usize = 0;
         while (progress == .suspended) : (pumps += 1) {
             if (pumps == w6.exchanges_max) return error.TooManyPumps;
-            progress = try self.host.pump(resident, std.math.maxInt(u64)).result;
+            progress = try self.host.pump(resident, std.math.maxInt(u64));
         }
         try expect(progress == .cut);
     }
@@ -1109,8 +1108,7 @@ const Parked = struct {
         var meter: Meter = .{ .parent = a };
         const host = self.host;
         const root = boundary.packaged_root;
-        const resident = try host.restore(self.prepared, meter.allocator(), self.state, root, null)
-            .result;
+        const resident = try host.restore(self.prepared, meter.allocator(), self.state, root);
         defer host.discardResident(resident) catch @panic("sealed resident");
         const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
         try Certification.arm(host, resident, key);
@@ -1119,7 +1117,7 @@ const Parked = struct {
             .reply = self.reply,
         };
         const options: boundary.Publish = .{ .quantum = if (turn == .two_phase) 0 else w6.quantum };
-        const before = try host.checkpoint(resident, a, null).result;
+        const before = try host.checkpoint(resident, a);
         defer a.free(before.state);
         const generation_before = try self.generation(resident);
         const start = meter.requests;
@@ -1129,7 +1127,7 @@ const Parked = struct {
         const requests = meter.requests - start;
         const sealed = first catch |err| retried: {
             try equal(error.OutOfMemory, err);
-            const after = try host.checkpoint(resident, a, null).result;
+            const after = try host.checkpoint(resident, a);
             defer a.free(after.state);
             try bytesEqual(u8, before.state, after.state);
             try equal(generation_before, try self.generation(resident));

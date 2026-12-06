@@ -1059,24 +1059,30 @@ fn releasePublication(publication: boundary.Publication) void {
     if (publication.checkpoint) |receipt| a.free(receipt.state);
 }
 
+fn callWork(host: *Host, resident: boundary.Resident) !u64 {
+    const table = boundary.Access(Host).objects(host);
+    const counters = try table.call(boundary.Running, resident, boundary.Running.statistics, .{});
+    return counters.call_transitions;
+}
+
 fn drive(reference: Driven, resumed: Driven, input: u64, terminal: OutcomeTag) !void {
     const bytes = std.mem.toBytes(std.mem.nativeToLittle(u64, input));
-    const first = reference.host.start(reference.prepared, a, &bytes, null);
-    const left = try first.result;
+    const left = try reference.host.start(reference.prepared, a, &bytes);
     defer reference.host.discardResident(left) catch @panic("lost reference resident");
-    const second = resumed.host.start(resumed.prepared, a, &bytes, null);
-    const right = try second.result;
+    const right = try resumed.host.start(resumed.prepared, a, &bytes);
     defer resumed.host.discardResident(right) catch @panic("lost resumed resident");
-    try std.testing.expectEqual(first.work, second.work);
+    const work = try callWork(reference.host, left);
+    try std.testing.expectEqual(work, try callWork(resumed.host, right));
     const options: boundary.Publish = .{ .quantum = 1, .checkpoint = .receipt };
     for (0..publications_max) |_| {
-        const from_root = reference.host.publish(left, .{ .encoded = a }, .none, options);
-        const expected = try from_root.result;
+        const expected = try reference.host.publish(left, .{ .encoded = a }, .none, options);
         defer releasePublication(expected);
-        const from_parent = resumed.host.publish(right, .{ .encoded = a }, .none, options);
-        const actual = try from_parent.result;
+        const actual = try resumed.host.publish(right, .{ .encoded = a }, .none, options);
         defer releasePublication(actual);
-        try std.testing.expectEqual(from_root.work, from_parent.work);
+        try std.testing.expectEqual(
+            try callWork(reference.host, left),
+            try callWork(resumed.host, right),
+        );
         try std.testing.expectEqual(expected.guest_work, actual.guest_work);
         try std.testing.expectEqualSlices(u8, expected.outcome.encoded, actual.outcome.encoded);
         const checkpoint = expected.checkpoint orelse return error.MissingCheckpoint;

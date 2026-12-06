@@ -35,11 +35,11 @@ const Fixture = struct {
         defer host.discardResident(resident) catch @panic("outcome resident");
         const key: Certification.Key = .{ .issuer = issuer, .sequence = 5 };
         try Certification.arm(host, resident, key);
-        try host.beginAdvance(resident, .none, 1, null).result;
-        try expect((try host.pump(resident, 3).result) == .suspended);
-        try expect((try host.pump(resident, unlimited).result) == .cut);
+        try host.beginAdvance(resident, .none, 1);
+        try expect((try host.pump(resident, 3)) == .suspended);
+        try expect((try host.pump(resident, unlimited)) == .cut);
         const destination: boundary.Destination = .{ .encoded = a };
-        const published = try host.publish(resident, destination, .none, .{ .quantum = 0 }).result;
+        const published = try host.publish(resident, destination, .none, .{ .quantum = 0 });
         defer a.free(published.outcome.encoded);
         const record = published.evidence.?.record;
         return .{ .host = host, .prepared = prepared, .record = record };
@@ -72,7 +72,8 @@ fn sameResult(expected: attempts.Result, actual: attempts.Result) bool {
 }
 
 fn sameStep(step: attempts.Step, measured: Measured) bool {
-    return step.grant == measured.grant and step.work == measured.work and
+    const slice: ?u64 = if (step.input == .pump) step.input.pump else null;
+    return slice == measured.slice and step.work == measured.work and
         sameResult(step.result, measured.result);
 }
 
@@ -408,7 +409,7 @@ fn refusedRecord(fixture: *const Fixture) ![]u8 {
     try Certification.arm(fixture.host, resident, key);
     const destination: boundary.Destination = .{ .encoded = a };
     const refused = fixture.host.publish(resident, destination, .resume_yield, .{ .quantum = 1 });
-    try expect(std.meta.isError(refused.result));
+    try expect(std.meta.isError(refused));
     return (try Certification.takeRecord(fixture.host, resident, a, key)).?;
 }
 
@@ -514,7 +515,7 @@ fn publishKind(
         .{ .encoded = a },
         control,
         .{ .quantum = quantum },
-    ).result;
+    );
     errdefer a.free(published.outcome.encoded);
     const record = published.evidence.?.record;
     defer a.free(record);
@@ -557,7 +558,7 @@ fn generatedKinds(seen: *Kinds) !void {
         defer program.deinit(a);
         const prepared = try host.prepare(a, program.image, .core);
         defer host.releasePrepared(prepared) catch @panic("generated preparation");
-        const resident = host.start(prepared, a, program.arguments, null).result catch continue;
+        const resident = host.start(prepared, a, program.arguments) catch continue;
         defer host.discardResident(resident) catch @panic("generated resident");
         var control: protocol.Control = .none;
         for (1..256) |sequence| {

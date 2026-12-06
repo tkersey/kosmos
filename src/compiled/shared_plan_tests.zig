@@ -67,7 +67,7 @@ fn publishOnce(
 ) !void {
     const published = try host.publish(resident, .{ .encoded = a }, driven.control, .{
         .quantum = w6.quantum,
-    }).result;
+    });
     defer a.free(published.outcome.encoded);
     trace.work[trace.count] = published.guest_work;
     trace.outcomes[trace.count] = w6.sha256(published.outcome.encoded);
@@ -435,7 +435,7 @@ test "realizing a resident onto another artifact takes that artifact's plan from
     try std.testing.expectEqual(2, builds(shared));
     const resident = try driving.restore(host, prepared);
     defer host.discardResident(resident) catch @panic("lost realized resident");
-    const binding = try host.runtimeBinding(resident, null).result;
+    const binding = try host.runtimeBinding(resident);
     var switched: u32 = 0;
     const owner: Capsule.SwitchOwner = .{ .context = &switched, .publish = committed };
     const provenance: Capsule.Provenance = .{
@@ -446,8 +446,8 @@ test "realizing a resident onto another artifact takes that artifact's plan from
     roles_built = 0;
     code.Test.alter = countRole;
     defer code.Test.alter = null;
-    const realized = host.realize(resident, binding, target, provenance, owner, .{}, null);
-    try std.testing.expectEqual(.committed, try realized.result);
+    const realized = host.realize(resident, binding, target, provenance, owner, .{});
+    try std.testing.expectEqual(.committed, try realized);
     try std.testing.expectEqual(1, switched);
     try std.testing.expectEqual(0, roles_built);
     try std.testing.expectEqual(2, builds(shared));

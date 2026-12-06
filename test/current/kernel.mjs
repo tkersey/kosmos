@@ -432,10 +432,7 @@ assert.equal(raw.world_set_limits(999n, 1n, 1n << 32n, 1n), 2);
   }
   k.discard(packagedSession);
   k.releasePrepared(packaged);
-  const grant = 1n << 40n;
-  const session = k.start(prepared, integer(30), { allowance: grant });
-  let meter = k.metered();
-  assert.equal(meter.remainder, grant - meter.work);
+  const session = k.start(prepared, integer(30));
   assert.equal(k.runtimeInfo(session).executor, "compiled");
   assert.deepEqual(k.runtimeInfo(session).pair, planned.pair);
   let compiled = 0n, sequence = 0n, outcome;
@@ -444,10 +441,8 @@ assert.equal(raw.world_set_limits(999n, 1n, 1n << 32n, 1n), 2);
     assert.ok(sequence < 4096n);
     const key = { issuer: 5n, sequence };
     k.arm(session, key);
-    const driven = k.drive(session, { quantum: 7, allowance: grant });
+    const driven = k.drive(session, { quantum: 7 });
     outcome = decodeOutcome(driven);
-    meter = k.metered();
-    assert.ok(meter.work > 0n && meter.remainder === grant - meter.work);
     const record = k.evidence(session, key);
     assert.ok(record && record.length > 0);
     assert.equal(k.evidence(session, key), null);
@@ -467,11 +462,9 @@ assert.equal(raw.world_set_limits(999n, 1n, 1n << 32n, 1n), 2);
   assert.equal(outcome.kind, "completed");
   assert.ok(compiled > 0n);
   k.close(session);
-  assert.equal(k.metered().remainder, 0n);
   k.setLimits({ ...limits, input: 1 });
-  assert.throws(() => k.start(prepared, integer(30), { allowance: grant }),
+  assert.throws(() => k.start(prepared, integer(30)),
     error => error.code === "WORLD_CAPACITY" && error.details.arena === "input");
-  assert.equal(k.metered(), null);
   k.setLimits(limits);
   const pairBytes = Uint8Array.from(Buffer.from(planned.pair.artifact + planned.pair.compiler + planned.pair.code, "hex"));
   k.fence(pairBytes);

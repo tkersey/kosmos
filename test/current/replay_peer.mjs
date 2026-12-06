@@ -8,7 +8,6 @@ import { setImmediate } from "node:timers/promises";
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const limits = { input: 2 << 20, working: 144 << 20, output: 2 << 20 };
-const allowance = 1n << 40n;
 const owner = 37n;
 const contract = "kosmos.certification/";
 const invalidSettlement = { code: "WORLD_SETTLEMENT_INVALID" };
@@ -67,7 +66,7 @@ export function replayFiles(tool, kernel) {
 }
 
 function agreement(kosmos, event, bytes) {
-  assert.equal(kosmos.recordContract(event.record), contract + "4");
+  assert.equal(kosmos.recordContract(event.record), contract + "5");
   assert.equal(bytes.length, 130);
   const verdict = Buffer.from(bytes);
   assert.equal(verdict[0], 0);
@@ -111,7 +110,7 @@ async function prepareHost(kosmos, kernel, fields, state, holdRequests = true) {
   assert.equal((await host.handle({ op: "runtimeInfo", handle: session })).executor, "compiled");
   function next(options, receive, target = session) {
     delivery = Promise.withResolvers();
-    const result = host.handle({ op: "drive", session: target, allowance, checkpoint: true, ...options }).then(receive);
+    const result = host.handle({ op: "drive", session: target, checkpoint: true, ...options }).then(receive);
     return { result, event: delivery.promise };
   }
   return { host, prepared, session, next };
@@ -210,7 +209,7 @@ async function checkMutation(kosmos, kernel, fields, files, peer, replay, prepar
   agreement(kosmos, event, wasm);
   const { path } = peer.compare("before-" + mutation, event, wasm);
   const record = files.mutate(mutation, path);
-  assert.equal(kosmos.recordContract(record), contract + "4");
+  assert.equal(kosmos.recordContract(record), contract + "5");
   const altered = replay.replayBytes(prepared, record);
   const { native } = peer.compare(mutation, { ...event, record }, altered);
   assert.equal(native[0], 1);
@@ -426,7 +425,7 @@ async function checkContradicted(kosmos, kernel, fields, files, peer, replay, pr
   const after = await host.handle({ op: "checkpoint", session });
   const child = await host.handle({ op: "restore", prepared: live, state: after });
   assert.equal(host.settle(first.key, first.native), "settled");
-  await host.handle({ op: "drive", session: child, quantum: 1, allowance });
+  await host.handle({ op: "drive", session: child, quantum: 1 });
   const advanced = await host.handle({ op: "checkpoint", session: child });
   assert.notDeepEqual(advanced, after);
   const grandchild = await host.handle({ op: "restore", prepared: live, state: advanced });
@@ -479,7 +478,7 @@ async function checkDescent(kosmos, kernel, fields, files, peer, replay, prepare
   const end = altered(files, peer, replay, prepared, "descent", event, path, "end");
   const first = await host.handle({ op: "checkpoint", session });
   const middle = await host.handle({ op: "restore", prepared: live, state: first });
-  await host.handle({ op: "drive", session: middle, allowance, quantum: 1 });
+  await host.handle({ op: "drive", session: middle, quantum: 1 });
   const second = await host.handle({ op: "checkpoint", session: middle, transfer: true });
   const last = await host.handle({ op: "restore", prepared: live, state: second });
   assert.equal(host.settle(event.key, end), "discarded");
@@ -501,10 +500,10 @@ async function checkSlices(kosmos, fields, files, peer, replay, prepared) {
   assert.equal(info.executor, "compiled");
   replay.arm(session, key);
   replay.setLimits({ ...limits, output: 0 });
-  assert.throws(() => replay.drive(session, { allowance, checkpoint: true }),
+  assert.throws(() => replay.drive(session, { checkpoint: true }),
     error => error.code === "WORLD_CAPACITY" && error.details.arena === "output");
   replay.setLimits(limits);
-  assert.equal(kosmos.decodeOutcome(replay.drive(session, { allowance, checkpoint: true })).kind, "requested");
+  assert.equal(kosmos.decodeOutcome(replay.drive(session, { checkpoint: true })).kind, "requested");
   const record = replay.evidence(session, key);
   const wasm = replay.replayBytes(prepared, record);
   const event = { key, pair: info.pair, record, guestSha256: hash(fields.guest), runtimeSha256: hash(fields.artifact) };

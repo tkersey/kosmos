@@ -1618,8 +1618,7 @@ const Handles = struct {
                 self.state = (try host.checkpoint(
                     self.owned(host, contract.Resident),
                     allocator,
-                    null,
-                ).result).state;
+                )).state;
             live[kindOf(Object)] = @backingInt(try self.create(allocator, host, Object));
         }
     }
@@ -1652,8 +1651,7 @@ const Handles = struct {
                 self.owned(host, contract.Prepared),
                 allocator,
                 self.arguments,
-                null,
-            ).result,
+            ),
             contract.RuntimeArtifact => host.retainRuntime(self.owned(host, contract.Prepared)),
             contract.Experiment => host.startExperiment(
                 self.owned(host, contract.RuntimeArtifact),
@@ -1689,8 +1687,7 @@ const Handles = struct {
             contract.Resident => allocator.free((try host.takeCheckpoint(
                 handle,
                 allocator,
-                null,
-            ).result).state),
+            )).state),
             contract.RuntimeArtifact => try host.releaseRuntime(handle),
             contract.Experiment => try host.releaseExperiment(handle),
             comparison.Replay => try comparison.abandonReplay(host, handle),
@@ -1794,8 +1791,7 @@ const Handles = struct {
             state.* = (try self.host.checkpoint(
                 @fromBackingInt(bits),
                 allocator,
-                null,
-            ).result).state;
+            )).state;
         };
         const trials_at = kindOf(contract.Experiment);
         const trials = [_]?u64{ self.live[trials_at], self.spare[trials_at] };

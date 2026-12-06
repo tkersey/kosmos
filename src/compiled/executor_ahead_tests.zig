@@ -28,9 +28,9 @@ test "executor row: an approved root with a compiled-in table runs ahead and par
     defer fast.discard(resident);
     try rows.expectSame(planned, try fast.running(resident));
     for (rows.quanta) |quantum| {
-        const expected = try reference.transcript(quantum, null);
-        try std.testing.expectEqual(expected, try tier.transcript(quantum, null));
-        try std.testing.expectEqual(expected, try fast.transcript(quantum, null));
+        const expected = try reference.transcript(quantum);
+        try std.testing.expectEqual(expected, try tier.transcript(quantum));
+        try std.testing.expectEqual(expected, try fast.transcript(quantum));
     }
 }
 
@@ -54,7 +54,7 @@ test "executor row: a fence removes its own pair, a compiled fence also ahead, s
     const reselected = try fixture.planned();
     try std.testing.expectEqual(.compiled, reselected.executor);
     try rows.expectPair(reselected, identity.digest());
-    try fixture.publishWithin(resident, null);
+    try fixture.publishWithin(resident);
     try rows.expectSame(reselected, try fixture.running(resident));
     var inherited = try Fixture.init(.decided, .root);
     defer inherited.deinit();
@@ -71,7 +71,7 @@ test "executor row: a fence removes its own pair, a compiled fence also ahead, s
     try std.testing.expectEqual(.base, fenced.executor);
     try std.testing.expect(fenced.fenced);
     try std.testing.expectEqual(@as(?Certification.Pair, compiled), fenced.pair);
-    try inherited.publishWithin(running, null);
+    try inherited.publishWithin(running);
     const retired = try inherited.running(running);
     try std.testing.expectEqual(.base, retired.executor);
     try std.testing.expectEqual(null, retired.pair);

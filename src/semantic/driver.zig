@@ -514,6 +514,12 @@ pub const Driver = struct {
         self.revision = revision;
     }
 
+    pub fn callFuel(self: *Driver) !Fuel {
+        if (self.root != .authored) return .unbounded;
+        const session = self.outer.baseSession() orelse return error.InvalidState;
+        return Fuel.authored(try session.stateLength());
+    }
+
     /// The budget counts base transitions. It is never reported as guest work.
     pub fn pump(self: *Driver, budget: ?u64) !Pump {
         var fuel: Fuel = .{ .remaining = budget };

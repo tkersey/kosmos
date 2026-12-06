@@ -1,10 +1,13 @@
 const std = @import("std");
 const ValidationPolicy = @import("boundary/functions.zig").ValidationPolicy;
 const host_types = @import("boundary/host.zig");
-const runtime_compiler = @import("semantic/runtime_compiler.zig");
 const artifact = @import("semantic/artifact.zig");
 const roots = @import("semantic_root_tests.zig");
-const Host = host_types.HostOf(runtime_compiler);
+const metering = @import("compiled/metering.zig");
+const w6 = @import("compiled/w6.zig");
+const GuestPrepared = @import("base/session.zig").Prepared;
+const Host = w6.Public.Host;
+const Diagnostics = w6.Public.Diagnostics;
 const a = std.testing.allocator;
 const input = std.mem.toBytes(@as(u64, 37));
 
@@ -14,89 +17,91 @@ fn admit(host: *Host, root: *const artifact.Admitted) !host_types.RuntimeArtifac
     return host.admitRuntime(a, bytes, root.identity);
 }
 
-pub fn expectDebit(root: *const artifact.Admitted, image: []const u8) !void {
-    const host = try Host.create(a, .{ .runtime = 1, .prepared = 1, .resident = 2 });
-    defer host.destroy() catch |err| @panic(@errorName(err));
-    const runtime = try admit(host, root);
-    defer host.releaseRuntime(runtime) catch |err| @panic(@errorName(err));
-    try std.testing.expectError(
-        error.InvalidInput,
-        host.prepareWithRuntime(a, image, runtime, .{}),
-    );
-    const policy: ValidationPolicy = .{ .approved_roots = &.{root.identity} };
-    const prepared = try host.prepareWithRuntime(a, image, runtime, policy);
-    defer host.releasePrepared(prepared) catch |err| @panic(@errorName(err));
-    const missing = host.start(prepared, a, &input, null);
-    try std.testing.expectError(error.InvalidInput, missing.result);
-    try std.testing.expectEqual(null, missing.remaining);
-    const measured = host.start(prepared, a, &input, roots.ample);
-    const reference = try measured.result;
-    defer host.discardResident(reference) catch |err| @panic(@errorName(err));
-    const cost = roots.ample - measured.remaining.?;
-    try std.testing.expect(cost > 0);
-    const short = host.start(prepared, a, &input, cost - 1);
-    try std.testing.expectError(error.Limit, short.result);
-    try std.testing.expectEqual(@as(?u64, 0), short.remaining);
-    const exact = host.start(prepared, a, &input, cost);
-    const resident = try exact.result;
-    defer host.discardResident(resident) catch |err| @panic(@errorName(err));
-    try std.testing.expectEqual(@as(?u64, 0), exact.remaining);
-    try expectPublicationDebit(host, resident, reference);
-}
-
-fn expectPublicationDebit(
+const Authored = struct {
     host: *Host,
-    resident: host_types.Resident,
-    reference: host_types.Resident,
-) !void {
-    const old = try host.checkpoint(resident, a, roots.ample).result;
+    runtime: host_types.RuntimeArtifact,
+    prepared: host_types.Prepared,
+
+    fn init(root: *const artifact.Admitted, image: []const u8) !Authored {
+        const host = try Host.create(a, .{ .runtime = 1, .prepared = 1, .resident = 1 });
+        errdefer host.destroy() catch |err| @panic(@errorName(err));
+        const runtime = try admit(host, root);
+        errdefer host.releaseRuntime(runtime) catch |err| @panic(@errorName(err));
+        const policy: ValidationPolicy = .{ .approved_roots = &.{root.identity} };
+        const prepared = try host.prepareWithRuntime(a, image, runtime, policy);
+        return .{ .host = host, .runtime = runtime, .prepared = prepared };
+    }
+
+    fn deinit(self: *Authored) void {
+        self.host.releasePrepared(self.prepared) catch |err| @panic(@errorName(err));
+        self.host.releaseRuntime(self.runtime) catch |err| @panic(@errorName(err));
+        self.host.destroy() catch |err| @panic(@errorName(err));
+    }
+};
+
+pub fn expectWithinBound(root: *const artifact.Admitted, image: []const u8) !void {
+    var authored = try Authored.init(root, image);
+    defer authored.deinit();
+    const host = authored.host;
+    const resident = try host.start(authored.prepared, a, &input);
+    defer host.discardResident(resident) catch |err| @panic(@errorName(err));
+    const started = try Diagnostics.statistics(host, resident);
+    try std.testing.expect(started.call_transitions > 0);
+    const old = try host.checkpoint(resident, a);
     defer a.free(old.state);
-    const measured = host.publish(reference, .{ .encoded = a }, .none, .{
-        .quantum = 5,
-        .base_transitions = roots.ample,
-    });
-    const expected = try measured.result;
-    defer a.free(expected.outcome.encoded);
-    const cost = roots.ample - measured.remaining.?;
-    try std.testing.expect(cost > 0);
-    const short = host.publish(resident, .{ .encoded = a }, .none, .{
-        .quantum = 5,
-        .base_transitions = cost - 1,
-    });
-    try std.testing.expectError(error.Limit, short.result);
-    try std.testing.expectEqual(@as(?u64, 0), short.remaining);
-    const failed = host.publish(resident, .{ .buffer = &.{} }, .none, .{
-        .quantum = 5,
-        .base_transitions = roots.ample,
-    });
-    try std.testing.expectError(error.Capacity, failed.result);
-    try std.testing.expectEqual(measured.remaining, failed.remaining);
-    const unchanged = try host.checkpoint(resident, a, failed.remaining).result;
+    const options: host_types.Publish = .{ .quantum = 5 };
+    const failed = host.publish(resident, .{ .buffer = &.{} }, .none, options);
+    try std.testing.expectError(error.Capacity, failed);
+    const unchanged = try host.checkpoint(resident, a);
     defer a.free(unchanged.state);
     try std.testing.expectEqualDeep(old, unchanged);
-    const exact = host.publish(resident, .{ .encoded = a }, .none, .{
-        .quantum = 5,
-        .base_transitions = cost,
-    });
-    const actual = try exact.result;
-    defer a.free(actual.outcome.encoded);
-    try std.testing.expectEqual(@as(?u64, 0), exact.remaining);
-    try std.testing.expectEqualSlices(u8, expected.outcome.encoded, actual.outcome.encoded);
+    const published = try host.publish(resident, .{ .encoded = a }, .none, options);
+    defer a.free(published.outcome.encoded);
+    const counters = try Diagnostics.statistics(host, resident);
+    try std.testing.expect(counters.call_transitions > started.call_transitions);
+    try std.testing.expect(counters.peak_call_transitions < host_types.authoredCallLimit(0));
 }
 
 pub fn expectInitialLimit(root: *const artifact.Admitted, image: []const u8) !void {
-    const host = try Host.create(a, .{ .runtime = 1, .prepared = 1, .resident = 1 });
+    var authored = try Authored.init(root, image);
+    defer authored.deinit();
+    const attempt = authored.host.start(authored.prepared, a, &input);
+    try std.testing.expectError(error.Limit, attempt);
+}
+
+pub fn expectPumpUnbounded(root: *const artifact.Admitted, image: []const u8) !void {
+    var authored = try Authored.init(root, image);
+    defer authored.deinit();
+    const host = authored.host;
+    const resident = try host.start(authored.prepared, a, &input);
+    defer host.discardResident(resident) catch |err| @panic(@errorName(err));
+    try host.beginAdvance(resident, .none, 5);
+    const slice = try metering.boundOf(host, resident) + 1;
+    try std.testing.expect(try host.pump(resident, slice) == .suspended);
+    const counters = try Diagnostics.statistics(host, resident);
+    try std.testing.expectEqual(slice, counters.peak_call_transitions);
+}
+
+pub fn expectPackagedUnbounded(image: []const u8, arguments: []const u8, quantum: u64) !void {
+    var build = try roots.buildRoot();
+    defer build.deinit();
+    var guest = try GuestPrepared.init(a, image);
+    defer guest.deinit();
+    var twin = try roots.driverStart(&guest, &build, arguments);
+    defer twin.deinit();
+    const state = try twin.outer.baseSession().?.stateLength();
+    const host = try Host.create(a, .{ .runtime = 0, .prepared = 2, .resident = 1 });
     defer host.destroy() catch |err| @panic(@errorName(err));
-    const runtime = try admit(host, root);
-    defer host.releaseRuntime(runtime) catch |err| @panic(@errorName(err));
-    const policy: ValidationPolicy = .{ .approved_roots = &.{root.identity} };
-    const prepared = try host.prepareWithRuntime(a, image, runtime, policy);
+    const prepared = try w6.prepareLane(host, a, image, .base);
     defer host.releasePrepared(prepared) catch |err| @panic(@errorName(err));
-    for ([_]u64{ 0, 1, 19, 512 }) |allowance| {
-        const attempt = host.start(prepared, a, &input, allowance);
-        try std.testing.expectError(error.Limit, attempt.result);
-        try std.testing.expectEqual(@as(?u64, 0), attempt.remaining);
-    }
+    const resident = try host.start(prepared, a, arguments);
+    defer host.discardResident(resident) catch |err| @panic(@errorName(err));
+    const options: host_types.Publish = .{ .quantum = quantum };
+    const published = try host.publish(resident, .{ .encoded = a }, .none, options);
+    defer a.free(published.outcome.encoded);
+    try std.testing.expectEqual(quantum, published.guest_work);
+    const counters = try Diagnostics.statistics(host, resident);
+    try std.testing.expect(counters.peak_call_transitions > host_types.authoredCallLimit(state));
 }
 
 pub fn expectCapsuleTransfer(
@@ -123,26 +128,14 @@ pub fn expectCapsuleTransfer(
     try std.testing.expect(!std.mem.eql(u8, &origin.identity, &target.identity));
     for ([_]artifact.Digest{ origin.identity, target.identity }) |remaining_root| {
         const reduced: ValidationPolicy = .{ .approved_roots = &.{remaining_root} };
-        const denied = host.restoreCapsule(prepared, a, bytes, verify, producer, reduced, 17);
-        try std.testing.expectError(error.InvalidInput, denied.result);
-        try std.testing.expectEqual(@as(?u64, 17), denied.remaining);
+        const denied = host.restoreCapsule(prepared, a, bytes, verify, producer, reduced);
+        try std.testing.expectError(error.InvalidInput, denied);
         try std.testing.expect(!custody.consumed);
     }
-    const refused = host.restoreCapsule(prepared, a, bytes, verify, producer, policy, 0);
-    try std.testing.expectError(error.Limit, refused.result);
-    try std.testing.expect(!custody.consumed);
-    const resident = try host.restoreCapsule(
-        prepared,
-        a,
-        bytes,
-        verify,
-        producer,
-        policy,
-        roots.ample,
-    ).result;
+    const resident = try host.restoreCapsule(prepared, a, bytes, verify, producer, policy);
     try std.testing.expect(custody.consumed);
     defer host.discardResident(resident) catch |err| @panic(@errorName(err));
-    const current = try host.checkpoint(resident, a, roots.ample).result;
+    const current = try host.checkpoint(resident, a);
     defer a.free(current.state);
     try std.testing.expectEqualSlices(u8, expected, current.state);
     try std.testing.expectEqualDeep(try roots.producerOf(target), current.producer);

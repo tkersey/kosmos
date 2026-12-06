@@ -234,9 +234,9 @@ fn publishAll(image: []const u8, lane: w6.Lane, input: ?[]const u8, quantum: u64
     defer host.destroy() catch |err| std.debug.panic("{t}", .{err});
     const prepared = try w6.prepareLane(host, a, image, lane);
     var resident = if (input) |bytes|
-        try host.start(prepared, a, bytes, null).result
+        try host.start(prepared, a, bytes)
     else
-        try host.restore(prepared, a, w6.state, boundary.packaged_root, null).result;
+        try host.restore(prepared, a, w6.state, boundary.packaged_root);
     var transcript: std.ArrayList(u8) = .empty;
     errdefer transcript.deinit(a);
     var control: protocol.Control = .none;
@@ -247,7 +247,7 @@ fn publishAll(image: []const u8, lane: w6.Lane, input: ?[]const u8, quantum: u64
         const publication = try host.publish(resident, .{ .encoded = a }, control, .{
             .quantum = quantum,
             .checkpoint = .receipt,
-        }).result;
+        });
         defer a.free(publication.outcome.encoded);
         defer if (publication.checkpoint) |receipt| a.free(receipt.state);
         const selected = try w6.Public.Diagnostics.physical(host, resident);
@@ -277,11 +277,11 @@ fn publishAll(image: []const u8, lane: w6.Lane, input: ?[]const u8, quantum: u64
             },
         };
         if (publication.checkpoint) |receipt| {
-            const saved = (try host.checkpoint(resident, a, null).result).state;
+            const saved = (try host.checkpoint(resident, a)).state;
             defer a.free(saved);
             try std.testing.expectEqualSlices(u8, saved, receipt.state);
             try host.transferCheckpoint(resident, receipt);
-            resident = try host.restore(prepared, a, receipt.state, receipt.producer, null).result;
+            resident = try host.restore(prepared, a, receipt.state, receipt.producer);
         }
     }
     return error.TooManyCuts;
