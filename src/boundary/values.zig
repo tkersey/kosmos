@@ -40,7 +40,7 @@ pub const Policy = struct {
 pub fn contract(comptime Root: type) Policy {
     return .{
         .host = Root.Host,
-        .shared = &.{Root.Checks},
+        .shared = &.{ Root.Checks, Root.Diagnostics.Certification.Fences },
         .static_text = Root.Diagnostics.refusal,
         .lent = &.{
             Root.Capsule.Verifier,

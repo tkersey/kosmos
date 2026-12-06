@@ -376,3 +376,47 @@ test "executor row: rehydrating into another target decides for that target unde
     try expectPair(live, identity.digest());
     try std.testing.expect(!live.fenced);
 }
+
+test "a decision after a committed fence the host has not yet seen honours the fence" {
+    var fixture = try Fixture.init(.compiled, .root);
+    defer fixture.deinit();
+    var unfollowed = try Fixture.init(.compiled, .root);
+    defer unfollowed.deinit();
+    const fences = try Certification.Fences.create(a);
+    defer fences.release();
+    try Certification.follow(fixture.host, fences);
+    const resident = try fixture.restore();
+    defer fixture.discard(resident);
+    const opened = try fixture.running(resident);
+    try std.testing.expectEqual(.compiled, opened.executor);
+    fences.commit(opened.pair.?);
+    try std.testing.expectEqual(.compiled, (try unfollowed.planned()).executor);
+    const planned = try fixture.planned();
+    try std.testing.expectEqual(.base, planned.executor);
+    try std.testing.expect(planned.fenced);
+    const reopened = try fixture.restore();
+    defer fixture.discard(reopened);
+    try std.testing.expectEqual(.base, (try fixture.running(reopened)).executor);
+    try fixture.publishWithin(resident, null);
+    try std.testing.expectEqual(.base, (try fixture.running(resident)).executor);
+}
+
+test "an uncommitted or rolled-back fence never reaches a decision" {
+    var importer = try Fixture.init(.compiled, .root);
+    defer importer.deinit();
+    var follower = try Fixture.init(.compiled, .root);
+    defer follower.deinit();
+    const fences = try Certification.Fences.create(a);
+    defer fences.release();
+    try Certification.follow(importer.host, fences);
+    try Certification.follow(follower.host, fences);
+    const pair = (try follower.planned()).pair.?;
+    try Certification.importFence(importer.host, pair);
+    try std.testing.expectEqual(.base, (try importer.planned()).executor);
+    try std.testing.expectEqual(.compiled, (try follower.planned()).executor);
+    const resident = try follower.restore();
+    defer follower.discard(resident);
+    try std.testing.expectEqual(.compiled, (try follower.running(resident)).executor);
+    try follower.publishWithin(resident, null);
+    try std.testing.expectEqual(.compiled, (try follower.running(resident)).executor);
+}

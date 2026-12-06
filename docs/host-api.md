@@ -234,10 +234,15 @@ the last refusal reason, and the lockstep realization.
 | `kosmos.Diagnostics.Certification.outcomeKind` | fn | `fn ([]const u8) error{InvalidState}!Diagnostics.Certification.Kind` |
 | `kosmos.Diagnostics.Certification.Replay` | handle | `(u64) { _ }` |
 | `kosmos.Diagnostics.Certification.ReplayAuthority` | struct | `{ context: *anyopaque, verify: *const fn (*anyopaque, Digest) Capsule.ClaimError!void }` |
+| `kosmos.Diagnostics.Certification.Fences` | opaque |  |
+| `kosmos.Diagnostics.Certification.Fences.create` | fn | `fn (Allocator) error{OutOfMemory}!*Diagnostics.Certification.Fences` |
+| `kosmos.Diagnostics.Certification.Fences.release` | fn | `fn (*Diagnostics.Certification.Fences) void` |
+| `kosmos.Diagnostics.Certification.Fences.commit` | fn | `fn (*Diagnostics.Certification.Fences, Diagnostics.Certification.Pair) void` |
 | `kosmos.Diagnostics.Certification.Executor` | enum | `(u8) { base = 0, compiled = 1, direct = 2, pending = 3, ahead = 4, generated = 5 }` |
 | `kosmos.Diagnostics.Certification.Description` | struct | `{ executor: Diagnostics.Certification.Executor, artifact: Digest, pair: ?Diagnostics.Certification.Pair, fenced: bool, owner: bool }` |
 | `kosmos.Diagnostics.Certification.attach` | fn | `fn (*Host, u64) Error!void` |
 | `kosmos.Diagnostics.Certification.detach` | fn | `fn (*Host) Error!void` |
+| `kosmos.Diagnostics.Certification.follow` | fn | `fn (*Host, *Diagnostics.Certification.Fences) Error!void` |
 | `kosmos.Diagnostics.Certification.arm` | fn | `fn (*Host, Resident, Diagnostics.Certification.Key) Error!void` |
 | `kosmos.Diagnostics.Certification.takeRecord` | fn | `fn (*Host, Resident, Allocator, Diagnostics.Certification.Key) Error!?[]u8` |
 | `kosmos.Diagnostics.Certification.adopt` | fn | `fn (*Host, Resident, []const u8) Error!void` |

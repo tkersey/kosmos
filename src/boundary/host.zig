@@ -253,6 +253,57 @@ const Objects = registry.Registry(&.{
 
 const fence_capacity = 64;
 
+const CommittedFences = opaque {
+    pub fn create(allocator: std.mem.Allocator) std.mem.Allocator.Error!*CommittedFences {
+        const log = try allocator.create(FenceLog);
+        log.* = .{ .allocator = allocator };
+        return @ptrCast(log);
+    }
+
+    pub fn release(self: *CommittedFences) void {
+        FenceLog.of(self).release();
+    }
+
+    pub fn commit(self: *CommittedFences, pair: residents.Pair) void {
+        FenceLog.of(self).commit(pair);
+    }
+};
+
+const FenceLog = struct {
+    allocator: std.mem.Allocator,
+    references: std.atomic.Value(usize) = .init(1),
+    committed: std.atomic.Value(usize) = .init(0),
+    pairs: [fence_capacity]residents.Pair = undefined,
+
+    var unfollowed: FenceLog = .{ .allocator = undefined };
+
+    fn of(fences: *CommittedFences) *FenceLog {
+        return @ptrCast(@alignCast(fences));
+    }
+
+    fn retain(self: *FenceLog) void {
+        const prior = self.references.fetchAdd(1, .monotonic);
+        assert(prior != 0 and prior != std.math.maxInt(usize));
+    }
+
+    fn release(self: *FenceLog) void {
+        assert(self != &unfollowed);
+        const prior = self.references.fetchSub(1, .acq_rel);
+        assert(prior != 0);
+        if (prior == 1) self.allocator.destroy(self);
+    }
+
+    fn commit(self: *FenceLog, pair: residents.Pair) void {
+        assert(self != &unfollowed);
+        const count = self.committed.load(.monotonic);
+        if (count > fence_capacity) return;
+        const listed: code_types.Permits = .{ .fences = self.pairs[0..count] };
+        if (listed.fenced(pair.artifact, pair.compiler)) return;
+        if (count < fence_capacity) self.pairs[count] = pair;
+        self.committed.store(count + 1, .release);
+    }
+};
+
 const State = struct {
     registry_allocator: std.mem.Allocator,
     builtin_allocator: std.mem.Allocator,
@@ -263,8 +314,16 @@ const State = struct {
     fences: [fence_capacity]residents.Pair = undefined,
     fence_count: usize = 0,
     saturated: bool = false,
+    followed: *FenceLog = &FenceLog.unfollowed,
+    taken: usize = 0,
 
-    fn permits(self: *const State) code_types.Permits {
+    fn permits(self: *State) code_types.Permits {
+        const committed = self.followed.committed.load(.acquire);
+        if (committed != self.taken) self.take(committed);
+        return self.recorded();
+    }
+
+    fn recorded(self: *const State) code_types.Permits {
         return .{
             .certified = self.certifier != null,
             .fences = self.fences[0..self.fence_count],
@@ -272,17 +331,37 @@ const State = struct {
         };
     }
 
-    fn fenced(self: *const State, artifact_id: Digest, compiler_id: Digest) bool {
+    fn take(self: *State, committed: usize) void {
+        assert(committed > self.taken);
+        const from = self.taken;
+        self.taken = committed;
+        for (self.followed.pairs[from..@min(committed, fence_capacity)]) |pair| self.fence(pair);
+        if (committed > fence_capacity) self.saturated = true;
+    }
+
+    fn follow(self: *State, log: *FenceLog) void {
+        log.retain();
+        self.unfollow();
+        self.followed = log;
+    }
+
+    fn unfollow(self: *State) void {
+        if (self.followed != &FenceLog.unfollowed) self.followed.release();
+        self.followed = &FenceLog.unfollowed;
+        self.taken = 0;
+    }
+
+    fn fenced(self: *State, artifact_id: Digest, compiler_id: Digest) bool {
         return self.permits().fenced(artifact_id, compiler_id);
     }
 
-    fn decide(self: *const State, prepared: *const session.Prepared) code_types.Executor {
+    fn decide(self: *State, prepared: *const session.Prepared) code_types.Executor {
         if (prepared.realization != .core) return .direct;
         return code_types.decide(prepared.bound(), self.permits());
     }
 
     fn fence(self: *State, pair: residents.Pair) void {
-        if (self.fenced(pair.artifact, pair.compiler)) return;
+        if (self.recorded().fenced(pair.artifact, pair.compiler)) return;
         const arriving: code_types.Permits = .{ .fences = (&pair)[0..1] };
         var kept: usize = 0;
         for (self.fences[0..self.fence_count]) |listed| {
@@ -300,14 +379,14 @@ const State = struct {
         self.fence_count += 1;
     }
 
-    fn admits(self: *const State, prepared: *const session.Prepared) trusted.Error!bool {
+    fn admits(self: *State, prepared: *const session.Prepared) trusted.Error!bool {
         if (comptime !code_types.supported) return false;
         if (prepared.force_base or self.certifier == null) return false;
         return !self.fenced(try prepared.runtime.identity(), tier_identity.digest());
     }
 
     fn executable(
-        self: *const State,
+        self: *State,
         prepared: *const session.Prepared,
     ) session.Error!session.Prepared {
         const admitted = prepared.realization == .core and try self.admits(prepared);
@@ -322,14 +401,14 @@ const State = struct {
         return selected;
     }
 
-    fn select(self: *const State, prepared: *session.Prepared) session.Error!void {
+    fn select(self: *State, prepared: *session.Prepared) session.Error!void {
         if (prepared.realization != .core) return;
         if (try self.admits(prepared)) return prepared.selectCompiled(self.registry_allocator);
         if (self.ledger.plans.isolated and prepared.root != .authored) try prepared.construct();
         try prepared.prepareLiterals();
     }
 
-    fn gate(self: *const State, resident: *residents.Resident) !void {
+    fn gate(self: *State, resident: *residents.Resident) !void {
         try resident.reselect(self.permits());
     }
 
@@ -483,6 +562,7 @@ pub fn HostOf(comptime compiler: type) type {
             const allocator = owner.registry_allocator;
             try owner.objects.deinit(allocator);
             if (owner.builtin) |*runtime| runtime.deinit();
+            owner.unfollow();
             owner.ledger.release();
             allocator.destroy(owner);
         }
@@ -1281,6 +1361,7 @@ pub fn Certification(comptime Host: type) type {
         pub const outcomeKind = attempts.outcomeKind;
         pub const Replay = registry.Handle(attempts.Job);
         pub const ReplayAuthority = attempts.ReplayAuthority;
+        pub const Fences = CommittedFences;
         pub const Executor = enum(u8) { base, compiled, direct, pending, ahead, generated };
         pub const Description = struct {
             executor: Executor,
@@ -1314,6 +1395,16 @@ pub fn Certification(comptime Host: type) type {
             try table.enter();
             defer table.leave();
             state(host).certifier = null;
+            state(host).unfollow();
+        }
+
+        pub fn follow(host: *Host, fences: *Fences) errors.Error!void {
+            const table = Access(Host).objects(host);
+            try table.enter();
+            defer table.leave();
+            const owner = state(host);
+            if (owner.certifier == null) return errors.checked(error.InvalidState);
+            owner.follow(FenceLog.of(fences));
         }
 
         pub fn arm(host: *Host, resident: Resident, key: Key) errors.Error!void {
@@ -1591,7 +1682,7 @@ fn viewBinding(
     };
 }
 fn deriveFrom(
-    owner: *const State,
+    owner: *State,
     source: *const session.Prepared,
     selected: runtime_types.Realization,
     force_base: ?bool,
