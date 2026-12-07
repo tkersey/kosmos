@@ -126,15 +126,15 @@ pub const Programs = struct {
 
     pub fn retentionQuery(arena: Allocator) !source.ast.Module {
         var builder = source.Builder.init(arena);
-        return view_queries.retention(&builder);
+        return view_queries.retention(&builder) catch |err| return errors.record(err);
     }
     pub fn divergenceQuery(arena: Allocator) !source.ast.Module {
         var builder = source.Builder.init(arena);
-        return view_queries.divergence(&builder);
+        return view_queries.divergence(&builder) catch |err| return errors.record(err);
     }
     pub fn exampleGuestAnalysis(arena: Allocator) !source.ast.Module {
         var builder = source.Builder.init(arena);
-        return examples.example(&builder);
+        return examples.example(&builder) catch |err| return errors.record(err);
     }
 };
 

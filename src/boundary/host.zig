@@ -256,7 +256,7 @@ const fence_capacity = 64;
 
 const CommittedFences = opaque {
     pub fn create(allocator: std.mem.Allocator) std.mem.Allocator.Error!*CommittedFences {
-        const log = try allocator.create(FenceLog);
+        const log = allocator.create(FenceLog) catch |err| return errors.record(err);
         log.* = .{ .allocator = allocator };
         return @ptrCast(log);
     }
@@ -1316,7 +1316,13 @@ pub fn Certification(comptime Host: type) type {
             capacities: Host.Capacities,
             replay_capacity: u16,
         ) std.mem.Allocator.Error!*Host {
-            return boundary.createHost(Host, allocator, allocator, capacities, replay_capacity);
+            return boundary.createHost(
+                Host,
+                allocator,
+                allocator,
+                capacities,
+                replay_capacity,
+            ) catch |err| return errors.record(err);
         }
 
         pub fn openReplay(

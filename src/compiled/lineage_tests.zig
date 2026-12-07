@@ -308,7 +308,7 @@ fn generated(arena: std.mem.Allocator, module: source.ast.Module) !compiler.Reco
 
 pub const Outcome = struct { failure: []const u8 = "", reason: []const u8 = "" };
 
-fn outcomeOf(result: anytype) Outcome {
+pub fn outcomeOf(result: anytype) Outcome {
     if (result) |_| return .{} else |err| return .{
         .failure = @errorName(err),
         .reason = errors.refusal(),

@@ -124,6 +124,7 @@ fn enter(identity: u64) bool {
         return false;
     }
     busy = true;
+    errors.clear();
     clearOutput();
     input_budget.resetObservation();
     working_budget.resetObservation();

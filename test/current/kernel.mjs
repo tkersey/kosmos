@@ -376,6 +376,8 @@ assert.equal(reusable.usage().workingLive, idleWorking);
   refused(e, e.world_take_checkpoint(11n, sessions[0]));
   refused(e, e.world_close(11n, sessions[1]), "InvalidState");
   assert.equal(new TextDecoder().decode(wasmRange(e.memory, e.world_refusal_ptr(), e.world_refusal_len(), "refusal")), "UnfinishedSession");
+  refused(e, e.world_fence(11n, stage(e, 11n, new Uint8Array(95))), "InvalidInput");
+  assert.equal(e.world_refusal_len(), 0n);
   refused(e, e.world_close(12n, sessions[1]), "InvalidInstance");
   assert.equal(e.world_refusal_len(), 0n);
   assert.equal(e.world_discard(11n, sessions[1]), 0);

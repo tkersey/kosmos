@@ -8,6 +8,7 @@ const Counter = std.atomic.Value(u64);
 const root_exports = @import("../semantic/root_exports.zig");
 const lineage_checks = @import("../semantic/lineage_checks.zig");
 const plan_table = @import("../semantic/plans.zig");
+const errors = @import("errors.zig");
 
 pub const Statistics = struct {
     hits: u64,
@@ -23,11 +24,13 @@ pub const Checks = opaque {
     pub const Capacities = struct { plans: u16 };
 
     pub fn create(capacities: Capacities) Allocator.Error!*Checks {
-        return handle(try Ledger.sharing(process_memory, capacities));
+        const owner = Ledger.sharing(process_memory, capacities) catch |err|
+            return errors.record(err);
+        return handle(owner);
     }
 
     pub fn retain(self: *Checks) error{Capacity}!*Checks {
-        try ledger(self).retain();
+        ledger(self).retain() catch |err| return errors.record(err);
         return self;
     }
 

@@ -165,6 +165,7 @@ pub fn Registry(comptime owned: []const type) type {
         pub fn enter(self: *Self) error{Busy}!void {
             if (self.busy) return errors.record(error.Busy);
             self.busy = true;
+            errors.clear();
         }
         pub fn leave(self: *Self) void {
             assert(self.busy);

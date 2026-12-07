@@ -214,6 +214,10 @@ pub fn refusal() [:0]const u8 {
     return if (last) |err| @errorName(err) else "";
 }
 
+pub fn clear() void {
+    last = null;
+}
+
 pub fn record(err: anytype) @TypeOf(err) {
     last = err;
     return err;

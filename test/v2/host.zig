@@ -77,6 +77,45 @@ test "a host releases a preparation while its residents keep running" {
     try std.testing.expectEqual(0, (try Diagnostics.census(host)).resident);
 }
 
+test "a call that succeeds leaves no reason from an earlier refusal" {
+    var fixture: Fixture = try .init(false, kosmos.default_realization);
+    defer fixture.deinit();
+    const resident = try fixture.start();
+    var yielded = try fixture.publish(resident, .none, null);
+    defer yielded.deinit();
+    try expectUnfinished(fixture.host, resident);
+    var completed = try fixture.publish(resident, .resume_yield, null);
+    defer completed.deinit();
+    try std.testing.expectEqualStrings("", Diagnostics.refusal());
+    try fixture.host.close(resident);
+}
+
+test "a failure outside the registry names its own reason" {
+    var fixture: Fixture = try .init(false, kosmos.default_realization);
+    defer fixture.deinit();
+    const resident = try fixture.start();
+    var yielded = try fixture.publish(resident, .none, null);
+    defer yielded.deinit();
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const certification = Diagnostics.Certification;
+    try expectUnfinished(fixture.host, resident);
+    try expectOwnReason(certification.Fences.create(failing.allocator()));
+    try expectUnfinished(fixture.host, resident);
+    try expectOwnReason(certification.createHost(failing.allocator(), fixtures.capacities, 0));
+    try expectUnfinished(fixture.host, resident);
+    try expectOwnReason(kosmos.Programs.retentionQuery(failing.allocator()));
+}
+
+fn expectUnfinished(host: *Host, resident: kosmos.Resident) !void {
+    try std.testing.expectError(error.InvalidState, host.close(resident));
+    try std.testing.expectEqualStrings("UnfinishedSession", Diagnostics.refusal());
+}
+
+fn expectOwnReason(result: anytype) !void {
+    const err = if (result) |_| return error.TestUnexpectedSuccess else |err| err;
+    try std.testing.expectEqualStrings(@errorName(err), Diagnostics.refusal());
+}
+
 test "a host releases a resident that has committed nothing since the host created it" {
     var fixture: Fixture = try .init(false, .core);
     defer fixture.deinit();

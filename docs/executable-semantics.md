@@ -144,9 +144,9 @@ may change in any 10.x release.
 stable error set is a subset of this vocabulary. Ordinary translation requires
 a finite error set and classifies each member at compile time. The checked
 backend maps an unknown
-member of its open error set to `Failure`. `Diagnostics.refusal()` returns a
-`[:0]const u8` naming the last recorded refusal on the calling thread, or an
-empty string before the first. The next recorded refusal updates the selection.
+member of its open error set to `Failure`. `Diagnostics.refusal()` returns the
+reason recorded by this thread's most recent boundary call, or empty. The next
+recorded refusal updates the selection.
 Each returned string has static lifetime. Persist the stable error name for
 comparison.
 

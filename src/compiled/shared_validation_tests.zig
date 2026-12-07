@@ -3,7 +3,6 @@ const std = @import("std");
 const suite = @import("lineage_tests.zig");
 const checks = @import("../boundary/checks.zig");
 const functions = @import("../boundary/functions.zig");
-const errors = @import("../boundary/errors.zig");
 const compiler = @import("../semantic/runtime_compiler.zig");
 const construction = @import("../semantic/construction.zig");
 const artifact = @import("../semantic/artifact.zig");
@@ -26,17 +25,13 @@ fn check(
     defer suite.destroyHost(host);
     const child = try host.admitRuntime(a, link.child, artifact.digest(link.child));
     defer host.releaseRuntime(child) catch @panic("lost validated child");
-    const result = switch (operation) {
-        .standalone => host.validateRuntime(child, scratch, policy),
+    return switch (operation) {
+        .standalone => suite.outcomeOf(host.validateRuntime(child, scratch, policy)),
         .against => blk: {
             const parent = try host.admitRuntime(a, link.parent, artifact.digest(link.parent));
             defer host.releaseRuntime(parent) catch @panic("lost validated parent");
-            break :blk host.validateRuntimeAgainst(child, parent, scratch, policy);
+            break :blk suite.outcomeOf(host.validateRuntimeAgainst(child, parent, scratch, policy));
         },
-    };
-    if (result) |_| return .{} else |err| return .{
-        .failure = @errorName(err),
-        .reason = errors.refusal(),
     };
 }
 
