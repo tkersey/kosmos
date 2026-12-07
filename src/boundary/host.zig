@@ -274,7 +274,9 @@ const FenceLog = struct {
     allocator: std.mem.Allocator,
     references: std.atomic.Value(usize) = .init(1),
     committed: std.atomic.Value(usize) = .init(0),
-    pairs: [fence_capacity]residents.Pair = undefined,
+    // A compiled fence may arrive after the ahead fence it covers, so each listed fence takes at
+    // most two entries; a follower lists and saturates by `State.fence`, as an importing host does.
+    pairs: [2 * fence_capacity]residents.Pair = undefined,
 
     var unfollowed: FenceLog = .{ .allocator = undefined };
 
@@ -297,10 +299,10 @@ const FenceLog = struct {
     fn commit(self: *FenceLog, pair: residents.Pair) void {
         assert(self != &unfollowed);
         const count = self.committed.load(.monotonic);
-        if (count > fence_capacity) return;
+        if (count > self.pairs.len) return;
         const listed: code_types.Permits = .{ .fences = self.pairs[0..count] };
         if (listed.fenced(pair.artifact, pair.compiler)) return;
-        if (count < fence_capacity) self.pairs[count] = pair;
+        if (count < self.pairs.len) self.pairs[count] = pair;
         self.committed.store(count + 1, .release);
     }
 };
@@ -336,8 +338,9 @@ const State = struct {
         assert(committed > self.taken);
         const from = self.taken;
         self.taken = committed;
-        for (self.followed.pairs[from..@min(committed, fence_capacity)]) |pair| self.fence(pair);
-        if (committed > fence_capacity) self.saturated = true;
+        const logged = &self.followed.pairs;
+        for (logged[from..@min(committed, logged.len)]) |pair| self.fence(pair);
+        if (committed > logged.len) self.saturated = true;
     }
 
     fn follow(self: *State, log: *FenceLog) void {

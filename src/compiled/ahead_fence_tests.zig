@@ -51,7 +51,7 @@ const Fences = struct {
 
 fn fencesOf(host: *Host, probes: []const Pair) !Fences {
     const owner = boundary.Access(Host).state(host);
-    var result: Fences = .{ .saturated = owner.saturated };
+    var result: Fences = .{ .saturated = try saturatedOf(host) };
     if (!owner.saturated) {
         result.count = owner.fence_count;
         const listed = owner.fences[0..owner.fence_count];
@@ -66,11 +66,26 @@ fn fencesOf(host: *Host, probes: []const Pair) !Fences {
     return result;
 }
 
-fn openHost(arrivals: []const Pair) !*Host {
+fn saturatedOf(host: *Host) !bool {
+    _ = try Certification.fenced(host, pairOf(artifactAt(0), tier()));
+    return boundary.Access(Host).state(host).saturated;
+}
+
+/// A Host learns fences by importing them or by following a log of committed fences.
+const Source = enum { imported, followed };
+
+fn openHost(arrivals: []const Pair, source: Source) !*Host {
     const host = try Host.create(a, .{ .prepared = 1, .resident = 0, .runtime = 0 });
     errdefer host.destroy() catch @panic("fence Host");
     try Certification.attach(host, issuer);
-    for (arrivals) |pair| try Certification.importFence(host, pair);
+    if (source == .imported) {
+        for (arrivals) |pair| try Certification.importFence(host, pair);
+        return host;
+    }
+    const fences = try Certification.Fences.create(a);
+    defer fences.release();
+    for (arrivals) |pair| fences.commit(pair);
+    try Certification.follow(host, fences);
     return host;
 }
 
@@ -80,8 +95,8 @@ const Observation = struct {
     described: Certification.Description,
 };
 
-fn observe(arrivals: []const Pair, probes: []const Pair) !Observation {
-    const host = try openHost(arrivals);
+fn observe(arrivals: []const Pair, probes: []const Pair, source: Source) !Observation {
+    const host = try openHost(arrivals, source);
     defer host.destroy() catch @panic("fence Host");
     const prepared = try host.prepare(a, w6.image, .core);
     defer host.releasePrepared(prepared) catch @panic("fence preparation");
@@ -93,7 +108,7 @@ fn observe(arrivals: []const Pair, probes: []const Pair) !Observation {
 }
 
 fn unrelatedArtifact() ![32]u8 {
-    const host = try openHost(&.{});
+    const host = try openHost(&.{}, .imported);
     defer host.destroy() catch @panic("unrelated Host");
     const prepared = try host.prepare(a, w6.image, .core);
     defer host.releasePrepared(prepared) catch @panic("unrelated preparation");
@@ -134,7 +149,7 @@ fn observeOrders(
     unrelated: usize,
     extra: usize,
     probes: []const Pair,
-) ![3]Observation {
+) ![6]Observation {
     var compiled_first: [capacity + 3]Pair = undefined;
     var ahead_first: [capacity + 3]Pair = undefined;
     const forward = arrivalsOf(&compiled_first, unrelated, tier(), fixed(), extra);
@@ -142,11 +157,13 @@ fn observeOrders(
     const reopened = try a.dupe(Pair, forward);
     defer a.free(reopened);
     std.mem.sort(Pair, reopened, {}, lessById);
-    return .{
-        try observe(forward, probes),
-        try observe(backward, probes),
-        try observe(reopened, probes),
-    };
+    const orders = [_][]const Pair{ forward, backward, reopened };
+    var observed: [6]Observation = undefined;
+    for ([_]Source{ .imported, .followed }, 0..) |source, index| {
+        for (orders, observed[3 * index ..][0..3]) |order, *each|
+            each.* = try observe(order, probes, source);
+    }
+    return observed;
 }
 
 test "an artifact's two fences after 63 others list and decide the same in either order" {
@@ -185,12 +202,18 @@ test "the sixty-fifth listed fence saturates the Host in either order and on reo
     const forward = arrivalsOf(&compiled_first, capacity - 1, tier(), fixed(), 1);
     const backward = arrivalsOf(&ahead_first, capacity - 1, fixed(), tier(), 1);
     for ([_][]const Pair{ forward, backward }) |arrivals| {
-        const host = try openHost(&.{});
+        const host = try openHost(&.{}, .imported);
         defer host.destroy() catch @panic("arrival Host");
+        const follower = try openHost(&.{}, .followed);
+        defer follower.destroy() catch @panic("following Host");
+        const fences = try Certification.Fences.create(a);
+        defer fences.release();
+        try Certification.follow(follower, fences);
         for (arrivals, 1..) |pair, arrived| {
             try Certification.importFence(host, pair);
-            const saturated = boundary.Access(Host).state(host).saturated;
-            try std.testing.expectEqual(arrived == arrivals.len, saturated);
+            fences.commit(pair);
+            try std.testing.expectEqual(arrived == arrivals.len, try saturatedOf(host));
+            try std.testing.expectEqual(arrived == arrivals.len, try saturatedOf(follower));
         }
     }
 }
@@ -231,14 +254,14 @@ test "every permutation of a generated fence set gives the same fences and satur
             const probed = probes[0 .. 2 * (artifacts_max - 1)];
             const saturated = canonical > capacity;
             var reference: ?Fences = null;
-            for (0..17) |permutation| {
+            for (0..34) |run| {
                 const order = arrivals[0..count];
-                if (permutation == 16) {
+                if (run == 32) {
                     std.mem.sort(Pair, order, {}, lessById);
-                } else {
+                } else if (run % 2 == 0) {
                     random.shuffle(Pair, order);
                 }
-                const host = try openHost(order);
+                const host = try openHost(order, if (run % 2 == 0) .imported else .followed);
                 defer host.destroy() catch @panic("permutation Host");
                 const observed = try fencesOf(host, probed);
                 try std.testing.expectEqual(saturated, observed.saturated);
