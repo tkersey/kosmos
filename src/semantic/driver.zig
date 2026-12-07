@@ -225,6 +225,7 @@ pub const Driver = struct {
     guest_revision: u64 = 0,
     closed: bool = false,
     transaction_active: bool = false,
+    writes: u64 = 0,
     statistics: ?*@import("../interpreter_v2/runtime_types.zig").Statistics = null,
 
     pub const Transaction = struct {
@@ -500,7 +501,7 @@ pub const Driver = struct {
         else
             try self.outer.begin();
         errdefer if (transaction) |*active| active.rollback();
-        try self.outer.replyBridge((try runtime(self)).program().identity(), 0, bytes);
+        try self.written().replyBridge((try runtime(self)).program().identity(), 0, bytes);
         if (transaction) |*active| active.commit();
         self.allocator.free(self.command);
         self.command = bytes;
@@ -517,7 +518,12 @@ pub const Driver = struct {
     pub fn callFuel(self: *Driver) !Fuel {
         if (self.root != .authored) return .unbounded;
         const session = self.outer.baseSession() orelse return error.InvalidState;
-        return Fuel.authored(try session.stateLength());
+        return Fuel.deferred(session, &self.writes);
+    }
+
+    fn written(self: *Driver) *Outer {
+        self.writes +%= 1;
+        return &self.outer;
     }
 
     /// The budget counts base transitions. It is never reported as guest work.
@@ -538,9 +544,15 @@ pub const Driver = struct {
             if (command.value.advance.quantum != 0 or command.value.advance.control != .none)
                 guest_revision = try std.math.add(u64, guest_revision, 1);
         }
-        const before = self.outer.transitions();
-        defer fuel.burn(self.outer.transitions() -% before);
-        const result = try self.outer.run(fuel.remaining);
+        const outer = self.written();
+        const result = for (0..2) |_| {
+            const before = outer.transitions();
+            const observed = observed: {
+                defer fuel.burn(outer.transitions() -% before);
+                break :observed try outer.run(fuel.remaining);
+            };
+            if (observed != .progressed or !try fuel.extend()) break observed;
+        } else unreachable;
         self.revision = revision;
         switch (result) {
             .progressed => return .suspended,

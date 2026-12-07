@@ -210,6 +210,109 @@ test "a looping authored projector is refused at the Kosmos call bound" {
     try std.testing.expect(refusal.bound > lineage_root.authored_call_base);
 }
 
+test "an authored call that stays under the floor never measures its state" {
+    const image = try askImage();
+    defer a.free(image);
+    var root = try roots.compileEdited(unchanged);
+    defer root.deinit();
+    try @import("semantic_root_host_tests.zig").expectUnmeasuredBelowFloor(&root, image);
+}
+
+test "a looping projector is refused at its entry bound for a small and a large state" {
+    const host_tests = @import("semantic_root_host_tests.zig");
+    var root = try roots.compileEdited(loopProjector);
+    defer root.deinit();
+    const small = try askImage();
+    defer a.free(small);
+    const bound = try host_tests.expectEntryBound(&root, small, &input);
+    try std.testing.expect(bound > lineage_root.authored_call_base);
+    const large = try askDeepImage();
+    defer a.free(large);
+    const depth = std.mem.toBytes(@as(u64, deep_frames));
+    const deep_bound = try host_tests.expectEntryBound(&root, large, &depth);
+    try std.testing.expect(deep_bound > 4 * bound);
+}
+
+test "a call that writes and then shrinks its state is bounded by its entry length" {
+    const image = try askDeepImage();
+    defer a.free(image);
+    var root = try roots.compileEdited(unchanged);
+    defer root.deinit();
+    const depth = std.mem.toBytes(@as(u64, deep_frames / 2));
+    const host_tests = @import("semantic_root_host_tests.zig");
+    try host_tests.expectRetriedWork(&root, image, &depth, 9 << 10);
+}
+
+test "a call that writes and then grows its state is refused at its entry bound" {
+    const image = try askGrowImage();
+    defer a.free(image);
+    var root = try roots.compileEdited(unchanged);
+    defer root.deinit();
+    try @import("semantic_root_host_tests.zig").expectGrowthRefused(&root, image, &input);
+}
+
+const deep_frames: u64 = 512;
+
+fn askDeepImage() ![]u8 {
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const ask = try b.effect(.{
+        .identity = "test/fuel-ask",
+        .payload = e.integer,
+        .result = e.integer,
+        .external = true,
+    });
+    const entry = try b.declare(&.{e.integer}, e.integer, &.{ask}, &.{});
+    const deep = try b.declare(&.{e.integer}, e.integer, &.{ask}, &.{});
+    const spin = try b.declare(&.{e.integer}, e.integer, &.{}, &.{});
+    const left = try e.param(spin, 0);
+    try b.define(spin, try e.when(
+        try e.binary(.equal, left, e.zero),
+        try b.pure(left),
+        try e.call(spin, &.{try e.binary(.integer_sub, left, e.one)}),
+    ));
+    const depth = try e.param(deep, 0);
+    const below = try b.variable(e.integer);
+    const asked = try b.term(.{ .perform = .{ .effect = ask, .payload = depth } });
+    const nested = try e.call(deep, &.{try e.binary(.integer_sub, depth, e.one)});
+    try b.define(deep, try e.when(
+        try e.binary(.equal, depth, e.zero),
+        asked,
+        try b.bind(below, nested, try b.pure(
+            try e.binary(.integer_add, try b.reference(below), e.one),
+        )),
+    ));
+    const reached = try b.variable(e.integer);
+    const unwound = try e.call(spin, &.{try b.reference(reached)});
+    try b.define(entry, try b.bind(reached, try e.call(deep, &.{try e.param(entry, 0)}), unwound));
+    return support.encode(b.module(entry, e.unit));
+}
+
+fn askGrowImage() ![]u8 {
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const ask = try b.effect(.{
+        .identity = "test/fuel-ask",
+        .payload = e.integer,
+        .result = e.integer,
+        .external = true,
+    });
+    const list = try b.reserveSchema();
+    const cell = try b.schema(.{ .product = &.{ e.integer, list } });
+    try b.defineSchema(list, .{ .sum = &.{ e.integer, cell } });
+    const grow = try b.declare(&.{list}, e.integer, &.{}, &.{});
+    const entry = try b.declare(&.{e.integer}, e.integer, &.{ask}, &.{});
+    const longer = try e.variant(list, 1, try e.tuple(cell, &.{ e.one, try e.param(grow, 0) }));
+    try b.define(grow, try e.call(grow, &.{longer}));
+    const answer = try b.variable(e.integer);
+    const asked = try b.term(.{ .perform = .{ .effect = ask, .payload = try e.param(entry, 0) } });
+    const empty = try e.variant(list, 0, try b.reference(answer));
+    try b.define(entry, try b.bind(answer, asked, try e.call(grow, &.{empty})));
+    return support.encode(b.module(entry, e.unit));
+}
+
 test "pumping a looping authored advance never refuses for budget" {
     const image = try askImage();
     defer a.free(image);

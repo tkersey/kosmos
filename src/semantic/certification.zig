@@ -533,7 +533,7 @@ pub const Job = struct {
     fn stepFuel(self: *Job, step: Step) !Fuel {
         return switch (step.input) {
             .pump => |slice| .init(slice),
-            .publish, .begin => self.resident.callFuel(),
+            .publish, .begin => (try self.resident.callFuel()).measured(),
         };
     }
 

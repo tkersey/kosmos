@@ -107,7 +107,27 @@ pub fn loopingProjector(a: std.mem.Allocator) ![]u8 {
 pub fn boundOf(host: *Host, resident: boundary.Resident) !u64 {
     const held = try boundary.Access(Host).objects(host).lease(boundary.Running, resident);
     defer held.leave();
-    return (try held.object.resident.callFuel()).remaining.?;
+    return (try (try held.object.resident.callFuel()).measured()).remaining.?;
+}
+
+pub const Measured = struct { work: u64, outcome: []u8 };
+
+pub fn measuredPublish(
+    a: std.mem.Allocator,
+    host: *Host,
+    resident: boundary.Resident,
+    control: boundary.Control,
+) !Measured {
+    const held = try boundary.Access(Host).objects(host).lease(boundary.Running, resident);
+    defer held.leave();
+    var fuel = try (try held.object.resident.callFuel()).measured();
+    const published = try held.object.resident.publishWithFuel(
+        .{ .encoded = a },
+        control,
+        .{},
+        &fuel,
+    );
+    return .{ .work = fuel.work, .outcome = published.outcome.encoded };
 }
 
 pub fn authoredRefusal(a: std.mem.Allocator, root: []const u8) !Refusal {

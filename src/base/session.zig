@@ -2,6 +2,7 @@
 //! explicitly bound environmental bridge are executable here. Guest control
 //! is data consumed by the authored core, never dispatched to native modules.
 const std = @import("std");
+const builtin = @import("builtin");
 const data = @import("horos_data");
 const p = data.program;
 const ir = data.activation;
@@ -20,6 +21,9 @@ pub const Prepared = @import("../interpreter_v2/prepared.zig").Prepared;
 pub const Error = @import(
     "../interpreter_v2/runtime_types.zig",
 ).Error || bindings.Error || data.activation_ownership.Error || profile.Error;
+pub const Test = if (builtin.is_test) struct {
+    pub threadlocal var measured_lengths: u64 = 0;
+} else void;
 pub const Observation = union(enum) {
     progressed,
     yielded,
@@ -603,6 +607,7 @@ pub const Session = struct {
 
     pub fn stateLength(self: *Session) Error!u64 {
         if (self.poisoned) return error.InvalidState;
+        if (builtin.is_test) Test.measured_lengths += 1;
         return (try self.serializeReached(self.allocator, .none, null)).length;
     }
 

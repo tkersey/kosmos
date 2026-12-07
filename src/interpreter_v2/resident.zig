@@ -447,7 +447,7 @@ pub const Resident = struct {
         const result = publishEntered(state, destination, control, options, fuel, &armed);
         var publication = result catch |err| {
             if (attempts.physical(err)) state.expected = expected;
-            if (armed.sealing) return err;
+            if (armed.sealing or fuel.lost()) return err;
             active.compiled +|= compiledSegments(state) -% armed.segments;
             const a = active.allocator();
             const input: anyerror!attempts.Input = if (attempts.copyControl(a, control)) |copy| .{
@@ -483,6 +483,10 @@ pub const Resident = struct {
         var input = std.heap.ArenaAllocator.init(session.allocator);
         defer input.deinit();
         const owned = try heap.duplicate(protocol.Control, input.allocator(), control);
+        const entered = state.expected;
+        errdefer if (fuel.lost()) {
+            state.expected = entered;
+        };
         // Restoration starts without private metadata. Establish it from the
         // admitted parked state once; a rejected reply may keep this exact fact.
         if (owned == .reply) try establishExpected(state, fuel);

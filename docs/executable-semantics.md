@@ -911,10 +911,14 @@ restoreCapsule, and the canonical length of the resident's outer state when the
 call begins for every other call; replay derives the same bound from the same
 state. Bookkeeping grows with that state (realize, the costliest, measured about
 58 base transitions per outer byte), so the bound scales with it and still stops
-a looping helper. A call that reaches its bound fails with `Limit`. A failed
-transactional call retains its predecessor and charges the base transitions
-already executed. Internal steps of one call share its bound. Packaged and built
-roots are unbounded. `pump` and `pumpExperiment` run exactly the host's slice,
+a looping helper. Kosmos measures that length only when a call reaches 2^22 base
+transitions, so a call that stays below 2^22 never serializes its state. A call
+that has already written its outer state when it reaches 2^22 fails internally,
+keeps its predecessor and runs once more from that predecessor under the full
+bound; it is charged the work of that single run. A call that reaches its bound
+fails with `Limit`. A failed transactional call retains its predecessor and
+charges the base transitions already executed. Internal steps of one call share
+its bound. Packaged and built roots are unbounded. `pump` and `pumpExperiment` run exactly the host's slice,
 never refuse for budget and resume on the next call, so pumped guest work is
 never bounded. A one-shot `publish` with a nonzero quantum runs its guest steps
 inside the call, so its guest work counts against the bound.

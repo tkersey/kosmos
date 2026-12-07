@@ -191,6 +191,15 @@ pub const Running = struct {
     fn callFuel(self: *Running) !Fuel {
         return if (self.authored) self.resident.callFuel() else .unbounded;
     }
+    fn bounded(self: *Running, comptime call: anytype, arguments: anytype) !Payload(call) {
+        var fuel = try self.callFuel();
+        defer self.charge(&fuel);
+        return @call(.auto, call, arguments ++ .{&fuel}) catch |err| {
+            if (!fuel.lost()) return err;
+            fuel = fuel.measured() catch return err;
+            return @call(.auto, call, arguments ++ .{&fuel});
+        };
+    }
     fn charge(self: *Running, fuel: *const Fuel) void {
         self.counters = charged(self.counters, fuel);
     }
@@ -841,8 +850,6 @@ pub fn HostOf(comptime compiler: type) type {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
             try held.run(self.ownerState().gate(&held.object.resident));
-            var fuel = try held.run(held.object.callFuel());
-            defer held.object.charge(&fuel);
             const selected: residents.Destination = switch (destination) {
                 .encoded => |allocator| .{ .encoded = allocator },
                 .buffer => |buffer| .{ .buffer = buffer },
@@ -854,11 +861,9 @@ pub fn HostOf(comptime compiler: type) type {
                 .trace_buffer = options.trace_buffer,
                 .evidence = options.evidence,
             };
-            const published = try held.run(resident_held.publishWithFuel(
-                selected,
-                control,
-                physical,
-                &fuel,
+            const published = try held.run(held.object.bounded(
+                residents.Resident.publishWithFuel,
+                .{ resident_held, selected, control, physical },
             ));
             return .{
                 .producer = published.producer,
@@ -885,12 +890,9 @@ pub fn HostOf(comptime compiler: type) type {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
             try held.run(self.ownerState().gate(&held.object.resident));
-            var fuel = try held.run(held.object.callFuel());
-            defer held.object.charge(&fuel);
-            return held.run(held.object.resident.beginAdvanceWithFuel(
-                control,
-                guest_quantum,
-                &fuel,
+            return held.run(held.object.bounded(
+                residents.Resident.beginAdvanceWithFuel,
+                .{ &held.object.resident, control, guest_quantum },
             ));
         }
         pub fn pump(self: *Self, resident: Resident, slice: u64) errors.Error!Pump {
@@ -920,9 +922,8 @@ pub fn HostOf(comptime compiler: type) type {
             defer held.leave();
             const resident_held = &held.object.resident;
             const producer = try held.run(resident_held.producingRoot());
-            var fuel = try held.run(held.object.callFuel());
-            defer held.object.charge(&fuel);
-            const state = try held.run(resident_held.checkpointWithFuel(output, &fuel));
+            const read = residents.Resident.checkpointWithFuel;
+            const state = try held.run(held.object.bounded(read, .{ resident_held, output }));
             return .{ .state = state, .producer = producer };
         }
         pub fn residentRealization(self: *Self, resident: Resident) errors.Error!Realization {
@@ -944,9 +945,8 @@ pub fn HostOf(comptime compiler: type) type {
         pub fn runtimeBinding(self: *Self, resident: Resident) errors.Error!Capsule.Binding {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            var fuel = try held.run(held.object.callFuel());
-            defer held.object.charge(&fuel);
-            return held.run(held.object.resident.runtimeBindingWithFuel(&fuel));
+            const bound = residents.Resident.runtimeBindingWithFuel;
+            return held.run(held.object.bounded(bound, .{&held.object.resident}));
         }
         pub fn runtimeObservation(
             self: *Self,
@@ -955,11 +955,9 @@ pub fn HostOf(comptime compiler: type) type {
         ) errors.Error!RuntimeObservation {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            var fuel = try held.run(held.object.callFuel());
-            defer held.object.charge(&fuel);
-            const observed = try held.run(held.object.resident.runtimeObservationWithFuel(
-                output,
-                &fuel,
+            const observed = try held.run(held.object.bounded(
+                residents.Resident.runtimeObservationWithFuel,
+                .{ &held.object.resident, output },
             ));
             return .{
                 .observation = observed.observation,
@@ -976,14 +974,9 @@ pub fn HostOf(comptime compiler: type) type {
         ) errors.Error!CapsuleReceipt {
             const held = try self.objects().lease(Running, resident);
             defer held.leave();
-            const resident_held = &held.object.resident;
-            var fuel = try held.run(held.object.callFuel());
-            defer held.object.charge(&fuel);
-            const receipt = try held.run(resident_held.publishCapsuleWithFuel(
-                output,
-                kind,
-                provenance,
-                &fuel,
+            const receipt = try held.run(held.object.bounded(
+                residents.Resident.publishCapsuleWithFuel,
+                .{ &held.object.resident, output, kind, provenance },
             ));
             return .{ .capsule = receipt.capsule, .ticket = receipt.ticket };
         }
@@ -1003,17 +996,15 @@ pub fn HostOf(comptime compiler: type) type {
             const resident_held = &held.object.resident;
             try self.authorize(self.ownerState().registry_allocator, selected, policy);
             const owner = self.ownerState();
-            var fuel = try held.run(held.object.callFuel());
-            defer held.object.charge(&fuel);
-            return held.run(resident_held.realizeWithFuel(
+            return held.run(held.object.bounded(residents.Resident.realizeWithFuel, .{
+                resident_held,
                 expected,
                 selected,
                 provenance,
                 publisher,
                 owner.permits(),
                 &owner.ledger.plans,
-                &fuel,
-            ));
+            }));
         }
         pub fn resolveRealization(
             self: *Self,
@@ -1033,9 +1024,8 @@ pub fn HostOf(comptime compiler: type) type {
             defer held.leave();
             const resident_held = &held.object.resident;
             const producer = try held.run(resident_held.producingRoot());
-            var fuel = try held.run(held.object.callFuel());
-            errdefer held.object.charge(&fuel);
-            const state = try held.run(resident_held.takeCheckpointWithFuel(output, &fuel));
+            const taken = residents.Resident.takeCheckpointWithFuel;
+            const state = try held.run(held.object.bounded(taken, .{ resident_held, output }));
             held.retire();
             return .{ .state = state, .producer = producer };
         }
@@ -1521,6 +1511,10 @@ fn selection(selected: Realization) runtime_types.Realization {
     return switch (selected) {
         inline else => |tag| @field(runtime_types.Realization, @tagName(tag)),
     };
+}
+
+fn Payload(comptime call: anytype) type {
+    return @typeInfo(@typeInfo(@TypeOf(call)).@"fn".return_type.?).error_union.payload;
 }
 
 fn charged(counters: runtime_types.Statistics, fuel: *const Fuel) runtime_types.Statistics {

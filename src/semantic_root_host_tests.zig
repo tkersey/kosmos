@@ -5,9 +5,13 @@ const artifact = @import("semantic/artifact.zig");
 const roots = @import("semantic_root_tests.zig");
 const metering = @import("compiled/metering.zig");
 const w6 = @import("compiled/w6.zig");
-const GuestPrepared = @import("base/session.zig").Prepared;
+const base = @import("base/session.zig");
+const capsules = @import("semantic/capsule.zig");
+const protocol = @import("horos_data").invocation;
+const GuestPrepared = base.Prepared;
 const Host = w6.Public.Host;
 const Diagnostics = w6.Public.Diagnostics;
+const Certification = Diagnostics.Certification;
 const a = std.testing.allocator;
 const input = std.mem.toBytes(@as(u64, 37));
 
@@ -23,7 +27,7 @@ const Authored = struct {
     prepared: host_types.Prepared,
 
     fn init(root: *const artifact.Admitted, image: []const u8) !Authored {
-        const host = try Host.create(a, .{ .runtime = 1, .prepared = 1, .resident = 1 });
+        const host = try Host.create(a, .{ .runtime = 1, .prepared = 1, .resident = 3 });
         errdefer host.destroy() catch |err| @panic(@errorName(err));
         const runtime = try admit(host, root);
         errdefer host.releaseRuntime(runtime) catch |err| @panic(@errorName(err));
@@ -60,6 +64,159 @@ pub fn expectWithinBound(root: *const artifact.Admitted, image: []const u8) !voi
     const counters = try Diagnostics.statistics(host, resident);
     try std.testing.expect(counters.call_transitions > started.call_transitions);
     try std.testing.expect(counters.peak_call_transitions < host_types.authoredCallLimit(0));
+}
+
+const Reject = struct {
+    fn publish(
+        _: *anyopaque,
+        _: capsules.Binding,
+        _: []const u8,
+        _: []const u8,
+    ) capsules.SwitchDecision {
+        return .rejected;
+    }
+};
+
+fn parked(host: *Host, resident: host_types.Resident) !void {
+    try host.beginAdvance(resident, .none, 1 << 20);
+    while (try host.pump(resident, 1 << 16) == .suspended) {}
+}
+
+pub fn expectUnmeasuredBelowFloor(root: *const artifact.Admitted, image: []const u8) !void {
+    var authored = try Authored.init(root, image);
+    defer authored.deinit();
+    const host = authored.host;
+    const resident = try host.start(authored.prepared, a, &input);
+    defer host.discardResident(resident) catch |err| @panic(@errorName(err));
+    const measured = base.Test.measured_lengths;
+    try parked(host, resident);
+    const old = try host.checkpoint(resident, a);
+    a.free(old.state);
+    const receipt = try host.publish(resident, .{ .encoded = a }, .none, .{
+        .quantum = 0,
+        .checkpoint = .receipt,
+    });
+    a.free(receipt.outcome.encoded);
+    if (receipt.checkpoint) |held| a.free(held.state);
+    const observed = try host.runtimeObservation(resident, a);
+    a.free(observed.observation);
+    const published = try host.publish(resident, .{ .encoded = a }, .none, .{ .quantum = 5 });
+    a.free(published.outcome.encoded);
+    var context: u8 = 0;
+    const publisher: capsules.SwitchOwner = .{ .context = &context, .publish = Reject.publish };
+    const policy: ValidationPolicy = .{ .approved_roots = &.{root.identity} };
+    const binding = try host.runtimeBinding(resident);
+    const runtime = authored.runtime;
+    const provenance = roots.provenance;
+    const realized = try host.realize(resident, binding, runtime, provenance, publisher, policy);
+    try std.testing.expectEqual(capsules.SwitchDecision.rejected, realized);
+    try std.testing.expectEqual(measured, base.Test.measured_lengths);
+    const counters = try Diagnostics.statistics(host, resident);
+    try std.testing.expect(counters.peak_call_transitions <= host_types.authoredCallLimit(0));
+}
+
+pub fn expectEntryBound(
+    root: *const artifact.Admitted,
+    image: []const u8,
+    arguments: []const u8,
+) !u64 {
+    var authored = try Authored.init(root, image);
+    defer authored.deinit();
+    const host = authored.host;
+    const resident = try host.start(authored.prepared, a, arguments);
+    defer host.discardResident(resident) catch |err| @panic(@errorName(err));
+    try parked(host, resident);
+    const bound = try metering.boundOf(host, resident);
+    try std.testing.expectError(error.Limit, host.checkpoint(resident, a));
+    const checked = try Diagnostics.statistics(host, resident);
+    try std.testing.expectEqual(bound, checked.peak_call_transitions);
+    const receipt = host.publish(resident, .{ .encoded = a }, .none, .{
+        .quantum = 0,
+        .checkpoint = .receipt,
+    });
+    try std.testing.expectError(error.Limit, receipt);
+    const published = try Diagnostics.statistics(host, resident);
+    try std.testing.expectEqual(bound, published.call_transitions - checked.call_transitions);
+    try std.testing.expectEqual(bound, try metering.boundOf(host, resident));
+    return bound;
+}
+
+fn replyFor(host: *Host, resident: host_types.Resident, value: u64) ![]u8 {
+    const published = try host.publish(resident, .{ .encoded = a }, .none, .{ .quantum = 0 });
+    defer a.free(published.outcome.encoded);
+    var outcome = try protocol.decode(protocol.Outcome, a, published.outcome.encoded);
+    defer outcome.deinit();
+    var request = try protocol.decode(protocol.Request, a, outcome.value.requested.request);
+    defer request.deinit();
+    return protocol.encodeOwned(protocol.Result, a, .{
+        .request_identity = request.value.request_identity,
+        .value = &std.mem.toBytes(value),
+    });
+}
+
+pub fn expectRetriedWork(
+    root: *const artifact.Admitted,
+    image: []const u8,
+    arguments: []const u8,
+    value: u64,
+) !void {
+    var authored = try Authored.init(root, image);
+    defer authored.deinit();
+    const host = authored.host;
+    const deferred = try host.start(authored.prepared, a, arguments);
+    defer host.discardResident(deferred) catch |err| @panic(@errorName(err));
+    const measured = try host.start(authored.prepared, a, arguments);
+    defer host.discardResident(measured) catch |err| @panic(@errorName(err));
+    try parked(host, deferred);
+    try parked(host, measured);
+    const reply = reply: {
+        const asker = try host.start(authored.prepared, a, arguments);
+        defer host.discardResident(asker) catch |err| @panic(@errorName(err));
+        try parked(host, asker);
+        break :reply try replyFor(host, asker, value);
+    };
+    defer a.free(reply);
+    const key: Certification.Key = .{ .issuer = 1, .sequence = 1 };
+    try Certification.attach(host, key.issuer);
+    try Certification.arm(host, deferred, key);
+    const before = try Diagnostics.statistics(host, deferred);
+    const published = try host.publish(deferred, .{ .encoded = a }, .{ .reply = reply }, .{});
+    defer a.free(published.outcome.encoded);
+    const sealed = published.evidence orelse return error.MissingEvidence;
+    defer a.free(sealed.record);
+    const after = try Diagnostics.statistics(host, deferred);
+    const work = after.call_transitions - before.call_transitions;
+    try std.testing.expect(work > try metering.boundOf(host, deferred));
+    const twin = try metering.measuredPublish(a, host, measured, .{ .reply = reply });
+    defer a.free(twin.outcome);
+    try std.testing.expectEqual(twin.work, work);
+    try std.testing.expectEqualSlices(u8, twin.outcome, published.outcome.encoded);
+    const prepared = authored.prepared;
+    const maximum = std.math.maxInt(u64);
+    const replayed = try Certification.replay(host, prepared, a, sealed.record, maximum, null);
+    try std.testing.expect(replayed.verdict.? == .agreement);
+}
+
+pub fn expectGrowthRefused(
+    root: *const artifact.Admitted,
+    image: []const u8,
+    arguments: []const u8,
+) !void {
+    var authored = try Authored.init(root, image);
+    defer authored.deinit();
+    const host = authored.host;
+    const resident = try host.start(authored.prepared, a, arguments);
+    defer host.discardResident(resident) catch |err| @panic(@errorName(err));
+    try parked(host, resident);
+    const reply = try replyFor(host, resident, 0);
+    defer a.free(reply);
+    const bound = try metering.boundOf(host, resident);
+    const before = try Diagnostics.statistics(host, resident);
+    const grown = host.publish(resident, .{ .encoded = a }, .{ .reply = reply }, .{});
+    try std.testing.expectError(error.Limit, grown);
+    const after = try Diagnostics.statistics(host, resident);
+    try std.testing.expectEqual(bound, after.call_transitions - before.call_transitions);
+    try std.testing.expectEqual(bound, try metering.boundOf(host, resident));
 }
 
 pub fn expectInitialLimit(root: *const artifact.Admitted, image: []const u8) !void {
