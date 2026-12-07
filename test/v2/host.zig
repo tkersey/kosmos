@@ -106,6 +106,16 @@ test "a failure outside the registry names its own reason" {
     try expectOwnReason(kosmos.Programs.retentionQuery(failing.allocator()));
 }
 
+test "a free function that succeeds leaves no reason from an earlier refusal" {
+    const host = try Host.create(a, fixtures.capacities);
+    defer fixtures.release(host);
+    try std.testing.expectError(error.InvalidHandle, host.releasePrepared(@fromBackingInt(0)));
+    try std.testing.expectEqualStrings("InvalidHandle", Diagnostics.refusal());
+    const schema = try kosmos.Views.schema(a);
+    defer a.free(schema);
+    try std.testing.expectEqualStrings("", Diagnostics.refusal());
+}
+
 fn expectUnfinished(host: *Host, resident: kosmos.Resident) !void {
     try std.testing.expectError(error.InvalidState, host.close(resident));
     try std.testing.expectEqualStrings("UnfinishedSession", Diagnostics.refusal());

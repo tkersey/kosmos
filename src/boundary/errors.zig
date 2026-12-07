@@ -1,5 +1,6 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const Error = error{
     InvalidHandle,
@@ -210,12 +211,17 @@ const classes = [_]Class{
 
 threadlocal var last: ?anyerror = null;
 
+pub const Test = if (builtin.is_test) struct {
+    pub threadlocal var clears: usize = 0;
+} else void;
+
 pub fn refusal() [:0]const u8 {
     return if (last) |err| @errorName(err) else "";
 }
 
 pub fn clear() void {
     last = null;
+    if (builtin.is_test) Test.clears += 1;
 }
 
 pub fn record(err: anytype) @TypeOf(err) {

@@ -8,6 +8,7 @@ const projection = @import("projection.zig");
 const runtime = @import("session.zig");
 const lineage_root = @import("lineage_root.zig");
 const runtime_types = @import("../interpreter_v2/runtime_types.zig");
+const errors = @import("../boundary/errors.zig");
 const invocation = @import("../interpreter_v2/invocation.zig");
 const residents = @import("../interpreter_v2/resident.zig");
 const capsules = @import("capsule.zig");
@@ -57,10 +58,12 @@ pub const Measurement = struct {
     count: usize,
 
     pub fn measured(self: *const Measurement) []const Measured {
+        errors.clear();
         return self.steps[0..self.count];
     }
 
     pub fn release(self: *Measurement, output: std.mem.Allocator) void {
+        errors.clear();
         output.free(self.steps);
         self.* = undefined;
     }

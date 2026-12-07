@@ -36,7 +36,10 @@ pub const Custody = residents.Custody;
 pub const ProducingRoot = lineage_root.Root;
 pub const packaged_root = lineage_root.packaged();
 pub const RootedCheckpoint = struct { state: []u8, producer: ProducingRoot };
-pub const authoredCallLimit = lineage_root.authoredCallLimit;
+pub fn authoredCallLimit(state_bytes: u64) u64 {
+    errors.clear();
+    return lineage_root.authoredCallLimit(state_bytes);
+}
 
 pub const CheckpointMode = @FieldType(Publish, "checkpoint");
 pub const Ticket = residents.Ticket;
@@ -256,16 +259,19 @@ const fence_capacity = 64;
 
 const CommittedFences = opaque {
     pub fn create(allocator: std.mem.Allocator) std.mem.Allocator.Error!*CommittedFences {
+        errors.clear();
         const log = allocator.create(FenceLog) catch |err| return errors.record(err);
         log.* = .{ .allocator = allocator };
         return @ptrCast(log);
     }
 
     pub fn release(self: *CommittedFences) void {
+        errors.clear();
         FenceLog.of(self).release();
     }
 
     pub fn commit(self: *CommittedFences, pair: residents.Pair) void {
+        errors.clear();
         FenceLog.of(self).commit(pair);
     }
 };
@@ -550,6 +556,7 @@ pub fn HostOf(comptime compiler: type) type {
             allocator: std.mem.Allocator,
             capacities: boundary.Capacities,
         ) std.mem.Allocator.Error!*Self {
+            errors.clear();
             return createHost(Self, allocator, allocator, capacities, 0) catch |err|
                 return errors.record(err);
         }
@@ -558,6 +565,7 @@ pub fn HostOf(comptime compiler: type) type {
             capacities: boundary.Capacities,
             checks: *functions.Checks,
         ) error{ OutOfMemory, Capacity }!*Self {
+            errors.clear();
             return createSharing(Self, allocator, capacities, checks) catch |err|
                 return errors.record(err);
         }
@@ -1226,7 +1234,10 @@ pub fn Certification(comptime Host: type) type {
         pub const Published = attempts.Published;
         pub const Pumped = attempts.Pumped;
         pub const End = attempts.End;
-        pub const outcomeKind = attempts.outcomeKind;
+        pub fn outcomeKind(encoded: []const u8) error{InvalidState}!Kind {
+            errors.clear();
+            return attempts.outcomeKind(encoded) catch |err| return errors.record(err);
+        }
         pub const Replay = registry.Handle(attempts.Job);
         pub const ReplayAuthority = attempts.ReplayAuthority;
         pub const Fences = CommittedFences;
@@ -1248,6 +1259,7 @@ pub fn Certification(comptime Host: type) type {
         }
 
         pub fn attach(host: *Host, issuer: u64) errors.Error!void {
+            errors.clear();
             if (issuer == 0) return errors.checked(error.InvalidCapsule);
             const table = Access(Host).objects(host);
             try table.enter();
@@ -1316,6 +1328,7 @@ pub fn Certification(comptime Host: type) type {
             capacities: Host.Capacities,
             replay_capacity: u16,
         ) std.mem.Allocator.Error!*Host {
+            errors.clear();
             return boundary.createHost(
                 Host,
                 allocator,
@@ -1420,6 +1433,7 @@ pub fn Certification(comptime Host: type) type {
         }
 
         pub fn attached(host: *Host) bool {
+            errors.clear();
             return state(host).certifier != null;
         }
 
@@ -1475,6 +1489,7 @@ pub fn Certification(comptime Host: type) type {
         }
 
         pub fn fence(host: *Host, verdict: Verdict) errors.Error!void {
+            errors.clear();
             const mismatch = switch (verdict) {
                 .mismatch => |value| value,
                 .agreement, .incomplete => return errors.checked(error.InvalidState),

@@ -24,17 +24,20 @@ pub const Checks = opaque {
     pub const Capacities = struct { plans: u16 };
 
     pub fn create(capacities: Capacities) Allocator.Error!*Checks {
+        errors.clear();
         const owner = Ledger.sharing(process_memory, capacities) catch |err|
             return errors.record(err);
         return handle(owner);
     }
 
     pub fn retain(self: *Checks) error{Capacity}!*Checks {
+        errors.clear();
         ledger(self).retain() catch |err| return errors.record(err);
         return self;
     }
 
     pub fn release(self: *Checks) void {
+        errors.clear();
         ledger(self).release();
     }
 };
@@ -53,6 +56,7 @@ pub fn handle(owner: *Ledger) *Checks {
 }
 
 pub fn statistics(checks: *Checks) Statistics {
+    errors.clear();
     return ledger(checks).observe();
 }
 

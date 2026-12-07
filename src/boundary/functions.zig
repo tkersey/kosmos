@@ -49,15 +49,19 @@ pub const Capsule = struct {
     pub const OuterView = capsules.OuterView;
 
     pub fn read(arena: Allocator, bytes: []const u8) errors.Error!Envelope {
+        errors.clear();
         return (try errors.stable(capsules.read(arena, bytes))).value;
     }
     pub fn producingRoot(record: Record) errors.Error!?Reference {
+        errors.clear();
         return errors.stable(capsules.producingRoot(record));
     }
     pub fn readCommand(arena: Allocator, bytes: []const u8) errors.Error!Command {
+        errors.clear();
         return (try errors.stable(capsules.readCommand(arena, bytes))).value;
     }
     pub fn outerViewSchema(output: Allocator) errors.Error![]u8 {
+        errors.clear();
         return errors.stable(capsules.outerViewSchemaBytes(output));
     }
 };
@@ -88,9 +92,11 @@ pub const Views = struct {
     };
 
     pub fn schema(output: Allocator) errors.Error![]u8 {
+        errors.clear();
         return errors.stable(views.schemaBytes(output));
     }
     pub fn detailedSchema(output: Allocator) errors.Error![]u8 {
+        errors.clear();
         return errors.stable(views.detailedSchemaBytes(output));
     }
 };
@@ -106,6 +112,7 @@ pub const Analysis = struct {
         guest: []const u8,
         snapshot: ?Views.Snapshot,
     ) errors.Error!source.ast.Module {
+        errors.clear();
         var program = try errors.stable(preparation.Prepared.init(arena, guest));
         var builder = source.Builder.init(arena);
         const admitted = try errors.stable(program.admitted());
@@ -125,14 +132,17 @@ pub const Programs = struct {
     pub const RetentionResult = view_queries.RetentionResult;
 
     pub fn retentionQuery(arena: Allocator) !source.ast.Module {
+        errors.clear();
         var builder = source.Builder.init(arena);
         return view_queries.retention(&builder) catch |err| return errors.record(err);
     }
     pub fn divergenceQuery(arena: Allocator) !source.ast.Module {
+        errors.clear();
         var builder = source.Builder.init(arena);
         return view_queries.divergence(&builder) catch |err| return errors.record(err);
     }
     pub fn exampleGuestAnalysis(arena: Allocator) !source.ast.Module {
+        errors.clear();
         var builder = source.Builder.init(arena);
         return examples.example(&builder) catch |err| return errors.record(err);
     }
@@ -310,6 +320,7 @@ pub fn Compiler(comptime backend: type) type {
         pub const Parameter = artifact.Parameter;
 
         pub fn compile(output: Allocator, guest: ?[]const u8, options: Options) errors.Error![]u8 {
+            errors.clear();
             var program = if (guest) |image|
                 try errors.stable(preparation.Prepared.init(output, image))
             else
@@ -333,6 +344,7 @@ pub fn Compiler(comptime backend: type) type {
             arena: Allocator,
             module: source.ast.Module,
         ) errors.Error!SourceReferences {
+            errors.clear();
             return (try errors.stable(legacy.sourceReferences(arena, module))).value;
         }
         pub fn compileRoot(
@@ -340,6 +352,7 @@ pub fn Compiler(comptime backend: type) type {
             root: RootSource,
             hooks: Instrumentation.Hooks,
         ) errors.Error![]u8 {
+            errors.clear();
             const options: legacy.RootOptions = .{ .horos_package = horos_package, .hooks = hooks };
             return compilerCall(backend, "compileRoot", .{ output, root, options });
         }
@@ -349,6 +362,7 @@ pub fn Compiler(comptime backend: type) type {
             identity: Digest,
             policy: functions.ValidationPolicy,
         ) errors.Error!ExportedSource {
+            errors.clear();
             return sourceOf(backend, arena, runtime, identity, validation(policy));
         }
         pub fn exportSourceWithChecks(
@@ -358,6 +372,7 @@ pub fn Compiler(comptime backend: type) type {
             policy: functions.ValidationPolicy,
             shared_checks: *Checks,
         ) errors.Error!ExportedSource {
+            errors.clear();
             const selected = shared(policy, checks.ledger(shared_checks));
             return sourceOf(backend, arena, runtime, identity, selected);
         }

@@ -145,8 +145,9 @@ stable error set is a subset of this vocabulary. Ordinary translation requires
 a finite error set and classifies each member at compile time. The checked
 backend maps an unknown
 member of its open error set to `Failure`. `Diagnostics.refusal()` returns the
-reason recorded by this thread's most recent boundary call, or empty. The next
-recorded refusal updates the selection.
+reason recorded by this thread's most recent boundary call, or empty. Every public
+function except `Diagnostics.refusal` and the `Instrumentation.Hooks.enabled`
+predicate is a boundary call. The next recorded refusal updates the selection.
 Each returned string has static lifetime. Persist the stable error name for
 comparison.
 
