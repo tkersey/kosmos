@@ -147,7 +147,10 @@ backend maps an unknown
 member of its open error set to `Failure`. `Diagnostics.refusal()` returns the
 reason recorded by this thread's most recent boundary call, or empty. Every public
 function except `Diagnostics.refusal` and the `Instrumentation.Hooks.enabled`
-predicate is a boundary call. The next recorded refusal updates the selection.
+predicate is a boundary call. A boundary call that a callback or allocator makes
+while another boundary call runs is part of that outer call: it keeps the outer
+call's reason, and its own reason does not outlive the outer call. The next
+recorded refusal updates the selection.
 Each returned string has static lifetime. Persist the stable error name for
 comparison.
 

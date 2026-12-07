@@ -1419,6 +1419,22 @@ fn deriveWithPolicy(
     return host.deriveRecord(ancestor, output, guest, proposal, policy);
 }
 
+fn derivationOutcome(
+    parent: []const u8,
+    guest: []const u8,
+    proposal: compiler.RecordProposal,
+    shared: ?*checks.Checks,
+    policy: ValidationPolicy,
+) !Outcome {
+    const host = try hostOf(shared);
+    defer destroyHost(host);
+    const ancestor = try host.admitRuntime(a, parent, artifact.digest(parent));
+    defer host.releaseRuntime(ancestor) catch @panic("lost ceiling ancestor");
+    const derived = host.deriveRecord(ancestor, a, guest, proposal, policy);
+    defer if (derived) |bytes| a.free(bytes) else |_| {};
+    return outcomeOf(derived);
+}
+
 fn nextProposal(
     arena: std.mem.Allocator,
     fx: *const Fixture,
@@ -1445,9 +1461,8 @@ test "derivation refuses a rewrite that would pass the step ceiling" {
     for ([_]bool{ false, true }) |sharing| {
         const shared = if (sharing) try checks.Checks.create(.{ .plans = 4 }) else null;
         defer if (shared) |held| held.release();
-        const result = deriveWithPolicy(a, fx.chain[1], fx.guest, beyond, shared, policy);
-        try std.testing.expectError(error.Limit, result);
-        try std.testing.expectEqualStrings("RelationLimit", errors.refusal());
+        const refused = try derivationOutcome(fx.chain[1], fx.guest, beyond, shared, policy);
+        try expectOutcome(.{ .failure = "Limit", .reason = "RelationLimit" }, refused);
     }
 }
 

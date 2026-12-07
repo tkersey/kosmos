@@ -124,7 +124,7 @@ fn enter(identity: u64) bool {
         return false;
     }
     busy = true;
-    errors.clear();
+    errors.enter();
     clearOutput();
     input_budget.resetObservation();
     working_budget.resetObservation();
@@ -132,6 +132,10 @@ fn enter(identity: u64) bool {
     heap.failed = false;
     heap.required_pages = @wasmMemorySize(0);
     return true;
+}
+fn leave() void {
+    errors.leave();
+    busy = false;
 }
 fn takeInput(length: u64) ![]const u8 {
     const ready = input_ready orelse return error.InputNotPrepared;
@@ -152,7 +156,7 @@ pub fn kosmos_set_limits(
     output_limit: u64,
 ) callconv(.c) u32 {
     if (!enter(identity)) return 2;
-    defer busy = false;
+    defer leave();
     if (input_limit > std.math.maxInt(usize) or
         working_limit > std.math.maxInt(usize) or output_limit > std.math.maxInt(usize) or
         working_limit < working_budget.live) return reject("InvalidCapacity");
@@ -166,7 +170,7 @@ pub fn kosmos_set_limits(
 }
 pub fn kosmos_prepare_input(identity: u64, length: u64) callconv(.c) u32 {
     if (!enter(identity)) return 2;
-    defer busy = false;
+    defer leave();
     input_ready = null;
     if (length > std.math.maxInt(usize)) return reject("InvalidInputLength");
     if (length > input.len) {
@@ -179,7 +183,7 @@ pub fn kosmos_prepare_input(identity: u64, length: u64) callconv(.c) u32 {
 }
 pub fn kosmos_invoke(identity: u64, length: u64) callconv(.c) u32 {
     if (!enter(identity)) return 2;
-    defer busy = false;
+    defer leave();
     const bytes = takeInput(length) catch |err| return reject(@errorName(err));
     const root = @import("root");
     const probing = @hasDecl(root, "one_shot_probe");
@@ -194,7 +198,7 @@ pub fn kosmos_invoke(identity: u64, length: u64) callconv(.c) u32 {
 
 fn dispatch(comptime operation: []const u8, values: anytype) u32 {
     if (!enter(values[0])) return 2;
-    defer busy = false;
+    defer leave();
     var call: wire.Call = .{ .objects = working_budget.allocator() };
     const bytes: []const u8 = if (comptime wire.stages(operation))
         takeInput(values[values.len - 1]) catch |err| return reject(@errorName(err))

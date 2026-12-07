@@ -17,11 +17,11 @@ const Entry = struct { owner: type, name: [:0]const u8 };
 
 const entries = collect();
 
-test "every public function clears the refusal reason when it enters" {
+test "every public function enters and leaves the boundary and drops an earlier reason" {
     var missing: usize = 0;
     inline for (entries) |entry| {
-        if (!try clears(entry)) {
-            std.debug.print("{s}.{s} keeps an earlier refusal reason\n", .{
+        if (!try crosses(entry)) {
+            std.debug.print("{s}.{s} does not cross the boundary\n", .{
                 @typeName(entry.owner),
                 entry.name,
             });
@@ -31,7 +31,7 @@ test "every public function clears the refusal reason when it enters" {
     try std.testing.expectEqual(0, missing);
 }
 
-fn clears(comptime entry: Entry) !bool {
+fn crosses(comptime entry: Entry) !bool {
     const function = @field(entry.owner, entry.name);
     const Function = @TypeOf(function);
     var probe: Probe = undefined;
@@ -39,13 +39,14 @@ fn clears(comptime entry: Entry) !bool {
     var arguments: std.meta.ArgsTuple(Function) = undefined;
     inline for (&arguments) |*argument| argument.* = probe.fill(@TypeOf(argument.*));
     try std.testing.expectEqual(error.StaleReason, errors.record(error.StaleReason));
-    const before = errors.Test.clears;
+    try std.testing.expect(!errors.Test.open());
+    const before = errors.Test.entries;
     const returned = @call(.auto, function, arguments);
-    const cleared = errors.Test.clears != before and
+    const crossed = errors.Test.entries != before and !errors.Test.open() and
         !std.mem.eql(u8, errors.refusal(), "StaleReason");
     dispose(returned);
     probe.deinit(comptime consumed(entry, Function));
-    return cleared;
+    return crossed;
 }
 
 fn consumed(comptime entry: Entry, comptime Function: type) type {

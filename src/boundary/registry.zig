@@ -157,19 +157,25 @@ pub fn Registry(comptime owned: []const type) type {
             try self.enter();
             inline for (0..owned.len) |index| self.tables[index].deinit(allocator);
             assert(self.busy);
+            errors.leave();
         }
         pub fn live(self: *Self, comptime Object: type) usize {
             return self.table(Object).live();
         }
 
         pub fn enter(self: *Self) error{Busy}!void {
-            if (self.busy) return errors.record(error.Busy);
+            errors.enter();
+            if (self.busy) {
+                const refused = errors.record(error.Busy);
+                errors.leave();
+                return refused;
+            }
             self.busy = true;
-            errors.clear();
         }
         pub fn leave(self: *Self) void {
             assert(self.busy);
             self.busy = false;
+            errors.leave();
         }
 
         pub fn resolve(self: *Self, comptime Object: type, handle: Handle(Object)) Lookup!*Object {

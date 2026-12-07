@@ -58,12 +58,14 @@ pub const Measurement = struct {
     count: usize,
 
     pub fn measured(self: *const Measurement) []const Measured {
-        errors.clear();
+        errors.enter();
+        defer errors.leave();
         return self.steps[0..self.count];
     }
 
     pub fn release(self: *Measurement, output: std.mem.Allocator) void {
-        errors.clear();
+        errors.enter();
+        defer errors.leave();
         output.free(self.steps);
         self.* = undefined;
     }

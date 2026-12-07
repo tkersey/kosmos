@@ -282,6 +282,7 @@ test "a host refuses re-entry from the callbacks it runs" {
     try std.testing.expectEqual(.rejected, decision);
     try std.testing.expectEqual(1, probe.calls);
     try std.testing.expectEqual(error.Busy, probe.observed.?);
+    try std.testing.expectEqualStrings("", Diagnostics.refusal());
     try std.testing.expectEqual(binding, try host.runtimeBinding(resident));
     const cut = try host.publishCapsule(resident, a, .guest_cut, provenance);
     defer a.free(cut.capsule);
@@ -298,6 +299,7 @@ test "a host refuses re-entry from the callbacks it runs" {
     );
     try std.testing.expectEqual(2, probe.calls);
     try std.testing.expectEqual(error.Busy, probe.observed.?);
+    try std.testing.expectEqualStrings("", Diagnostics.refusal());
     try std.testing.expectEqual(.core, try host.residentRealization(resumed));
     try std.testing.expectError(error.InvalidHandle, Diagnostics.statistics(host, resident));
 }
@@ -348,6 +350,7 @@ test "a host refuses re-entry from the resident's allocator" {
     defer published.deinit();
     try std.testing.expect(reentry.attempted);
     try std.testing.expectEqual(error.Busy, reentry.observed.?);
+    try std.testing.expectEqualStrings("", Diagnostics.refusal());
 }
 
 test "a host derives preparations and runtimes as handles and reads them as values" {

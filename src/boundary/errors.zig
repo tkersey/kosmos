@@ -1,6 +1,7 @@
 // Copyright (c) 2026 World contributors. MIT license.
 const std = @import("std");
 const builtin = @import("builtin");
+const assert = std.debug.assert;
 
 pub const Error = error{
     InvalidHandle,
@@ -209,24 +210,57 @@ const classes = [_]Class{
     } },
 };
 
-threadlocal var last: ?anyerror = null;
+const Boundary = packed struct {
+    last: @Int(.unsigned, @bitSizeOf(anyerror)) = 0,
+    depth: u24 = 0,
+    recorded: u24 = 0,
+};
+
+threadlocal var boundary: Boundary = .{};
 
 pub const Test = if (builtin.is_test) struct {
-    pub threadlocal var clears: usize = 0;
+    pub threadlocal var entries: usize = 0;
+
+    pub fn open() bool {
+        return boundary.depth != 0;
+    }
 } else void;
 
 pub fn refusal() [:0]const u8 {
-    return if (last) |err| @errorName(err) else "";
+    const last = boundary.last;
+    return if (last == 0) "" else @errorName(@errorFromInt(last));
 }
 
-pub fn clear() void {
-    last = null;
-    if (builtin.is_test) Test.clears += 1;
+pub fn enter() void {
+    if (builtin.is_test) Test.entries += 1;
+    const before = boundary;
+    var current = before;
+    if (current.depth == 0) current.last = 0;
+    current.depth +%= 1;
+    boundary = current;
+    assert(current.depth > before.depth);
+}
+
+pub fn leave() void {
+    const before = boundary;
+    var current = before;
+    current.depth -%= 1;
+    if (current.depth == 0 and current.recorded > 1) current.last = 0;
+    boundary = current;
+    assert(before.depth > 0);
 }
 
 pub fn record(err: anytype) @TypeOf(err) {
-    last = err;
+    keep(err);
     return err;
+}
+
+fn keep(err: anyerror) void {
+    var current = boundary;
+    if (current.last != 0 and current.recorded < current.depth) return;
+    current.last = @intFromError(err);
+    current.recorded = current.depth;
+    boundary = current;
 }
 
 fn classify(comptime name: []const u8) Error {
@@ -242,7 +276,7 @@ fn classify(comptime name: []const u8) Error {
 }
 
 pub fn checked(err: anyerror) Error {
-    last = err;
+    keep(err);
     inline for (classes) |class| {
         inline for (@typeInfo(class.reasons).error_set.error_names.?) |entry| {
             if (err == @field(anyerror, entry)) return class.result;
@@ -261,7 +295,7 @@ pub fn Result(comptime T: type) type {
 pub fn stable(result: anytype) Result(@TypeOf(result)) {
     if (@typeInfo(@TypeOf(result)) != .error_union) return result;
     return result catch |err| {
-        last = err;
+        keep(err);
         if (@typeInfo(@TypeOf(err)).error_set.error_names == null)
             @compileError("ordinary translation requires a finite error set");
         switch (err) {
@@ -274,4 +308,33 @@ test "internal capacity is a limit" {
     const exhausted: error{Capacity}!void = error.Capacity;
     try std.testing.expectError(error.Limit, stable(exhausted));
     try std.testing.expectEqual(error.Limit, checked(error.Capacity));
+}
+
+test "a nested boundary call keeps the outer reason, and the outer call drops a nested one" {
+    enter();
+    try std.testing.expectEqual(error.Outer, record(error.Outer));
+    enter();
+    leave();
+    leave();
+    try std.testing.expectEqualStrings("Outer", refusal());
+    enter();
+    enter();
+    try std.testing.expectEqual(error.Inner, record(error.Inner));
+    leave();
+    leave();
+    try std.testing.expectEqualStrings("", refusal());
+    enter();
+    try std.testing.expectEqual(error.Outer, record(error.Outer));
+    enter();
+    try std.testing.expectEqual(error.Inner, record(error.Inner));
+    leave();
+    leave();
+    try std.testing.expectEqualStrings("Outer", refusal());
+    enter();
+    enter();
+    try std.testing.expectEqual(error.Inner, record(error.Inner));
+    leave();
+    try std.testing.expectEqual(error.Outer, record(error.Outer));
+    leave();
+    try std.testing.expectEqualStrings("Outer", refusal());
 }
