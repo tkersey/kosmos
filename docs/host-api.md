@@ -225,6 +225,7 @@ the last refusal reason, and the lockstep realization.
 | `kosmos.Diagnostics.Certification.Measurement` | struct | `{ binding: Diagnostics.Certification.Binding, end: ?Diagnostics.Certification.End, next: u64, steps: []Diagnostics.Certification.Measured, count: usize }` |
 | `kosmos.Diagnostics.Certification.Measurement.measured` | fn | `fn (*const Diagnostics.Certification.Measurement) []const Diagnostics.Certification.Measured` |
 | `kosmos.Diagnostics.Certification.Measurement.release` | fn | `fn (*Diagnostics.Certification.Measurement, Allocator) void` |
+| `kosmos.Diagnostics.Certification.Dropped` | union | `(enum(u2)) { dropped: ?u64 = 0, unstarted: void = 1, key_mismatch: void = 2, settled: void = 3 }` |
 | `kosmos.Diagnostics.Certification.Binding` | struct | `{ capture: Digest, key: Diagnostics.Certification.Key }` |
 | `kosmos.Diagnostics.Certification.Position` | struct | `{ next: u64, steps: u64 }` |
 | `kosmos.Diagnostics.Certification.Kind` | enum | `(u8) { progressed = 0, requested = 1, yielded = 2, completed = 3, failed = 4, cancelled = 5, needs_capacity = 6 }` |
@@ -246,6 +247,8 @@ the last refusal reason, and the lockstep realization.
 | `kosmos.Diagnostics.Certification.follow` | fn | `fn (*Host, *Diagnostics.Certification.Fences) Error!void` |
 | `kosmos.Diagnostics.Certification.arm` | fn | `fn (*Host, Resident, Diagnostics.Certification.Key) Error!void` |
 | `kosmos.Diagnostics.Certification.takeRecord` | fn | `fn (*Host, Resident, Allocator, Diagnostics.Certification.Key) Error!?[]u8` |
+| `kosmos.Diagnostics.Certification.copyRecord` | fn | `fn (*Host, Resident, Allocator, Diagnostics.Certification.Key) Error!?[]u8` |
+| `kosmos.Diagnostics.Certification.drop` | fn | `fn (*Host, Resident, Diagnostics.Certification.Key) Error!Diagnostics.Certification.Dropped` |
 | `kosmos.Diagnostics.Certification.adopt` | fn | `fn (*Host, Resident, []const u8) Error!void` |
 | `kosmos.Diagnostics.Certification.executing` | fn | `fn (*Host, Resident) Error!?Diagnostics.Certification.Pair` |
 | `kosmos.Diagnostics.Certification.planned` | fn | `fn (*Host, Prepared) Error!?Diagnostics.Certification.Pair` |
@@ -383,7 +386,7 @@ passes an invalid handle of every kind in every one of these positions
 | Handle | Positions | Sites |
 |---|---|---|
 | `Prepared` | 18 | `derive:1, releasePrepared:1, hooksEnabled:1, retainRuntime:1, inspect:1, inspectDetailed:1, inspectOuter:1, start:1, restore:1, restoreCapsule:1, Diagnostics.derive:1, Diagnostics.deriveBase:1, Diagnostics.selection:1, Diagnostics.Certification.planned:1, Diagnostics.Certification.openReplay:1, Diagnostics.Certification.restoreReplay:1, Diagnostics.Certification.replay:1, Diagnostics.Certification.describePrepared:1` |
-| `Resident` | 28 | `publish:1, beginAdvance:1, pump:1, checkpoint:1, residentRealization:1, residentRuntime:1, runtimeBinding:1, runtimeObservation:1, publishCapsule:1, realize:1, resolveRealization:1, takeCheckpoint:1, transferCheckpoint:1, transferCapsule:1, close:1, releaseResident:1, discardResident:1, Diagnostics.realization:1, Diagnostics.physical:1, Diagnostics.observeStatistics:1, Diagnostics.observeGuestCensus:1, Diagnostics.guestCensus:1, Diagnostics.statistics:1, Diagnostics.Certification.arm:1, Diagnostics.Certification.takeRecord:1, Diagnostics.Certification.adopt:1, Diagnostics.Certification.executing:1, Diagnostics.Certification.describeResident:1` |
+| `Resident` | 30 | `publish:1, beginAdvance:1, pump:1, checkpoint:1, residentRealization:1, residentRuntime:1, runtimeBinding:1, runtimeObservation:1, publishCapsule:1, realize:1, resolveRealization:1, takeCheckpoint:1, transferCheckpoint:1, transferCapsule:1, close:1, releaseResident:1, discardResident:1, Diagnostics.realization:1, Diagnostics.physical:1, Diagnostics.observeStatistics:1, Diagnostics.observeGuestCensus:1, Diagnostics.guestCensus:1, Diagnostics.statistics:1, Diagnostics.Certification.arm:1, Diagnostics.Certification.takeRecord:1, Diagnostics.Certification.copyRecord:1, Diagnostics.Certification.drop:1, Diagnostics.Certification.adopt:1, Diagnostics.Certification.executing:1, Diagnostics.Certification.describeResident:1` |
 | `RuntimeArtifact` | 16 | `copyRuntime:1, releaseRuntime:1, artifactIdentity:1, approvedRootIdentity:1, encodeRuntime:1, runtimeManifest:1, runtimeImage:1, validateRuntime:1, validateRuntimeAgainst:1, validateRuntimeAgainst:2, deriveRecord:1, prepareWithRuntime:3, restoreCapsule:5, realize:3, startExperiment:1, restoreExperiment:1` |
 | `Experiment` | 6 | `beginExperiment:1, pumpExperiment:1, experimentSegment:1, checkpointExperiment:1, experimentStatus:1, releaseExperiment:1` |
 | `Diagnostics.Certification.Replay` | 5 | `Diagnostics.Certification.nextReplayWork:1, Diagnostics.Certification.replayPosition:1, Diagnostics.Certification.advanceReplay:1, Diagnostics.Certification.saveReplay:1, Diagnostics.Certification.abandonReplay:1` |

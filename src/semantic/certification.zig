@@ -135,6 +135,28 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8) !projection.Owned(Record) {
     return decoded;
 }
 
+pub const Dropped = union(enum) { dropped: ?u64, unstarted, key_mismatch, settled };
+
+const SealedLength = struct {
+    length: ?usize = null,
+
+    fn allocator(self: *SealedLength) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = refuse,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = std.mem.Allocator.noFree,
+        } };
+    }
+
+    fn refuse(context: *anyopaque, length: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
+        const self: *SealedLength = @ptrCast(@alignCast(context));
+        assert(self.length == null);
+        self.length = length;
+        return null;
+    }
+};
+
 pub const Attempt = struct {
     arena: std.heap.ArenaAllocator,
     key: Key,
@@ -201,9 +223,27 @@ pub const Attempt = struct {
         };
     }
 
-    pub fn seal(self: *Attempt, output: std.mem.Allocator, open: bool) ![]u8 {
+    pub fn seal(self: *const Attempt, output: std.mem.Allocator, open: bool) ![]u8 {
         assert(self.started);
-        return projection.encode(Record, output, .{
+        return projection.encode(Record, output, self.record(open));
+    }
+
+    pub fn measure(self: *const Attempt, open: bool) !u64 {
+        assert(self.started);
+        var sealed: SealedLength = .{};
+        const bytes = projection.encode(
+            Record,
+            sealed.allocator(),
+            self.record(open),
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return sealed.length orelse err,
+            else => return err,
+        };
+        return bytes.len;
+    }
+
+    fn record(self: *const Attempt, open: bool) Record {
+        return .{
             .contract = contract,
             .key = self.key,
             .artifact = self.artifact,
@@ -218,7 +258,7 @@ pub const Attempt = struct {
             .open = open,
             .lost = self.lost,
             .compiled = self.compiled,
-        });
+        };
     }
 };
 

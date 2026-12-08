@@ -687,6 +687,17 @@ like `checkpoint.state`, so nothing that can fail follows the commit. With
 `Publish.evidence = .held` the resident keeps it instead.
 `Diagnostics.Certification.takeRecord` returns a held record, an attempt settled by a
 refusal, or the open attempt, and keeps it when its output cannot be allocated.
+`Diagnostics.Certification.copyRecord` returns the same record as `takeRecord` in each
+of its cases and keeps the attempt or held record in place.
+`Diagnostics.Certification.drop` ends the open attempt for its key without sealing it
+and reports `dropped` with the length its sealed record would have, or `unstarted` when
+the attempt never started. The length is null when it cannot be measured; the attempt
+ends either way. A held record or an attempt settled by a refusal is left in place and
+reported as `settled`, and an attempt under another key is left armed and reported as
+`key_mismatch`. `drop` takes no allocator and allocates nothing, so a host can drop an
+attempt after an allocation failure. A fence on the resident does not stop it; a
+released resident, a pending switch, an invalid handle and re-entry (`Busy`) refuse it
+without changing the attempt.
 
 ### Slicing a recorded certification attempt
 

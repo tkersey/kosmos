@@ -406,6 +406,12 @@ pub const Resident = struct {
         if (state.switching != null) return error.PublicationUncertain;
         return state;
     }
+    fn enterUnfenced(self: *Resident) Refusal!*State {
+        if (!self.live) return error.InvalidState;
+        const state = self.entryState(.evidence);
+        if (state.switching != null) return error.PublicationUncertain;
+        return state;
+    }
     fn leave(self: *Resident) void {
         // No mutable engine borrow escapes this closed owner. Its next drive
         // need not protect pointers whose entire operation has already ended.
@@ -1219,6 +1225,33 @@ pub const Resident = struct {
         state.attempt = null;
         attempt.destroy();
         return bytes;
+    }
+
+    pub fn copyRecord(self: *Resident, output: std.mem.Allocator, key: Key) !?[]u8 {
+        const state = try self.enterFor(.evidence);
+        defer self.leave();
+        if (state.evidence) |settled| if (std.meta.eql(settled.key(), key)) {
+            return switch (settled) {
+                .attempt => |attempt| try attempt.seal(output, false),
+                .sealed => |sealed| try output.dupe(u8, sealed.record),
+            };
+        };
+        const attempt = state.attempt orelse return null;
+        if (!std.meta.eql(attempt.key, key) or !attempt.started) return null;
+        return try attempt.seal(output, true);
+    }
+
+    pub fn dropRecord(self: *Resident, key: Key) Refusal!attempts.Dropped {
+        const state = try self.enterUnfenced();
+        defer self.leave();
+        if (state.evidence) |settled| if (std.meta.eql(settled.key(), key)) return .settled;
+        const attempt = state.attempt orelse return .key_mismatch;
+        if (!std.meta.eql(attempt.key, key)) return .key_mismatch;
+        const started = attempt.started;
+        const bytes: ?u64 = if (started) attempt.measure(true) catch null else null;
+        state.attempt = null;
+        attempt.destroy();
+        return if (started) .{ .dropped = bytes } else .unstarted;
     }
 
     pub fn installStart(

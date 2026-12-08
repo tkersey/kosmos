@@ -1165,3 +1165,223 @@ test "an armed reply that cannot seal its record keeps its request and receipt f
         }
     }
 }
+
+const Twins = struct {
+    host: *Host,
+    prepared: boundary.Prepared,
+    counted: *std.testing.FailingAllocator,
+    dropped: boundary.Resident,
+    taken: boundary.Resident,
+
+    fn init(counted: *std.testing.FailingAllocator) !Twins {
+        const host = try Host.create(a, .{ .prepared = 1, .resident = 3, .runtime = 0 });
+        errdefer host.destroy() catch @panic("twin Host");
+        try Certification.attach(host, issuer);
+        const prepared = try host.prepare(a, w6.image, .core);
+        errdefer host.releasePrepared(prepared) catch @panic("twin preparation");
+        const dropped = try host.restore(
+            prepared,
+            counted.allocator(),
+            w6.state,
+            boundary.packaged_root,
+        );
+        errdefer host.discardResident(dropped) catch @panic("dropped twin");
+        const taken = try restore(host, prepared);
+        return .{
+            .host = host,
+            .prepared = prepared,
+            .counted = counted,
+            .dropped = dropped,
+            .taken = taken,
+        };
+    }
+
+    fn deinit(self: *Twins) void {
+        self.host.discardResident(self.taken) catch @panic("taken twin");
+        self.host.discardResident(self.dropped) catch @panic("dropped twin");
+        self.host.releasePrepared(self.prepared) catch @panic("twin preparation");
+        self.host.destroy() catch @panic("twin Host");
+    }
+
+    fn begin(self: *Twins, key: Certification.Key) !void {
+        for ([_]boundary.Resident{ self.dropped, self.taken }) |resident| {
+            try Certification.arm(self.host, resident, key);
+            try self.host.beginAdvance(resident, .none, w6.quantum);
+        }
+    }
+};
+
+const Reentrant = struct {
+    child: std.mem.Allocator,
+    host: *Host,
+    resident: boundary.Resident,
+    key: Certification.Key,
+    observed: ?anyerror = null,
+
+    fn allocator(self: *Reentrant) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .free = free,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+        } };
+    }
+
+    fn alloc(pointer: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Reentrant = @ptrCast(@alignCast(pointer));
+        if (self.observed == null) {
+            if (Certification.drop(self.host, self.resident, self.key)) |_| {
+                self.observed = error.AcceptedReentrancy;
+            } else |err| self.observed = err;
+        }
+        return self.child.rawAlloc(len, alignment, ra);
+    }
+
+    fn free(pointer: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *Reentrant = @ptrCast(@alignCast(pointer));
+        self.child.rawFree(bytes, alignment, ra);
+    }
+};
+
+test "a dropped attempt reports its sealed length and allocates nothing" {
+    var counted = std.testing.FailingAllocator.init(a, .{});
+    var twins = try Twins.init(&counted);
+    defer twins.deinit();
+    const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
+    const unarmed = counted.allocations;
+    try twins.begin(key);
+    try std.testing.expect(counted.allocations > unarmed);
+    const record = (try Certification.takeRecord(twins.host, twins.taken, a, key)) orelse
+        return error.MissingEvidence;
+    defer a.free(record);
+    const allocations = counted.allocations;
+    counted.fail_index = allocations;
+    const dropped = try Certification.drop(twins.host, twins.dropped, key);
+    try std.testing.expectEqual(Certification.Dropped{ .dropped = record.len }, dropped);
+    try std.testing.expectEqual(allocations, counted.allocations);
+    counted.fail_index = std.math.maxInt(usize);
+    const emptied = try Certification.takeRecord(twins.host, twins.dropped, a, key);
+    try std.testing.expectEqual(null, emptied);
+    try Certification.arm(twins.host, twins.dropped, key);
+}
+
+test "dropping an attempt that never started reports it unstarted and disarms it" {
+    var counted = std.testing.FailingAllocator.init(a, .{});
+    var twins = try Twins.init(&counted);
+    defer twins.deinit();
+    const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
+    try Certification.arm(twins.host, twins.dropped, key);
+    const dropped = try Certification.drop(twins.host, twins.dropped, key);
+    try std.testing.expectEqual(Certification.Dropped.unstarted, dropped);
+    try Certification.arm(twins.host, twins.dropped, key);
+}
+
+test "a drop of another key or on re-entry keeps the attempt and an invalid handle is refused" {
+    var counted = std.testing.FailingAllocator.init(a, .{});
+    var twins = try Twins.init(&counted);
+    defer twins.deinit();
+    const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
+    try twins.begin(key);
+    const other: Certification.Key = .{ .issuer = issuer, .sequence = 2 };
+    const missed = try Certification.drop(twins.host, twins.dropped, other);
+    try std.testing.expectEqual(Certification.Dropped.key_mismatch, missed);
+    const missing = try Certification.drop(twins.host, twins.taken, other);
+    try std.testing.expectEqual(Certification.Dropped.key_mismatch, missing);
+    var reentrant: Reentrant = .{
+        .child = a,
+        .host = twins.host,
+        .resident = twins.dropped,
+        .key = key,
+    };
+    const copy = (try Certification.copyRecord(
+        twins.host,
+        twins.dropped,
+        reentrant.allocator(),
+        key,
+    )) orelse return error.MissingEvidence;
+    defer a.free(copy);
+    try std.testing.expectEqual(error.Busy, reentrant.observed.?);
+    const kept = (try Certification.takeRecord(twins.host, twins.dropped, a, key)) orelse
+        return error.MissingEvidence;
+    defer a.free(kept);
+    try std.testing.expectEqualSlices(u8, copy, kept);
+    const record = (try Certification.takeRecord(twins.host, twins.taken, a, key)) orelse
+        return error.MissingEvidence;
+    defer a.free(record);
+    try std.testing.expectEqualSlices(u8, record, kept);
+    const released = try restore(twins.host, twins.prepared);
+    try twins.host.discardResident(released);
+    try std.testing.expectError(error.InvalidHandle, Certification.drop(twins.host, released, key));
+    try std.testing.expectError(
+        error.InvalidHandle,
+        Certification.copyRecord(twins.host, released, a, key),
+    );
+}
+
+test "a drop leaves a settled record in place and reports it settled" {
+    var counted = std.testing.FailingAllocator.init(a, .{});
+    var twins = try Twins.init(&counted);
+    defer twins.deinit();
+    const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
+    for ([_]boundary.Resident{ twins.dropped, twins.taken }) |resident| {
+        try Certification.arm(twins.host, resident, key);
+        const published = try twins.host.publish(resident, .{ .encoded = a }, .none, .{
+            .quantum = w6.quantum,
+            .evidence = .held,
+        });
+        a.free(published.outcome.encoded);
+        try std.testing.expect(published.evidence == null);
+    }
+    const allocations = counted.allocations;
+    counted.fail_index = allocations;
+    const dropped = try Certification.drop(twins.host, twins.dropped, key);
+    try std.testing.expectEqual(Certification.Dropped.settled, dropped);
+    try std.testing.expectEqual(allocations, counted.allocations);
+    counted.fail_index = std.math.maxInt(usize);
+    const copy = (try Certification.copyRecord(twins.host, twins.dropped, a, key)) orelse
+        return error.MissingEvidence;
+    defer a.free(copy);
+    const held = (try Certification.takeRecord(twins.host, twins.dropped, a, key)) orelse
+        return error.MissingEvidence;
+    defer a.free(held);
+    try std.testing.expectEqualSlices(u8, copy, held);
+    const record = (try Certification.takeRecord(twins.host, twins.taken, a, key)) orelse
+        return error.MissingEvidence;
+    defer a.free(record);
+    try std.testing.expectEqualSlices(u8, record, held);
+}
+
+test "a copied record leaves its attempt armed and equals the record taken later" {
+    var counted = std.testing.FailingAllocator.init(a, .{});
+    var twins = try Twins.init(&counted);
+    defer twins.deinit();
+    const key: Certification.Key = .{ .issuer = issuer, .sequence = 1 };
+    try Certification.arm(twins.host, twins.dropped, key);
+    const unstarted = try Certification.copyRecord(twins.host, twins.dropped, a, key);
+    try std.testing.expectEqual(null, unstarted);
+    const rearmed = Certification.arm(twins.host, twins.dropped, key);
+    try std.testing.expectError(error.InvalidState, rearmed);
+    try twins.host.beginAdvance(twins.dropped, .none, w6.quantum);
+    try Certification.arm(twins.host, twins.taken, key);
+    try twins.host.beginAdvance(twins.taken, .none, w6.quantum);
+    var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        Certification.copyRecord(twins.host, twins.dropped, exhausted.allocator(), key),
+    );
+    const copy = (try Certification.copyRecord(twins.host, twins.dropped, a, key)) orelse
+        return error.MissingEvidence;
+    defer a.free(copy);
+    const again = (try Certification.copyRecord(twins.host, twins.dropped, a, key)) orelse
+        return error.MissingEvidence;
+    defer a.free(again);
+    try std.testing.expectEqualSlices(u8, copy, again);
+    const taken = (try Certification.takeRecord(twins.host, twins.dropped, a, key)) orelse
+        return error.MissingEvidence;
+    defer a.free(taken);
+    try std.testing.expectEqualSlices(u8, copy, taken);
+    const twin = (try Certification.takeRecord(twins.host, twins.taken, a, key)) orelse
+        return error.MissingEvidence;
+    defer a.free(twin);
+    try std.testing.expectEqualSlices(u8, twin, copy);
+}

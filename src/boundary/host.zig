@@ -1233,6 +1233,7 @@ pub fn Certification(comptime Host: type) type {
         pub const Advanced = attempts.Advanced;
         pub const Measured = attempts.Measured;
         pub const Measurement = attempts.Measurement;
+        pub const Dropped = attempts.Dropped;
         pub const Binding = attempts.Binding;
         pub const Position = attempts.Position;
         pub const Kind = attempts.Kind;
@@ -1309,6 +1310,23 @@ pub fn Certification(comptime Host: type) type {
             const held = try Access(Host).objects(host).lease(Running, resident);
             defer held.leave();
             return result(held.object.resident.takeRecord(output, key));
+        }
+
+        pub fn copyRecord(
+            host: *Host,
+            resident: Resident,
+            output: std.mem.Allocator,
+            key: Key,
+        ) errors.Error!?[]u8 {
+            const held = try Access(Host).objects(host).lease(Running, resident);
+            defer held.leave();
+            return result(held.object.resident.copyRecord(output, key));
+        }
+
+        pub fn drop(host: *Host, resident: Resident, key: Key) errors.Error!Dropped {
+            const held = try Access(Host).objects(host).lease(Running, resident);
+            defer held.leave();
+            return result(held.object.resident.dropRecord(key));
         }
 
         pub fn adopt(host: *Host, resident: Resident, record: []const u8) errors.Error!void {
