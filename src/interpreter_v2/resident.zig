@@ -302,7 +302,17 @@ pub const Resident = struct {
         root: runtime.Root,
         fuel: *Fuel,
     ) !Resident {
-        const args = .{ checkpoint_bytes, root, fuel };
+        return restoreFlooredWithFuel(allocator, prepared, checkpoint_bytes, root, 0, fuel);
+    }
+    pub fn restoreFlooredWithFuel(
+        allocator: std.mem.Allocator,
+        prepared: *const runtime.Prepared,
+        checkpoint_bytes: []const u8,
+        root: runtime.Root,
+        revision_floor: u64,
+        fuel: *Fuel,
+    ) !Resident {
+        const args = .{ checkpoint_bytes, root, revision_floor, fuel };
         return construct(allocator, prepared, Execution.restoreWithFuel, args);
     }
     pub fn restoreCapsule(
@@ -734,9 +744,9 @@ pub const Resident = struct {
     }
 
     fn names(ticket: Ticket, kind: ?capsules.Kind, state: *State) bool {
-        const revision = outerRevision(&state.session);
+        const current = outerRevision(&state.session);
         return ticket.issuer == state.issuer and ticket.generation == state.generation and
-            ticket.kind == kind and (ticket.outer_revision orelse revision) == revision;
+            ticket.kind == kind and (ticket.outer_revision orelse current) == current;
     }
 
     pub fn drive(
@@ -817,6 +827,12 @@ pub const Resident = struct {
         const state = try self.enter();
         defer self.leave();
         return state.session.realization();
+    }
+    pub fn revision(self: *Resident) (Refusal || error{RealizationUnsupported})!u64 {
+        const state = try self.enterFor(.artifact);
+        defer self.leave();
+        const core = state.session.currentCore() orelse return error.RealizationUnsupported;
+        return core.driver.revision;
     }
     pub const Physical = struct {
         executor: enum { base, compiled, direct },

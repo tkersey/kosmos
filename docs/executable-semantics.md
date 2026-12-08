@@ -618,7 +618,8 @@ The restored core takes the guest work and guest revision of the direct
 realization's last cut, which the direct session settles exactly where the core
 settles a cut, so `runtimeObservation` and `runtimeBinding` report the last cut
 as a core resident with the same history does; only the outer revision, which
-counts the core's own exchanges, starts again at the restore.
+counts the core's own exchanges, starts again at the restore, never below the
+floor the direct resident was restored with.
 
 Neither realization publishes some cuts, such as the cancellation cut of an
 in-flight owned disposal. A lockstep resident can use its core reference at
@@ -908,7 +909,17 @@ publication into service advance commands:
   Other controls and positive quanta refuse with `InvalidState` at a terminal cut.
 
 The generation counts the resident's own mutations and the outer revision counts
-the core's exchanges; both depend on the form and on pumping. The direct
+the core's exchanges; both depend on the form and on pumping. `restoreFloored`
+restores a checkpoint with an outer revision floor F. The resident starts at the
+larger of F and the outer revision `restore` gives it, so every later binding and
+capsule it produces carries an outer revision of at least F. A host that restarts
+a turn from its checkpoint passes one more than the outer revision of the turn's
+last capsule, so outer revisions increase across the drivers of the turn. The
+guest revision is not floored, and `restore` is `restoreFloored` with F = 0.
+`residentRevision` reads a core resident's current outer revision without moving
+it. A direct resident has no outer revision until it moves to the core, so it is
+refused with `RealizationUnsupported`; `runtimeBinding` moves it and reports the
+floored revision. The direct
 realization settles its cut where core publication does. No consumer compares
 these counters across forms. Kosmos compares a guest revision only with one taken
 from the same resident at the same cut (`realize` and its capsules, a trace and

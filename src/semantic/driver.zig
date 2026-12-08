@@ -515,6 +515,13 @@ pub const Driver = struct {
         self.revision = revision;
     }
 
+    pub fn floorRevision(self: *Driver, revision_floor: u64) void {
+        std.debug.assert(!self.transaction_active);
+        std.debug.assert(self.operation == null);
+        self.revision = @max(self.revision, revision_floor);
+        std.debug.assert(self.revision >= revision_floor);
+    }
+
     pub fn callFuel(self: *Driver) !Fuel {
         if (self.root != .authored) return .unbounded;
         const session = self.outer.baseSession() orelse return error.InvalidState;

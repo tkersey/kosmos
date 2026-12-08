@@ -790,3 +790,113 @@ test "a derived preparation retries a refused compilation and shares its result"
     try std.testing.expectEqual(requests, code.alloc_index);
     try std.testing.expectEqual(.core, try host.residentRealization(third));
 }
+
+const Revisions = struct { outer: u64, guest: u64 };
+
+fn revisionsOf(capsule: []const u8) !Revisions {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const record = (try Capsule.read(arena.allocator(), capsule)).record;
+    return .{ .outer = record.outer_revision, .guest = record.guest_revision };
+}
+
+const Accept = struct {
+    claims: usize = 0,
+
+    fn claim(
+        context: *anyopaque,
+        _: Capsule.Reference,
+        _: Capsule.Record,
+        _: Capsule.Reference,
+    ) Capsule.ClaimError!void {
+        const self: *Accept = @ptrCast(@alignCast(context));
+        self.claims += 1;
+    }
+    fn verifier(self: *Accept) Capsule.Verifier {
+        return .{ .context = self, .claim = claim };
+    }
+};
+
+fn restart(fixture: *Fixture, state: []const u8, floor: ?u64) !kosmos.Resident {
+    const revision_floor = floor orelse return fixture.restore(state);
+    const root = kosmos.packaged_root;
+    return fixture.host.restoreFloored(fixture.prepared, a, state, root, revision_floor);
+}
+
+fn restartedCut(fixture: *Fixture, state: []const u8, floor: ?u64) ![]u8 {
+    const host = fixture.host;
+    const resident = try restart(fixture, state, floor);
+    var observed = try fixture.publish(resident, .none, 0);
+    defer observed.deinit();
+    const receipt = try host.publishCapsule(resident, a, .guest_cut, provenance);
+    errdefer a.free(receipt.capsule);
+    try host.transferCapsule(resident, receipt, .guest_cut);
+    return receipt.capsule;
+}
+
+fn hydratedCut(fixture: *Fixture, capsule: []const u8) !Revisions {
+    const host = fixture.host;
+    var accept: Accept = .{};
+    const verifier = accept.verifier();
+    const resumed = try host.restoreCapsule(fixture.prepared, a, capsule, verifier, null, .{});
+    try std.testing.expectEqual(1, accept.claims);
+    const receipt = try host.publishCapsule(resumed, a, .guest_cut, provenance);
+    defer a.free(receipt.capsule);
+    try host.transferCapsule(resumed, receipt, .guest_cut);
+    return revisionsOf(receipt.capsule);
+}
+
+test "a restart from a checkpoint numbers its outer revisions above the dropped capsule" {
+    for ([_]kosmos.Realization{ .core, .direct }) |realization| {
+        var fixture: Fixture = try .init(false, realization);
+        defer fixture.deinit();
+        var yielded = try fixture.publish(try fixture.start(), .none, null);
+        defer yielded.deinit();
+        const state = yielded.receipt().state;
+        const dropped = try restartedCut(&fixture, state, null);
+        defer a.free(dropped);
+        const unfloored = try restartedCut(&fixture, state, 0);
+        defer a.free(unfloored);
+        try std.testing.expectEqualSlices(u8, dropped, unfloored);
+        const before = try revisionsOf(dropped);
+        const floor = before.outer + 1;
+        const restarted = try restartedCut(&fixture, state, floor);
+        defer a.free(restarted);
+        const after = try revisionsOf(restarted);
+        try std.testing.expect(after.outer > before.outer);
+        try std.testing.expect(after.outer >= floor);
+        try std.testing.expectEqual(before.guest, after.guest);
+        const hydrated = try hydratedCut(&fixture, restarted);
+        try std.testing.expectEqual(after.outer + 1, hydrated.outer);
+        try std.testing.expectEqual(after.guest, hydrated.guest);
+    }
+}
+
+test "a floored restart reports its floor and counts each begin and pump above it" {
+    var fixture: Fixture = try .init(false, .core);
+    defer fixture.deinit();
+    const host = fixture.host;
+    var yielded = try fixture.publish(try fixture.start(), .none, null);
+    defer yielded.deinit();
+    const state = yielded.receipt().state;
+    const unfloored = try fixture.restore(state);
+    const start = try host.residentRevision(unfloored);
+    try std.testing.expectEqual(start, try host.residentRevision(try restart(&fixture, state, 0)));
+    const floor = start + 7;
+    const resident = try restart(&fixture, state, floor);
+    try std.testing.expectEqual(floor, try host.residentRevision(resident));
+    try host.beginAdvance(resident, .resume_yield, 256);
+    try std.testing.expectEqual(floor + 1, try host.residentRevision(resident));
+    _ = try host.pump(resident, 0);
+    try std.testing.expectEqual(floor + 2, try host.residentRevision(resident));
+    try std.testing.expectEqual(floor + 2, (try host.runtimeBinding(resident)).outer_revision);
+    var direct: Fixture = try .init(false, .direct);
+    defer direct.deinit();
+    var direct_yield = try direct.publish(try direct.start(), .none, null);
+    defer direct_yield.deinit();
+    const parked = try restart(&direct, direct_yield.receipt().state, floor);
+    try std.testing.expectError(error.Failure, direct.host.residentRevision(parked));
+    try std.testing.expectEqualStrings("RealizationUnsupported", Diagnostics.refusal());
+    try std.testing.expectEqual(floor, (try direct.host.runtimeBinding(parked)).outer_revision);
+    try std.testing.expectEqual(floor, try direct.host.residentRevision(parked));
+}

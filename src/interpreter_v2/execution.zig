@@ -29,6 +29,7 @@ pub const Execution = struct {
     allocator: std.mem.Allocator,
     realized: Realized,
     fallback: ?*core.Prepared = null,
+    revision_floor: u64 = 0,
 
     pub const Capsule = struct {
         origin: *const trusted.Artifact,
@@ -113,7 +114,7 @@ pub const Execution = struct {
     ) Error!Execution {
         var fuel: Fuel = .unbounded;
         const root = lineage_root.packaged();
-        return restoreWithFuel(allocator, prepared, checkpoint_bytes, root, &fuel);
+        return restoreWithFuel(allocator, prepared, checkpoint_bytes, root, 0, &fuel);
     }
 
     pub fn restoreWithFuel(
@@ -121,9 +122,22 @@ pub const Execution = struct {
         prepared: *const core.Prepared,
         checkpoint_bytes: []const u8,
         root: core.Root,
+        revision_floor: u64,
         fuel: *Fuel,
     ) Error!Execution {
-        return open(allocator, prepared, checkpoint_bytes, root, fuel);
+        var execution = try open(allocator, prepared, checkpoint_bytes, root, fuel);
+        execution.floorRevision(revision_floor);
+        return execution;
+    }
+
+    fn floorRevision(self: *Execution, revision_floor: u64) void {
+        std.debug.assert(self.revision_floor == 0);
+        switch (self.engine()) {
+            .core => |session| session.driver.floorRevision(revision_floor),
+            .lockstep => |pair| pair.reference.driver.floorRevision(revision_floor),
+            .direct => {},
+        }
+        self.revision_floor = revision_floor;
     }
 
     fn open(
@@ -388,6 +402,7 @@ pub const Execution = struct {
             prepared.root,
             fuel,
         );
+        reference.driver.floorRevision(self.revision_floor);
         reference.setStatistics(session.statistics);
         reference.transitions = session.transitions;
         reference.driver.guest_revision = session.cut.guest_revision;

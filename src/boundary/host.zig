@@ -160,13 +160,15 @@ pub const Running = struct {
         prepared: *const session.Prepared,
         state: []const u8,
         producer: ProducingRoot,
+        revision_floor: u64,
         fuel: *Fuel,
     ) !Running {
-        const r = try residents.Resident.restoreWithFuel(
+        const r = try residents.Resident.restoreFlooredWithFuel(
             allocator,
             prepared,
             state,
             producer,
+            revision_floor,
             fuel,
         );
         return .entered(r, fuel);
@@ -821,12 +823,22 @@ pub fn HostOf(comptime compiler: type) type {
             state: []const u8,
             producer: ProducingRoot,
         ) errors.Error!Resident {
+            return self.restoreFloored(prepared, allocator, state, producer, 0);
+        }
+        pub fn restoreFloored(
+            self: *Self,
+            prepared: Prepared,
+            allocator: std.mem.Allocator,
+            state: []const u8,
+            producer: ProducingRoot,
+            revision_floor: u64,
+        ) errors.Error!Resident {
             const table = self.objects();
             const held = try table.lease(session.Prepared, prepared);
             defer held.leave();
             const selected = try held.run(self.ownerState().executable(held.object));
             var fuel = Fuel.of(held.object.root, state.len);
-            const args = .{ allocator, &selected, state, producer, &fuel };
+            const args = .{ allocator, &selected, state, producer, revision_floor, &fuel };
             return held.create(Running, Running.restore, args);
         }
         pub fn restoreCapsule(
@@ -948,6 +960,11 @@ pub fn HostOf(comptime compiler: type) type {
                 .core => .core,
                 .direct, .lockstep => .direct,
             };
+        }
+        pub fn residentRevision(self: *Self, resident: Resident) errors.Error!u64 {
+            const held = try self.objects().lease(Running, resident);
+            defer held.leave();
+            return held.run(held.object.resident.revision());
         }
         pub fn residentRuntime(
             self: *Self,

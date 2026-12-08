@@ -40,12 +40,14 @@ contract and may change in any 10.x release. The laws behind these declarations 
 | `kosmos.Host.inspectOuter` | fn | `fn (*Host, Prepared, Allocator, []const u8, Views.Disclosure, Digest) Error![]u8` |
 | `kosmos.Host.start` | fn | `fn (*Host, Prepared, Allocator, []const u8) Error!Resident` |
 | `kosmos.Host.restore` | fn | `fn (*Host, Prepared, Allocator, []const u8, ProducingRoot) Error!Resident` |
+| `kosmos.Host.restoreFloored` | fn | `fn (*Host, Prepared, Allocator, []const u8, ProducingRoot, u64) Error!Resident` |
 | `kosmos.Host.restoreCapsule` | fn | `fn (*Host, Prepared, Allocator, []const u8, Capsule.Verifier, ?RuntimeArtifact, Compiler.ValidationPolicy) Error!Resident` |
 | `kosmos.Host.publish` | fn | `fn (*Host, Resident, Destination, Control, Publish) Error!Publication` |
 | `kosmos.Host.beginAdvance` | fn | `fn (*Host, Resident, Control, u64) Error!void` |
 | `kosmos.Host.pump` | fn | `fn (*Host, Resident, u64) Error!Pump` |
 | `kosmos.Host.checkpoint` | fn | `fn (*Host, Resident, Allocator) Error!RootedCheckpoint` |
 | `kosmos.Host.residentRealization` | fn | `fn (*Host, Resident) Error!Realization` |
+| `kosmos.Host.residentRevision` | fn | `fn (*Host, Resident) Error!u64` |
 | `kosmos.Host.residentRuntime` | fn | `fn (*Host, Resident) Error!RuntimeArtifact` |
 | `kosmos.Host.runtimeBinding` | fn | `fn (*Host, Resident) Error!Capsule.Binding` |
 | `kosmos.Host.runtimeObservation` | fn | `fn (*Host, Resident, Allocator) Error!RuntimeObservation` |
@@ -385,8 +387,8 @@ passes an invalid handle of every kind in every one of these positions
 
 | Handle | Positions | Sites |
 |---|---|---|
-| `Prepared` | 18 | `derive:1, releasePrepared:1, hooksEnabled:1, retainRuntime:1, inspect:1, inspectDetailed:1, inspectOuter:1, start:1, restore:1, restoreCapsule:1, Diagnostics.derive:1, Diagnostics.deriveBase:1, Diagnostics.selection:1, Diagnostics.Certification.planned:1, Diagnostics.Certification.openReplay:1, Diagnostics.Certification.restoreReplay:1, Diagnostics.Certification.replay:1, Diagnostics.Certification.describePrepared:1` |
-| `Resident` | 30 | `publish:1, beginAdvance:1, pump:1, checkpoint:1, residentRealization:1, residentRuntime:1, runtimeBinding:1, runtimeObservation:1, publishCapsule:1, realize:1, resolveRealization:1, takeCheckpoint:1, transferCheckpoint:1, transferCapsule:1, close:1, releaseResident:1, discardResident:1, Diagnostics.realization:1, Diagnostics.physical:1, Diagnostics.observeStatistics:1, Diagnostics.observeGuestCensus:1, Diagnostics.guestCensus:1, Diagnostics.statistics:1, Diagnostics.Certification.arm:1, Diagnostics.Certification.takeRecord:1, Diagnostics.Certification.copyRecord:1, Diagnostics.Certification.drop:1, Diagnostics.Certification.adopt:1, Diagnostics.Certification.executing:1, Diagnostics.Certification.describeResident:1` |
+| `Prepared` | 19 | `derive:1, releasePrepared:1, hooksEnabled:1, retainRuntime:1, inspect:1, inspectDetailed:1, inspectOuter:1, start:1, restore:1, restoreFloored:1, restoreCapsule:1, Diagnostics.derive:1, Diagnostics.deriveBase:1, Diagnostics.selection:1, Diagnostics.Certification.planned:1, Diagnostics.Certification.openReplay:1, Diagnostics.Certification.restoreReplay:1, Diagnostics.Certification.replay:1, Diagnostics.Certification.describePrepared:1` |
+| `Resident` | 31 | `publish:1, beginAdvance:1, pump:1, checkpoint:1, residentRealization:1, residentRevision:1, residentRuntime:1, runtimeBinding:1, runtimeObservation:1, publishCapsule:1, realize:1, resolveRealization:1, takeCheckpoint:1, transferCheckpoint:1, transferCapsule:1, close:1, releaseResident:1, discardResident:1, Diagnostics.realization:1, Diagnostics.physical:1, Diagnostics.observeStatistics:1, Diagnostics.observeGuestCensus:1, Diagnostics.guestCensus:1, Diagnostics.statistics:1, Diagnostics.Certification.arm:1, Diagnostics.Certification.takeRecord:1, Diagnostics.Certification.copyRecord:1, Diagnostics.Certification.drop:1, Diagnostics.Certification.adopt:1, Diagnostics.Certification.executing:1, Diagnostics.Certification.describeResident:1` |
 | `RuntimeArtifact` | 16 | `copyRuntime:1, releaseRuntime:1, artifactIdentity:1, approvedRootIdentity:1, encodeRuntime:1, runtimeManifest:1, runtimeImage:1, validateRuntime:1, validateRuntimeAgainst:1, validateRuntimeAgainst:2, deriveRecord:1, prepareWithRuntime:3, restoreCapsule:5, realize:3, startExperiment:1, restoreExperiment:1` |
 | `Experiment` | 6 | `beginExperiment:1, pumpExperiment:1, experimentSegment:1, checkpointExperiment:1, experimentStatus:1, releaseExperiment:1` |
 | `Diagnostics.Certification.Replay` | 5 | `Diagnostics.Certification.nextReplayWork:1, Diagnostics.Certification.replayPosition:1, Diagnostics.Certification.advanceReplay:1, Diagnostics.Certification.saveReplay:1, Diagnostics.Certification.abandonReplay:1` |
