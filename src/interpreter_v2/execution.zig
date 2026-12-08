@@ -19,6 +19,7 @@ pub const Observation = runtime_types.Observation;
 pub const ExpectedReply = runtime_types.ExpectedReply;
 pub const Statistics = runtime_types.Statistics;
 pub const Error = lockstep.Error || error{ RealizationUnsupported, UnprojectableCut };
+const restored_revision: u64 = 1;
 
 comptime {
     std.debug.assert(@sizeOf(Execution) <= @sizeOf(core.Session) + 64);
@@ -303,6 +304,14 @@ pub const Execution = struct {
         return std.meta.activeTag(self.engine());
     }
 
+    pub fn revision(self: *Execution) u64 {
+        return switch (self.engine()) {
+            .core => |session| session.driver.revision,
+            .lockstep => |pair| pair.reference.driver.revision,
+            .direct => @max(restored_revision, self.revision_floor),
+        };
+    }
+
     pub fn currentCore(self: *Execution) ?*core.Session {
         return switch (self.engine()) {
             .core => |session| session,
@@ -402,6 +411,7 @@ pub const Execution = struct {
             prepared.root,
             fuel,
         );
+        std.debug.assert(reference.driver.revision == restored_revision);
         reference.driver.floorRevision(self.revision_floor);
         reference.setStatistics(session.statistics);
         reference.transitions = session.transitions;

@@ -872,7 +872,7 @@ test "a restart from a checkpoint numbers its outer revisions above the dropped 
     }
 }
 
-test "a floored restart reports its floor and counts each begin and pump above it" {
+test "a resident reports its floored revision, each begin and pump, and its projection" {
     var fixture: Fixture = try .init(false, .core);
     defer fixture.deinit();
     const host = fixture.host;
@@ -894,9 +894,15 @@ test "a floored restart reports its floor and counts each begin and pump above i
     defer direct.deinit();
     var direct_yield = try direct.publish(try direct.start(), .none, null);
     defer direct_yield.deinit();
-    const parked = try restart(&direct, direct_yield.receipt().state, floor);
-    try std.testing.expectError(error.Failure, direct.host.residentRevision(parked));
-    try std.testing.expectEqualStrings("RealizationUnsupported", Diagnostics.refusal());
-    try std.testing.expectEqual(floor, (try direct.host.runtimeBinding(parked)).outer_revision);
-    try std.testing.expectEqual(floor, try direct.host.residentRevision(parked));
+    for ([_]?u64{ null, floor }) |selected| {
+        const parked = try restart(&direct, direct_yield.receipt().state, selected);
+        try std.testing.expectEqual(.direct, try Diagnostics.realization(direct.host, parked));
+        const projected = try direct.host.residentRevision(parked);
+        if (selected) |revision_floor| try std.testing.expectEqual(revision_floor, projected);
+        const cut = try direct.host.publishCapsule(parked, a, .guest_cut, provenance);
+        defer a.free(cut.capsule);
+        try std.testing.expectEqual(.core, try Diagnostics.realization(direct.host, parked));
+        try std.testing.expectEqual(projected, (try revisionsOf(cut.capsule)).outer);
+        try std.testing.expectEqual(projected, try direct.host.residentRevision(parked));
+    }
 }

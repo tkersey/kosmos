@@ -828,11 +828,10 @@ pub const Resident = struct {
         defer self.leave();
         return state.session.realization();
     }
-    pub fn revision(self: *Resident) (Refusal || error{RealizationUnsupported})!u64 {
+    pub fn revision(self: *Resident) Refusal!u64 {
         const state = try self.enterFor(.artifact);
         defer self.leave();
-        const core = state.session.currentCore() orelse return error.RealizationUnsupported;
-        return core.driver.revision;
+        return state.session.revision();
     }
     pub const Physical = struct {
         executor: enum { base, compiled, direct },

@@ -916,10 +916,10 @@ capsule it produces carries an outer revision of at least F. A host that restart
 a turn from its checkpoint passes one more than the outer revision of the turn's
 last capsule, so outer revisions increase across the drivers of the turn. The
 guest revision is not floored, and `restore` is `restoreFloored` with F = 0.
-`residentRevision` reads a core resident's current outer revision without moving
-it. A direct resident has no outer revision until it moves to the core, so it is
-refused with `RealizationUnsupported`; `runtimeBinding` moves it and reports the
-floored revision. The direct
+`residentRevision` reads a resident's current outer revision without moving it.
+A direct resident reports the revision its move to the core gives it: the larger
+of its floor and the revision of a core restored from a checkpoint. Direct pumps
+do not advance it, so a capsule taken at that move carries the same revision. The direct
 realization settles its cut where core publication does. No consumer compares
 these counters across forms. Kosmos compares a guest revision only with one taken
 from the same resident at the same cut (`realize` and its capsules, a trace and
