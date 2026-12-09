@@ -115,7 +115,7 @@ pub const Execution = struct {
     ) Error!Execution {
         var fuel: Fuel = .unbounded;
         const root = lineage_root.packaged();
-        return restoreWithFuel(allocator, prepared, checkpoint_bytes, root, 0, &fuel);
+        return restoreWithFuel(allocator, prepared, checkpoint_bytes, root, &fuel);
     }
 
     pub fn restoreWithFuel(
@@ -123,15 +123,12 @@ pub const Execution = struct {
         prepared: *const core.Prepared,
         checkpoint_bytes: []const u8,
         root: core.Root,
-        revision_floor: u64,
         fuel: *Fuel,
     ) Error!Execution {
-        var execution = try open(allocator, prepared, checkpoint_bytes, root, fuel);
-        execution.floorRevision(revision_floor);
-        return execution;
+        return open(allocator, prepared, checkpoint_bytes, root, fuel);
     }
 
-    fn floorRevision(self: *Execution, revision_floor: u64) void {
+    pub fn floorRevision(self: *Execution, revision_floor: u64) void {
         std.debug.assert(self.revision_floor == 0);
         switch (self.engine()) {
             .core => |session| session.driver.floorRevision(revision_floor),

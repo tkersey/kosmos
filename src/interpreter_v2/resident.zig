@@ -284,7 +284,7 @@ pub const Resident = struct {
         arguments: []const u8,
         fuel: *Fuel,
     ) !Resident {
-        return construct(allocator, prepared, Execution.startWithFuel, .{ arguments, fuel });
+        return construct(allocator, prepared, Execution.startWithFuel, .{ arguments, fuel }, 0);
     }
     pub fn restore(
         allocator: std.mem.Allocator,
@@ -312,8 +312,8 @@ pub const Resident = struct {
         revision_floor: u64,
         fuel: *Fuel,
     ) !Resident {
-        const args = .{ checkpoint_bytes, root, revision_floor, fuel };
-        return construct(allocator, prepared, Execution.restoreWithFuel, args);
+        const args = .{ checkpoint_bytes, root, fuel };
+        return construct(allocator, prepared, Execution.restoreWithFuel, args, revision_floor);
     }
     pub fn restoreCapsule(
         allocator: std.mem.Allocator,
@@ -356,7 +356,8 @@ pub const Resident = struct {
             .bytes = bytes,
             .verifier = verifier,
         };
-        return construct(allocator, prepared, Execution.resumeCapsuleWithFuel, .{ capsule, fuel });
+        const args = .{ capsule, fuel };
+        return construct(allocator, prepared, Execution.resumeCapsuleWithFuel, args, 0);
     }
     pub fn restoreOuter(
         allocator: std.mem.Allocator,
@@ -364,13 +365,14 @@ pub const Resident = struct {
         parts: capsules.Outer,
         transitions: u64,
     ) !Resident {
-        return construct(allocator, prepared, Execution.resumeOuter, .{ parts, transitions });
+        return construct(allocator, prepared, Execution.resumeOuter, .{ parts, transitions }, 0);
     }
     fn construct(
         allocator: std.mem.Allocator,
         prepared: *const runtime.Prepared,
         comptime entrance: anytype,
         input: anytype,
+        revision_floor: u64,
     ) !Resident {
         _ = try Execution.admit(prepared);
         const issuer = try serials.reserve();
@@ -379,6 +381,7 @@ pub const Resident = struct {
         // No fallible work follows successful custody consumption.
         var result: Resident = .{};
         result.owner().* = .{ .session = session, .issuer = issuer.issue() };
+        if (revision_floor != 0) result.owner().session.floorRevision(revision_floor);
         result.live = true;
         return result;
     }
