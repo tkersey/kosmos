@@ -60,7 +60,7 @@ test "an authored scalar rule change reaches generic and regenerated specialized
     defer a.free(image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
-    const program = try projection.programBytes(a, admitted);
+    const program = try projection.plannedBytes(a, admitted);
     defer a.free(program);
     var keys: [2][32]u8 = undefined;
     inline for (.{ false, true }) |changed| {
@@ -108,12 +108,12 @@ test "an authored scalar rule change reaches generic and regenerated specialized
     try std.testing.expect(!std.mem.eql(u8, &keys[0], &keys[1]));
 }
 
-test "specialized scalar sequence retains raw slots without intermediate byte packing" {
+test "general and specialized scalar sequences retain raw slots without byte packing" {
     const image = try @import("semantic/test_support.zig").guestImage();
     defer a.free(image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
-    const program = try projection.programBytes(a, admitted);
+    const program = try projection.plannedBytes(a, admitted);
     defer a.free(program);
     var packing: [2]usize = @splat(0);
     var base_steps: [2]usize = @splat(0);
@@ -167,7 +167,7 @@ test "specialized scalar sequence retains raw slots without intermediate byte pa
             &base_steps[index],
         );
     }
-    try std.testing.expectEqual(@as(usize, 6), packing[0]);
+    try std.testing.expectEqual(@as(usize, 0), packing[0]);
     try std.testing.expectEqual(@as(usize, 0), packing[1]);
     std.debug.print(
         "scalar sequence: generic/specialized encode calls={d}/{d}, base transitions={d}/{d}\n",
@@ -180,12 +180,11 @@ test "source command predecessor remains available at every base cut through clo
     defer guest_source.deinit();
     var guest_code = try source.lower(a, try source.examples.cloned(&guest_source));
     defer guest_code.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(guest_code.program));
+    const image = try guest_code.encode(a);
     defer a.free(image);
-    _ = try guest_code.encode(a, image);
     const guest = try data.program_image.Admitted.decode(a, image);
     defer guest.deinit();
-    const program = try projection.programBytes(a, guest);
+    const program = try projection.plannedBytes(a, guest);
     defer a.free(program);
     for ([_]bool{ false, true }) |staged| try checkClonePredecessor(guest, program, staged);
 }
@@ -218,8 +217,7 @@ fn checkClonePredecessor(
     defer compiled.deinit();
     var prepared = try prepareCompiled(&compiled);
     defer prepared.deinit();
-    const owner = try prepared.acquire();
-    defer owner.release();
+    const owner = try prepared.admitted();
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const anchors = try commandAnchors(
@@ -236,7 +234,7 @@ fn checkClonePredecessor(
     });
     defer a.free(arguments);
     var session = try base.Session.start(a, &prepared, arguments, .{
-        .effects = owner.admitted().program().effects,
+        .effects = owner.program().effects,
     });
     defer session.deinit();
     try checkPredecessorCuts(&session, anchors);
@@ -268,7 +266,7 @@ test "specialized portable dispatch persists across dynamic service commands" {
     defer a.free(image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
-    const program = try projection.programBytes(a, admitted);
+    const program = try projection.plannedBytes(a, admitted);
     defer a.free(program);
     var b = source.Builder.init(a);
     defer b.deinit();
@@ -343,7 +341,7 @@ fn recoverAtBridge(
             const machine = fields.fields[0];
             const machine_fields = try values.split(machine);
             const actual_program = try values.bytes(&machine_fields.fields[0]);
-            const expected_program = try projection.programBytes(a, guest);
+            const expected_program = try projection.plannedBytes(a, guest);
             defer a.free(expected_program);
             try std.testing.expectEqualSlices(u8, expected_program, actual_program);
             var reification = try base.Session.start(a, projector, try values.bytes(&machine), .{});
@@ -379,16 +377,15 @@ test "specialized portable dispatch retains useful instructions amid multi-shot 
     defer b.deinit();
     var compiled = try source.lower(a, try source.examples.cloned(&b));
     defer compiled.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const image = try compiled.encode(a);
     defer a.free(image);
-    _ = try compiled.encode(a, image);
     try expectSpecializedCuts(image, &.{&.{}}, 400);
 }
 
 fn expectSpecializedCuts(image: []const u8, inputs: []const []const u8, max_cuts: usize) !void {
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
-    const program = try projection.programBytes(a, admitted);
+    const program = try projection.plannedBytes(a, admitted);
     defer a.free(program);
     var b = source.Builder.init(a);
     defer b.deinit();
@@ -428,17 +425,17 @@ fn expectSpecializedCuts(image: []const u8, inputs: []const []const u8, max_cuts
 fn changeAddToXor(b: *source.Builder) !void {
     const scalar = try @import("semantic/scalar.zig").define(b);
     const e = try Author.init(b);
-    const original = b.functions.items[@intCast(scalar.binary_raw)].body.?;
+    const original = b.functions.items[@intCast(scalar.binary_shaped)].body.?;
     const replacement = try b.pure(try e.variant(scalar.raw_result, 0, try e.binary(
         .integer_bit_xor,
-        try e.param(scalar.binary_raw, 2),
-        try e.param(scalar.binary_raw, 3),
+        try e.param(scalar.binary_shaped, 2),
+        try e.param(scalar.binary_shaped, 3),
     )));
-    b.functions.items[@intCast(scalar.binary_raw)].body = try e.when(
+    b.functions.items[@intCast(scalar.binary_shaped)].body = try e.when(
         try e.binary(.equal, try b.primitive(
             try b.scalar(u32),
             .enum_tag,
-            &.{try e.param(scalar.binary_raw, 0)},
+            &.{try e.param(scalar.binary_shaped, 0)},
             0,
         ), try b.constant(u32, @backingInt(data.program.Opcode.integer_add))),
         replacement,
@@ -452,8 +449,7 @@ fn expectAuthoredScalarResults(
     staged: bool,
     changed: bool,
 ) !void {
-    const owner = try prepared.acquire();
-    defer owner.release();
+    const owner = try prepared.admitted();
     for ([_]u64{ 17, 37, 100 }) |input| {
         const initial = try projection.encode(service.Initial, a, .{
             .arguments = &std.mem.toBytes(input),
@@ -465,7 +461,7 @@ fn expectAuthoredScalarResults(
         });
         defer a.free(arguments);
         var session = try base.Session.start(a, prepared, arguments, .{
-            .effects = owner.admitted().program().effects,
+            .effects = owner.program().effects,
         });
         defer session.deinit();
         var first = try support.event(&session);
@@ -521,8 +517,7 @@ fn expectScalarSequence(
     packing: *usize,
     base_steps: *usize,
 ) !void {
-    const owner = try prepared.acquire();
-    defer owner.release();
+    const owner = try prepared.admitted();
     for ([_]u64{ 0, 17, std.math.maxInt(u64) - 7 }) |input| {
         const initial = try projection.encode(service.Initial, a, .{
             .arguments = &std.mem.toBytes(input),
@@ -534,7 +529,7 @@ fn expectScalarSequence(
         });
         defer a.free(arguments);
         var session = try base.Session.start(a, prepared, arguments, .{
-            .effects = owner.admitted().program().effects,
+            .effects = owner.program().effects,
         });
         defer session.deinit();
         var first = try support.event(&session);
@@ -548,7 +543,7 @@ fn expectScalarSequence(
         const outer = try session.checkpoint(a);
         defer a.free(outer);
         const restored = try base.Session.restore(a, prepared, outer, .{
-            .effects = owner.admitted().program().effects,
+            .effects = owner.program().effects,
         });
         session.deinit();
         session = restored;
@@ -603,7 +598,7 @@ fn controlRoute(
         if (binding.source_schema != machine) continue;
         const fields = schemas[@intCast(binding.schema)].product;
         const projected = schemas[@intCast(fields[@backingInt(machines.Field.program)])].product;
-        const code_id = projected[machines.index(projection.Program, "code")];
+        const code_id = projected[machines.index(projection.PlannedProgram, "code")];
         const code = schemas[@intCast(code_id)].product;
         const blocks = code[machines.index(data.activation.Program, "blocks")];
         const block = schemas[@intCast(schemas[@intCast(blocks)].seq)].product;
@@ -621,7 +616,7 @@ test "terminator descriptor work follows the executed specialized control route"
     defer a.free(image);
     const guest = try data.program_image.Admitted.decode(a, image);
     defer guest.deinit();
-    const program = try projection.programBytes(a, guest);
+    const program = try projection.plannedBytes(a, guest);
     defer a.free(program);
     for ([_]bool{ false, true }) |staged| {
         try checkControlWork(image, guest, program, staged, .loop);
@@ -811,7 +806,7 @@ test "nested installations read the retained outer capability after yield and re
     const guest = try data.program_image.Admitted.decode(a, image);
     defer guest.deinit();
     try std.testing.expectEqual(@as(usize, 1), guest.program().handlers.len);
-    const program = try projection.programBytes(a, guest);
+    const program = try projection.plannedBytes(a, guest);
     defer a.free(program);
     for ([_]bool{ false, true }) |staged|
         try checkControlWork(image, guest, program, staged, .reader);
@@ -826,12 +821,11 @@ fn restoreReaderYield(
     defer a.free(bytes);
     const expected = try a.dupe(u8, bytes);
     defer a.free(expected);
-    const owner = try prepared.acquire();
-    defer owner.release();
+    const owner = try prepared.admitted();
     session.deinit();
     live.* = false;
     session.* = try base.Session.restore(a, prepared, bytes, .{
-        .effects = owner.admitted().program().effects,
+        .effects = owner.program().effects,
     });
     live.* = true;
     @memset(bytes, 0xa5);
@@ -884,8 +878,7 @@ fn runReaderWork(
     route: ControlRoute,
     input: [2]u64,
 ) !ControlWork {
-    const owner = try prepared.acquire();
-    defer owner.release();
+    const owner = try prepared.admitted();
     const initial = try projection.encode(service.Initial, a, .{
         .arguments = &std.mem.toBytes(input),
     });
@@ -895,7 +888,7 @@ fn runReaderWork(
     });
     defer a.free(arguments);
     var session = try base.Session.start(a, prepared, arguments, .{
-        .effects = owner.admitted().program().effects,
+        .effects = owner.program().effects,
     });
     var live = true;
     defer if (live) session.deinit();
@@ -1002,8 +995,7 @@ fn runControlWork(
     route: ControlRoute,
     input: [2]u64,
 ) !ControlWork {
-    const owner = try prepared.acquire();
-    defer owner.release();
+    const owner = try prepared.admitted();
     const initial = try projection.encode(service.Initial, a, .{
         .arguments = &std.mem.toBytes(input),
     });
@@ -1013,7 +1005,7 @@ fn runControlWork(
     });
     defer a.free(arguments);
     var session = try base.Session.start(a, prepared, arguments, .{
-        .effects = owner.admitted().program().effects,
+        .effects = owner.program().effects,
     });
     defer session.deinit();
     var first = try support.event(&session);
@@ -1208,14 +1200,13 @@ fn expectDynamicDispatch(
     admitted: *const data.program_image.Admitted,
     image: []const u8,
 ) !void {
-    const owner = try prepared.acquire();
-    defer owner.release();
+    const owner = try prepared.admitted();
     const initial = try projection.encode(service.Initial, a, .{
         .arguments = &std.mem.toBytes([2]u64{ 4, 91 }),
     });
     defer a.free(initial);
     var session = try base.Session.start(a, prepared, initial, .{
-        .effects = owner.admitted().program().effects,
+        .effects = owner.program().effects,
     });
     defer session.deinit();
     var guest = try native.Session.initImage(a, image, &std.mem.toBytes([2]u64{ 4, 91 }));
@@ -1232,7 +1223,7 @@ fn expectDynamicDispatch(
             const outer = try session.checkpoint(a);
             defer a.free(outer);
             const replacement = try base.Session.restore(a, prepared, outer, .{
-                .effects = owner.admitted().program().effects,
+                .effects = owner.program().effects,
             });
             session.deinit();
             session = replacement;
@@ -1408,19 +1399,26 @@ test "generated transformer reads actual generic semantic source" {
     var proposed = try runGenerated(&producer, input);
     defer proposed.deinit();
     try std.testing.expectEqual(@as(usize, 1), proposed.value.steps.len);
-    try std.testing.expectError(error.Capacity, validateGeneratedWithBudget(
-        original,
-        proposed.value,
-        &.{},
-        1_000_000,
-    ));
-    const allocated_bytes = try validateGeneratedWithBudget(
+    const charged_bytes = try validateGeneratedWithBudget(
         original,
         proposed.value,
         &.{},
         (compiler.ValidationPolicy{}).work,
     );
-    std.debug.print("generated source decoding allocated_bytes={d}\n", .{allocated_bytes});
+    try std.testing.expect(charged_bytes <= 1_000_000);
+    try std.testing.expectEqual(charged_bytes, try validateGeneratedWithBudget(
+        original,
+        proposed.value,
+        &.{},
+        charged_bytes,
+    ));
+    try std.testing.expectError(error.Capacity, validateGeneratedWithBudget(
+        original,
+        proposed.value,
+        &.{},
+        charged_bytes - 1,
+    ));
+    std.debug.print("generated source decoding charged_bytes={d}\n", .{charged_bytes});
 }
 
 fn emittedReferenceModule(b: *source.Builder, failure: bool) !source.Module {

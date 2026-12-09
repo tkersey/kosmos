@@ -79,7 +79,6 @@ fn emitValueRebase(e: Author, d: ValueRebaseDefinition, node: Definition) Error!
     const b = e.b;
     const Body = @FieldType(g.Value, "body");
     const info = @typeInfo(Body).@"union";
-    const Case = std.meta.Elem(@FieldType(@FieldType(source.ast.Term, "match_sum"), "cases"));
     var cases: [info.field_types.len]Case = undefined;
     inline for (info.field_types, 0..) |Payload, i| {
         const variable = try b.variable(try projection.schema(Payload, b));
@@ -154,55 +153,142 @@ pub fn define(comptime T: type, b: *source.Builder) Error!Definition {
 pub fn defineBlobs(comptime T: type, b: *source.Builder) Error!Definition {
     return ReferenceDomain(T, g.BlobRef).define(b);
 }
+
+const Case = std.meta.Elem(@FieldType(@FieldType(source.ast.Term, "match_sum"), "cases"));
+
+const Form = enum { absent, reference, product, sum, optional, sequence };
+
+const Child = struct {
+    bearing: bool,
+    schema: projection.Lowering,
+    define: ?*const fn (*source.Builder) Error!Definition,
+};
+
+const Shape = struct {
+    record: []const u8,
+    reference: []const u8,
+    form: Form,
+    schema: projection.Lowering,
+    reference_schema: projection.Lowering,
+    children: []const Child,
+};
+
+const Lookup = struct {
+    reference: []const u8,
+    record: []const u8,
+    schema: Id,
+};
+
 fn ReferenceDomain(comptime T: type, comptime Ref: type) type {
     _ = data.schema.native.info(T);
     return struct {
+        const shape = shapeOf(T, Ref);
         fn define(b: *source.Builder) Error!Definition {
-            const schema = try projection.schema(T, b);
-            // NodeRef and BlobRef have the same ordinary shape but different meaning.
-            const cache = try b.specialization(
-                Definition,
-                "kosmos.semantic.references/1/" ++ @typeName(Ref) ++ "/" ++ @typeName(T),
-                schema,
-            );
-            if (cache.cached) |saved| return saved;
-            const e = try Author.init(b);
-            const reference = try projection.schema(Ref, b);
-            const refs = try tables.define(b, reference);
-            const map = try maps.define(b, reference);
-            const d: Definition = .{
-                .walk = try b.declare(&.{ schema, refs.table }, refs.table, &.{}, &.{}),
-                .rebase = try b.declare(&.{ schema, map.tree }, schema, &.{}, &.{}),
-                .references = try b.declare(&.{schema}, refs.table, &.{}, &.{}),
-                .refs = refs,
-                .map = map,
-            };
-            try b.define(d.references, try e.call(d.walk, &.{
-                try e.param(d.references, 0), try refs.empty(b),
-            }));
-            const walk_input = try e.param(d.walk, 0);
-            const prior = try e.param(d.walk, 1);
-            const input = try e.param(d.rebase, 0);
-            const mapping = try e.param(d.rebase, 1);
-            const domain: Domain = .{
-                .b = b,
-                .e = e,
-                .schema = schema,
-                .d = d,
-                .refs = refs,
-                .map = map,
-                .walk_input = walk_input,
-                .prior = prior,
-                .input = input,
-                .mapping = mapping,
-            };
-            try emitDomain(T, Ref, domain, reference);
-            return cache.finish(b, d);
+            const count = shape.children.len;
+            var ids: [if (shape.form == .product) 3 * count else 0]Id = undefined;
+            var cases: [if (shape.form == .sum) 2 * count else 0]Case = undefined;
+            return defineShape(b, &shape, &ids, &cases);
         }
     };
 }
 
-fn emitDomain(comptime T: type, comptime Ref: type, domain: Domain, reference: Id) Error!void {
+fn formOf(comptime T: type, comptime Ref: type) Form {
+    if (!contains(T, Ref)) return .absent;
+    if (T == Ref) return .reference;
+    return switch (@typeInfo(T)) {
+        .@"struct" => .product,
+        .@"union" => .sum,
+        .optional => .optional,
+        .pointer => .sequence,
+        else => @compileError("unsupported reference-bearing guest record " ++ @typeName(T)),
+    };
+}
+
+fn childTypes(comptime T: type, comptime form: Form) []const type {
+    return switch (form) {
+        .absent, .reference => &.{},
+        .product => @typeInfo(T).@"struct".field_types,
+        .sum => @typeInfo(T).@"union".field_types,
+        .optional => &.{@typeInfo(T).optional.child},
+        .sequence => &.{@typeInfo(T).pointer.child},
+    };
+}
+
+fn shapeOf(comptime T: type, comptime Ref: type) Shape {
+    const form = comptime formOf(T, Ref);
+    const types = comptime childTypes(T, form);
+    const children = comptime blk: {
+        var result: [types.len]Child = undefined;
+        for (types, &result) |Field, *child| {
+            const bearing = form != .product or contains(Field, Ref);
+            child.* = .{
+                .bearing = bearing,
+                .schema = projection.lowering(Field),
+                .define = if (bearing) ReferenceDomain(Field, Ref).define else null,
+            };
+        }
+        break :blk result;
+    };
+    return .{
+        .record = @typeName(T),
+        .reference = @typeName(Ref),
+        .form = form,
+        .schema = projection.lowering(T),
+        .reference_schema = projection.lowering(Ref),
+        .children = &children,
+    };
+}
+
+fn defineShape(b: *source.Builder, shape: *const Shape, ids: []Id, cases: []Case) Error!Definition {
+    const schema = try shape.schema(b);
+    // NodeRef and BlobRef have the same ordinary shape but different meaning.
+    const cache = try b.specialization(Definition, "kosmos.semantic.references/2", Lookup{
+        .reference = shape.reference,
+        .record = shape.record,
+        .schema = schema,
+    });
+    if (cache.cached) |saved| return saved;
+    const e = try Author.init(b);
+    const reference = try shape.reference_schema(b);
+    const refs = try tables.define(b, reference);
+    const map = try maps.define(b, reference);
+    const d: Definition = .{
+        .walk = try b.declare(&.{ schema, refs.table }, refs.table, &.{}, &.{}),
+        .rebase = try b.declare(&.{ schema, map.tree }, schema, &.{}, &.{}),
+        .references = try b.declare(&.{schema}, refs.table, &.{}, &.{}),
+        .refs = refs,
+        .map = map,
+    };
+    try b.define(d.references, try e.call(d.walk, &.{
+        try e.param(d.references, 0), try refs.empty(b),
+    }));
+    const walk_input = try e.param(d.walk, 0);
+    const prior = try e.param(d.walk, 1);
+    const input = try e.param(d.rebase, 0);
+    const mapping = try e.param(d.rebase, 1);
+    const domain: Domain = .{
+        .b = b,
+        .e = e,
+        .schema = schema,
+        .d = d,
+        .refs = refs,
+        .map = map,
+        .walk_input = walk_input,
+        .prior = prior,
+        .input = input,
+        .mapping = mapping,
+    };
+    try emitDomain(shape, domain, reference, ids, cases);
+    return cache.finish(b, d);
+}
+
+fn emitDomain(
+    shape: *const Shape,
+    domain: Domain,
+    reference: Id,
+    ids: []Id,
+    cases: []Case,
+) Error!void {
     const b = domain.b;
     const e = domain.e;
     const d = domain.d;
@@ -212,30 +298,30 @@ fn emitDomain(comptime T: type, comptime Ref: type, domain: Domain, reference: I
     const input = domain.input;
     const mapping = domain.mapping;
     const walk_input = domain.walk_input;
-    if (!comptime contains(T, Ref)) {
-        try b.define(d.walk, try b.pure(prior));
-        try b.define(d.rebase, try b.pure(input));
-    } else if (T == Ref) {
-        try b.define(d.walk, try e.call(refs.append, &.{ prior, walk_input }));
-        const found = try b.variable(map.optional);
-        const nil = try b.variable(e.unit);
-        const present = try b.variable(reference);
-        try b.define(d.rebase, try b.bind(found, try e.call(
-            map.get,
-            &.{ mapping, try e.field(input, 0) },
-        ), try b.term(.{ .match_sum = .{ .value = try b.reference(found), .cases = &.{
-            .{ .variable = nil, .body = try b.pure(input) },
-            .{ .variable = present, .body = try b.pure(try b.reference(present)) },
-        } } })));
-    } else switch (@typeInfo(T)) {
-        .@"struct" => |info| try emitStruct(info, Ref, domain),
-        .@"union" => |info| try emitUnion(info, Ref, domain),
-        .optional => |info| try emitOptional(info, Ref, domain),
-        .pointer => |info| try emitSlice(info, Ref, domain),
-        else => @compileError("unsupported reference-bearing guest record " ++ @typeName(T)),
+    switch (shape.form) {
+        .absent => {
+            try b.define(d.walk, try b.pure(prior));
+            try b.define(d.rebase, try b.pure(input));
+        },
+        .reference => {
+            try b.define(d.walk, try e.call(refs.append, &.{ prior, walk_input }));
+            const found = try b.variable(map.optional);
+            const nil = try b.variable(e.unit);
+            const present = try b.variable(reference);
+            try b.define(d.rebase, try b.bind(found, try e.call(
+                map.get,
+                &.{ mapping, try e.field(input, 0) },
+            ), try b.term(.{ .match_sum = .{ .value = try b.reference(found), .cases = &.{
+                .{ .variable = nil, .body = try b.pure(input) },
+                .{ .variable = present, .body = try b.pure(try b.reference(present)) },
+            } } })));
+        },
+        .product => try emitStruct(shape.children, ids, domain),
+        .sum => try emitUnion(shape.children, cases, domain),
+        .optional => try emitOptional(shape.children[0], domain),
+        .sequence => try emitSlice(shape.children[0], domain),
     }
 }
-
 fn defineDomainRebaseDefinition(
     schema: Id,
     e: Author,
@@ -334,105 +420,104 @@ fn defineDomainLoopDefinition(
     } } }));
 }
 
-fn emitStruct(comptime info: anytype, comptime Ref: type, c: Domain) Error!void {
+fn emitStruct(children: []const Child, ids: []Id, c: Domain) Error!void {
     const b = c.b;
     const e = c.e;
-    const schema = c.schema;
-    const d = c.d;
     const refs = c.refs;
-    const walk_input = c.walk_input;
     const prior = c.prior;
     const input = c.input;
-    const mapping = c.mapping;
 
-    var result_fields: [info.field_names.len]Id = undefined;
-    var changed: [info.field_names.len]?Id = @splat(null);
-    var accumulators: [info.field_names.len]?Id = @splat(null);
+    const count = children.len;
+    const result_fields = ids[0..count];
+    const changed = ids[count .. 2 * count];
+    const accumulators = ids[2 * count .. 3 * count];
     var current = prior;
-    inline for (info.field_types, 0..) |Field, i| {
-        if (comptime contains(Field, Ref)) {
-            changed[i] = try b.variable(try projection.schema(Field, b));
+    for (children, 0..) |child, i| {
+        if (child.bearing) {
+            changed[i] = try b.variable(try child.schema(b));
             accumulators[i] = try b.variable(refs.table);
-            result_fields[i] = try b.reference(changed[i].?);
-            current = try b.reference(accumulators[i].?);
+            result_fields[i] = try b.reference(changed[i]);
+            current = try b.reference(accumulators[i]);
         } else result_fields[i] = try e.field(input, i);
     }
-    var walk = try b.pure(current);
-    var rebase = try b.pure(try e.tuple(schema, &result_fields));
-    inline for (0..info.field_types.len) |reverse| {
-        const i = info.field_types.len - 1 - reverse;
-        const Field = info.field_types[i];
-        if (comptime contains(Field, Ref)) {
-            const child = try ReferenceDomain(Field, Ref).define(b);
-            var previous = prior;
-            inline for (0..i) |j| if (accumulators[j]) |v| {
-                previous = try b.reference(v);
-            };
-            walk = try b.bind(accumulators[i].?, try e.call(child.walk, &.{
-                try e.field(walk_input, i), previous,
-            }), walk);
-            rebase = try b.bind(changed[i].?, try e.call(
-                child.rebase,
-                &.{ try e.field(input, i), mapping },
-            ), rebase);
-        }
-    }
-    try b.define(d.walk, walk);
-    try b.define(d.rebase, rebase);
+    const walk = try b.pure(current);
+    const rebase = try b.pure(try e.tuple(c.schema, result_fields));
+    try emitStructFields(children, changed, accumulators, walk, rebase, c);
 }
 
-fn emitUnion(comptime info: anytype, comptime Ref: type, c: Domain) Error!void {
+fn emitStructFields(
+    children: []const Child,
+    changed: []const Id,
+    accumulators: []const Id,
+    tail_walk: Id,
+    tail_rebase: Id,
+    c: Domain,
+) Error!void {
     const b = c.b;
     const e = c.e;
-    const schema = c.schema;
-    const d = c.d;
-    const walk_input = c.walk_input;
-    const prior = c.prior;
-    const input = c.input;
-    const mapping = c.mapping;
+    var walk = tail_walk;
+    var rebase = tail_rebase;
+    for (0..children.len) |reverse| {
+        const i = children.len - 1 - reverse;
+        const define_child = children[i].define orelse continue;
+        const child = try define_child(b);
+        var previous = c.prior;
+        for (children[0..i], accumulators[0..i]) |earlier, accumulator| {
+            if (earlier.bearing) previous = try b.reference(accumulator);
+        }
+        walk = try b.bind(accumulators[i], try e.call(child.walk, &.{
+            try e.field(c.walk_input, i), previous,
+        }), walk);
+        rebase = try b.bind(changed[i], try e.call(
+            child.rebase,
+            &.{ try e.field(c.input, i), c.mapping },
+        ), rebase);
+    }
+    try b.define(c.d.walk, walk);
+    try b.define(c.d.rebase, rebase);
+}
 
-    const Case = std.meta.Elem(@FieldType(
-        @FieldType(source.ast.Term, "match_sum"),
-        "cases",
-    ));
-    var walk_cases: [info.field_types.len]Case = undefined;
-    var rebase_cases: [info.field_types.len]Case = undefined;
-    inline for (info.field_types, 0..) |Field, i| {
-        const variable = try b.variable(try projection.schema(Field, b));
+fn emitUnion(children: []const Child, cases: []Case, c: Domain) Error!void {
+    const b = c.b;
+    const e = c.e;
+    const walk_cases = cases[0..children.len];
+    const rebase_cases = cases[children.len..][0..children.len];
+    for (children, walk_cases, rebase_cases, 0..) |field, *walk_case, *rebase_case, i| {
+        const variable = try b.variable(try field.schema(b));
         const value = try b.reference(variable);
-        const child = try ReferenceDomain(Field, Ref).define(b);
-        const changed = try b.variable(try projection.schema(Field, b));
-        walk_cases[i] = .{
+        const child = try field.define.?(b);
+        const changed = try b.variable(try field.schema(b));
+        walk_case.* = .{
             .variable = variable,
-            .body = try e.call(child.walk, &.{ value, prior }),
+            .body = try e.call(child.walk, &.{ value, c.prior }),
         };
-        rebase_cases[i] = .{
+        rebase_case.* = .{
             .variable = variable,
             .body = try b.bind(
                 changed,
                 try e.call(child.rebase, &.{
                     value,
-                    mapping,
+                    c.mapping,
                 }),
                 try b.pure(try e.variant(
-                    schema,
-                    i,
+                    c.schema,
+                    @intCast(i),
                     try b.reference(changed),
                 )),
             ),
         };
     }
-    try b.define(d.walk, try b.term(.{ .match_sum = .{
-        .value = walk_input,
-        .cases = &walk_cases,
+    try b.define(c.d.walk, try b.term(.{ .match_sum = .{
+        .value = c.walk_input,
+        .cases = walk_cases,
     } }));
-    try b.define(d.rebase, try b.term(.{ .match_sum = .{
-        .value = input,
-        .cases = &rebase_cases,
+    try b.define(c.d.rebase, try b.term(.{ .match_sum = .{
+        .value = c.input,
+        .cases = rebase_cases,
     } }));
 }
 
-fn emitOptional(comptime info: anytype, comptime Ref: type, c: Domain) Error!void {
+fn emitOptional(field: Child, c: Domain) Error!void {
     const b = c.b;
     const e = c.e;
     const schema = c.schema;
@@ -442,11 +527,11 @@ fn emitOptional(comptime info: anytype, comptime Ref: type, c: Domain) Error!voi
     const input = c.input;
     const mapping = c.mapping;
 
-    const child = try ReferenceDomain(info.child, Ref).define(b);
+    const child = try field.define.?(b);
     const nil = try b.variable(e.unit);
-    const present = try b.variable(try projection.schema(info.child, b));
+    const present = try b.variable(try field.schema(b));
     const value = try b.reference(present);
-    const changed = try b.variable(try projection.schema(info.child, b));
+    const changed = try b.variable(try field.schema(b));
     try b.define(d.walk, try b.term(.{ .match_sum = .{ .value = walk_input, .cases = &.{
         .{ .variable = nil, .body = try b.pure(prior) },
         .{ .variable = present, .body = try e.call(child.walk, &.{ value, prior }) },
@@ -465,7 +550,7 @@ fn emitOptional(comptime info: anytype, comptime Ref: type, c: Domain) Error!voi
     );
 }
 
-fn emitSlice(comptime info: anytype, comptime Ref: type, c: Domain) Error!void {
+fn emitSlice(field: Child, c: Domain) Error!void {
     const b = c.b;
     const e = c.e;
     const schema = c.schema;
@@ -477,8 +562,8 @@ fn emitSlice(comptime info: anytype, comptime Ref: type, c: Domain) Error!void {
     const input = c.input;
     const mapping = c.mapping;
 
-    const child = try ReferenceDomain(info.child, Ref).define(b);
-    const child_type = try projection.schema(info.child, b);
+    const child = try field.define.?(b);
+    const child_type = try field.schema(b);
     const output = try tables.define(b, child_type);
     const pair_type = try b.schema(.{ .product = &.{ child_type, schema } });
     const optional = try b.schema(.{ .sum = &.{ e.unit, pair_type } });

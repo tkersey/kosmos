@@ -551,7 +551,7 @@ fn emitAccessors(
             value,
             index,
             if (variant) .payload else .field,
-            try encodedRange(e, m, input, value, index, variant),
+            try encodedRange(e, m, input, value, index, variant, .admitted),
         );
         try b.define(entry, try e.when(try e.binary(.equal, try b.primitive(
             e.integer,
@@ -562,6 +562,8 @@ fn emitAccessors(
     }
 }
 
+const Encoding = enum { admitted, unchecked };
+
 pub fn encodedRange(
     e: Author,
     m: machines.Definition,
@@ -569,6 +571,7 @@ pub fn encodedRange(
     value: Id,
     index: Id,
     comptime variant: bool,
+    comptime encoding: Encoding,
 ) Error!Id {
     const b = e.b;
     const v = try values.define(b, m);
@@ -588,7 +591,9 @@ pub fn encodedRange(
         e,
         codec,
         variant,
+        encoding,
         program,
+        try e.field(value, 0),
         types,
         index,
         try b.reference(encoded),
@@ -700,19 +705,142 @@ fn emitSplit(
         tag,
         payload,
     );
+    const scanned = try emitScanProduct(m, e, v, fields, parts, split_result, table, output, .{
+        .machine = machine,
+        .argument = argument,
+        .types = try e.payload(shape, @backingInt(p.SchemaTag.product)),
+    });
+    const encoded = try e.binary(.equal, try e.b.primitive(
+        e.integer,
+        .variant_tag,
+        &.{try e.field(argument, 1)},
+        0,
+    ), e.one);
     try e.b.define(d.split, try e.when(try e.binary(.equal, try e.b.primitive(
         e.integer,
         .variant_tag,
         &.{shape},
         0,
-    ), try schemaTag(e, .sum)), sum, product));
+    ), try schemaTag(e, .sum)), sum, try e.when(encoded, scanned, product)));
+}
+
+const Scanned = struct { machine: Id, argument: Id, types: Id };
+
+fn emitScanProduct(
+    m: machines.Definition,
+    e: Author,
+    v: values.Definition,
+    fields: Id,
+    parts: Id,
+    split_result: Id,
+    table: @import("table.zig").Definition,
+    output: Id,
+    input: Scanned,
+) Error!Id {
+    const b = e.b;
+    const bytes = try b.schema(.bytes);
+    const scan = try b.declare(&.{
+        m.schema,
+        v.value,
+        bytes,
+        try projection.schema([]const Id, b),
+        e.integer,
+        e.integer,
+        table.table,
+    }, output, &.{}, &.{});
+    try emitScanStep(m, e, v, table, output, scan);
+    const held = try b.variable(bytes);
+    const result = try b.variable(output);
+    const collected = try b.variable(fields);
+    const scanned = try e.call(scan, &.{
+        input.machine,
+        input.argument,
+        try b.reference(held),
+        input.types,
+        try b.primitive(e.integer, .sequence_length, &.{input.types}, 0),
+        e.zero,
+        try table.empty(b),
+    });
+    const split = try e.tuple(split_result, &.{
+        try e.field(try b.reference(result), 0),
+        try e.tuple(parts, &.{ e.zero, try b.reference(collected) }),
+    });
+    return b.bind(held, try e.call(v.bytes, &.{ input.machine, input.argument }), try b.bind(
+        result,
+        scanned,
+        try b.bind(collected, try e.call(table.to_sequence, &.{
+            try e.field(try b.reference(result), 1),
+        }), try b.pure(split)),
+    ));
+}
+
+fn emitScanStep(
+    m: machines.Definition,
+    e: Author,
+    v: values.Definition,
+    table: @import("table.zig").Definition,
+    output: Id,
+    scan: Id,
+) Error!void {
+    const b = e.b;
+    const codec = try codecs.define(b, m);
+    const input = try e.param(scan, 0);
+    const value = try e.param(scan, 1);
+    const encoded = try e.param(scan, 2);
+    const types = try e.param(scan, 3);
+    const remaining = try e.param(scan, 4);
+    const start = try e.param(scan, 5);
+    const prior = try e.param(scan, 6);
+    const at = try b.variable(e.integer);
+    const index = try b.reference(at);
+    const child = try b.variable(e.integer);
+    const end = try b.variable(e.integer);
+    const selected = try b.variable(v.result);
+    const appended = try b.variable(table.table);
+    const last = try e.binary(.equal, remaining, e.one);
+    const finish = try e.when(
+        last,
+        try b.pure(try b.primitive(e.integer, .blob_length, &.{encoded}, 0)),
+        try e.call(codec.skip, &.{
+            try m.field(e, input, .program), try b.reference(child), encoded, start,
+        }),
+    );
+    const range = try b.pure(try e.tuple(m.cache.range, &.{
+        try b.reference(child), start, try b.reference(end),
+    }));
+    const read = try @import("projection_cache.zig").read(e, m, input, value, index, .field, range);
+    const next = try e.call(scan, &.{
+        try e.field(try b.reference(selected), 0),
+        value,
+        encoded,
+        types,
+        try e.binary(.integer_sub, remaining, e.one),
+        try b.reference(end),
+        try b.reference(appended),
+    });
+    const located = try b.primitive(e.integer, .sequence_length, &.{types}, 0);
+    const position = try e.binary(.integer_sub, located, remaining);
+    const more = try b.bind(at, try b.pure(position), try b.bind(
+        child,
+        try b.pure(try e.required(types, index)),
+        try b.bind(end, finish, try b.bind(selected, read, try b.bind(
+            appended,
+            try e.call(table.append, &.{ prior, try e.field(try b.reference(selected), 1) }),
+            next,
+        ))),
+    ));
+    try b.define(scan, try e.when(try e.binary(.equal, remaining, e.zero), try b.pure(
+        try e.tuple(output, &.{ input, prior }),
+    ), more));
 }
 
 fn readChild(
     e: Author,
     codec: codecs.Definition,
     comptime variant: bool,
+    comptime encoding: Encoding,
     program: Id,
+    schema: Id,
     types: Id,
     index: Id,
     bytes_value: Id,
@@ -723,10 +851,23 @@ fn readChild(
     next: Id,
 ) Error!Id {
     const b = e.b;
-    var read = next;
-    read = try b.bind(end, try e.call(codec.skip, &.{
+    const scan = try e.call(codec.skip, &.{
         program, try b.reference(child_schema), bytes_value, try b.reference(start),
-    }), read);
+    });
+    const finish = switch (encoding) {
+        .unchecked => scan,
+        .admitted => blk: {
+            const limit = try b.pure(try b.primitive(e.integer, .blob_length, &.{bytes_value}, 0));
+            if (variant) break :blk limit;
+            const count = try b.primitive(e.integer, .sequence_length, &.{types}, 0);
+            break :blk try e.when(try e.binary(
+                .equal,
+                index,
+                try e.binary(.integer_sub, count, e.one),
+            ), limit, scan);
+        },
+    };
+    var read = try b.bind(end, finish, next);
     if (variant) {
         read = try b.bind(start, try b.pure(try e.field(try b.reference(decoded), 1)), read);
         read = try b.bind(child_schema, try b.pure(try e.required(
@@ -735,16 +876,39 @@ fn readChild(
         )), read);
         read = try b.bind(decoded, try e.call(codec.read, &.{ bytes_value, e.zero }), read);
     } else {
-        const prefix = try b.primitive(
-            try projection.schema([]const Id, b),
-            .sequence_take,
-            &.{ types, index },
-            0,
-        );
-        read = try b.bind(start, try e.call(codec.skip_fields, &.{
-            program, prefix, bytes_value, e.zero,
-        }), read);
+        const first = try fieldStart(e, codec, program, schema, types, index, bytes_value);
+        read = try b.bind(start, first, read);
         read = try b.bind(child_schema, try b.pure(try e.required(types, index)), read);
     }
     return read;
+}
+
+fn fieldStart(
+    e: Author,
+    codec: codecs.Definition,
+    program: Id,
+    schema: Id,
+    types: Id,
+    index: Id,
+    bytes_value: Id,
+) Error!Id {
+    const b = e.b;
+    const prefix = try b.primitive(
+        try projection.schema([]const Id, b),
+        .sequence_take,
+        &.{ types, index },
+        0,
+    );
+    const scan_prefix = try e.call(codec.skip_fields, &.{ program, prefix, bytes_value, e.zero });
+    const starts = try field(e, try e.required(try field(
+        e,
+        try access.prepared(e, program),
+        projection.Prepared,
+        "layouts",
+    ), schema), projection.Layout, "offsets");
+    return e.when(
+        try e.binary(.less, index, try b.primitive(e.integer, .sequence_length, &.{starts}, 0)),
+        try b.pure(try e.required(starts, index)),
+        scan_prefix,
+    );
 }

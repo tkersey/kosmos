@@ -15,7 +15,7 @@ const NaturalOutput = struct {
     fixed_bytes: [8]u8,
 };
 const SkipInput = struct {
-    program: projection.Program,
+    program: projection.PlannedProgram,
     schema: u64,
     bytes: []const u8,
     offset: u64,
@@ -99,14 +99,16 @@ test "authored schema traversal handles recursion and enormous zero width cardin
     var core = try prepare(false);
     defer core.deinit();
 
-    const image = try a.alloc(u8, try data.program_image.encodedLength(traversal_program));
+    const image = try data.program_image.encodeAlloc(
+        a,
+        data.program_image.Image.unhinted(traversal_program),
+    );
     defer a.free(image);
-    _ = try data.program_image.encode(a, traversal_program, image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
-    const projection_bytes = try projection.programBytes(a, admitted);
+    const projection_bytes = try projection.plannedBytes(a, admitted);
     defer a.free(projection_bytes);
-    var program_value = try projection.decode(projection.Program, a, projection_bytes);
+    var program_value = try projection.decode(projection.PlannedProgram, a, projection_bytes);
     defer program_value.deinit();
     const Case = struct { schema: u64, bytes: []const u8 };
     const cases = [_]Case{
@@ -146,15 +148,17 @@ test "authored schema traversal handles recursion and enormous zero width cardin
     }
 }
 
-fn traversalProgram() !projection.Owned(projection.Program) {
-    const image = try a.alloc(u8, try data.program_image.encodedLength(traversal_program));
+fn traversalProgram() !projection.Owned(projection.PlannedProgram) {
+    const image = try data.program_image.encodeAlloc(
+        a,
+        data.program_image.Image.unhinted(traversal_program),
+    );
     defer a.free(image);
-    _ = try data.program_image.encode(a, traversal_program, image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
-    const projection_bytes = try projection.programBytes(a, admitted);
+    const projection_bytes = try projection.plannedBytes(a, admitted);
     defer a.free(projection_bytes);
-    return projection.decode(projection.Program, a, projection_bytes);
+    return projection.decode(projection.PlannedProgram, a, projection_bytes);
 }
 
 const SkipManyInput = struct { value: SkipInput, count: u64 };
@@ -186,7 +190,7 @@ fn prepareSkipMany() !base.Prepared {
 
 fn checkSkipMany(
     core: *const base.Prepared,
-    program: projection.Program,
+    program: projection.PlannedProgram,
     case: SkipManyCase,
 ) !void {
     const bytes = try projection.encode(SkipManyInput, a, .{

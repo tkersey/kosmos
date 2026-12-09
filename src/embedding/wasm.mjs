@@ -1,9 +1,10 @@
 // Adapted from World 4.1.2 static WASM admission; MIT license.
 import { isUint8Array, kosmosError } from "./errors.mjs";
 import { copyBytes, digest, hex } from "./wire.mjs";
+import { KERNEL_ABI_VERSION, KERNEL_EXPORTS } from "./abi.mjs";
 
 export const MAXIMUM_KERNEL_BYTES = 64 * 1024 * 1024;
-export const MAXIMUM_MEMORY_PAGES = 65536;
+export const MAXIMUM_MEMORY_PAGES = 4096;
 
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const VALUE_TYPES = new Map([
@@ -16,30 +17,10 @@ const VALUE_TYPES = new Map([
   [0x6f, "externref"],
 ]);
 
-export const KERNEL_EXPORT_SIGNATURES = Object.freeze({
-  world_abi_version: signature([], ["i32"]),
-  world_initialize: signature(["i64"], ["i32"]),
-  world_set_limits: signature(["i64", "i64", "i64", "i64"], ["i32"]),
-  world_prepare_input: signature(["i64", "i64"], ["i32"]),
-  world_input_ptr: signature([], ["i32"]),
-  world_input_capacity: signature([], ["i64"]),
-  world_output_ptr: signature([], ["i32"]),
-  world_output_len: signature([], ["i64"]),
-  world_error_ptr: signature([], ["i32"]),
-  world_error_len: signature([], ["i64"]),
-  world_prepared_handle: signature([], ["i64"]),
-  world_session_handle: signature([], ["i64"]),
-  world_working_live: signature([], ["i64"]),
-  world_working_peak: signature([], ["i64"]),
-  world_invoke: signature(["i64", "i64"], ["i32"]),
-  world_prepare: signature(["i64", "i64"], ["i32"]),
-  world_release_prepared: signature(["i64", "i64"], ["i32"]),
-  world_start: signature(["i64", "i64", "i64"], ["i32"]),
-  world_restore: signature(["i64", "i64", "i64"], ["i32"]),
-  world_drive: signature(["i64", "i64", "i32", "i32", "i64", "i32", "i64"], ["i32"]),
-  world_checkpoint: signature(["i64", "i64", "i32"], ["i32"]),
-  world_close: signature(["i64", "i64"], ["i32"]),
-});
+export { KERNEL_ABI_VERSION };
+export const KERNEL_EXPORT_SIGNATURES = Object.freeze(Object.fromEntries(
+  KERNEL_EXPORTS.map(([name, parameters, results]) => [name, signature(parameters, results)]),
+));
 
 export const KERNEL_EXPORT_NAMES = Object.freeze([
   "memory",
@@ -138,7 +119,7 @@ export function wasmOffset(value, label) {
   return unsigned;
 }
 
-export function wasmLength(value, label) {
+function checkedLength(value, label) {
   if (typeof value === "bigint") {
     if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw kosmosError(
@@ -146,9 +127,13 @@ export function wasmLength(value, label) {
         `${label} cannot be represented exactly by this JavaScript host`,
       );
     }
-    return Number(value);
+    return value;
   }
   return wasmOffset(value, label);
+}
+
+export function wasmLength(value, label) {
+  return Number(checkedLength(value, label));
 }
 
 export function wasmRange(memory, pointerValue, lengthValue, label) {
@@ -159,16 +144,16 @@ export function wasmRange(memory, pointerValue, lengthValue, label) {
     );
   }
   const start = wasmOffset(pointerValue, `${label} pointer`);
-  const length = wasmLength(lengthValue, `${label} length`);
+  const length = checkedLength(lengthValue, `${label} length`);
   const view = new Uint8Array(memory.buffer);
   if (start > view.byteLength || length > view.byteLength - start) {
     throw kosmosError(
       "WORLD_KERNEL_RANGE_INVALID",
       `${label} range is outside exported memory`,
-      { pointer: start, length, memoryByteLength: view.byteLength },
+      { pointer: start, length: Number(length), memoryByteLength: view.byteLength },
     );
   }
-  return view.subarray(start, start + length);
+  return view.subarray(start, start + Number(length));
 }
 
 function inspectValidated(bytes) {
@@ -179,6 +164,7 @@ function inspectValidated(bytes) {
   let functions = null;
   let memory = null;
   let exports = null;
+  let tables = [], elementSegments = 0;
   let importCount = 0;
   let hasStart = false;
 
@@ -204,6 +190,9 @@ function inspectValidated(bytes) {
       case 3:
         functions = parseFunctions(section);
         break;
+      case 4:
+        tables = parseTables(section);
+        break;
       case 5:
         memory = parseMemory(section);
         break;
@@ -213,6 +202,9 @@ function inspectValidated(bytes) {
       case 8:
         hasStart = true;
         throw profileError("Kernel must not have a start section");
+      case 9:
+        elementSegments = section.varUint32();
+        break;
       default:
         break;
     }
@@ -229,6 +221,8 @@ function inspectValidated(bytes) {
     importCount,
     exportCount: exports.size,
     hasStart,
+    tables,
+    elementSegments,
     memory: {
       initialPages: memory.initialPages,
       maximumPages: memory.maximumPages,
@@ -305,6 +299,21 @@ function parseMemory(reader) {
   return { initialPages, maximumPages };
 }
 
+function parseTables(reader) {
+  const count = boundedCount(reader.varUint32(), reader, "table");
+  const tables = [];
+  for (let i = 0; i < count; i++) {
+    const type = valueType(reader);
+    const flags = reader.varUint32();
+    if (flags > 1) throw profileError("Unsupported kernel table limits");
+    const minimum = reader.varUint32();
+    const maximum = flags === 1 ? reader.varUint32() : null;
+    tables.push({ type, minimum, maximum });
+  }
+  reader.expectDone();
+  return tables;
+}
+
 function parseExports(reader) {
   const count = boundedCount(reader.varUint32(), reader, "export");
   const exports = new Map();
@@ -325,14 +334,14 @@ function parseExports(reader) {
 
 function requireExports(exports, functions, types) {
   if (exports.size !== KERNEL_EXPORT_NAMES.length) {
-    throw profileError("Kernel export set does not match ABI 3", {
+    throw profileError(`Kernel export set does not match ABI ${KERNEL_ABI_VERSION}`, {
       exportCount: exports.size,
       expectedExportCount: KERNEL_EXPORT_NAMES.length,
     });
   }
   for (const name of KERNEL_EXPORT_NAMES) {
     if (!exports.has(name)) {
-      throw profileError("Kernel is missing a required ABI 3 export", {
+      throw profileError(`Kernel is missing a required ABI ${KERNEL_ABI_VERSION} export`, {
         exportName: name,
       });
     }

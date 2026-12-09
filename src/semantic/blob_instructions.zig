@@ -12,6 +12,7 @@ const codecs = @import("codec.zig");
 const scalars = @import("scalar.zig");
 const access = @import("edges.zig");
 const Author = @import("author.zig").Author;
+const utf8 = @import("utf8.zig");
 const Id = data.program.Id;
 const Error = source.Error;
 const p = data.program;
@@ -391,13 +392,12 @@ fn emitBlobByte(o: Operands, blob_body_initial: Id) Error!Id {
         );
         cases[i] = .{ .variable = if (i == 0) absent else present, .body = finish };
     }
-    const body = try e.b.bind(o.right_var, o.read_right, try e.b.bind(index, try e.call(
-        c.codec.fixed,
-        &.{try e.payload(try e.field(o.right, 1), 0)},
-    ), try e.b.term(.{ .match_sum = .{
+    const body = try e.b.bind(index, try e.call(c.m.frames.read_raw, &.{
+        o.frame, try e.required(o.operands, e.one),
+    }), try e.b.term(.{ .match_sum = .{
         .value = selected,
         .cases = &cases,
-    } })));
+    } }));
     blob_body = try e.when(try c.is(o.opcode, .blob_byte), body, blob_body);
 
     return blob_body;
@@ -437,13 +437,12 @@ fn emitBlobCompare(o: Operands, blob_body_initial: Id) Error!Id {
             try e.b.bind(
                 numeric,
                 choose,
-                try e.b.bind(
-                    o.natural,
-                    try e.call(c.v.natural, &.{
-                        o.result_type,
-                        try e.b.reference(numeric),
-                    }),
-                    try c.success(o.input, try e.b.reference(o.natural)),
+                try values.scalarResult(
+                    e,
+                    c.result,
+                    o.input,
+                    o.result_type,
+                    try e.b.reference(numeric),
                 ),
             ),
         ),
@@ -453,71 +452,172 @@ fn emitBlobCompare(o: Operands, blob_body_initial: Id) Error!Id {
     return blob_body;
 }
 
-fn emitBlobSlice(o: Operands, blob_body_initial: Id) Error!Id {
+fn readIndex(o: Operands, index: u64) Error!Id {
+    return o.c.e.call(o.c.m.frames.read_raw, &.{
+        o.frame,
+        try o.c.e.required(o.operands, try o.c.e.b.constant(u64, index)),
+    });
+}
+
+fn kindOf(e: Author, shape: Id) Error!Id {
+    return e.b.primitive(e.integer, .variant_tag, &.{shape}, 0);
+}
+
+fn isKind(e: Author, kind: Id, tag: p.SchemaTag) Error!Id {
+    return e.binary(.equal, kind, try e.b.constant(u64, @backingInt(tag)));
+}
+
+fn isText(e: Author, kind: Id) Error!Id {
+    const text = try e.b.pure(try e.b.constant(bool, true));
+    return e.when(try isKind(e, kind, .text), text, try e.b.pure(
+        try isKind(e, kind, .bounded_text),
+    ));
+}
+
+const Window = struct { raw: Id, a: Id, z: Id, kind: Id };
+
+fn sliceBuild(o: Operands, w: Window) Error!Id {
     const c = o.c;
     const e = c.e;
-    var blob_body = blob_body_initial;
+    const b = e.b;
+    const made = try b.variable(c.v.result);
+    const window = try e.slice(w.raw, w.a, w.z);
+    const array_build = try b.bind(made, try e.call(c.v.literal, &.{
+        o.input,
+        try e.tuple(try projection.schema(p.Literal, b), &.{ o.result_type, window }),
+    }), try c.success(
+        try e.field(try b.reference(made), 0),
+        try e.field(try b.reference(made), 1),
+    ));
+    return e.when(
+        try isKind(e, w.kind, .array),
+        array_build,
+        try e.call(c.make, &.{ o.input, o.result_type, window }),
+    );
+}
 
-    const third = try e.b.variable(c.v.value);
-    const start = try e.b.variable(e.integer);
-    const end = try e.b.variable(e.integer);
-    const maximum = try e.b.variable(e.integer);
-    const valid_start = try e.b.variable(e.boolean);
-    const valid_end = try e.b.variable(e.boolean);
-    const a = try e.b.reference(start);
-    const z = try e.b.reference(end);
-    const capacity = try c.fault(o.input, .capacity_exceeded);
-    const invalid_utf8 = try c.fault(o.input, .invalid_utf8);
-    const build = try e.call(c.make, &.{ o.input, o.result_type, try e.slice(o.raw, a, z) });
-    const nonempty_text = try defineNonemptyText(
+fn sliceText(o: Operands, w: Window, source_text: Id, build: Id) Error!Id {
+    const e = o.c.e;
+    const b = e.b;
+    const valid = try b.variable(e.boolean);
+    const valid_start = try b.variable(e.boolean);
+    const valid_end = try b.variable(e.boolean);
+    const invalid_utf8 = try o.c.fault(o.input, .invalid_utf8);
+    const boundaries = try defineNonemptyText(
         e,
         o.boundary,
-        o.raw,
+        w.raw,
         build,
         valid_start,
         valid_end,
-        a,
-        z,
+        w.a,
+        w.z,
         invalid_utf8,
     );
-    const text_guard = try e.when(try e.binary(.equal, a, z), build, nonempty_text);
-    const kind = try e.b.primitive(e.integer, .variant_tag, &.{o.shape}, 0);
-    var checked = build;
-    inline for ([_]p.SchemaTag{ .text, .bounded_text }) |tag| checked = try e.when(try e.binary(
+    const from_text = try e.when(try e.binary(.equal, w.a, w.z), build, boundaries);
+    const from_bytes = try b.bind(
+        valid,
+        try e.call(o.valid, &.{ w.raw, w.a, w.z }),
+        try e.when(try b.reference(valid), build, invalid_utf8),
+    );
+    return e.when(source_text, from_text, from_bytes);
+}
+
+fn sliceChecked(o: Operands, w: Window, source_text: Id, target_text: Id) Error!Id {
+    const c = o.c;
+    const e = c.e;
+    const b = e.b;
+    const maximum = try b.variable(e.integer);
+    const width = try e.binary(.integer_sub, w.z, w.a);
+    const length = try b.primitive(e.integer, .blob_length, &.{w.raw}, 0);
+    const capacity = try c.fault(o.input, .capacity_exceeded);
+    const build = try sliceBuild(o, w);
+    var checked = try e.when(target_text, try sliceText(o, w, source_text, build), build);
+    checked = try e.when(try isKind(e, w.kind, .array), try e.when(try e.binary(
         .equal,
-        kind,
-        try e.b.constant(u64, @backingInt(tag)),
-    ), text_guard, checked);
-    checked = try e.b.bind(maximum, try e.call(c.maximum, &.{o.shape}), try e.when(try e.binary(
-        .less,
-        try e.b.reference(maximum),
-        try e.binary(.integer_sub, z, a),
-    ), capacity, checked));
-    checked = try e.when(try e.binary(.less, z, a), capacity, try e.when(
-        try e.binary(.less, o.length, z),
+        try e.field(try e.payload(o.shape, @backingInt(p.SchemaTag.array)), 1),
+        width,
+    ), checked, capacity), checked);
+    checked = try b.bind(maximum, try e.call(c.maximum, &.{o.shape}), try e.when(
+        try e.binary(.less, try b.reference(maximum), width),
         capacity,
         checked,
     ));
-    const body = try e.b.bind(
-        o.right_var,
-        o.read_right,
-        try e.b.bind(
-            third,
-            try e.call(
-                c.m.frames.read,
-                &.{ o.frame, try e.required(o.operands, try e.b.constant(u64, 2)) },
-            ),
-            try e.b.bind(start, try e.call(c.codec.fixed, &.{
-                try e.payload(try e.field(o.right, 1), 0),
-            }), try e.b.bind(end, try e.call(c.codec.fixed, &.{try e.payload(
-                try e.field(try e.b.reference(third), 1),
-                0,
-            )}), checked)),
-        ),
-    );
-    blob_body = try e.when(try c.is(o.opcode, .blob_slice), body, blob_body);
+    return e.when(try e.binary(.less, w.z, w.a), capacity, try e.when(
+        try e.binary(.less, length, w.z),
+        capacity,
+        checked,
+    ));
+}
 
-    return blob_body;
+fn emitBlobSlice(o: Operands, body_initial: Id) Error!Id {
+    const c = o.c;
+    const e = c.e;
+    const b = e.b;
+    const raw_var = try b.variable(c.bytes);
+    const start = try b.variable(e.integer);
+    const end = try b.variable(e.integer);
+    const source_text = try b.variable(e.boolean);
+    const target_text = try b.variable(e.boolean);
+    const w: Window = .{
+        .raw = try b.reference(raw_var),
+        .a = try b.reference(start),
+        .z = try b.reference(end),
+        .kind = try kindOf(e, o.shape),
+    };
+    const source_kind = try kindOf(e, try e.required(o.shapes, try e.field(o.left, 0)));
+    const from_text = try b.reference(source_text);
+    const checked = try sliceChecked(o, w, from_text, try b.reference(target_text));
+    const read_raw = try e.when(
+        try isKind(e, source_kind, .array),
+        try e.call(c.v.bytes, &.{ o.input, o.left }),
+        try e.call(o.payload, &.{ o.input, o.left }),
+    );
+    const body = try b.bind(raw_var, read_raw, try b.bind(start, try readIndex(o, 1), try b.bind(
+        end,
+        try readIndex(o, 2),
+        try b.bind(source_text, try isText(e, source_kind), try b.bind(
+            target_text,
+            try isText(e, w.kind),
+            checked,
+        )),
+    )));
+    return e.when(try c.is(o.opcode, .blob_slice), body, body_initial);
+}
+
+fn emitBlobSpan(o: Operands, blob_body_initial: Id) Error!Id {
+    const c = o.c;
+    const e = c.e;
+    const b = e.b;
+    const fourth = try b.variable(c.v.value);
+    const class = try b.variable(c.bytes);
+    const start = try b.variable(e.integer);
+    const limit = try b.variable(e.integer);
+    const span = try b.primitive(e.integer, .blob_span, &.{
+        o.raw,
+        try b.reference(start),
+        try b.reference(limit),
+        try b.reference(class),
+    }, 0);
+    const finish = try values.scalarResult(e, c.result, o.input, o.result_type, span);
+    const indices = try b.bind(start, try readIndex(o, 1), try b.bind(
+        limit,
+        try readIndex(o, 2),
+        finish,
+    ));
+    const body = try b.bind(fourth, try readOperand(o, 3), try b.bind(
+        class,
+        try e.call(o.payload, &.{ o.input, try b.reference(fourth) }),
+        indices,
+    ));
+    return e.when(try c.is(o.opcode, .blob_span), body, blob_body_initial);
+}
+
+fn readOperand(o: Operands, index: u64) Error!Id {
+    return o.c.e.call(o.c.m.frames.read, &.{
+        o.frame,
+        try o.c.e.required(o.operands, try o.c.e.b.constant(u64, index)),
+    });
 }
 
 fn emitBlobFromByte(o: Operands, body_initial: Id) Error!Id {
@@ -661,6 +761,7 @@ const Operands = struct {
     scalar: scalars.Definition,
     payload: Id,
     boundary: Id,
+    valid: Id,
     input: Id,
     frame: Id,
     result_type: Id,
@@ -711,6 +812,7 @@ fn emitEvaluation(
         .scalar = scalar,
         .payload = payload,
         .boundary = boundary,
+        .valid = try utf8.define(b),
         .input = input,
         .frame = frame,
         .result_type = result_type,
@@ -726,22 +828,17 @@ fn emitEvaluation(
         .read_right = read_right,
         .natural = natural,
     };
-    var blob_body = try e.fail();
+    var blob_body = try emitBlobSpan(o, try e.fail());
     {
-        const body = try b.bind(natural, try e.call(
-            c.v.natural,
-            &.{ result_type, length },
-        ), try c.success(input, try b.reference(natural)));
+        const body = try values.scalarResult(e, c.result, input, result_type, length);
         blob_body = try e.when(try c.is(opcode, .blob_length), body, blob_body);
     }
     blob_body = try emitBlobConcat(o, blob_body);
     blob_body = try emitBlobByte(o, blob_body);
     blob_body = try emitBlobCompare(o, blob_body);
-    blob_body = try emitBlobSlice(o, blob_body);
     var body = try b.bind(raw_var, try e.call(payload, &.{ input, left }), blob_body);
-    body = try emitBlobFromByte(o, body);
-    body = try emitDecimal(o, body);
-    body = try emitTextScalar(o, body);
+    body = try emitBlobFromByte(o, try emitBlobSlice(o, body));
+    body = try emitTextScalar(o, try emitDecimal(o, body));
     try b.define(d.evaluate, try b.bind(left_var, try e.call(c.m.frames.read, &.{
         frame, try e.required(operands, e.zero),
     }), body));

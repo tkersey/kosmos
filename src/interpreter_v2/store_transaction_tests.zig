@@ -74,7 +74,7 @@ fn encodedCursorFailure(allocator: std.mem.Allocator) !void {
         2, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
     } });
     const cursor = try store.encodedSequence(1, .{
-        .backing = original.body.blob,
+        .origin = .{ .blob = original.body.blob, .container_offset = 9, .container_index = 0 },
         .start = 9,
         .length = 8,
         .count = 1,
@@ -93,10 +93,13 @@ fn encodedCursorFailure(allocator: std.mem.Allocator) !void {
     _ = try store.add(.{ .environment = .{ .values = &.{}, .tail = null } });
     store.rollback();
     try testing.expectEqual(@as(u64, 1), store.encoded_sequences.get(@intCast(cursor.id)).?.count);
-    const encoded = try @import("value_encoding.zig").encode(allocator, &schemas, &store, .{
-        .schema = 1,
-        .body = .{ .reference = cursor },
-    });
+    const encoded = try @import("value_encoding.zig").encode(
+        allocator,
+        allocator,
+        &schemas,
+        &store,
+        .{ .schema = 1, .body = .{ .reference = cursor } },
+    );
     defer allocator.free(encoded);
     try testing.expectEqualSlices(u8, &.{ 1, 2, 0, 0, 0, 0, 0, 0, 0 }, encoded);
 }

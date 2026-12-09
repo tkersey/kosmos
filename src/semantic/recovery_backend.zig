@@ -6,6 +6,7 @@ const data = current.data;
 const old = @import("horos_data");
 const legacy = runtime.compiler;
 const art = runtime.artifact;
+const trusted = runtime.trusted;
 const records = @import("recovery_records.zig");
 const roles = @import("recovery_roles.zig");
 const spec = @import("recovery_specialization.zig");
@@ -117,13 +118,14 @@ pub fn compile(a: Allocator, options: legacy.Options) !Compiled {
     var physical = limits.lowering_bytes;
     var cap: data.AllocationBudget = .{ .parent = a, .remaining = &physical, .accounting = .live };
     const digest = art.digest(result.bytes);
-    var admitted = art.Admitted.init(cap.allocator(), result.bytes, digest) catch |err| {
+    var admitted = trusted.Artifact.init(cap.allocator(), result.bytes, digest) catch |err| {
         if (err == error.OutOfMemory and cap.exhausted) return error.Capacity;
         return err;
     };
     defer admitted.deinit();
-    try preflight(&admitted);
-    try validatePrepared(a, &admitted, &definition, &inputs);
+    const view = try trusted.view(&admitted);
+    try preflight(view);
+    try validatePrepared(a, view, &definition, &inputs);
     return result;
 }
 
@@ -168,7 +170,8 @@ fn emitDefined(
     const selected = try Selection.init(mem, inputs, derivation, &work);
     var result = try source.lowerRecoveryOptimized(a, selected.module, selected.options);
     defer result.deinit();
-    const image = try records.limitedImage(a, result.program, limits.lowering_bytes, &work);
+    const lowered: data.program_image.Image = .unhinted(result.program);
+    const image = try records.limitedImage(a, lowered, limits.lowering_bytes, &work);
     defer a.free(image);
     var target_bytes = limits.lowering_bytes;
     var target_storage: data.AllocationBudget =
@@ -244,7 +247,7 @@ fn helperImage(
     helper.entry = entry;
     var compiled = try source.lower(a, helper);
     defer compiled.deinit();
-    return records.image(a, mem, compiled.program);
+    return records.image(a, mem, compiled.image());
 }
 
 fn buildHelpers(
@@ -266,11 +269,11 @@ fn buildHelpers(
     return helpers;
 }
 
-pub fn validate(a: Allocator, admitted: *const art.Admitted) !void {
+pub fn validate(a: Allocator, admitted: trusted.View) !void {
     try preflight(admitted);
     const bytes = try canonicalBytes(a, admitted);
     a.free(bytes);
-    const bundle = admitted.content.value;
+    const bundle = admitted.bundle();
     var definition = try legacy.SourceDefinition.init(a, bundle.guest != null, bundle.hooks);
     defer definition.deinit();
     var inputs = try Inputs.init(a, &definition);
@@ -280,7 +283,7 @@ pub fn validate(a: Allocator, admitted: *const art.Admitted) !void {
 
 fn validatePrepared(
     a: Allocator,
-    admitted: *const art.Admitted,
+    admitted: trusted.View,
     definition: *const legacy.SourceDefinition,
     inputs: *const Inputs,
 ) !void {
@@ -337,7 +340,7 @@ const SnapshotAllocator = struct {
     }
 };
 
-pub fn independentCopy(a: Allocator, owned: *const art.Admitted) !art.Admitted {
+pub fn independentCopy(a: Allocator, owned: trusted.View) !trusted.Retained {
     try preflight(owned);
     var physical = limits.lowering_bytes;
     var cap: data.AllocationBudget = .{ .parent = a, .remaining = &physical, .accounting = .live };
@@ -346,14 +349,14 @@ pub fn independentCopy(a: Allocator, owned: *const art.Admitted) !art.Admitted {
         return err;
     };
     defer cap.allocator().free(bytes);
-    return admitSnapshot(&cap, bytes, owned.identity);
+    return admitSnapshot(&cap, bytes, owned.identity());
 }
 
 fn admitSnapshot(
     cap: *data.AllocationBudget,
     bytes: []const u8,
     identity: art.Digest,
-) !art.Admitted {
+) !trusted.Retained {
     const storage = cap.allocator().create(SnapshotAllocator) catch |err| {
         if (cap.exhausted) return error.Capacity;
         return err;
@@ -366,12 +369,11 @@ fn admitSnapshot(
     };
     storage.backing = cap.parent;
     storage.release();
-    return result;
+    return trusted.keep(result);
 }
 
-fn canonicalBytes(a: Allocator, owned: *const art.Admitted) ![]u8 {
-    const core = owned.core orelse return error.InvalidState;
-    var physical = core.encoded_length;
+fn canonicalBytes(a: Allocator, owned: trusted.View) ![]u8 {
+    var physical = owned.encodedLength();
     if (physical > limits.lowering_bytes) return error.Capacity;
     var cap: data.AllocationBudget = .{ .parent = a, .remaining = &physical, .accounting = .live };
     const bytes = owned.encode(cap.allocator()) catch |err| {
@@ -379,19 +381,19 @@ fn canonicalBytes(a: Allocator, owned: *const art.Admitted) ![]u8 {
         return err;
     };
     errdefer a.free(bytes);
-    if (bytes.len != core.encoded_length or !std.mem.eql(u8, &art.digest(bytes), &owned.identity))
+    if (bytes.len != owned.encodedLength() or
+        !std.mem.eql(u8, &art.digest(bytes), &owned.identity()))
         return error.ArtifactIdentityMismatch;
     return bytes;
 }
 
 fn bindImage(
-    handle: @FieldType(art.Core, "executable"),
+    handle: *const @FieldType(art.Core, "executable"),
     mirror: *const old.program_image.Admitted,
     bytes: []const u8,
     work: *u64,
 ) !void {
-    const core = handle.core orelse return error.InvalidState;
-    const admitted = core.admitted();
+    const admitted = try handle.admitted();
     if (admitted != mirror) return error.ArtifactIdentityMismatch;
     try data.admission.spend(work, bytes.len);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -401,22 +403,21 @@ fn bindImage(
         return error.ArtifactIdentityMismatch;
 }
 
-pub fn bindOwners(owned: *const art.Admitted, work: *u64) !void {
-    const core = owned.core orelse return error.InvalidState;
-    const bundle = core.content.value;
-    try bindImage(core.executable, core.program, bundle.image, work);
+pub fn bindOwners(owned: trusted.View, work: *u64) !void {
+    const core = owned.core;
+    const bundle = owned.bundle();
+    try bindImage(&core.executable, core.program, bundle.image, work);
     if (!std.mem.eql(u8, &core.program.identity(), &bundle.manifest.image))
         return error.ArtifactIdentityMismatch;
     const recovery = bundle.recovery;
-    for (core.helper_executables, core.helpers, [_]art.Helper{
+    for (&core.helper_executables, core.helpers, [_]art.Helper{
         recovery.projector, recovery.storage, recovery.clone_context, recovery.clone_rebase,
-    }) |handle, mirror, helper| try bindImage(handle, mirror, helper.image, work);
+    }) |*handle, mirror, helper| try bindImage(handle, mirror, helper.image, work);
 }
 
-pub fn preflight(admitted: *const art.Admitted) !void {
-    const core = admitted.core orelse return error.InvalidState;
-    if (core.encoded_length > limits.lowering_bytes) return error.Capacity;
-    const bundle = admitted.content.value;
+pub fn preflight(admitted: trusted.View) !void {
+    if (admitted.encodedLength() > limits.lowering_bytes) return error.Capacity;
+    const bundle = admitted.bundle();
     const m = bundle.manifest;
     if (bundle.lineage != null or !std.mem.eql(u8, m.contract, art.identity) or
         !std.mem.eql(u8, m.compiler.policy, policy) or
@@ -441,7 +442,7 @@ pub const Validated = struct {
 pub fn validateDefined(
     a: Allocator,
     remaining: *u64,
-    admitted: *const art.Admitted,
+    admitted: trusted.View,
     definition: *const legacy.SourceDefinition,
     inputs: *const Inputs,
 ) !Validated {
@@ -459,11 +460,11 @@ fn checkDefined(
     a: Allocator,
     scratch: Allocator,
     remaining: *u64,
-    admitted: *const art.Admitted,
+    admitted: trusted.View,
     definition: *const legacy.SourceDefinition,
     inputs: *const Inputs,
 ) !Validated {
-    const bundle = admitted.content.value;
+    const bundle = admitted.bundle();
     var envelope = try records.decodeEvidence(
         a,
         bundle.evidence,
@@ -501,27 +502,34 @@ fn checkDefined(
 fn validateSelected(
     a: Allocator,
     mem: Allocator,
-    admitted: *const art.Admitted,
+    admitted: trusted.View,
     definition: *const legacy.SourceDefinition,
     original: source.Module,
     selected: Selection,
     proof: opt.Evidence,
     work: *u64,
 ) ![]const source.RecoveryBinding {
-    const bundle = admitted.content.value;
-    const target = try records.targetProgram(mem, admitted.program, limits.lowering_bytes, work);
-    const expected = try manifest(mem, admitted.program);
+    const bundle = admitted.bundle();
+    const target = try records.targetImage(mem, admitted.program(), limits.lowering_bytes, work);
+    const expected = try manifest(mem, admitted.program());
     if (!try data.record.equalWithWork(art.Manifest, expected, bundle.manifest, work))
         return error.ArtifactIdentityMismatch;
+    if (target.hints.len != 0) return error.InvalidCorrespondence;
     const parameters = try opt.parameters(
         a,
         selected.module,
-        target,
+        target.program,
         proof,
         selected.options,
     );
     errdefer a.free(parameters);
-    const mapped = try selected.interfaces(mem, definition, parameters, target.functions.len, work);
+    const mapped = try selected.interfaces(
+        mem,
+        definition,
+        parameters,
+        target.program.functions.len,
+        work,
+    );
     const equal = data.record.equalWithWork;
     if (!try equal([]const art.Anchor, mapped.anchors, bundle.recovery.anchors, work) or
         !try equal([]const u64, mapped.branches, bundle.branch_returns, work) or
@@ -531,16 +539,16 @@ fn validateSelected(
         bundle.recovery.projector,     bundle.recovery.storage,
         bundle.recovery.clone_context, bundle.recovery.clone_rebase,
     };
-    for (definition.helpers, helpers, admitted.helpers) |entry, helper, owner| {
+    for (definition.helpers, helpers, admitted.helpers()) |entry, helper, owner| {
         var selected_helper = original;
         selected_helper.entry = entry;
         var compiled = try source.lower(a, selected_helper);
         defer compiled.deinit();
-        try records.checkProgramWithWork(owner, compiled.program, work);
+        try records.checkImageWithWork(owner, compiled.image(), work);
         const inventory = try art.inventory(mem, try profile.check(owner, .{}));
         if (!try equal(art.Inventory, inventory, helper.inventory, work))
             return error.InvalidInventory;
-        const bytes = try records.image(a, a, compiled.program);
+        const bytes = try records.image(a, a, compiled.image());
         defer a.free(bytes);
         if (bytes.len != helper.image.len) return error.InvalidRecovery;
         try data.admission.spend(work, bytes.len);

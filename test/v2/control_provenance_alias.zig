@@ -1,7 +1,7 @@
 //! Runtime attachment identity survives restoration independently of handler IDs.
 const std = @import("std");
 const d = @import("horos").data;
-const k = @import("kosmos");
+const k = @import("hosted.zig");
 const ir = d.activation;
 const p = d.program;
 const a = std.testing.allocator;
@@ -269,8 +269,7 @@ test "same-descriptor attachment alias cannot defeat fresh delimiter discharge" 
         return err;
     };
     admitted.deinit();
-    const encoded = try alloc.alloc(u8, try d.program_image.encodedLength(program));
-    _ = try d.program_image.encode(alloc, program, encoded);
+    const encoded = try d.program_image.encodeAlloc(alloc, d.program_image.Image.unhinted(program));
     var prepared = try k.Prepared.init(a, encoded);
     defer prepared.deinit();
     var resident = try k.Resident.start(a, &prepared, &.{ 9, 0, 0, 0, 0, 0, 0, 0 });
@@ -279,7 +278,11 @@ test "same-descriptor attachment alias cannot defeat fresh delimiter discharge" 
     defer pubn.deinit();
     var original = try d.state_image.decodeGraph(a, pubn.checkpoint.?.bytes());
     defer original.deinit();
-    try d.state_admission.validateStable(a, program, original.state);
+    try d.state_admission.validateStable(
+        a,
+        d.program_image.Image.unhinted(program),
+        original.state,
+    );
     var authentic = try k.Resident.restore(a, &prepared, pubn.checkpoint.?.bytes());
     defer release(&authentic);
     var captured = try authentic.publish(.{ .record = a }, .resume_yield, .{
@@ -289,7 +292,11 @@ test "same-descriptor attachment alias cannot defeat fresh delimiter discharge" 
     defer captured.deinit();
     var captured_state = try d.state_image.decodeGraph(a, captured.checkpoint.?.bytes());
     defer captured_state.deinit();
-    try d.state_admission.validateStable(a, program, captured_state.state);
+    try d.state_admission.validateStable(
+        a,
+        d.program_image.Image.unhinted(program),
+        captured_state.state,
+    );
     var continuation = try k.Resident.restore(a, &prepared, captured.checkpoint.?.bytes());
     defer release(&continuation);
     var finished = try continuation.publish(.{ .record = a }, .none, .{ .checkpoint = .receipt });
@@ -354,8 +361,7 @@ fn restoreRetainedOuterCapability(effectful: bool) !void {
         return err;
     };
     admitted.deinit();
-    const encoded = try alloc.alloc(u8, try d.program_image.encodedLength(program));
-    _ = try d.program_image.encode(alloc, program, encoded);
+    const encoded = try d.program_image.encodeAlloc(alloc, d.program_image.Image.unhinted(program));
     var prepared = try k.Prepared.init(a, encoded);
     defer prepared.deinit();
     var resident = try k.Resident.start(a, &prepared, &.{ 9, 0, 0, 0, 0, 0, 0, 0 });
@@ -375,7 +381,11 @@ fn restoreRetainedOuterCapability(effectful: bool) !void {
     var expected: [8]u8 = undefined;
     std.mem.writeInt(u64, &expected, ~@as(u64, if (effectful) 20 else 9), .little);
     try std.testing.expectEqualSlices(u8, &expected, uninterrupted.outcome.record.record.completed);
-    d.state_admission.validateStable(a, program, state.state) catch |err| {
+    d.state_admission.validateStable(
+        a,
+        d.program_image.Image.unhinted(program),
+        state.state,
+    ) catch |err| {
         std.debug.print("retained outer capability checkpoint rejected {t}\n", .{err});
         return err;
     };
@@ -478,8 +488,10 @@ test "saved helper returns preserve attachment identity after inputs are discard
         defer arena.deinit();
         const alloc = arena.allocator();
         const program = try pendingReturnFixture(alloc, mode);
-        const encoded = try alloc.alloc(u8, try d.program_image.encodedLength(program));
-        _ = try d.program_image.encode(alloc, program, encoded);
+        const encoded = try d.program_image.encodeAlloc(
+            alloc,
+            d.program_image.Image.unhinted(program),
+        );
         var prepared = try k.Prepared.init(a, encoded);
         defer prepared.deinit();
         var resident = try k.Resident.start(a, &prepared, &.{ 9, 0, 0, 0, 0, 0, 0, 0 });
@@ -660,10 +672,7 @@ fn rejectRetainedOuterSubstitution(c: anytype) !void {
         };
         try std.testing.expectEqual(@as(usize, 1), changed);
         const wire = try d.state_image.serialize(c.alloc, mutated, .{ .allocate = c.alloc }, null);
-        try std.testing.expectError(
-            error.InvalidOwnership,
-            k.Resident.restore(a, &c.prepared, wire.bytes.?),
-        );
+        try k.expectOwnershipRefusal(k.Resident.restore(a, &c.prepared, wire.bytes.?));
     }
 }
 
@@ -684,10 +693,7 @@ fn rejectFreshDelimiterAlias(c: anytype) !void {
     };
     try std.testing.expectEqual(@as(usize, 1), changed);
     const wire = try d.state_image.serialize(c.alloc, mutated, .{ .allocate = c.alloc }, null);
-    try std.testing.expectError(
-        error.InvalidOwnership,
-        k.Resident.restore(a, &c.prepared, wire.bytes.?),
-    );
+    try k.expectOwnershipRefusal(k.Resident.restore(a, &c.prepared, wire.bytes.?));
 }
 
 fn rejectPendingReturnAlias(c: anytype) !void {
@@ -709,10 +715,7 @@ fn rejectPendingReturnAlias(c: anytype) !void {
     };
     try std.testing.expectEqual(@as(usize, 1), changed);
     const wire = try d.state_image.serialize(c.alloc, mutated, .{ .allocate = c.alloc }, null);
-    try std.testing.expectError(
-        error.InvalidOwnership,
-        k.Resident.restore(a, &c.prepared, wire.bytes.?),
-    );
+    try k.expectOwnershipRefusal(k.Resident.restore(a, &c.prepared, wire.bytes.?));
 }
 
 fn expectPendingReturnCompletion(c: anytype) !void {

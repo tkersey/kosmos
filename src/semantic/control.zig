@@ -15,6 +15,9 @@ const field = edges.field;
 pub const Definition = struct {
     execute: Id,
     execute_at: Id,
+    local: Id,
+    local_result: Id,
+    start: Id,
     jump: Id,
     capture: Id,
     enter: Id,
@@ -33,7 +36,7 @@ pub fn withRoots(e: Author, input: Id, changed: Id) Error!Id {
         @backingInt(machines.Field.header),
     ), machines.index(machines.Header, "roots"), changed));
 }
-fn node(e: Author, m: machines.Definition, record: Id, frame: ?Id) Error!Id {
+pub fn node(e: Author, m: machines.Definition, record: Id, frame: ?Id) Error!Id {
     const optional = e.b.schemas.items[@intCast(m.nodes.element)].product[1];
     return e.tuple(m.nodes.element, &.{ record, try e.variant(
         optional,
@@ -41,10 +44,10 @@ fn node(e: Author, m: machines.Definition, record: Id, frame: ?Id) Error!Id {
         frame orelse e.unit_value,
     ) });
 }
-fn reference(e: Author, id: Id) Error!Id {
+pub fn reference(e: Author, id: Id) Error!Id {
     return e.tuple(try projection.schema(g.NodeRef, e.b), &.{id});
 }
-fn optionalRef(e: Author, ref: ?Id) Error!Id {
+pub fn optionalRef(e: Author, ref: ?Id) Error!Id {
     return e.variant(
         try projection.schema(?g.NodeRef, e.b),
         if (ref != null) 1 else 0,
@@ -53,6 +56,37 @@ fn optionalRef(e: Author, ref: ?Id) Error!Id {
 }
 fn changedNodes(e: Author, input: Id, table: Id) Error!Id {
     return e.replace(input, @backingInt(machines.Field.nodes), table);
+}
+fn settle(
+    e: Author,
+    m: machines.Definition,
+    input: Id,
+    id: Id,
+    control: Id,
+    block: Id,
+    frame: Id,
+) Error!Id {
+    const table = try e.b.variable(m.nodes.table);
+    const node_type = try projection.schema(g.Node, e.b);
+    const record = try e.variant(node_type, @backingInt(g.NodeTag.control), try e.replace(
+        control,
+        0,
+        block,
+    ));
+    return e.b.bind(table, try e.call(m.nodes.set, &.{
+        try m.field(e, input, .nodes), id, try node(e, m, record, frame),
+    }), try e.b.pure(try changedNodes(e, input, try e.b.reference(table))));
+}
+pub fn captureRow(e: Author, program: Id, block: Id) Error!Id {
+    return field(e, try edges.exit(e, program, block), projection.Exit, "capture");
+}
+pub fn entryRow(e: Author, program: Id, function: Id) Error!Id {
+    return e.required(try field(
+        e,
+        try edges.prepared(e, program),
+        projection.Prepared,
+        "entries",
+    ), function);
 }
 
 pub fn define(b: *source.Builder, m: machines.Definition) Error!Definition {
@@ -67,7 +101,7 @@ pub fn define(b: *source.Builder, m: machines.Definition) Error!Definition {
     const value = try projection.schema(g.Value, b);
     const maybe_value = try projection.schema(?g.Value, b);
     const control_type = try projection.schema(g.Control, b);
-    const edge_type = try projection.schema(ir.Edge, b);
+    const edge_type = try projection.schema(projection.Edge, b);
     const node_type = try projection.schema(g.Node, b);
     const d: Definition = try defineD(
         m,
@@ -86,10 +120,11 @@ pub fn define(b: *source.Builder, m: machines.Definition) Error!Definition {
         .resume_continuation = d.resume_continuation,
     });
     try emitApply(m, e, graph, ref_type, node_type, d);
-    try emitJump(m, e, edge, node_type, d);
-    try emitCapture(m, e, edge, node_type, d);
+    try emitLocal(m, e, edge, aggregate, maybe_value, d);
+    try emitJump(m, e, edge, d);
+    try emitCapture(m, e, node_type, d);
     try emitEnter(m, e, edge, ref_type, control_type, node_type, d);
-    try emitResumeContinuation(m, e, edge, maybe_value, control_type, edge_type, d);
+    try emitResumeContinuation(m, e, maybe_value, control_type, d);
     try emitReturnTo(m, e, graph, ref_type, node_type, d);
     inline for (.{ false, true }) |selected|
         try emitExecute(m, e, edge, aggregate, graph, value, maybe_value, d, handlers, selected);
@@ -150,25 +185,209 @@ fn emitJump(
     m: machines.Definition,
     e: Author,
     edge: edges.Definition,
-    node_type: Id,
     d: Definition,
 ) Error!void {
     const input = try e.param(d.jump, 0);
     const current = try e.param(d.jump, 1);
     const control = try e.param(d.jump, 2);
-    const transfer = try e.param(d.jump, 4);
+    const row = try e.param(d.jump, 4);
     const frame = try e.b.variable(m.frames.schema);
-    const table = try e.b.variable(m.nodes.table);
-    const record = try e.variant(node_type, @backingInt(g.NodeTag.control), try e.replace(
-        control,
-        0,
-        try e.field(transfer, 0),
-    ));
     try e.b.define(d.jump, try e.b.bind(frame, try e.call(edge.assign, &.{
         try m.field(e, input, .program),
         try e.param(d.jump, 3),
-        transfer,
+        row,
         try e.param(d.jump, 5),
+    }), try settle(
+        e,
+        m,
+        input,
+        try e.field(current, 0),
+        control,
+        try field(e, row, projection.Edge, "block"),
+        try e.b.reference(frame),
+    )));
+}
+
+const Local = struct {
+    m: machines.Definition,
+    e: Author,
+    edge: edges.Definition,
+    aggregate: @import("aggregate.zig").Definition,
+    maybe_value: Id,
+    d: Definition,
+    machine: Id,
+    frame: Id,
+    block: Id,
+    program: Id,
+
+    fn moved(l: Local, machine: Id, frame: Id, ordinal: Id, returned: Id) Error!Id {
+        const e = l.e;
+        const row = try edges.exitEdge(e, l.program, l.block, ordinal);
+        const assigned = try e.b.variable(l.m.frames.schema);
+        return e.b.bind(assigned, try e.call(l.edge.assign, &.{
+            l.program, frame, row, returned,
+        }), try e.b.pure(try e.tuple(l.d.local_result, &.{
+            machine,
+            try e.b.reference(assigned),
+            try field(e, row, projection.Edge, "block"),
+        })));
+    }
+
+    fn none(l: Local) Error!Id {
+        return l.e.variant(l.maybe_value, 0, l.e.unit_value);
+    }
+
+    fn branch(l: Local, operation: Id, comptime T: type) Error!Id {
+        const e = l.e;
+        const ordinal = try e.b.variable(e.integer);
+        const condition = try e.b.variable(e.integer);
+        const chosen = try e.b.primitive(e.integer, .select, &.{
+            try e.binary(.equal, try e.b.reference(condition), e.one), e.zero, e.one,
+        }, 0);
+        return e.b.bind(condition, try e.call(l.m.frames.read_raw, &.{
+            l.frame, try field(e, operation, T, "condition"),
+        }), try e.b.bind(ordinal, try e.b.pure(chosen), try l.moved(
+            l.machine,
+            l.frame,
+            try e.b.reference(ordinal),
+            try l.none(),
+        )));
+    }
+
+    fn split(l: Local, operation: Id, comptime T: type, comptime tag: anytype) Error!Id {
+        const e = l.e;
+        const m = l.m;
+        const aggregate_value = try e.b.variable(try projection.schema(g.Value, e.b));
+        const parts_of = try e.b.variable(l.aggregate.split_result);
+        const changed = try e.field(try e.b.reference(parts_of), 0);
+        const parts = try e.field(try e.b.reference(parts_of), 1);
+        const source_slot = try field(e, operation, T, "value");
+        const cleared = try e.b.variable(m.frames.schema);
+        const copy = try e.required(try field(e, try field(
+            e,
+            l.program,
+            projection.Program,
+            "uses",
+        ), data.traits.Facts, "copy"), try e.field(try e.b.reference(aggregate_value), 0));
+        const clear = try e.when(copy, try e.b.pure(l.frame), try e.call(
+            m.frames.clear,
+            &.{ l.frame, source_slot },
+        ));
+        const follow = if (tag == .switch_variant) try l.moved(
+            changed,
+            try e.b.reference(cleared),
+            try e.field(parts, 0),
+            try e.variant(l.maybe_value, 1, try e.required(try e.field(parts, 1), e.zero)),
+        ) else try l.unpack(operation, T, changed, parts, try e.b.reference(cleared));
+        return e.b.bind(aggregate_value, try e.call(m.frames.read, &.{
+            l.frame, source_slot,
+        }), try e.b.bind(parts_of, try e.call(l.aggregate.split, &.{
+            l.machine, try e.b.reference(aggregate_value),
+        }), try e.b.bind(cleared, clear, follow)));
+    }
+
+    fn unpack(
+        l: Local,
+        operation: Id,
+        comptime T: type,
+        changed: Id,
+        parts: Id,
+        cleared: Id,
+    ) Error!Id {
+        const e = l.e;
+        const m = l.m;
+        const row = try edges.exitEdge(e, l.program, l.block, e.zero);
+        const destination_block = try edges.block(e, l.program, try field(
+            e,
+            row,
+            projection.Edge,
+            "block",
+        ));
+        const destination_function = try edges.function(e, l.program, try field(
+            e,
+            destination_block,
+            ir.Block,
+            "function",
+        ));
+        const scoped = try e.b.variable(m.frames.schema);
+        const written = try e.b.variable(m.frames.schema);
+        return e.b.bind(scoped, try e.call(m.frames.scope, &.{
+            cleared,
+            try field(e, destination_function, ir.Function, "custody"),
+            try field(e, destination_block, ir.Block, "custody"),
+        }), try e.b.bind(written, try e.call(l.edge.write, &.{
+            try e.b.reference(scoped),
+            try field(e, operation, T, "destinations"),
+            try e.field(parts, 1),
+        }), try l.moved(changed, try e.b.reference(written), e.zero, try l.none())));
+    }
+};
+
+fn emitLocal(
+    m: machines.Definition,
+    e: Author,
+    edge: edges.Definition,
+    aggregate: @import("aggregate.zig").Definition,
+    maybe_value: Id,
+    d: Definition,
+) Error!void {
+    const machine = try e.param(d.local, 0);
+    const l: Local = .{
+        .m = m,
+        .e = e,
+        .edge = edge,
+        .aggregate = aggregate,
+        .maybe_value = maybe_value,
+        .d = d,
+        .machine = machine,
+        .frame = try e.param(d.local, 1),
+        .block = try e.param(d.local, 2),
+        .program = try m.field(e, machine, .program),
+    };
+    const term_type = try projection.schema(ir.Terminator, e.b);
+    const variants = e.b.schemas.items[@intCast(term_type)].sum;
+    const info = @typeInfo(ir.Terminator).@"union";
+    const Case = std.meta.Elem(@FieldType(@FieldType(source.ast.Term, "match_sum"), "cases"));
+    var cases: [info.field_names.len]Case = undefined;
+    inline for (info.field_names, 0..) |name, i| {
+        const variable = try e.b.variable(variants[i]);
+        const operation = try e.b.reference(variable);
+        const T = @FieldType(ir.Terminator, name);
+        const tag: data.program.TerminatorTag = @field(data.program.TerminatorTag, name);
+        cases[i] = .{ .variable = variable, .body = switch (tag) {
+            .jump, .yield_value => try l.moved(machine, l.frame, e.zero, try l.none()),
+            .branch => try l.branch(operation, T),
+            .switch_variant, .unpack_product => try l.split(operation, T, tag),
+            else => try e.fail(),
+        } };
+    }
+    try e.b.define(d.local, try e.b.term(.{ .match_sum = .{
+        .value = try e.param(d.local, 3),
+        .cases = &cases,
+    } }));
+}
+
+fn emitCapture(
+    m: machines.Definition,
+    e: Author,
+    node_type: Id,
+    d: Definition,
+) Error!void {
+    const input = try e.param(d.capture, 0);
+    const current = try e.param(d.capture, 1);
+    const control = try e.param(d.capture, 2);
+    const frame = try e.b.variable(m.frames.schema);
+    const table = try e.b.variable(m.nodes.table);
+    const saved = try e.tuple(try projection.schema(g.Continuation, e.b), &.{
+        try e.field(control, 0),
+        try e.field(control, 1),
+        try e.field(control, 2),
+        try e.field(control, 3),
+    });
+    const record = try e.variant(node_type, @backingInt(g.NodeTag.continuation), saved);
+    try e.b.define(d.capture, try e.b.bind(frame, try e.call(m.frames.drop, &.{
+        try e.param(d.capture, 3),
+        try captureRow(e, try m.field(e, input, .program), try e.field(control, 0)),
     }), try e.b.bind(
         table,
         try e.call(
@@ -181,44 +400,6 @@ fn emitJump(
         ),
         try e.b.pure(try changedNodes(e, input, try e.b.reference(table))),
     )));
-}
-
-fn emitCapture(
-    m: machines.Definition,
-    e: Author,
-    edge: edges.Definition,
-    node_type: Id,
-    d: Definition,
-) Error!void {
-    const input = try e.param(d.capture, 0);
-    const current = try e.param(d.capture, 1);
-    const control = try e.param(d.capture, 2);
-    const mask = try e.b.variable((try @import("sets.zig").define(e.b)).map.tree);
-    const frame = try e.b.variable(m.frames.schema);
-    const table = try e.b.variable(m.nodes.table);
-    const saved = try e.tuple(try projection.schema(g.Continuation, e.b), &.{
-        try e.field(control, 0),
-        try e.field(control, 1),
-        try e.field(control, 2),
-        try e.field(control, 3),
-    });
-    const record = try e.variant(node_type, @backingInt(g.NodeTag.continuation), saved);
-    try e.b.define(d.capture, try e.b.bind(mask, try e.call(edge.retained, &.{
-        try m.field(e, input, .program), try e.param(d.capture, 4),
-    }), try e.b.bind(frame, try e.call(m.frames.retain, &.{
-        try e.param(d.capture, 3), try e.b.reference(mask),
-    }), try e.b.bind(
-        table,
-        try e.call(
-            m.nodes.set,
-            &.{
-                try m.field(e, input, .nodes),
-                try e.field(current, 0),
-                try node(e, m, record, try e.b.reference(frame)),
-            },
-        ),
-        try e.b.pure(try changedNodes(e, input, try e.b.reference(table))),
-    ))));
 }
 
 fn emitEnter(
@@ -237,7 +418,6 @@ fn emitEnter(
     const parent = try e.param(d.enter, 3);
     const evidence = try e.param(d.enter, 4);
     const region = try e.param(d.enter, 5);
-    const frame = try e.b.variable(m.frames.schema);
     const pruned = try e.b.variable(m.frames.schema);
     const chosen = try e.b.variable(e.integer);
     const table = try e.b.variable(m.nodes.table);
@@ -272,27 +452,31 @@ fn emitEnter(
         current,
         record_tag,
     );
-    const empty_frame = try e.tuple(
-        m.frames.schema,
-        &.{
-            e.zero,                      e.zero,
-            try m.frames.slots.empty(e), try e.literal([]const data.process_state.Owner, &.{}),
-        },
-    );
-    try e.b.define(d.enter, try e.b.bind(frame, try e.call(edge.write, &.{
-        empty_frame, try field(e, fn_code, ir.Function, "inputs"), try e.param(d.enter, 2),
-    }), try e.b.bind(pruned, try e.call(m.frames.prune, &.{
-        try e.b.reference(frame), try edges.live(e, program, entry),
-    }), try e.b.bind(chosen, select, save))));
+    try emitStart(m, e, edge, d);
+    try e.b.define(d.enter, try e.b.bind(pruned, try e.call(d.start, &.{
+        program, try e.param(d.enter, 1), try e.param(d.enter, 2),
+    }), try e.b.bind(chosen, select, save)));
+}
+
+fn emitStart(m: machines.Definition, e: Author, edge: edges.Definition, d: Definition) Error!void {
+    const program = try e.param(d.start, 0);
+    const function = try e.param(d.start, 1);
+    const frame = try e.b.variable(m.frames.schema);
+    const empty_frame = try m.frames.empty(e);
+    try e.b.define(d.start, try e.b.bind(frame, try e.call(edge.write, &.{
+        empty_frame,
+        try field(e, try edges.function(e, program, function), ir.Function, "inputs"),
+        try e.param(d.start, 2),
+    }), try e.call(m.frames.drop, &.{
+        try e.b.reference(frame), try entryRow(e, program, function),
+    })));
 }
 
 fn emitResumeContinuation(
     m: machines.Definition,
     e: Author,
-    edge: edges.Definition,
     maybe_value: Id,
     control_type: Id,
-    edge_type: Id,
     d: Definition,
 ) Error!void {
     const input = try e.param(d.resume_continuation, 0);
@@ -304,8 +488,10 @@ fn emitResumeContinuation(
         @backingInt(g.NodeTag.continuation),
     );
     const frame = try e.payload(try e.field(saved_node, 1), 1);
-    const transfer = try e.b.variable(edge_type);
-    const next = try e.b.reference(transfer);
+    const next = try edges.exitEdge(e, try m.field(e, input, .program), try e.field(
+        saved,
+        0,
+    ), e.zero);
     const control = try emitResumeContinuationControl(e, control_type, saved, next);
     const changed = try e.b.variable(m.schema);
     var new_roots = try roots(e, m, input);
@@ -319,11 +505,8 @@ fn emitResumeContinuation(
         machines.index(g.Roots, "evidence"),
         try e.field(saved, 2),
     );
-    const target = try edges.block(e, try m.field(e, input, .program), try e.field(saved, 0));
     try e.b.define(d.resume_continuation, try e.b.bind(found, try e.call(m.nodes.get, &.{
         try m.field(e, input, .nodes), try e.field(current, 0),
-    }), try e.b.bind(transfer, try e.call(edge.next, &.{
-        try field(e, target, ir.Block, "terminator"),
     }), try e.b.bind(
         changed,
         try e.call(
@@ -342,7 +525,7 @@ fn emitResumeContinuation(
             try e.b.reference(changed),
             new_roots,
         )),
-    ))));
+    )));
 }
 
 fn defineD(
@@ -355,17 +538,28 @@ fn defineD(
     control_type: Id,
     edge_type: Id,
 ) Error!Definition {
+    const local_result = try e.b.schema(.{ .product = &.{
+        m.schema, m.frames.schema, e.integer,
+    } });
     return .{
         .unwind = try @import("unwind.zig").declare(e.b, m),
-        .execute = try e.b.declare(&.{m.schema}, m.schema, &.{}, &.{}),
+        .execute = try e.b.declare(&.{ m.schema, m.nodes.element }, m.schema, &.{}, &.{}),
         .execute_at = try e.b.declare(&.{
-            m.schema, try projection.schema(ir.Terminator, e.b),
+            m.schema, try projection.schema(ir.Terminator, e.b), m.nodes.element,
         }, m.schema, &.{}, &.{}),
+        .local = try e.b.declare(&.{
+            m.schema,  m.frames.schema,
+            e.integer, try projection.schema(ir.Terminator, e.b),
+        }, local_result, &.{}, &.{}),
+        .local_result = local_result,
+        .start = try e.b.declare(&.{
+            m.program, e.integer, try projection.schema([]const g.Value, e.b),
+        }, m.frames.schema, &.{}, &.{}),
         .jump = try e.b.declare(&.{
             m.schema, ref_type, control_type, m.frames.schema, edge_type, maybe_value,
         }, m.schema, &.{}, &.{}),
         .capture = try e.b.declare(&.{
-            m.schema, ref_type, control_type, m.frames.schema, edge_type,
+            m.schema, ref_type, control_type, m.frames.schema,
         }, m.schema, &.{}, &.{}),
         .enter = try e.b.declare(&.{
             m.schema,                                    e.integer,
@@ -454,39 +648,6 @@ fn defineFinish(
     );
 }
 
-fn defineChoose(
-    e: Author,
-    maybe_value: Id,
-    d: Definition,
-    input: Id,
-    current: Id,
-    control: Id,
-    frame: Id,
-    operation: Id,
-    T: anytype,
-    condition_bytes: Id,
-) Error!Id {
-    return try e.when(try e.binary(
-        .equal,
-        try e.required(condition_bytes, e.zero),
-        try e.b.constant(u8, 1),
-    ), try e.call(d.jump, &.{
-        input,
-        current,
-        control,
-        frame,
-        try field(e, operation, T, "when_true"),
-        try e.variant(maybe_value, 0, e.unit_value),
-    }), try e.call(d.jump, &.{
-        input,
-        current,
-        control,
-        frame,
-        try field(e, operation, T, "when_false"),
-        try e.variant(maybe_value, 0, e.unit_value),
-    }));
-}
-
 fn defineTailCall(
     e: Author,
     input: Id,
@@ -511,12 +672,11 @@ fn defineCall(
     control: Id,
     frame: Id,
     captured: Id,
-    next: Id,
     function_id: anytype,
     invoke: anytype,
 ) Error!Id {
     return try e.b.bind(captured, try e.call(d.capture, &.{
-        input, current, control, frame, next,
+        input, current, control, frame,
     }), try e.call(invoke, &.{
         try e.b.reference(captured),
         function_id,
@@ -804,8 +964,7 @@ fn emitExecute(
     const function = if (descriptor) d.execute_at else d.execute;
     const input = try e.param(function, 0);
     const current = try e.payload(try field(e, try roots(e, m, input), g.Roots, "current"), 1);
-    const found = try e.b.variable(m.nodes.optional);
-    const selected = try e.payload(try e.b.reference(found), 1);
+    const selected = try e.param(function, if (descriptor) 2 else 1);
     const control = try e.payload(try e.field(selected, 0), 0);
     const frame = try e.payload(try e.field(selected, 1), 1);
     const program = try m.field(e, input, .program);
@@ -844,80 +1003,38 @@ fn emitExecute(
         }, operation, T, tag);
         cases[i] = .{ .variable = variable, .body = body };
     }
-    try e.b.define(function, try e.b.bind(found, try e.call(m.nodes.get, &.{
-        try m.field(e, input, .nodes), try e.field(current, 0),
-    }), try e.b.term(.{
-        .match_sum = .{ .value = term, .cases = &cases },
-    })));
+    try e.b.define(function, try e.b.term(.{ .match_sum = .{ .value = term, .cases = &cases } }));
 }
 
-fn emitExecuteJump(
-    c: Execution,
-    operation: Id,
-    comptime tag: anytype,
-) Error!Id {
+fn emitExecuteLocal(c: Execution, comptime tag: anytype) Error!Id {
     const m = c.m;
     const e = c.e;
-    const maybe_value = c.maybe_value;
-    const d = c.d;
-    const input = c.input;
-    const current = c.current;
-    const control = c.control;
-    const frame = c.frame;
-    const jump = try e.call(d.jump, &.{
-        input,                                       current, control, frame, operation,
-        try e.variant(maybe_value, 0, e.unit_value),
-    });
-    if (tag == .jump) return jump;
-    const changed = try e.b.variable(m.schema);
-    return try e.b.bind(
-        changed,
-        jump,
-        try e.b.pure(
-            try e.replace(
-                try e.b.reference(changed),
-                @backingInt(machines.Field.header),
-                try e.replace(
-                    try m.field(e, try e.b.reference(changed), .header),
-                    machines.index(machines.Header, "status"),
-                    try e.literal(data.process_state.Status, .yielded),
-                ),
-            ),
-        ),
-    );
-}
-
-fn emitExecuteBranch(
-    c: Execution,
-    operation: Id,
-    comptime T: type,
-) Error!Id {
-    const m = c.m;
-    const e = c.e;
-    const value = c.value;
-    const maybe_value = c.maybe_value;
-    const d = c.d;
-    const input = c.input;
-    const current = c.current;
-    const control = c.control;
-    const frame = c.frame;
-    const condition = try e.b.variable(value);
-    const condition_bytes = try e.payload(try e.field(try e.b.reference(condition), 1), 0);
-    const choose = try defineChoose(
+    const localized = try e.b.variable(c.d.local_result);
+    const outcome = try e.b.reference(localized);
+    const settled = try settle(
         e,
-        maybe_value,
-        d,
-        input,
-        current,
-        control,
-        frame,
-        operation,
-        T,
-        condition_bytes,
+        m,
+        try e.field(outcome, 0),
+        try e.field(c.current, 0),
+        c.control,
+        try e.field(outcome, 2),
+        try e.field(outcome, 1),
     );
-    return try e.b.bind(condition, try e.call(m.frames.read, &.{
-        frame, try field(e, operation, T, "condition"),
-    }), choose);
+    const placed = if (tag != .yield_value) settled else blk: {
+        const changed = try e.b.variable(m.schema);
+        break :blk try e.b.bind(changed, settled, try e.b.pure(try e.replace(
+            try e.b.reference(changed),
+            @backingInt(machines.Field.header),
+            try e.replace(
+                try m.field(e, try e.b.reference(changed), .header),
+                machines.index(machines.Header, "status"),
+                try e.literal(data.process_state.Status, .yielded),
+            ),
+        )));
+    };
+    return e.b.bind(localized, try e.call(c.d.local, &.{
+        c.input, c.frame, try e.field(c.control, 0), c.term,
+    }), placed);
 }
 
 fn emitExecuteCall(
@@ -938,9 +1055,9 @@ fn emitExecuteCall(
     const program = c.program;
     const arguments = try e.b.variable(try projection.schema([]const g.Value, e.b));
     const computation = try e.b.variable(value);
-    const tail = try e.b.variable(e.boolean);
     const captured = try e.b.variable(m.schema);
-    const next = try field(e, operation, T, "next");
+    const exit = try edges.exit(e, program, try e.field(control, 0));
+    const tail = try field(e, exit, projection.Exit, "tail");
     const function_id = if (tag == .call) try field(
         e,
         operation,
@@ -958,17 +1075,12 @@ fn emitExecuteCall(
         control,
         frame,
         captured,
-        next,
         function_id,
         invoke,
     );
     const invoke_term = try e.b.bind(arguments, try e.call(edge.collect, &.{
         frame, try field(e, operation, T, "arguments"),
-    }), try e.b.bind(tail, try e.call(edge.tail, &.{ program, next }), try e.when(
-        try e.b.reference(tail),
-        tail_call,
-        call,
-    )));
+    }), try e.when(tail, tail_call, call));
     return if (tag == .call) invoke_term else try e.b.bind(
         computation,
         try e.call(m.frames.read, &.{ frame, try field(e, operation, T, "computation") }),
@@ -1032,7 +1144,6 @@ fn emitExecuteWithRegion(
         current,
         control,
         frame,
-        try field(e, operation, T, "next"),
     }), follow);
     follow = try e.b.bind(arguments, try e.call(edge.collect, &.{
         frame, try field(e, operation, T, "arguments"),
@@ -1042,120 +1153,6 @@ fn emitExecuteWithRegion(
     }), follow);
     const region_record = try defineRegionRecord(e, control, operation, T, graphs);
     return try e.b.bind(region, try e.call(graph.append, &.{ input, region_record }), follow);
-}
-
-fn emitExecuteSwitchVariant(
-    c: Execution,
-    operation: Id,
-    comptime T: type,
-    comptime tag: anytype,
-) Error!Id {
-    const m = c.m;
-    const e = c.e;
-    const edge = c.edge;
-    const aggregate = c.aggregate;
-    const value = c.value;
-    const maybe_value = c.maybe_value;
-    const d = c.d;
-    const input = c.input;
-    const current = c.current;
-    const control = c.control;
-    const frame = c.frame;
-    const program = c.program;
-    const aggregate_value = try e.b.variable(value);
-    const split = try e.b.variable(aggregate.split_result);
-    const changed = try e.field(try e.b.reference(split), 0);
-    const parts = try e.field(try e.b.reference(split), 1);
-    const source_slot = try field(e, operation, T, "value");
-    const cleared = try e.b.variable(m.frames.schema);
-    const clear = try clearAggregateSource(c, aggregate_value, source_slot);
-    var follow: Id = undefined;
-    if (tag == .switch_variant) {
-        follow = try switchVariantTransfer(
-            e,
-            maybe_value,
-            d,
-            current,
-            control,
-            operation,
-            T,
-            parts,
-            changed,
-            cleared,
-        );
-    } else {
-        follow = try unpackProductTransfer(
-            m,
-            e,
-            edge,
-            maybe_value,
-            d,
-            current,
-            control,
-            program,
-            operation,
-            T,
-            parts,
-            changed,
-            cleared,
-        );
-    }
-    return try e.b.bind(aggregate_value, try e.call(
-        m.frames.read,
-        &.{ frame, source_slot },
-    ), try e.b.bind(split, try e.call(aggregate.split, &.{
-        input, try e.b.reference(aggregate_value),
-    }), try e.b.bind(cleared, clear, follow)));
-}
-
-fn clearAggregateSource(c: Execution, aggregate_value: Id, source_slot: Id) Error!Id {
-    const e = c.e;
-    const m = c.m;
-    const program = c.program;
-    const frame = c.frame;
-    const copy = try e.required(try field(e, try field(
-        e,
-        program,
-        projection.Program,
-        "uses",
-    ), data.traits.Facts, "copy"), try e.field(
-        try e.b.reference(aggregate_value),
-        0,
-    ));
-    return e.when(copy, try e.b.pure(frame), try e.call(
-        m.frames.clear,
-        &.{ frame, source_slot },
-    ));
-}
-
-fn switchVariantTransfer(
-    e: Author,
-    maybe_value: Id,
-    d: Definition,
-    current: Id,
-    control: Id,
-    operation: Id,
-    comptime T: type,
-    parts: Id,
-    changed: Id,
-    cleared: Id,
-) Error!Id {
-    const transfer = try e.required(
-        try field(e, operation, T, "cases"),
-        try e.field(parts, 0),
-    );
-    return e.call(
-        d.jump,
-        &.{
-            changed,                    current,  control,
-            try e.b.reference(cleared), transfer,
-            try e.variant(
-                maybe_value,
-                1,
-                try e.required(try e.field(parts, 1), e.zero),
-            ),
-        },
-    );
 }
 
 fn emitExecuteWithRegionWrapperParameter(
@@ -1314,53 +1311,6 @@ fn returnToCleanup(
     return dispatch_result;
 }
 
-fn unpackProductTransfer(
-    m: machines.Definition,
-    e: Author,
-    edge: anytype,
-    maybe_value: Id,
-    d: Definition,
-    current: Id,
-    control: Id,
-    program: Id,
-    operation: Id,
-    comptime T: type,
-    parts: Id,
-    changed: Id,
-    cleared: Id,
-) Error!Id {
-    const transfer = try field(e, operation, T, "next");
-    const destination_block = try edges.block(e, program, try e.field(transfer, 0));
-    const destination_function = try edges.function(e, program, try field(
-        e,
-        destination_block,
-        ir.Block,
-        "function",
-    ));
-    const scoped = try e.b.variable(m.frames.schema);
-    const written = try e.b.variable(m.frames.schema);
-    const follow = try e.b.bind(
-        scoped,
-        try e.call(
-            m.frames.scope,
-            &.{
-                try e.b.reference(cleared),
-                try field(e, destination_function, ir.Function, "custody"),
-                try field(e, destination_block, ir.Block, "custody"),
-            },
-        ),
-        try e.b.bind(written, try e.call(edge.write, &.{
-            try e.b.reference(scoped),
-            try field(e, operation, T, "destinations"),
-            try e.field(parts, 1),
-        }), try e.call(d.jump, &.{
-            changed,                    current,  control,
-            try e.b.reference(written), transfer, try e.variant(maybe_value, 0, e.unit_value),
-        })),
-    );
-    return follow;
-}
-
 const Execution = struct {
     m: machines.Definition,
     e: Author,
@@ -1387,8 +1337,12 @@ fn executeTerminator(
 ) Error!Id {
     const e = c.e;
     return switch (tag) {
-        .jump, .yield_value => emitExecuteJump(c, operation, tag),
-        .branch => emitExecuteBranch(c, operation, T),
+        .jump,
+        .yield_value,
+        .branch,
+        .switch_variant,
+        .unpack_product,
+        => emitExecuteLocal(c, tag),
         .call, .apply => emitExecuteCall(c, operation, T, tag),
         .with_region => emitExecuteWithRegion(c, operation, T),
         .protect => e.call(c.d.unwind.cleanup.protect, &.{
@@ -1423,6 +1377,5 @@ fn executeTerminator(
                 c.input, try e.field(c.control, 1), try e.b.reference(returned),
             }));
         },
-        .switch_variant, .unpack_product => emitExecuteSwitchVariant(c, operation, T, tag),
     };
 }

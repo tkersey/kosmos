@@ -1,22 +1,34 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { resolve, extname, join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { nodeSessions, rewriteCases } from "./rewrite_cases.mjs";
+import { typingCases, runTypingCases } from "./typing_run.mjs";
 import { chromium, firefox } from "./browser-tools/node_modules/playwright-core/index.mjs";
-import { encodeInput, decodeOutcome, decodeRequest, encodeResult } from "../../src/embedding/index.mjs";
-const [kernelPath, fixtureTool] = process.argv.slice(2);
+import { Kernel, encodeInput, decodeOutcome, decodeRequest, encodeResult } from "../../src/embedding/index.mjs";
+const [kernelPath, fixtureTool, rewrites, typingPath] = process.argv.slice(2);
 const kernel = await readFile(kernelPath);
-const sha256 = createHash("sha256").update(kernel).digest("hex");
-const image = new Uint8Array(execFileSync(fixtureTool, ["image", "resource"]));
+const { family, cases } = await rewriteCases(kernel, fixtureTool, rewrites);
+const sha256 = family.kernel;
+const image = cases.find(fixture => fixture.name === "resource").guest;
+const meter = await Kernel.create({ bytes: kernel, expectedSha256: sha256 });
+meter.releasePrepared(meter.prepare(image));
+const idleWorking = String(meter.usage().workingLive);
+assert.ok(BigInt(idleWorking) > 0n);
+const typingRecords = await readFile(typingPath);
+const typing = await runTypingCases(meter, typingCases(new Uint8Array(typingRecords)));
+assert.equal(typing.mismatched, 0);
 const root = resolve(import.meta.dirname, "../..");
 const server = createServer(async (request, response) => {
   try {
     const path = new URL(request.url, "http://localhost").pathname;
     if (path === "/") { response.end("<!doctype html><title>Kosmos Worker conformance</title>"); return; }
     if (path === "/kernel.wasm") { response.setHeader("Content-Type", "application/wasm"); response.end(kernel); return; }
-    const file = path === "/worker.mjs" ? resolve(import.meta.dirname, "worker.mjs") :
+    if (path === "/runtime-family.json") { response.end(JSON.stringify(family)); return; }
+    if (path === "/typing-cases.bin") { response.end(typingRecords); return; }
+    const file = ["/worker.mjs", "/runtime_worker.mjs", "/rewrite_sessions.mjs", "/typing_run.mjs"].includes(path) ? resolve(import.meta.dirname, path.slice(1)) :
       /^\/src\/embedding\/[a-z-]+\.mjs$/.test(path) ? resolve(root, path.slice(1)) : null;
     if (!file) { response.writeHead(404); response.end(); return; }
     response.setHeader("Content-Type", extname(file) === ".mjs" ? "text/javascript" : "application/octet-stream");
@@ -27,9 +39,14 @@ await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const url = `http://127.0.0.1:${server.address().port}/`;
 const results = [];
 try {
+  await nodeSessions(kernel, { family, cases: cases.map(fixture => ({ ...fixture, sessions: 1 })) });
   for (const [engine, type] of [["chromium", chromium], ["firefox", firefox]]) {
-    const browser = await type.launch({ headless: true });
+    const firefoxHome = engine === "firefox" && process.platform === "darwin" ? join(tmpdir(), "kosmos-firefox-home") : null;
+    if (firefoxHome) await mkdir(firefoxHome, { recursive: true });
+    let browser;
     try {
+      const env = firefoxHome ? { ...process.env, CFFIXED_USER_HOME: firefoxHome } : undefined;
+      browser = await type.launch({ headless: true, env });
       const page = await browser.newPage();
       await page.goto(url);
       await page.evaluate(() => {
@@ -47,6 +64,14 @@ try {
         return { id, result: await window.workerCall(id, payload) };
       }, payload);
       const terminate = id => page.evaluate(id => { window.workers.get(id).terminate(); window.workers.delete(id); }, id);
+      const rewritten = {};
+      for (const fixture of cases) {
+        rewritten[fixture.name] = await page.evaluate(async fixture => {
+          const { runSessions } = await import("/rewrite_sessions.mjs");
+          return runSessions(() => new Worker("/runtime_worker.mjs", { type: "module" }), fixture);
+        }, fixture);
+      }
+      console.error(engine, "rewritten workers", JSON.stringify(rewritten));
       const rejected = await start({ op: "start", sha256: "0".repeat(64), image: Array.from(image) });
       assert.equal(rejected.result.error, "WORLD_KERNEL_IDENTITY_INVALID");
       await terminate(rejected.id);
@@ -54,7 +79,7 @@ try {
       assert.equal(first.result.error, undefined);
       const requested = decodeOutcome(new Uint8Array(first.result.output));
       assert.equal((await decodeRequest(requested.request)).semanticIdentity, "example/resource-acquire");
-      assert.equal(first.result.workingLive, "0");
+      assert.equal(first.result.workingLive, idleWorking);
       await terminate(first.id);
       const reply = await encodeResult(requested.request, Uint8Array.of(41, 0, 0, 0, 0, 0, 0, 0));
       const command = encodeInput({ image, state: new Uint8Array(first.result.state), control: "reply", value: reply });
@@ -70,14 +95,14 @@ try {
         { id: second.id, value: Array.from(await encodeResult(released.request, new Uint8Array())) });
       assert.equal(done.error, undefined);
       assert.deepEqual(decodeOutcome(new Uint8Array(done.output)).value, Uint8Array.of(42, 0, 0, 0, 0, 0, 0, 0));
-      assert.equal(done.workingLive, "0");
+      assert.equal(done.workingLive, idleWorking);
       await terminate(second.id);
       for (const name of ["retainedScope", "retainedScopeGeneral"]) {
         const program = new Uint8Array(execFileSync(fixtureTool, ["image", name]));
         const paused = await start({ op: "start", sha256, image: Array.from(program), transfer: true });
         assert.equal(paused.result.error, undefined);
         assert.equal(decodeOutcome(new Uint8Array(paused.result.output)).kind, "yielded");
-        assert.equal(paused.result.workingLive, "0");
+        assert.equal(paused.result.workingLive, idleWorking);
         await terminate(paused.id);
         const resumed = encodeInput({ image: program,
           state: new Uint8Array(paused.result.state), control: "resume_yield" });
@@ -93,7 +118,7 @@ try {
         const result = decodeOutcome(new Uint8Array(finished.result.output));
         assert.equal(result.kind, "completed");
         assert.deepEqual(result.value, Uint8Array.of(0x61, 4, 0, 0, 0, 0, 0, 0, 99, 0, 0, 0, 0, 0, 0, 0));
-        assert.equal(finished.result.workingLive, "0");
+        assert.equal(finished.result.workingLive, idleWorking);
         await terminate(finished.id);
       }
       const replayProgram = new Uint8Array(execFileSync(fixtureTool, ["image", "diagnostic-replay"]));
@@ -106,18 +131,21 @@ try {
         initialArgs: Array.from(replayInput), quantum: 47, transfer: true });
       assert.equal(interrupted.result.error, undefined);
       assert.equal(decodeOutcome(new Uint8Array(interrupted.result.output)).kind, "progressed");
-      assert.equal(interrupted.result.workingLive, "0");
+      assert.equal(interrupted.result.workingLive, idleWorking);
       await terminate(interrupted.id);
       replayInput.fill(255);
       const continued = await start({ op: "restore", sha256, image: Array.from(replayProgram),
         state: interrupted.result.state, close: true });
       assert.equal(continued.result.error, undefined);
       assert.deepEqual(new Uint8Array(continued.result.output), expectedReplay);
-      assert.equal(continued.result.workingLive, "0");
+      assert.equal(continued.result.workingLive, idleWorking);
       await terminate(continued.id);
-      results.push({ engine, version: browser.version(), workersDestroyed: 9,
-        retainedScopedComputations: 2, restoredDiagnosticReplays: 1 });
-    } finally { await browser.close(); }
+      const typed = await start({ op: "typing", sha256 });
+      assert.deepEqual(typed.result, typing);
+      await terminate(typed.id);
+      results.push({ engine, version: browser.version(), workersDestroyed: 14, rewritten,
+        retainedScopedComputations: 2, restoredDiagnosticReplays: 1, typing });
+    } finally { await browser?.close(); }
   }
 } finally { await new Promise(resolve => server.close(resolve)); }
 console.log(JSON.stringify({ check: "real browser Worker/native/fresh Worker transfer", kernelSha256: sha256, results }));

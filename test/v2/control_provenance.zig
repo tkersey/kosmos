@@ -2,7 +2,7 @@
 const std = @import("std");
 const h = @import("horos");
 const d = h.data;
-const k = @import("kosmos");
+const k = @import("hosted.zig");
 const a = std.testing.allocator;
 const p: d.activation.Program = .{
     .roots = .{ .entry = 0, .result = 0, .failure = 1 },
@@ -161,9 +161,8 @@ fn release(r: *k.Resident) void {
 test "checkpoint restore qualifies runtime bindings against capture provenance" {
     var admitted = try d.activation_ownership.analyze(a, p);
     admitted.deinit();
-    const encoded = try a.alloc(u8, try d.program_image.encodedLength(p));
+    const encoded = try d.program_image.encodeAlloc(a, d.program_image.Image.unhinted(p));
     defer a.free(encoded);
-    _ = try d.program_image.encode(a, p, encoded);
     var prepared = try k.Prepared.init(a, encoded);
     defer prepared.deinit();
     var r = try k.Resident.start(a, &prepared, &.{ 9, 0, 0, 0, 0, 0, 0, 0 });
@@ -179,7 +178,11 @@ test "checkpoint restore qualifies runtime bindings against capture provenance" 
     defer captured.deinit();
     var captured_state = try d.state_image.decodeGraph(a, captured.checkpoint.?.bytes());
     defer captured_state.deinit();
-    try d.state_admission.validateStable(a, p, captured_state.state);
+    try d.state_admission.validateStable(
+        a,
+        d.program_image.Image.unhinted(p),
+        captured_state.state,
+    );
     var continuation = try k.Resident.restore(a, &prepared, captured.checkpoint.?.bytes());
     defer release(&continuation);
     var finished = try continuation.publish(.{ .record = a }, .none, .{ .checkpoint = .receipt });
@@ -203,10 +206,7 @@ test "checkpoint restore qualifies runtime bindings against capture provenance" 
     try std.testing.expectEqual(@as(usize, 1), changed);
     const wire = try d.state_image.serialize(a, modified, .{ .allocate = a }, null);
     defer a.free(wire.bytes.?);
-    try std.testing.expectError(
-        error.InvalidOwnership,
-        k.Resident.restore(a, &prepared, wire.bytes.?),
-    );
+    try k.expectOwnershipRefusal(k.Resident.restore(a, &prepared, wire.bytes.?));
 }
 
 fn effectFreeHelperFixture(allocator: std.mem.Allocator) !d.activation.Program {
@@ -258,8 +258,7 @@ test "effect-free yielding helper preserves an excluded caller capture on restor
         return err;
     };
     admitted.deinit();
-    const encoded = try alloc.alloc(u8, try d.program_image.encodedLength(program));
-    _ = try d.program_image.encode(alloc, program, encoded);
+    const encoded = try d.program_image.encodeAlloc(alloc, d.program_image.Image.unhinted(program));
     var prepared = try k.Prepared.init(a, encoded);
     defer prepared.deinit();
     const expected = [_]u8{ 9, 0, 0, 0, 0, 0, 0, 0 };
@@ -289,7 +288,11 @@ test "effect-free yielding helper preserves an excluded caller capture on restor
     );
     defer uninterrupted.deinit();
     try std.testing.expectEqualSlices(u8, &expected, uninterrupted.outcome.record.record.completed);
-    d.state_admission.validateStable(a, program, state.state) catch |err| {
+    d.state_admission.validateStable(
+        a,
+        d.program_image.Image.unhinted(program),
+        state.state,
+    ) catch |err| {
         std.debug.print("effect-free checkpoint rejected {t}\n", .{err});
         return err;
     };
@@ -386,8 +389,7 @@ test "effect-free cleanup yielded with returned capability remains restorable" {
         return err;
     };
     admitted.deinit();
-    const encoded = try alloc.alloc(u8, try d.program_image.encodedLength(program));
-    _ = try d.program_image.encode(alloc, program, encoded);
+    const encoded = try d.program_image.encodeAlloc(alloc, d.program_image.Image.unhinted(program));
     var prepared = try k.Prepared.init(a, encoded);
     defer prepared.deinit();
     const expected = [_]u8{ 9, 0, 0, 0, 0, 0, 0, 0 };
@@ -423,7 +425,11 @@ test "effect-free cleanup yielded with returned capability remains restorable" {
     );
     defer uninterrupted.deinit();
     try std.testing.expectEqualSlices(u8, &expected, uninterrupted.outcome.record.record.completed);
-    d.state_admission.validateStable(a, program, state.state) catch |err| {
+    d.state_admission.validateStable(
+        a,
+        d.program_image.Image.unhinted(program),
+        state.state,
+    ) catch |err| {
         std.debug.print("cleanup checkpoint rejected {t}\n", .{err});
         return err;
     };
@@ -457,8 +463,10 @@ test "cleanup suspension summaries preserve checkpoint completion and cancellati
             blocks[0].terminator.handle.handler = 0;
             program.blocks = blocks;
         }
-        const bytes = try alloc.alloc(u8, try d.program_image.encodedLength(program));
-        _ = try d.program_image.encode(alloc, program, bytes);
+        const bytes = try d.program_image.encodeAlloc(
+            alloc,
+            d.program_image.Image.unhinted(program),
+        );
         var prepared = try k.Prepared.init(a, bytes);
         defer prepared.deinit();
         const expected = [_]u8{ 9, 0, 0, 0, 0, 0, 0, 0 };
@@ -556,9 +564,8 @@ test "unused capability inside a shallow token does not invent disposal capture"
     const module = try retainedTokenCapabilityFixture(&builder);
     var compiled = try h.program.compile(a, module);
     defer compiled.deinit();
-    const bytes = try a.alloc(u8, try d.program_image.encodedLength(compiled.program));
+    const bytes = try compiled.encode(a);
     defer a.free(bytes);
-    _ = try compiled.encode(a, bytes);
     var prepared = try k.Prepared.init(a, bytes);
     defer prepared.deinit();
     var resident = try k.Resident.start(a, &prepared, &.{});

@@ -1111,8 +1111,10 @@ after=$(( (step_limit + kill_after) + (60 + 10) ))
     fail "cache work may take $before s before the checks and $after s after them, not the documented 245 s and 91 s"
 grep -Fq '70 + 21 + (21 + 21) + 21 + 70 + 21 = 245 s' "$tools/../docs/verification.md" ||
     fail "docs/verification.md does not state the 245 s bound"
-(( job_minutes == 20 && job_minutes * 60 - before - after >= 600 )) ||
-    fail "the ${job_minutes}-minute job limit can stop a lane whose other steps fit the 600 s gate"
+budget_seconds=$(sed -n 's/^ *test "\$elapsed" -le \([0-9]*\)$/\1/p' "$workflow")
+(( budget_seconds > 0 )) || fail "the runtime budget gate states no budget"
+(( job_minutes == 26 && job_minutes * 60 - before - after >= budget_seconds )) ||
+    fail "the ${job_minutes}-minute job limit can stop a lane whose other steps fit the ${budget_seconds} s gate"
 if ! grep -Fq "grep -m 1 '^model name' /proc/cpuinfo || printf '::warning::" "$workflow" ||
     ! grep -Fq "if ! cpu=\$(bash tools/zig-cache.sh host-cpu < /proc/cpuinfo); then" "$workflow" ||
     ! grep -Fxq '            cpu=baseline' "$workflow"; then
@@ -1332,14 +1334,15 @@ expect_budget() {
             fail "$case lacks: $expected ($(tr '\n' '|' < "$scratch/budget.out"))"
     fi
 }
-expect_budget "$(budget success 300 sessions=297 native=296)" pass 'a full run within 600 s'
+expect_budget "$(budget success 300 sessions=297 native=296)" pass 'a full run within the budget'
 grep -Eq '^Runtime qualification before budget gate: 30[0-9]s ' "$scratch/budget-summary" ||
     fail "the budget gate measured other than the attempt's start: $(< "$scratch/budget-summary")"
 expect_budget "$(budget success 6 sessions=900 native=4)" "$rerun_all" 'a rerun of only the failed lanes'
 expect_budget "$(budget success 6 sessions=900 native=880)" "$rerun_all" 'a rerun of only the budget gate'
 expect_budget "$(budget success 6)" "$rerun_all" 'an attempt listing no lane'
-expect_budget "$(budget success 700 sessions=697 native=696)" 'Runtime qualification before budget gate: 70' \
-    'a full run past 600 s'
+past=$(( budget_seconds + 100 ))
+expect_budget "$(budget success "$past" sessions=$(( past - 3 )) native=$(( past - 4 )))" \
+    "Runtime qualification before budget gate: $(( past / 10 ))" 'a full run past the budget'
 expect_budget "$(budget failure 300 sessions=297 native=296)" '' 'a failed lane'
 
 scenario=zig-pairs

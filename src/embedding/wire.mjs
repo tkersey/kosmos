@@ -2,6 +2,7 @@ import { isUint8Array } from "./errors.mjs";
 export const MAX_U64 = (1n << 64n) - 1n;
 export const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const encoder = new TextEncoder();
+const frameHeaderBytes = 20;
 const bufferGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "buffer").get;
 const lengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteLength").get;
 const sharedLength = typeof SharedArrayBuffer === "undefined" ? null : Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get;
@@ -39,7 +40,7 @@ export function concat(...parts) {
 export function field(bytes) { return concat(natural(bytes.length), bytes); }
 export function frame(family, payload) {
   if (!/^ABL_(BPI|PST|PKI|PKO|ERQ|ERS)3$/.test(family)) throw new Error("InvalidFamily");
-  const header = new Uint8Array(20);
+  const header = new Uint8Array(frameHeaderBytes);
   header.set(encoder.encode(family));
   const view = new DataView(header.buffer);
   view.setUint16(8, 3, true);
@@ -47,22 +48,24 @@ export function frame(family, payload) {
   return concat(header, payload);
 }
 export function body(family, input) {
-  const bytes = copyBytes(input);
-  if (bytes.length < 20) throw new Error("Truncated");
-  const view = new DataView(bytes.buffer);
+  return frameView(family, copyBytes(input));
+}
+export function frameView(family, bytes) {
+  if (bytes.length < frameHeaderBytes) throw new Error("Truncated");
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (UTF8.decode(bytes.subarray(0, 8)) !== family) throw new Error("InvalidFamily");
   if (view.getUint16(8, true) !== 3) throw new Error("UnsupportedVersion");
   if (view.getUint16(10, true) !== 0) throw new Error("InvalidFlags");
-  if (view.getBigUint64(12, true) !== BigInt(bytes.length - 20)) throw new Error("InvalidLength");
-  return bytes.subarray(20);
+  if (view.getBigUint64(12, true) !== BigInt(bytes.length - frameHeaderBytes)) throw new Error("InvalidLength");
+  return bytes.subarray(frameHeaderBytes);
 }
 export class Reader {
   constructor(bytes) { this.bytes = copyBytes(bytes); this.position = 0; }
   take(n) {
     if (!Number.isSafeInteger(n) || n < 0 || n > this.bytes.length - this.position) throw new Error("Truncated");
-    const result = this.bytes.slice(this.position, this.position + n);
+    const result = this.bytes.subarray(this.position, this.position + n);
     this.position += n;
-    return result;
+    return result.slice();
   }
   natural() {
     let value = 0n;

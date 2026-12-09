@@ -15,7 +15,7 @@ const Input = struct {
     slot: u64,
     value: data.graph.Value,
     clear: u64,
-    live: []const u64,
+    dead: []const u64,
 };
 const Result = struct { changed: Activation, original: Activation };
 
@@ -30,8 +30,8 @@ test "portable frames preserve sparse bindings and lexical owner order" {
     for (sparse_cases) |case| {
         const input_value: Input = .{ .frame = sparse_initial, .scopes = &.{
             .{}, .{ .parent = 0 }, .{ .parent = 1 }, .{ .parent = 0 }, .{ .parent = 3 },
-        }, .target = case.target, .slot = 5, .value = case.value, .clear = 3, .live = &.{
-            1, 5, 9, 7777,
+        }, .target = case.target, .slot = 5, .value = case.value, .clear = 3, .dead = &.{
+            8, 7777,
         } };
         const bytes = try projection.encode(Input, a, input_value);
         defer a.free(bytes);
@@ -99,7 +99,8 @@ test "portable scalar frames reconstruct retained bits with one representation p
         try std.testing.expect(result == .completed);
         var decoded = try projection.decode(Output, a, try restored.bytes(&result.completed));
         defer decoded.deinit();
-        try std.testing.expect(decoded.value.valid and !decoded.value.duplicate_valid);
+        try std.testing.expect(decoded.value.valid);
+        try std.testing.expect(!decoded.value.oversized_valid and !decoded.value.narrow_valid);
         try std.testing.expectEqual(input, decoded.value.bits);
         try std.testing.expectEqualDeep(initial, decoded.value.original);
         const expected: Activation = .{
@@ -145,7 +146,7 @@ fn prepareSparseFrames() !base.Prepared {
     }));
     body = try b.bind(original, try e.call(d.to_public, &.{try b.reference(saved)}), body);
     body = try b.bind(projected, try e.call(d.to_public, &.{try b.reference(pruned)}), body);
-    body = try b.bind(pruned, try e.call(d.prune, &.{
+    body = try b.bind(pruned, try e.call(d.drop, &.{
         try b.reference(cleared), try e.field(input, 6),
     }), body);
     body = try b.bind(cleared, try e.call(d.clear, &.{
@@ -181,8 +182,8 @@ fn prepareScalarFrames() !base.Prepared {
     const generic = try b.variable(d.schema);
     const bits = try b.variable(e.integer);
     const valid = try b.variable(e.boolean);
-    const duplicate_valid = try b.variable(e.boolean);
-    const duplicate = try b.variable(d.slots.tree);
+    const oversized_valid = try b.variable(e.boolean);
+    const narrow_valid = try b.variable(e.boolean);
     const projected = try b.variable(d.public);
     const overwritten = try b.variable(d.public);
     const saved = try b.variable(d.public);
@@ -198,7 +199,8 @@ fn prepareScalarFrames() !base.Prepared {
         try b.reference(saved),
         try b.reference(bits),
         try b.reference(valid),
-        try b.reference(duplicate_valid),
+        try b.reference(oversized_valid),
+        try b.reference(narrow_valid),
     }));
     body = try b.bind(saved, try e.call(d.to_public, &.{try b.reference(original)}), body);
     body = try b.bind(overwritten, try e.call(d.to_public, &.{try b.reference(generic)}), body);
@@ -206,22 +208,19 @@ fn prepareScalarFrames() !base.Prepared {
     body = try b.bind(generic, try e.call(d.write, &.{
         try b.reference(pruned), slot, generic_value,
     }), body);
-    body = try b.bind(duplicate_valid, try e.call(d.valid, &.{try e.replace(
+    const width = try b.constant(u64, frames.block_slots);
+    body = try b.bind(narrow_valid, try e.call(d.valid, &.{
+        try b.reference(pruned), try b.constant(u64, 5),
+    }), body);
+    body = try b.bind(oversized_valid, try e.call(d.valid, &.{ try e.replace(
         try b.reference(pruned),
-        2,
-        try b.reference(duplicate),
-    )}), body);
-    body = try b.bind(duplicate, try b.pure(try duplicateSlots(
-        e,
-        d,
-        slot,
-        generic_value,
-        scalar_value,
-    )), body);
-    body = try b.bind(valid, try e.call(d.valid, &.{try b.reference(pruned)}), body);
+        @backingInt(frames.Field.bindings),
+        try e.literal([]const []const frames.Slot, &.{&oversized_block}),
+    ), try b.constant(u64, 1000) }), body);
+    body = try b.bind(valid, try e.call(d.valid, &.{ try b.reference(pruned), width }), body);
     body = try b.bind(bits, try e.call(d.read_raw, &.{ try b.reference(pruned), slot }), body);
-    body = try b.bind(pruned, try e.call(d.prune, &.{
-        try b.reference(written), try e.literal([]const u64, &.{ 1, 5 }),
+    body = try b.bind(pruned, try e.call(d.drop, &.{
+        try b.reference(written), try e.literal([]const u64, &.{9}),
     }), try b.term(.{ .yield_then = body }));
     body = try b.bind(written, try e.call(d.write_raw, &.{
         try b.reference(original), slot, scalar_value,
@@ -241,8 +240,11 @@ const Output = struct {
     original: Activation,
     bits: u64,
     valid: bool,
-    duplicate_valid: bool,
+    oversized_valid: bool,
+    narrow_valid: bool,
 };
+
+const oversized_block: [frames.block_slots + 1]frames.Slot = @splat(.absent);
 
 const frame_scalar: data.graph.Value = .{ .schema = 1, .body = .{ .scalar = @splat(0) } };
 
@@ -285,22 +287,6 @@ const sparse_cases = [_]struct {
     } },
     .{ .target = 2, .value = frame_scalar, .owners = &.{.{ .scope = 0, .slot = 1 }} },
 };
-
-fn duplicateSlots(
-    e: Author,
-    d: frames.Definition,
-    slot: data.program.Id,
-    generic_value: data.program.Id,
-    scalar_value: data.program.Id,
-) !data.program.Id {
-    const leaf = try e.variant(d.slots.tree, 1, try e.tuple(d.slots.entry, &.{
-        slot, try e.variant(d.slot, 0, generic_value),
-    }));
-    const raw = try e.variant(d.slots.tree, 1, try e.tuple(d.slots.entry, &.{
-        slot, try e.variant(d.slot, 1, scalar_value),
-    }));
-    return e.variant(d.slots.tree, 2, try e.tuple(d.slots.branch, &.{ e.one, leaf, raw }));
-}
 
 const references = @import("references.zig");
 const Id = data.program.Id;
@@ -393,17 +379,105 @@ fn prepareReferenceDriver(c: ReferenceDriver) !ReferencePrepared {
     return .{ .core = core, .conversions = try conversions.toOwnedSlice(a) };
 }
 
+fn installSlots(e: Author, d: frames.Definition) !Id {
+    const b = e.b;
+    const entries = try projection.schema([]const SlotEntry, b);
+    const install = try b.declare(&.{ entries, e.integer, d.schema }, d.schema, &.{}, &.{});
+    const list = try e.param(install, 0);
+    const index = try e.param(install, 1);
+    const frame = try e.param(install, 2);
+    const entry = try e.required(list, index);
+    const key = try e.field(entry, 0);
+    const absent = try b.variable(e.unit);
+    const value = try b.variable(try projection.schema(data.graph.Value, b));
+    const raw = try b.variable(try projection.schema(frames.Scalar, b));
+    const written = try b.variable(d.schema);
+    const after = try e.binary(.integer_add, index, e.one);
+    const next = try e.call(install, &.{ list, after, try b.reference(written) });
+    const visit = try b.term(.{ .match_sum = .{ .value = try e.field(entry, 1), .cases = &.{
+        .{ .variable = absent, .body = try e.call(install, &.{ list, after, frame }) },
+        .{ .variable = value, .body = try b.bind(written, try e.call(d.write, &.{
+            frame, key, try b.reference(value),
+        }), next) },
+        .{ .variable = raw, .body = try b.bind(written, try e.call(d.write_raw, &.{
+            frame, key, try b.reference(raw),
+        }), next) },
+    } } });
+    try b.define(install, try e.when(
+        try e.binary(.less, index, try b.primitive(e.integer, .sequence_length, &.{list}, 0)),
+        visit,
+        try b.pure(frame),
+    ));
+    return install;
+}
+
+fn observedSlots(e: Author, d: frames.Definition) !Id {
+    const b = e.b;
+    const entries = try projection.schema([]const SlotEntry, b);
+    const entry = try projection.schema(SlotEntry, b);
+    const observe = try b.declare(&.{
+        d.blocks, e.integer, e.integer, entries,
+    }, entries, &.{}, &.{});
+    const blocks = try e.param(observe, 0);
+    const index = try e.param(observe, 1);
+    const offset = try e.param(observe, 2);
+    const prior = try e.param(observe, 3);
+    const length = struct {
+        fn of(author: Author, sequence: Id) !Id {
+            return author.b.primitive(author.integer, .sequence_length, &.{sequence}, 0);
+        }
+    };
+    const block = try e.required(blocks, index);
+    const slot = try e.required(block, offset);
+    const key = try e.binary(.integer_add, try e.binary(
+        .integer_mul,
+        index,
+        try b.constant(u64, frames.block_slots),
+    ), offset);
+    const after = try e.binary(.integer_add, offset, e.one);
+    const kept = try b.primitive(entries, .sequence_append, &.{
+        prior, try e.tuple(entry, &.{ key, slot }),
+    }, 0);
+    const tag = try b.primitive(e.integer, .variant_tag, &.{slot}, 0);
+    const within = try e.when(
+        try e.binary(.equal, tag, e.zero),
+        try e.call(observe, &.{ blocks, index, after, prior }),
+        try e.call(observe, &.{ blocks, index, after, kept }),
+    );
+    const advance = try e.call(observe, &.{
+        blocks, try e.binary(.integer_add, index, e.one), e.zero, prior,
+    });
+    try b.define(observe, try e.when(
+        try e.binary(.less, index, try length.of(e, blocks)),
+        try e.when(try e.binary(.less, offset, try length.of(e, block)), within, advance),
+        try b.pure(prior),
+    ));
+    return observe;
+}
+
 fn referenceConstruction(c: ReferenceDriver, tail: Id) !Id {
     const e = c.e;
     const b = e.b;
-    const slots = try b.variable(c.d.slots.tree);
+    const written = try b.variable(c.d.schema);
     const frame = try e.tuple(c.d.schema, &.{
-        try b.constant(u64, 7), try b.constant(u64, 7),
-        try b.reference(slots), try e.field(c.input, 3),
+        try b.constant(u64, 7),
+        try b.constant(u64, 7),
+        try e.field(try b.reference(written), @backingInt(frames.Field.bindings)),
+        try e.field(c.input, 3),
+        try e.field(try b.reference(written), @backingInt(frames.Field.masks)),
+        try e.field(try b.reference(written), @backingInt(frames.Field.summary)),
     });
     var body = try b.bind(c.saved, try b.pure(frame), tail);
-    body = try b.bind(slots, try e.call(c.d.slots.from_sequence, &.{
-        try e.field(c.input, 0),
+    body = try b.bind(written, try e.call(try installSlots(e, c.d), &.{
+        try e.field(c.input, 0), e.zero,
+        try e.tuple(c.d.schema, &.{
+            try b.constant(u64, 7),
+            try b.constant(u64, 7),
+            try e.literal([]const []const frames.Slot, &.{}),
+            try e.literal([]const data.process_state.Owner, &.{}),
+            try e.literal([]const u64, &.{}),
+            try e.literal([]const u64, &.{}),
+        }),
     }), body);
     body = try b.bind(c.mapping, try e.call(c.refs.map.from_sequence, &.{
         try e.field(c.input, 1),
@@ -449,17 +523,20 @@ fn referenceObservations(c: ReferenceDriver, output: Id) !Id {
     const walked = try b.variable(c.refs.refs.sequence);
     const changed = try b.variable(c.d.public);
     const original = try b.variable(c.d.public);
-    const slots = try b.variable(c.d.slots.entries);
-    const original_slots = try b.variable(c.d.slots.entries);
+    const entries = try projection.schema([]const SlotEntry, b);
+    const slots = try b.variable(entries);
+    const original_slots = try b.variable(entries);
+    const observe = try observedSlots(e, c.d);
+    const empty = try e.literal([]const SlotEntry, &.{});
     var body = try b.pure(try e.tuple(output, &.{
         try b.reference(walked), try b.reference(changed),        try b.reference(original),
         try b.reference(slots),  try b.reference(original_slots),
     }));
-    body = try b.bind(original_slots, try e.call(c.d.slots.to_sequence, &.{
-        try e.field(try b.reference(c.saved), 2),
+    body = try b.bind(original_slots, try e.call(observe, &.{
+        try e.field(try b.reference(c.saved), 2), e.zero, e.zero, empty,
     }), body);
-    body = try b.bind(slots, try e.call(c.d.slots.to_sequence, &.{
-        try e.field(try b.reference(c.rebased), 2),
+    body = try b.bind(slots, try e.call(observe, &.{
+        try e.field(try b.reference(c.rebased), 2), e.zero, e.zero, empty,
     }), body);
     body = try b.bind(original, try e.call(c.d.to_public, &.{try b.reference(c.saved)}), body);
     body = try b.bind(changed, try e.call(c.d.to_public, &.{try b.reference(c.rebased)}), body);
@@ -509,8 +586,8 @@ fn runReferenceFrames(prepared: *ReferencePrepared, input: ReferenceInput) !Refe
 
 const raw_reference_slots = [_]SlotEntry{
     .{ .key = 0, .value = .{ .scalar = .{ .schema = 7, .bits = 0 } } },
-    .{ .key = 1 << 63, .value = .{ .scalar = .{ .schema = 7, .bits = 0xfedcba9876543210 } } },
-    .{ .key = std.math.maxInt(u64), .value = .{ .scalar = .{
+    .{ .key = 17, .value = .{ .scalar = .{ .schema = 7, .bits = 0xfedcba9876543210 } } },
+    .{ .key = 255, .value = .{ .scalar = .{
         .schema = 7,
         .bits = std.math.maxInt(u64),
     } } },
@@ -522,7 +599,7 @@ const mixed_reference_slots = [_]SlotEntry{
     .{ .key = 5, .value = .{ .value = .{ .schema = 7, .body = .{ .reference = .{ .id = 7 } } } } },
     .{ .key = 7, .value = .{ .value = owned(8) } },
     .{ .key = 9, .value = .{ .value = owned(9) } },
-    .{ .key = 1 << 63, .value = .{ .value = .{
+    .{ .key = 200, .value = .{ .value = .{
         .schema = 7,
         .body = .{ .reference = .{ .id = 7 } },
     } } },
@@ -544,7 +621,7 @@ fn mappedReference(id: u64, mapping: []const MappingEntry) u64 {
 fn expectedReferenceSlot(slot: frames.Slot, mapping: []const MappingEntry) frames.Slot {
     var result = slot;
     switch (result) {
-        .scalar => {},
+        .absent, .scalar => {},
         .value => |*value| switch (value.body) {
             .scalar, .blob => {},
             .reference => |*node| node.id = mappedReference(node.id, mapping),
@@ -682,7 +759,7 @@ test "value rebase changes exactly mapped node ids in each graph value variant" 
 fn measuredReferenceSlots(width: usize, reference_count: usize) ![]SlotEntry {
     const slots = try a.alloc(SlotEntry, width);
     for (slots, 0..) |*slot, i| slot.* = .{
-        .key = @as(u64, @intCast(i)) * 1024,
+        .key = @as(u64, @intCast(i)) * 3,
         .value = if (i < reference_count)
             .{ .value = .{ .schema = 7, .body = .{ .reference = .{
                 .id = 7 + @as(u64, @intCast(i % 2)),
@@ -736,4 +813,429 @@ test "direct frame traversal reduces base work across scalar widths and referenc
             },
         );
     }
+}
+
+const BoundaryInput = struct {
+    frame: Activation,
+    cleared: u64,
+    raw_slot: u64,
+    raw: frames.Scalar,
+    width: u64,
+};
+const BoundaryOutput = struct {
+    roundtrip: Activation,
+    changed: Activation,
+    bits: u64,
+    valid: bool,
+    narrow: bool,
+};
+
+fn prepareBoundaries() !base.Prepared {
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const d = try frames.define(&b);
+    const output = try projection.schema(BoundaryOutput, &b);
+    const entry = try b.declare(&.{try projection.schema(BoundaryInput, &b)}, output, &.{}, &.{});
+    const input = try e.param(entry, 0);
+    const saved = try b.variable(d.schema);
+    const cleared = try b.variable(d.schema);
+    const written = try b.variable(d.schema);
+    const roundtrip = try b.variable(d.public);
+    const changed = try b.variable(d.public);
+    const bits = try b.variable(e.integer);
+    const valid = try b.variable(e.boolean);
+    const narrow = try b.variable(e.boolean);
+    const width = try e.field(input, 4);
+    var body = try b.pure(try e.tuple(output, &.{
+        try b.reference(roundtrip), try b.reference(changed), try b.reference(bits),
+        try b.reference(valid),     try b.reference(narrow),
+    }));
+    body = try b.bind(narrow, try e.call(d.valid, &.{
+        try b.reference(written), try e.binary(.integer_sub, width, e.one),
+    }), body);
+    body = try b.bind(valid, try e.call(d.valid, &.{ try b.reference(written), width }), body);
+    body = try b.bind(bits, try e.call(d.read_raw, &.{
+        try b.reference(written), try e.field(input, 2),
+    }), body);
+    body = try b.bind(changed, try e.call(d.to_public, &.{try b.reference(written)}), body);
+    body = try b.bind(written, try e.call(d.write_raw, &.{
+        try b.reference(cleared), try e.field(input, 2), try e.field(input, 3),
+    }), body);
+    body = try b.bind(cleared, try e.call(d.clear, &.{
+        try b.reference(saved), try e.field(input, 1),
+    }), body);
+    body = try b.bind(roundtrip, try e.call(d.to_public, &.{try b.reference(saved)}), body);
+    const hydrated = try e.call(d.from_public, &.{try e.field(input, 0)});
+    try b.define(entry, try b.bind(saved, hydrated, body));
+    return support.prepare(b.module(entry, e.unit));
+}
+
+fn boundaryBinding(slot: u64) data.process_state.Binding {
+    const value: data.graph.Value = .{ .schema = 1, .body = .{ .scalar = std.mem.toBytes(slot) } };
+    return .{ .slot = slot, .value = value };
+}
+
+fn expectBoundaries(
+    prepared: *base.Prepared,
+    slots: []const u64,
+    cleared: u64,
+    raw_slot: u64,
+    width: u64,
+) !void {
+    var bindings: [8]data.process_state.Binding = undefined;
+    for (slots, 0..) |slot, i| bindings[i] = boundaryBinding(slot);
+    const frame: Activation = .{
+        .position = 3,
+        .scope = 0,
+        .bindings = bindings[0..slots.len],
+        .owners = &.{},
+    };
+    const raw: frames.Scalar = .{ .schema = 2, .bits = 0xfedcba9876543210 };
+    const bytes = try projection.encode(BoundaryInput, a, .{
+        .frame = frame,
+        .cleared = cleared,
+        .raw_slot = raw_slot,
+        .raw = raw,
+        .width = width,
+    });
+    defer a.free(bytes);
+    var session = try base.Session.start(a, prepared, bytes, .{});
+    defer session.deinit();
+    const outcome = try session.run(null);
+    try std.testing.expect(outcome == .completed);
+    var result = try projection.decode(BoundaryOutput, a, try session.bytes(&outcome.completed));
+    defer result.deinit();
+    try std.testing.expectEqualDeep(frame, result.value.roundtrip);
+    var expected: [9]data.process_state.Binding = undefined;
+    var count: usize = 0;
+    var placed = false;
+    for (slots) |slot| {
+        if (!placed and raw_slot < slot) {
+            expected[count] = .{ .slot = raw_slot, .value = .{
+                .schema = raw.schema,
+                .body = .{ .scalar = std.mem.toBytes(raw.bits) },
+            } };
+            count += 1;
+            placed = true;
+        }
+        if (slot == cleared or slot == raw_slot) continue;
+        expected[count] = boundaryBinding(slot);
+        count += 1;
+    }
+    if (!placed) {
+        expected[count] = .{ .slot = raw_slot, .value = .{
+            .schema = raw.schema,
+            .body = .{ .scalar = std.mem.toBytes(raw.bits) },
+        } };
+        count += 1;
+    }
+    try std.testing.expectEqualDeep(expected[0..count], result.value.changed.bindings);
+    try std.testing.expectEqual(raw.bits, result.value.bits);
+    try std.testing.expect(result.value.valid and !result.value.narrow);
+}
+
+test "block frames keep bindings across block boundaries, a single high slot and the empty frame" {
+    var prepared = try prepareBoundaries();
+    defer prepared.deinit();
+    try expectBoundaries(&prepared, &.{ 15, 16, 17, 255, 256 }, 16, 31, 257);
+    try expectBoundaries(&prepared, &.{ 15, 16, 17, 255, 256 }, 255, 15, 257);
+    try expectBoundaries(&prepared, &.{1000}, 5, 0, 1001);
+    try expectBoundaries(&prepared, &.{1000}, 1000, 1000, 1001);
+    try expectBoundaries(&prepared, &.{}, 0, 17, 18);
+    try expectBoundaries(&prepared, &.{ 0, 16 }, 0, 256, 257);
+    try expectBoundaries(&prepared, &.{ 0, 16 }, 0, 32, 33);
+    try expectBoundaries(&prepared, &.{1023}, 1023, 1024, 1025);
+    try expectBoundaries(&prepared, &.{0}, 5, 2000, 2001);
+    try expectBoundaries(&prepared, &.{ 600, 8000 }, 600, 5, 8001);
+    try expectBoundaries(&prepared, &.{ 0, 8000 }, 0, 600, 8001);
+    try expectBoundaries(&prepared, &.{ 5, 600, 8000 }, 600, 601, 8001);
+    try expectBoundaries(&prepared, &.{ 5, 511, 512, 8000 }, 511, 7, 8001);
+}
+
+fn prepareAliases() !base.Prepared {
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const d = try frames.define(&b);
+    const Query = struct { frame: Activation, raw_slot: u64, blob: u64 };
+    const entry = try b.declare(&.{try projection.schema(Query, &b)}, e.boolean, &.{}, &.{});
+    const input = try e.param(entry, 0);
+    const saved = try b.variable(d.schema);
+    const written = try b.variable(d.schema);
+    const raw = try e.tuple(try projection.schema(frames.Scalar, &b), &.{
+        e.one, try e.field(input, 2),
+    });
+    try b.define(entry, try b.bind(saved, try e.call(d.from_public, &.{
+        try e.field(input, 0),
+    }), try b.bind(written, try e.call(d.write_raw, &.{
+        try b.reference(saved), try e.field(input, 1), raw,
+    }), try e.call(d.aliases, &.{ try b.reference(written), try e.field(input, 2) }))));
+    return support.prepare(b.module(entry, e.unit));
+}
+
+test "block frames find a blob alias in any block and ignore raw scalar bits" {
+    var prepared = try prepareAliases();
+    defer prepared.deinit();
+    const blob: data.graph.Value = .{ .schema = 3, .body = .{ .blob = .{ .id = 7 } } };
+    const bindings = [_]data.process_state.Binding{
+        .{ .slot = 3, .value = .{ .schema = 4, .body = .{ .reference = .{ .id = 7 } } } },
+        .{ .slot = 33, .value = blob },
+    };
+    const Query = struct { frame: Activation, raw_slot: u64, blob: u64 };
+    for ([_]struct { blob: u64, found: bool }{
+        .{ .blob = 7, .found = true },
+        .{ .blob = 8, .found = false },
+    }) |case| {
+        const bytes = try projection.encode(Query, a, .{
+            .frame = .{ .position = 0, .scope = 0, .bindings = &bindings, .owners = &.{} },
+            .raw_slot = 20,
+            .blob = case.blob,
+        });
+        defer a.free(bytes);
+        var session = try base.Session.start(a, &prepared, bytes, .{});
+        defer session.deinit();
+        const outcome = try session.run(null);
+        try std.testing.expect(outcome == .completed);
+        var found = try projection.decode(bool, a, try session.bytes(&outcome.completed));
+        defer found.deinit();
+        try std.testing.expectEqual(case.found, found.value);
+    }
+}
+
+const ProjectionCost = struct { hydrate: u64, project: u64 };
+
+fn prepareProjectionCost() !base.Prepared {
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const d = try frames.define(&b);
+    const entry = try b.declare(&.{d.public}, d.public, &.{}, &.{});
+    const saved = try b.variable(d.schema);
+    const projected = try e.call(d.to_public, &.{try b.reference(saved)});
+    try b.define(entry, try b.bind(saved, try e.call(d.from_public, &.{
+        try e.param(entry, 0),
+    }), try b.term(.{ .yield_then = projected })));
+    return support.prepare(b.module(entry, e.unit));
+}
+
+fn projectionCost(prepared: *base.Prepared, slots: []const u64) !ProjectionCost {
+    var bindings: [16]data.process_state.Binding = undefined;
+    for (slots, 0..) |slot, i| bindings[i] = .{ .slot = slot, .value = .{
+        .schema = 1,
+        .body = .{ .scalar = std.mem.toBytes(slot) },
+    } };
+    const frame: Activation = .{
+        .position = 0,
+        .scope = 0,
+        .bindings = bindings[0..slots.len],
+        .owners = &.{},
+    };
+    const bytes = try projection.encode(Activation, a, frame);
+    defer a.free(bytes);
+    var session = try base.Session.start(a, prepared, bytes, .{});
+    defer session.deinit();
+    try std.testing.expect(try session.run(null) == .yielded);
+    const hydrated = session.transitions;
+    try session.resumeYield();
+    const outcome = try session.run(null);
+    try std.testing.expect(outcome == .completed);
+    var result = try projection.decode(Activation, a, try session.bytes(&outcome.completed));
+    defer result.deinit();
+    try std.testing.expectEqualDeep(frame, result.value);
+    return .{ .hydrate = hydrated, .project = session.transitions - hydrated };
+}
+
+const parent_projections = [_]struct { slots: []const u64, transitions: u64 }{
+    .{ .slots = &.{}, .transitions = 20 },
+    .{ .slots = &.{ 0, 1, 2 }, .transitions = 159 },
+    .{ .slots = &.{ 0, 240, 478 }, .transitions = 159 },
+    .{ .slots = &.{478}, .transitions = 52 },
+    .{ .slots = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 }, .transitions = 917 },
+    .{ .slots = &.{ 15, 16, 17, 255, 256 }, .transitions = 284 },
+    .{ .slots = &.{1024}, .transitions = 52 },
+    .{ .slots = &.{1502}, .transitions = 52 },
+    .{ .slots = &.{2047}, .transitions = 52 },
+    .{ .slots = &.{2048}, .transitions = 52 },
+    .{ .slots = &.{4095}, .transitions = 52 },
+    .{ .slots = &.{8191}, .transitions = 52 },
+    .{ .slots = &.{ 0, 5000 }, .transitions = 109 },
+    .{ .slots = &.{ 0, 1502 }, .transitions = 109 },
+    .{ .slots = &.{ 1502, 1503 }, .transitions = 109 },
+    .{ .slots = &.{ 0, 1024, 2048 }, .transitions = 159 },
+    .{ .slots = &.{ 600, 8000 }, .transitions = 109 },
+    .{ .slots = &.{ 0, 512, 1024, 1536, 2048, 2560, 3072, 3584 }, .transitions = 495 },
+};
+
+test "projection transitions follow bound slots, not the highest bound slot" {
+    var prepared = try prepareProjectionCost();
+    defer prepared.deinit();
+    for (parent_projections) |case| {
+        const cost = try projectionCost(&prepared, case.slots);
+        try std.testing.expect(cost.project <= case.transitions);
+    }
+    const near = try projectionCost(&prepared, &.{ 0, 16, 46 });
+    const far = try projectionCost(&prepared, &.{ 0, 240, 478 });
+    try std.testing.expectEqual(near.project, far.project);
+    const low = try projectionCost(&prepared, &.{14});
+    for ([_]u64{ 511, 512, 1022, 1024, 1502, 2047, 2048, 4095, 8191 }) |slot| {
+        const high = try projectionCost(&prepared, &.{slot});
+        try std.testing.expectEqual(low.project, high.project);
+    }
+    const split = try projectionCost(&prepared, &.{ 0, 1502 });
+    const distant = try projectionCost(&prepared, &.{ 0, 5000 });
+    try std.testing.expectEqual(split.project, distant.project);
+}
+
+const SummaryInput = struct { frame: Activation, summary: []const u64, width: u64 };
+const SummaryOutput = struct { canonical: bool, forged: bool };
+
+fn prepareSummaryValidity() !base.Prepared {
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const d = try frames.define(&b);
+    const output = try projection.schema(SummaryOutput, &b);
+    const entry = try b.declare(&.{try projection.schema(SummaryInput, &b)}, output, &.{}, &.{});
+    const input = try e.param(entry, 0);
+    const saved = try b.variable(d.schema);
+    const canonical = try b.variable(e.boolean);
+    const forged = try b.variable(e.boolean);
+    const width = try e.field(input, 2);
+    try b.define(entry, try b.bind(saved, try e.call(d.from_public, &.{
+        try e.field(input, 0),
+    }), try b.bind(canonical, try e.call(d.valid, &.{
+        try b.reference(saved), width,
+    }), try b.bind(forged, try e.call(d.valid, &.{ try e.replace(
+        try b.reference(saved),
+        @backingInt(frames.Field.summary),
+        try e.field(input, 1),
+    ), width }), try b.pure(try e.tuple(output, &.{
+        try b.reference(canonical), try b.reference(forged),
+    }))))));
+    return support.prepare(b.module(entry, e.unit));
+}
+
+fn summaryEntry(block: u64) u64 {
+    const group = block - block % frames.summary_blocks;
+    return (@as(u64, 1) << @intCast(32 + block % frames.summary_blocks)) | group;
+}
+
+test "frame validity accepts only the sorted summary of nonempty block groups" {
+    var prepared = try prepareSummaryValidity();
+    defer prepared.deinit();
+    var bindings: [3]data.process_state.Binding = undefined;
+    for ([_]u64{ 5, 600, 8000 }, 0..) |slot, i| bindings[i] = boundaryBinding(slot);
+    const frame: Activation = .{ .position = 0, .scope = 0, .bindings = &bindings, .owners = &.{} };
+    const low = summaryEntry(0);
+    const middle = summaryEntry(37);
+    const high = summaryEntry(500);
+    const cases = [_]struct { summary: []const u64, valid: bool }{
+        .{ .summary = &.{ low, middle, high }, .valid = true },
+        .{ .summary = &.{ low, high }, .valid = false },
+        .{ .summary = &.{ middle, low, high }, .valid = false },
+        .{ .summary = &.{ 0, low, middle, high }, .valid = false },
+        .{ .summary = &.{ low, middle, high, 64 }, .valid = false },
+        .{ .summary = &.{ low, middle, high, summaryEntry(511) }, .valid = false },
+        .{ .summary = &.{ low | summaryEntry(1), middle, high }, .valid = false },
+        .{ .summary = &.{ low, middle, middle, high }, .valid = false },
+        .{ .summary = &.{ low, middle | 1, high }, .valid = false },
+        .{ .summary = &.{}, .valid = false },
+    };
+    for (cases) |case| {
+        const bytes = try projection.encode(SummaryInput, a, .{
+            .frame = frame,
+            .summary = case.summary,
+            .width = 8001,
+        });
+        defer a.free(bytes);
+        var session = try base.Session.start(a, &prepared, bytes, .{});
+        defer session.deinit();
+        const outcome = try session.run(null);
+        try std.testing.expect(outcome == .completed);
+        var result = try projection.decode(SummaryOutput, a, try session.bytes(&outcome.completed));
+        defer result.deinit();
+        try std.testing.expect(result.value.canonical);
+        try std.testing.expectEqual(case.valid, result.value.forged);
+    }
+}
+
+fn expectRefused(prepared: *base.Prepared, comptime T: type, input: T) !void {
+    const bytes = try projection.encode(T, a, input);
+    defer a.free(bytes);
+    var session = try base.Session.start(a, prepared, bytes, .{});
+    defer session.deinit();
+    try std.testing.expect(try session.run(refusal_steps) == .failed);
+}
+
+const refusal_steps = 4096;
+
+test "frames refuse a block number of 2^32 or more before growing" {
+    const distant = @as(u64, 1) << 36;
+    var summary = try prepareSummaryValidity();
+    defer summary.deinit();
+    const far = [_]data.process_state.Binding{boundaryBinding(distant)};
+    try expectRefused(&summary, SummaryInput, .{
+        .frame = .{ .position = 0, .scope = 0, .bindings = &far, .owners = &.{} },
+        .summary = &.{},
+        .width = distant + 1,
+    });
+    var aliases = try prepareAliases();
+    defer aliases.deinit();
+    const near = [_]data.process_state.Binding{boundaryBinding(5)};
+    const Query = struct { frame: Activation, raw_slot: u64, blob: u64 };
+    try expectRefused(&aliases, Query, .{
+        .frame = .{ .position = 0, .scope = 0, .bindings = &near, .owners = &.{} },
+        .raw_slot = distant,
+        .blob = 7,
+    });
+}
+
+const WriteInput = struct { frame: Activation, slot: u64, value: data.graph.Value };
+
+fn prepareWriteCost() !base.Prepared {
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const e = try Author.init(&b);
+    const d = try frames.define(&b);
+    const entry = try b.declare(&.{try projection.schema(WriteInput, &b)}, d.public, &.{}, &.{});
+    const input = try e.param(entry, 0);
+    const saved = try b.variable(d.schema);
+    const written = try b.variable(d.schema);
+    const projected = try e.call(d.to_public, &.{try b.reference(written)});
+    try b.define(entry, try b.bind(saved, try e.call(d.from_public, &.{
+        try e.field(input, 0),
+    }), try b.term(.{ .yield_then = try b.bind(written, try e.call(d.write, &.{
+        try b.reference(saved), try e.field(input, 1), try e.field(input, 2),
+    }), try b.term(.{ .yield_then = projected })) })));
+    return support.prepare(b.module(entry, e.unit));
+}
+
+fn writeCost(prepared: *base.Prepared, slots: []const u64, slot: u64) !u64 {
+    var bindings: [4]data.process_state.Binding = undefined;
+    for (slots, 0..) |bound, i| bindings[i] = boundaryBinding(bound);
+    const bytes = try projection.encode(WriteInput, a, .{
+        .frame = .{ .position = 0, .scope = 0, .bindings = bindings[0..slots.len], .owners = &.{} },
+        .slot = slot,
+        .value = boundaryBinding(slot).value,
+    });
+    defer a.free(bytes);
+    var session = try base.Session.start(a, prepared, bytes, .{});
+    defer session.deinit();
+    try std.testing.expect(try session.run(null) == .yielded);
+    const before = session.transitions;
+    try session.resumeYield();
+    try std.testing.expect(try session.run(null) == .yielded);
+    return session.transitions - before;
+}
+
+test "marking an empty block of the first summary group costs the same at any block" {
+    var prepared = try prepareWriteCost();
+    defer prepared.deinit();
+    const first = try writeCost(&prepared, &.{40}, 0);
+    for ([_]u64{ 5, 16, 31 }) |slot| {
+        try std.testing.expectEqual(first, try writeCost(&prepared, &.{40}, slot));
+    }
+    const far = try writeCost(&prepared, &.{600}, 512);
+    try std.testing.expectEqual(far, try writeCost(&prepared, &.{600}, 560));
 }

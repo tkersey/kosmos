@@ -1,11 +1,12 @@
 const std = @import("std");
 const data = @import("horos_data");
-const compiler = @import("recovery_root.zig").RuntimeCompiler;
+const compiler = @import("semantic/recovery_compiler.zig");
 const transport = @import("horos_recovery");
 const base = @import("base/session.zig");
 const driver = @import("semantic/driver.zig");
 const service = @import("semantic/service.zig");
 const artifact = @import("semantic/artifact.zig");
+const trusted = @import("semantic/trusted.zig");
 const capsule = @import("semantic/capsule.zig");
 const native = @import("native_baseline");
 const a = std.testing.allocator;
@@ -21,7 +22,7 @@ fn scalarBytes(value: u64) [8]u8 {
     return bytes;
 }
 
-fn branchGuest() ![]u8 {
+fn branchGuest(hints: []const data.binding_time.Hint) ![]u8 {
     const p: data.activation.Program = .{
         .roots = .{ .entry = 0, .result = 1, .failure = 0 },
         .schemas = &.{ .unit, .u64, .boolean },
@@ -50,10 +51,7 @@ fn branchGuest() ![]u8 {
             .{ .function = 0, .instructions = &.{}, .terminator = .{ .return_value = 2 } },
         },
     };
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(p));
-    errdefer a.free(bytes);
-    _ = try data.program_image.encode(a, p, bytes);
-    return bytes;
+    return data.program_image.encodeAlloc(a, .{ .program = p, .hints = hints });
 }
 
 const Custody = struct {
@@ -66,7 +64,7 @@ const Custody = struct {
         ref: capsule.Reference,
         record: capsule.Record,
         dest: capsule.Reference,
-    ) !void {
+    ) capsule.ClaimError!void {
         const self: *Custody = @ptrCast(@alignCast(ptr));
         if (self.consumed or !std.meta.eql(ref, self.expected) or
             !std.meta.eql(dest.digest, self.target) or
@@ -81,8 +79,8 @@ const Custody = struct {
 
 const Location = struct { block: u64, position: usize };
 
-fn targets(arena: std.mem.Allocator, selected: *const artifact.Admitted) ![]Location {
-    const bytes = selected.content.value.evidence;
+fn targets(arena: std.mem.Allocator, selected: *const trusted.Artifact) ![]Location {
+    const bytes = (try selected.bundle()).evidence;
     var reader: data.wire.Reader = .{ .input = bytes };
     const envelope = try data.record.read(compiler.RecoveryEvidence, &reader, arena);
     try std.testing.expectEqual(bytes.len, reader.position);
@@ -98,7 +96,8 @@ fn targets(arena: std.mem.Allocator, selected: *const artifact.Admitted) ![]Loca
         const block = map[witness.target.block];
         if (block == data.relocation.missing) continue;
         const position = witness.target.instruction;
-        const instructions = selected.program.program().blocks[@intCast(block)].instructions;
+        const program = (try selected.program()).program();
+        const instructions = program.blocks[@intCast(block)].instructions;
         const instruction = instructions[position];
         try std.testing.expectEqual(.move, instruction.opcode);
         try sites.append(arena, .{ .block = block, .position = position });
@@ -122,8 +121,8 @@ const Coverage = struct {
 
 const Run = struct {
     prepared: *const base.Prepared,
-    selected: *const artifact.Admitted,
-    other: *const artifact.Admitted,
+    selected: *const trusted.Artifact,
+    other: *const trusted.Artifact,
     failing: *std.testing.FailingAllocator,
     owner: ?driver.Driver,
     sites: []const Location,
@@ -137,8 +136,11 @@ const Run = struct {
         defer a.free(bytes);
         const origin = self.selected;
         const target = if (kind == .guest_cut) self.other else origin;
-        var custody: Custody = .{ .expected = capsule.reference(bytes), .target = target.identity };
-        if (kind == .outer_execution and !std.meta.eql(self.other.identity, origin.identity)) {
+        var custody: Custody = .{
+            .expected = capsule.reference(bytes),
+            .target = try target.identity(),
+        };
+        if (kind == .outer_execution and !std.meta.eql(self.other.identity(), origin.identity())) {
             try std.testing.expectError(error.IncompatibleRuntime, capsule.restoreSelected(
                 a,
                 self.prepared,
@@ -192,9 +194,9 @@ const Run = struct {
             coverage.finish = true;
             restore = true;
         }
-        if (owner.outer.roots.current) |current| {
-            const control = (try owner.outer.store.get(current)).control;
-            const frame = try owner.outer.frames.get(current.id);
+        if (owner.outer.base.roots.current) |current| {
+            const control = (try owner.outer.base.store.get(current)).control;
+            const frame = try owner.outer.base.frames.get(current.id);
             if (self.awaiting) |site| {
                 try std.testing.expectEqual(site.block, control.block);
                 try std.testing.expectEqual(site.position + 1, frame.position);
@@ -225,10 +227,10 @@ const Run = struct {
 
     fn publishing(self: *Run, frame: @import("interpreter_v2/activation_frames.zig").Frame) !bool {
         var retained: ?u64 = null;
-        for (self.selected.content.value.recovery.anchors) |anchor| {
+        for ((try self.selected.bundle()).recovery.anchors) |anchor| {
             if (anchor.function != frame.function or anchor.role != .committed_service) continue;
             const parameter = anchor.parameters[0];
-            const view = try self.owner.?.outer.frames.slots.reader(frame.view);
+            const view = try self.owner.?.outer.base.frames.slots.reader(frame.view);
             const value = view.at(@intCast(parameter.slot)) catch |err| switch (err) {
                 error.UninitializedSlot => continue,
                 else => return err,
@@ -242,7 +244,7 @@ const Run = struct {
 
     fn cloneCut(self: *Run, function: u64) !bool {
         const coverage = self.coverage;
-        for (self.selected.content.value.recovery.anchors) |anchor| {
+        for ((try self.selected.bundle()).recovery.anchors) |anchor| {
             if (anchor.function != function) continue;
             if ((anchor.role != .clone_context or coverage.walk) and
                 (anchor.role != .clone_rebase or coverage.rebase)) continue;
@@ -250,14 +252,18 @@ const Run = struct {
             const inspected = try @import("semantic/realization.zig").inspect(
                 a,
                 &owner.outer,
-                owner.selected,
-                owner.guest.admitted(),
+                try driver.runtime(owner),
+                try owner.realized(),
             );
             if (anchor.role == .clone_context and inspected.clone_contexts != 0) {
+                if (self.sites.len == 0)
+                    try @import("semantic/capsule_tests.zig").checkCloneClaim(owner, anchor);
                 coverage.walk = true;
                 return true;
             }
             if (anchor.role == .clone_rebase and inspected.clone_rebases != 0) {
+                if (self.sites.len == 0)
+                    try @import("semantic/capsule_tests.zig").checkCloneClaim(owner, anchor);
                 coverage.rebase = true;
                 return true;
             }
@@ -295,7 +301,7 @@ const Run = struct {
             try self.transfer(.outer_execution);
             var restored = try self.owner.?.pendingBinding(a, false);
             defer restored.deinit();
-            try std.testing.expectEqualDeep(pending.request, restored.request);
+            try expectSameRequest(pending.request, restored.request);
             self.coverage.parked = true;
         }
     }
@@ -320,7 +326,7 @@ const Run = struct {
             provenance,
         );
         self.failing.fail_index = std.math.maxInt(usize);
-        transaction.rollback(owner);
+        transaction.rollback();
         try std.testing.expectError(error.OutOfMemory, publication);
         try std.testing.expectEqual(revision, owner.revision);
         try std.testing.expect(owner.operation == null);
@@ -341,7 +347,7 @@ fn advance(owner: *driver.Driver, oracle: *native.Session) !void {
             defer expected.deinit();
             var actual = try owner.pendingBinding(a, false);
             defer actual.deinit();
-            try std.testing.expectEqualDeep(expected.request, actual.request);
+            try expectSameRequest(expected.request, actual.request);
             const response = try data.invocation.encodeOwned(data.invocation.Result, a, .{
                 .request_identity = expected.request.request_identity,
                 .value = &scalarBytes(41),
@@ -362,8 +368,8 @@ const Fixture = struct {
 };
 
 fn execute(
-    selected: *const artifact.Admitted,
-    other: *const artifact.Admitted,
+    selected: *const trusted.Artifact,
+    other: *const trusted.Artifact,
     fixture: Fixture,
     sites: []const Location,
     coverage: *Coverage,
@@ -425,11 +431,11 @@ fn execute(
 }
 
 fn expectBranchPaths(
-    legacy: *const artifact.Admitted,
-    optimized: *const artifact.Admitted,
+    legacy: *const trusted.Artifact,
+    optimized: *const trusted.Artifact,
     sites: []const Location,
 ) !void {
-    const image = try branchGuest();
+    const image = try branchGuest(&.{});
     defer a.free(image);
     var before: Coverage = .{};
     var after: Coverage = .{};
@@ -466,8 +472,8 @@ fn expectBranchPaths(
 }
 
 fn expectClone(
-    legacy: *const artifact.Admitted,
-    optimized: *const artifact.Admitted,
+    legacy: *const trusted.Artifact,
+    optimized: *const trusted.Artifact,
     sites: []const Location,
 ) !void {
     const image = try @import("semantic/capsule_tests.zig").rawCloneGuest();
@@ -485,24 +491,24 @@ fn expectClone(
 }
 
 fn altered(
-    selected: *const artifact.Admitted,
+    selected: *const trusted.Artifact,
     policy: []const u8,
     evidence: []const u8,
-) !artifact.Admitted {
-    var bundle = selected.content.value;
+) !trusted.Artifact {
+    var bundle = try selected.bundle();
     bundle.manifest.compiler.policy = policy;
     bundle.evidence = evidence;
     const bytes = try artifact.encode(a, bundle);
     defer a.free(bytes);
-    return artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    return trusted.Artifact.init(a, bytes, artifact.digest(bytes));
 }
 
-fn expectForgedEndpoint(optimized: *const artifact.Admitted) !void {
+fn expectForgedEndpoint(optimized: *const trusted.Artifact) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const mem = arena.allocator();
     const records = @import("semantic/recovery_records.zig");
-    var reader: transport.data.wire.Reader = .{ .input = optimized.content.value.evidence };
+    var reader: transport.data.wire.Reader = .{ .input = (try optimized.bundle()).evidence };
     var envelope = try transport.data.record.read(compiler.RecoveryEvidence, &reader, mem);
     try reader.finish();
     var proof = try transport.source.recovery_optimization.decode(
@@ -521,37 +527,74 @@ fn expectForgedEndpoint(optimized: *const artifact.Admitted) !void {
     try std.testing.expectError(error.InvalidExpressionReuse, compiler.validate(a, &forged));
 }
 
-fn expectIdentity(legacy: *const artifact.Admitted, optimized: *const artifact.Admitted) !void {
-    const original = legacy.content.value;
-    const candidate = optimized.content.value;
+fn expectIdentity(legacy: *const trusted.Artifact, optimized: *const trusted.Artifact) !void {
+    const original = try legacy.bundle();
+    const candidate = try optimized.bundle();
     try std.testing.expectEqualStrings(artifact.build_policy, original.manifest.compiler.policy);
     try std.testing.expectEqualStrings(
         compiler.recovery_policy,
         candidate.manifest.compiler.policy,
     );
-    try std.testing.expect(!std.meta.eql(legacy.identity, optimized.identity));
+    try std.testing.expect(!std.meta.eql(legacy.identity(), optimized.identity()));
     try std.testing.expect(!std.meta.eql(original.manifest.image, candidate.manifest.image));
     var unknown = try altered(optimized, "kosmos.source-lower/unknown", candidate.evidence);
     defer unknown.deinit();
     try std.testing.expectError(error.UnsupportedSource, compiler.validate(a, &unknown));
-    var wrong = try altered(optimized, compiler.recovery_policy, original.evidence);
-    defer wrong.deinit();
-    try std.testing.expectError(error.InvalidTag, compiler.validate(a, &wrong));
+    const evidence = try a.dupe(u8, original.evidence);
+    defer a.free(evidence);
+    var reader: transport.data.wire.Reader = .{ .input = evidence };
+    _ = try reader.bytes();
+    const presence = reader.position;
+    _ = try reader.byte();
+    var refused: [2]anyerror = undefined;
+    for ([_]u8{ 2, 1 }, &refused) |tag, *reason| {
+        evidence[presence] = tag;
+        var wrong = try altered(optimized, compiler.recovery_policy, evidence);
+        defer wrong.deinit();
+        reason.* = if (compiler.validate(a, &wrong)) |_|
+            return error.TestUnexpectedResult
+        else |err|
+            err;
+    }
+    try std.testing.expectEqualSlices(anyerror, &.{
+        error.InvalidTag, error.InvalidRealization,
+    }, &refused);
+}
+
+fn expectBuildFamily(legacy: *const trusted.Artifact, checked: *const trusted.Artifact) !void {
+    const roots = @import("semantic/lineage_root.zig");
+    const expected = try roots.ofAdmitted(a, legacy);
+    try std.testing.expect(roots.same(expected, try roots.ofAdmitted(a, checked)));
+    const Change = enum { stale_source, stale_package, ordinary_source };
+    for (std.enums.values(Change)) |change| {
+        var bundle = try checked.bundle();
+        switch (change) {
+            .stale_source => bundle.manifest.source[0] ^= 1,
+            .stale_package => bundle.manifest.compiler.horos_package = "foreign-horos",
+            .ordinary_source => bundle.manifest.source = (try legacy.bundle()).manifest.source,
+        }
+        const bytes = try artifact.encode(a, bundle);
+        defer a.free(bytes);
+        var altered_root = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
+        defer altered_root.deinit();
+        try std.testing.expect(!roots.same(expected, try roots.ofAdmitted(a, &altered_root)));
+    }
 }
 
 test "checked scalar recovery executes both paths and restores interrupted phases" {
     const retained = @import("packaged_runtime").bytes;
-    var legacy = try artifact.Admitted.init(a, retained, artifact.digest(retained));
+    var legacy = try trusted.Artifact.init(a, retained, artifact.digest(retained));
     defer legacy.deinit();
     try compiler.validate(a, &legacy);
     const bytes = try compiler.compile(a, .{
-        .horos_package = legacy.content.value.manifest.compiler.horos_package,
+        .horos_package = (try legacy.bundle()).manifest.compiler.horos_package,
         .scalar_field_reuse = true,
     });
     defer a.free(bytes);
-    var optimized = try artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    var optimized = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer optimized.deinit();
     try compiler.validate(a, &optimized);
+    try expectBuildFamily(&legacy, &optimized);
     try expectIdentity(&legacy, &optimized);
     try expectForgedEndpoint(&optimized);
     var arena = std.heap.ArenaAllocator.init(a);
@@ -568,14 +611,14 @@ test "guest-specialized checked recovery restores an unfinished guest advance" {
     defer guest.deinit();
     const bytes = try compiler.compile(a, .{ .guest = guest, .scalar_field_reuse = true });
     defer a.free(bytes);
-    var selected = try artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    var selected = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer selected.deinit();
     try compiler.validate(a, &selected);
     try std.testing.expectEqualStrings(
         compiler.recovery_policy,
-        selected.content.value.manifest.compiler.policy,
+        (try selected.bundle()).manifest.compiler.policy,
     );
-    try std.testing.expectEqual(guest.identity(), selected.content.value.guest);
+    try std.testing.expectEqual(guest.identity(), (try selected.bundle()).guest);
     var coverage: Coverage = .{};
     try execute(&selected, &selected, .{
         .image = image,
@@ -583,4 +626,95 @@ test "guest-specialized checked recovery restores an unfinished guest advance" {
         .answer = 11,
     }, &.{}, &coverage);
     try std.testing.expect(coverage.init and coverage.publish and coverage.finish);
+}
+
+const BoundCut = struct {
+    program: artifact.Digest,
+    state: artifact.Digest,
+    request: artifact.Digest,
+    work: u64,
+};
+
+fn parkedBindings(
+    selected: *trusted.Artifact,
+    image: []const u8,
+    other: *base.Prepared,
+) !BoundCut {
+    var guest = try base.Prepared.init(a, image);
+    defer guest.deinit();
+    const input = [1]u8{1} ++ scalarBytes(17) ++ scalarBytes(29);
+    var owner = try driver.Driver.start(a, &guest, selected, .{ .arguments = &input });
+    defer owner.deinit();
+    var initial = try owner.pump(null);
+    initial.deinit();
+    var parked = try owner.exchange(.{ .advance = .{ .control = .none, .quantum = 32 } });
+    defer parked.deinit();
+    try std.testing.expectEqual(.parked, parked.value.cut.status);
+    var pending = try owner.pendingBinding(a, false);
+    defer pending.deinit();
+    const binding = pending.request.binding;
+    const checkpoint = try owner.checkpoint(a);
+    defer a.free(checkpoint);
+    var decoded = try data.state_image.decodeGraph(a, checkpoint);
+    defer decoded.deinit();
+    const identity = (try guest.admitted()).identity();
+    try std.testing.expectEqual(identity, decoded.state.program_identity);
+    try std.testing.expectEqual(identity, binding.program_identity);
+    try std.testing.expectEqualSlices(u8, &scalarBytes(17), binding.payload);
+    const bytes = try capsule.publish(a, &owner, .guest_cut, provenance);
+    defer a.free(bytes);
+    var envelope = try capsule.read(a, bytes);
+    defer envelope.deinit();
+    try std.testing.expectEqual(capsule.reference(image), envelope.value.record.guest.image);
+    var custody: Custody = .{
+        .expected = capsule.reference(bytes),
+        .target = try selected.identity(),
+    };
+    try std.testing.expectError(error.InvalidCapsule, capsule.restore(
+        a,
+        other,
+        selected,
+        bytes,
+        custody.verifier(),
+    ));
+    try std.testing.expect(!custody.consumed);
+    return .{
+        .program = identity,
+        .state = binding.pending_state_digest,
+        .request = pending.request.request_identity,
+        .work = parked.value.cut.guest_work,
+    };
+}
+
+test "binding time hints preserve guest work and bind the checkpoint request and capsule" {
+    const ordinary = try branchGuest(&.{});
+    defer a.free(ordinary);
+    const hinted = try branchGuest(&.{.{ .function = 0, .slot = 0, .kind = .context }});
+    defer a.free(hinted);
+    var plain = try base.Prepared.init(a, ordinary);
+    defer plain.deinit();
+    var marked = try base.Prepared.init(a, hinted);
+    defer marked.deinit();
+    const bytes = @import("packaged_runtime").bytes;
+    var selected = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
+    defer selected.deinit();
+    const first = try parkedBindings(&selected, ordinary, &marked);
+    const second = try parkedBindings(&selected, hinted, &plain);
+    try std.testing.expectEqual(first.work, second.work);
+    try std.testing.expect(!std.meta.eql(first.program, second.program));
+    try std.testing.expect(!std.meta.eql(first.state, second.state));
+    try std.testing.expect(!std.meta.eql(first.request, second.request));
+}
+
+fn expectSameRequest(expected: anytype, actual: anytype) !void {
+    comptime std.debug.assert(@typeInfo(@TypeOf(expected)).@"struct".field_names.len == 2);
+    try std.testing.expectEqualSlices(u8, &expected.request_identity, &actual.request_identity);
+    const names = @typeInfo(@TypeOf(expected.binding)).@"struct".field_names;
+    const other = @typeInfo(@TypeOf(actual.binding)).@"struct".field_names;
+    comptime std.debug.assert(names.len == other.len);
+    const left = expected.binding;
+    const right = actual.binding;
+    inline for (names) |name| {
+        try std.testing.expectEqualDeep(@field(left, name), @field(right, name));
+    }
 }

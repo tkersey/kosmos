@@ -2,15 +2,21 @@
 //! from the enclosing host's authenticated publication and custody decision.
 const std = @import("std");
 const data = @import("horos_data");
+const base = @import("../base/session.zig");
 const artifact = @import("artifact.zig");
+const trusted = @import("trusted.zig");
 const service = @import("service.zig");
 const driver = @import("driver.zig");
+const code_types = @import("../compiled/code.zig");
 const projection = @import("projection.zig");
+const results = @import("results.zig");
 const realization = @import("realization.zig");
-const base = @import("../base/session.zig");
+const lineage_root = @import("lineage_root.zig");
+const Fuel = lineage_root.Fuel;
 const preparation = @import("../interpreter_v2/prepared.zig");
 
 pub const identity = "kosmos.runtime-capsule/1";
+pub const rooted_identity = "kosmos.runtime-capsule/2";
 pub const Kind = enum { guest_cut, outer_execution };
 pub const Reference = struct { digest: artifact.Digest, bytes: u64 };
 pub const Provenance = struct {
@@ -48,26 +54,43 @@ pub const Envelope = struct {
 
 /// Decode the retained private command for an enclosing owner to check against
 /// its durable accepted control. This grants no execution or response authority.
-pub fn readCommand(a: std.mem.Allocator, bytes: []const u8) !projection.Owned(service.Command) {
-    return projection.decode(service.Command, a, bytes);
+pub fn readCommand(a: std.mem.Allocator, bytes: []const u8) !results.Owned(service.Command) {
+    return results.decode(service.Command, a, bytes);
 }
 
 pub fn reference(bytes: []const u8) Reference {
     return .{ .digest = artifact.digest(bytes), .bytes = bytes.len };
 }
 
+pub fn producingRoot(record: Record) error{InvalidCapsule}!?Reference {
+    const rooted = std.mem.eql(u8, record.contract, rooted_identity);
+    if (!rooted and !std.mem.eql(u8, record.contract, identity)) return error.InvalidCapsule;
+    const count: usize = if (rooted) 3 else 2;
+    if (record.dependencies.len != count or
+        !std.meta.eql(record.dependencies[0], record.artifact) or
+        !std.meta.eql(record.dependencies[1], record.guest.image)) return error.InvalidCapsule;
+    if (!rooted) return null;
+    const producer = record.dependencies[2];
+    if (producer.bytes == 0) return error.InvalidCapsule;
+    return producer;
+}
+
+fn rootReference(root: lineage_root.Root) ?Reference {
+    return switch (root) {
+        .build => null,
+        .authored => |approved| .{ .digest = approved.identity, .bytes = approved.bytes },
+    };
+}
+
 /// Read-only content inspection. This supplies no custody or execution grant.
-pub fn read(a: std.mem.Allocator, bytes: []const u8) !projection.Owned(Envelope) {
+pub fn read(a: std.mem.Allocator, bytes: []const u8) !results.Owned(Envelope) {
     var decoded = try projection.decode(Envelope, a, bytes);
     errdefer decoded.deinit();
     const canonical = try projection.encode(Envelope, a, decoded.value);
     defer a.free(canonical);
-    if (!std.mem.eql(u8, bytes, canonical) or !std.mem.eql(
-        u8,
-        decoded.value.record.contract,
-        identity,
-    )) return error.InvalidCapsule;
-    return decoded;
+    if (!std.mem.eql(u8, bytes, canonical)) return error.InvalidCapsule;
+    _ = try producingRoot(decoded.value.record);
+    return results.adopt(Envelope, decoded);
 }
 
 pub fn publish(
@@ -76,41 +99,87 @@ pub fn publish(
     kind: Kind,
     provenance: Provenance,
 ) ![]u8 {
+    var fuel: Fuel = .unbounded;
+    return publishWithFuel(a, pump, kind, provenance, &fuel);
+}
+
+pub fn publishWithFuel(
+    a: std.mem.Allocator,
+    pump: *driver.Driver,
+    kind: Kind,
+    provenance: Provenance,
+    fuel: *Fuel,
+) ![]u8 {
     if (pump.closed) return error.InvalidState;
     if (kind == .guest_cut and pump.operation != null) return error.GuestCutUnavailable;
-    const checked = try realization.inspect(a, &pump.outer, pump.selected, pump.guest.admitted());
+    try fuel.admit(pump.root);
+    const selected = try driver.runtime(pump);
+    const checked = try realization.inspectWithFuel(
+        a,
+        &pump.outer,
+        selected,
+        try pump.realized(),
+        fuel,
+    );
     if (pump.operation != .initialize and
         checked.committed == 0) return error.MissingRecoveryAnchor;
     const checkpoint = if (kind == .guest_cut)
-        try pump.checkpoint(a)
+        try custodyCheckpoint(a, pump, fuel)
     else
         try pump.outer.checkpoint(a);
     defer a.free(checkpoint);
-    const guest_bytes = try image(a, pump.guest.admitted());
+    if (pump.root == .authored) {
+        if (kind == .guest_cut) {
+            var candidate = try reconstruct(a, &pump.guest, &pump.selected, .{
+                .checkpoint = checkpoint,
+                .last_cut = pump.last_cut,
+                .root = pump.root,
+            }, .{
+                .binding = pump.binding,
+                .literals = pump.literalLease(),
+                .runner = null,
+            }, fuel);
+            candidate.deinit();
+        } else if (pump.operation == null) try sameStatus(a, pump, pump.last_cut, fuel);
+    }
+    return encodePublication(a, pump, kind, provenance, checkpoint);
+}
+
+fn encodePublication(
+    a: std.mem.Allocator,
+    pump: *driver.Driver,
+    kind: Kind,
+    provenance: Provenance,
+    checkpoint: []const u8,
+) ![]u8 {
+    const selected = try driver.runtime(pump);
+    const guest_bytes = try data.program_image.encodeAlloc(a, (try pump.guest.admitted()).image());
     defer a.free(guest_bytes);
-    const selected = pump.selected;
     const artifact_ref: Reference = .{
-        .digest = selected.identity,
-        .bytes = selected.encoded_length,
+        .digest = selected.identity(),
+        .bytes = selected.encodedLength(),
     };
     const guest_ref = reference(guest_bytes);
+    const producer = rootReference(pump.root);
+    const dependencies = [_]Reference{ artifact_ref, guest_ref, producer orelse artifact_ref };
     // A completed initialization is represented by the committed evaluator
     // state. Its input is no longer needed to resume any legal operation.
     const initial: []const u8 = if (pump.operation == .initialize) pump.initial else &.{};
     return projection.encode(Envelope, a, .{
         .record = .{
+            .contract = if (producer == null) identity else rooted_identity,
             .kind = kind,
-            .source = selected.content.value.manifest.source,
+            .source = selected.bundle().manifest.source,
             .artifact = artifact_ref,
             .realization = .{
-                .image = reference(selected.content.value.image),
-                .identity = selected.program.identity(),
+                .image = reference(selected.bundle().image),
+                .identity = selected.program().identity(),
             },
-            .guest = .{ .image = guest_ref, .identity = pump.guest.admitted().identity() },
+            .guest = .{ .image = guest_ref, .identity = (try pump.guest.admitted()).identity() },
             .checkpoint = reference(checkpoint),
             .initial = reference(initial),
             .command = reference(pump.command),
-            .requirements = selected.content.value.manifest.requirements,
+            .requirements = selected.bundle().manifest.requirements,
             .last_cut = pump.last_cut,
             .guest_revision = pump.guest_revision,
             .outer_revision = pump.revision,
@@ -118,7 +187,7 @@ pub fn publish(
             .disposition = if (pump.operation == .initialize)
                 .initializing
             else if (pump.operation != null) .consumed else .completed,
-            .dependencies = &.{ artifact_ref, guest_ref },
+            .dependencies = dependencies[0..if (producer == null) 2 else 3],
             .provenance = provenance,
         },
         .checkpoint = checkpoint,
@@ -131,9 +200,10 @@ pub fn publish(
 /// authenticate this exact content and current execution scope, and reject an
 /// already consumed import. Neither hash agreement nor a model-supplied name
 /// supplies that authority. It runs after all fallible local preparation.
+pub const ClaimError = error{UnauthorizedCapsule};
 pub const Verifier = struct {
     context: *anyopaque,
-    claim: *const fn (*anyopaque, Reference, Record, Reference) anyerror!void,
+    claim: *const fn (*anyopaque, Reference, Record, Reference) ClaimError!void,
 };
 
 pub const Binding = struct {
@@ -157,30 +227,43 @@ pub const SwitchOwner = struct {
 pub fn rehydrate(
     a: std.mem.Allocator,
     original: *driver.Driver,
-    target: *const artifact.Admitted,
+    target: *const trusted.Artifact,
+) !driver.Driver {
+    var fuel: Fuel = .unbounded;
+    return rehydrateWithCodeAndFuel(a, original, target, null, .base, &fuel);
+}
+
+pub fn rehydrateWithCodeAndFuel(
+    a: std.mem.Allocator,
+    original: *driver.Driver,
+    target: *const trusted.Artifact,
+    code: ?*driver.CompiledCode,
+    executor: code_types.Executor,
+    fuel: *Fuel,
 ) !driver.Driver {
     if (original.operation != null or original.closed) return error.GuestCutUnavailable;
-    const lease = try target.acquire();
-    defer lease.release();
+    const destination = try trusted.view(target);
+    if (!lineage_root.same(original.root, try lineage_root.of(a, destination)))
+        return error.RootMismatch;
     if (!data.record.equal(
         artifact.Requirements,
-        original.selected.content.value.manifest.requirements,
-        lease.content.value.manifest.requirements,
+        (try driver.runtime(original)).bundle().manifest.requirements,
+        destination.bundle().manifest.requirements,
     )) return error.IncompatibleRuntime;
     const revision = try std.math.add(u64, original.revision, 1);
-    const before = try original.checkpoint(a);
+    const before = try custodyCheckpoint(a, original, fuel);
     defer a.free(before);
-    var decoded = try data.state_image.decodeGraph(a, before);
-    defer decoded.deinit();
-    const guest: preparation.Prepared = .{ .core = original.guest };
-    var candidate = try driver.Driver.start(a, &guest, target, .{ .state = decoded.state });
+    var candidate = try reconstruct(a, &original.guest, target, .{
+        .checkpoint = before,
+        .last_cut = original.last_cut,
+        .root = original.root,
+    }, .{
+        .binding = original.binding,
+        .literals = if (code) |owner| owner.literalLease() else original.literalLease(),
+        .runner = executor.runner(),
+    }, fuel);
     errdefer candidate.deinit();
-    var event = try candidate.pump(null);
-    if (event != .event) return error.InvalidCapsule;
-    event.event.deinit();
-    const after = try candidate.checkpoint(a);
-    defer a.free(after);
-    if (!std.mem.eql(u8, before, after)) return error.ReconstructionMismatch;
+    try candidate.prepareContinuation(destination, code, executor.runner());
     candidate.guest_revision = original.guest_revision;
     candidate.revision = revision;
     return candidate;
@@ -192,7 +275,7 @@ pub fn rehydrate(
 pub fn restore(
     a: std.mem.Allocator,
     guest: *const preparation.Prepared,
-    selected: *const artifact.Admitted,
+    selected: *const trusted.Artifact,
     bytes: []const u8,
     verifier: Verifier,
 ) !driver.Driver {
@@ -205,56 +288,116 @@ pub fn restore(
 pub fn restoreSelected(
     a: std.mem.Allocator,
     guest: *const preparation.Prepared,
-    origin: *const artifact.Admitted,
-    target: *const artifact.Admitted,
+    origin: *const trusted.Artifact,
+    target: *const trusted.Artifact,
     bytes: []const u8,
     verifier: Verifier,
 ) !driver.Driver {
-    var selected = try origin.clone();
-    defer selected.deinit();
-    var destination = try target.clone();
-    defer destination.deinit();
-    var envelope = try projection.decode(Envelope, a, bytes);
+    return restoreWithPreparation(a, guest, origin, target, bytes, verifier, .{ .runner = null });
+}
+
+pub fn restoreWithPreparation(
+    a: std.mem.Allocator,
+    guest: *const preparation.Prepared,
+    origin: *const trusted.Artifact,
+    target: *const trusted.Artifact,
+    bytes: []const u8,
+    verifier: Verifier,
+    selected_plan: driver.Preparation,
+) !driver.Driver {
+    var fuel: Fuel = .unbounded;
+    return restoreWithPreparationAndFuel(
+        a,
+        guest,
+        origin,
+        target,
+        bytes,
+        verifier,
+        selected_plan,
+        &fuel,
+    );
+}
+
+pub fn restoreWithCodeAndFuel(
+    a: std.mem.Allocator,
+    guest: *const preparation.Prepared,
+    origin: *const trusted.Artifact,
+    target: *const trusted.Artifact,
+    bytes: []const u8,
+    verifier: Verifier,
+    code: ?*driver.CompiledCode,
+    fuel: *Fuel,
+) !driver.Driver {
+    return restoreWithPreparationAndFuel(a, guest, origin, target, bytes, verifier, .{
+        .code = code,
+        .literals = if (code) |owner| owner.literalLease() else null,
+        .runner = code_types.decide(code, .{}).runner(),
+    }, fuel);
+}
+
+pub fn restoreWithPreparationAndFuel(
+    a: std.mem.Allocator,
+    guest: *const preparation.Prepared,
+    origin: *const trusted.Artifact,
+    target: *const trusted.Artifact,
+    bytes: []const u8,
+    verifier: Verifier,
+    selected_plan: driver.Preparation,
+    fuel: *Fuel,
+) !driver.Driver {
+    const selected = try trusted.view(origin);
+    const destination = try trusted.view(target);
+    var envelope = try read(a, bytes);
     defer envelope.deinit();
     const value = envelope.value;
     const record = value.record;
     const target_ref: Reference = .{
-        .digest = destination.identity,
-        .bytes = destination.core.?.encoded_length,
+        .digest = destination.identity(),
+        .bytes = destination.encodedLength(),
     };
     if (record.kind == .outer_execution and !std.mem.eql(
         u8,
-        &selected.identity,
-        &destination.identity,
+        &selected.identity(),
+        &destination.identity(),
     )) return error.IncompatibleRuntime;
     if (!data.record.equal(
         artifact.Requirements,
-        selected.content.value.manifest.requirements,
-        destination.content.value.manifest.requirements,
+        selected.bundle().manifest.requirements,
+        destination.bundle().manifest.requirements,
     )) return error.IncompatibleRuntime;
-    const canonical = try projection.encode(Envelope, a, value);
-    defer a.free(canonical);
-    if (!std.mem.eql(u8, bytes, canonical) or
-        !std.mem.eql(u8, record.contract, identity)) return error.InvalidCapsule;
-    const lease = try guest.acquire();
-    defer lease.release();
-    const guest_bytes = try image(a, lease.admitted());
+    const admitted = try guest.admitted();
+    const root = try lineage_root.of(a, selected);
+    const guest_bytes = try data.program_image.encodeAlloc(a, admitted.image());
     defer a.free(guest_bytes);
-    try validateBindings(&selected, lease.admitted(), guest_bytes, value);
+    try validateBindings(selected, root, admitted, guest_bytes, value);
+    if (!lineage_root.same(root, try lineage_root.of(a, destination))) return error.RootMismatch;
+    try fuel.admit(root);
     try disposition(a, value);
     // Older capsules carried initialization input at later cuts too. Admit it
     // when present, but retain it only for an unfinished initialization.
     if (record.operation == .initialize or value.initial.len != 0) {
         var initial = try projection.decode(service.Initial, a, value.initial);
         defer initial.deinit();
-        try driver.admitInitial(a, lease.admitted(), initial.value);
+        try driver.admitInitial(a, admitted, initial.value);
     }
     var result = if (record.kind == .guest_cut)
-        try restoreGuestCut(a, guest, &destination, value)
+        try reconstruct(a, guest, target, .{
+            .checkpoint = value.checkpoint,
+            .last_cut = record.last_cut,
+            .root = root,
+        }, selected_plan, fuel)
     else
-        try restoreOuterExecution(a, guest, &selected, value);
+        try restoreOuterExecution(
+            a,
+            guest,
+            destination,
+            value,
+            root,
+            selected_plan,
+        );
     errdefer result.deinit();
-    try validateRestored(a, &result, record);
+    try validateRestored(a, &result, record, fuel);
+    try result.prepareContinuation(destination, selected_plan.code, selected_plan.runner);
     try verifier.claim(verifier.context, reference(bytes), record, target_ref);
     return result;
 }
@@ -292,86 +435,100 @@ fn disposition(a: std.mem.Allocator, value: Envelope) !void {
     }
 }
 
-fn image(a: std.mem.Allocator, program: *const data.program_image.Admitted) ![]u8 {
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(program.program()));
-    errdefer a.free(bytes);
-    _ = try data.program_image.encode(a, program.program(), bytes);
-    return bytes;
-}
-
 fn validateBindings(
-    selected: *const artifact.Admitted,
+    selected: trusted.View,
+    root: lineage_root.Root,
     admitted: *const data.program_image.Admitted,
     guest_bytes: []const u8,
     value: Envelope,
 ) !void {
     const record = value.record;
+    const bundle = selected.bundle();
     const expected_artifact: Reference = .{
-        .digest = selected.identity,
-        .bytes = (selected.core orelse return error.InvalidState).encoded_length,
+        .digest = selected.identity(),
+        .bytes = selected.encodedLength(),
     };
+    if (!std.meta.eql(try producingRoot(record), rootReference(root))) return error.InvalidCapsule;
     if (!std.meta.eql(record.artifact, expected_artifact) or !std.meta.eql(
         record.guest.image,
         reference(guest_bytes),
     ) or
         !std.mem.eql(u8, &record.guest.identity, &admitted.identity()) or
-        !std.mem.eql(u8, &record.source, &selected.content.value.manifest.source) or
-        !std.meta.eql(record.realization.image, reference(selected.content.value.image)) or
-        !std.mem.eql(u8, &record.realization.identity, &selected.program.identity()) or
+        !std.mem.eql(u8, &record.source, &bundle.manifest.source) or
+        !std.meta.eql(record.realization.image, reference(bundle.image)) or
+        !std.mem.eql(u8, &record.realization.identity, &selected.program().identity()) or
         !data.record.equal(
             artifact.Requirements,
             record.requirements,
-            selected.content.value.manifest.requirements,
+            bundle.manifest.requirements,
         ) or
         !std.meta.eql(record.checkpoint, reference(value.checkpoint)) or !std.meta.eql(
         record.initial,
         reference(value.initial),
     ) or
-        !std.meta.eql(record.command, reference(value.command)) or record.dependencies.len != 2 or
-        !std.meta.eql(
-            record.dependencies[0],
-            expected_artifact,
-        ) or !std.meta.eql(record.dependencies[1], record.guest.image)) return error.InvalidCapsule;
-    if (selected.content.value.guest) |binding| if (!std.mem.eql(
+        !std.meta.eql(record.command, reference(value.command))) return error.InvalidCapsule;
+    if (selected.guest()) |binding| if (!std.mem.eql(
         u8,
         &binding,
         &record.guest.identity,
     )) return error.GuestIdentityMismatch;
 }
 
-fn restoreGuestCut(
+const Cut = struct { checkpoint: []const u8, last_cut: ?service.Cut, root: lineage_root.Root };
+
+fn reconstruct(
     a: std.mem.Allocator,
     guest: *const preparation.Prepared,
-    destination: *const artifact.Admitted,
-    value: Envelope,
+    destination: *const trusted.Artifact,
+    cut: Cut,
+    plan: driver.Preparation,
+    fuel: *Fuel,
 ) !driver.Driver {
-    const record = value.record;
-    var state = try data.state_image.decodeGraph(a, value.checkpoint);
+    var state = try data.state_image.decodeGraph(a, cut.checkpoint);
     defer state.deinit();
-    if (record.last_cut == null or
-        state.state.status != record.last_cut.?.status) return error.InvalidCapsule;
-    var restored = try driver.Driver.start(a, guest, destination, .{ .state = state.state });
+    if (cut.last_cut == null or
+        state.state.status != cut.last_cut.?.status) return error.InvalidCapsule;
+    var restored = try driver.Driver.startBound(
+        a,
+        guest,
+        destination,
+        .{ .state = state.state },
+        cut.root,
+        .{ .binding = plan.binding, .literals = plan.literals, .runner = plan.runner },
+    );
     errdefer restored.deinit();
-    var first = try restored.pump(null);
+    var first = try restored.runOperation(fuel);
     if (first != .event) return error.InvalidCapsule;
     first.event.deinit();
-    const reconstructed = try restored.checkpoint(a);
+    const reconstructed = try custodyCheckpoint(a, &restored, fuel);
     defer a.free(reconstructed);
-    if (!std.mem.eql(u8, value.checkpoint, reconstructed)) return error.ReconstructionMismatch;
+    if (!std.mem.eql(u8, cut.checkpoint, reconstructed)) return error.ReconstructionMismatch;
     return restored;
 }
+
+pub const Outer = struct {
+    checkpoint: []const u8,
+    initial: []const u8,
+    command: []const u8,
+    operation: ?driver.Operation,
+    last_cut: ?service.Cut,
+    outer_revision: u64,
+    guest_revision: u64,
+};
 
 fn restoreOuterExecution(
     a: std.mem.Allocator,
     guest: *const preparation.Prepared,
-    selected: *const artifact.Admitted,
+    selected: trusted.View,
     value: Envelope,
+    root: lineage_root.Root,
+    plan: driver.Preparation,
 ) !driver.Driver {
     const record = value.record;
-    const runtime = try selected.acquire();
-    errdefer runtime.release();
-    const guest_lease = try guest.acquire();
-    errdefer guest_lease.release();
+    var retained = try selected.retain();
+    errdefer retained.deinit();
+    var guest_lease = try guest.clone();
+    errdefer guest_lease.deinit();
     const initial_copy = try a.dupe(
         u8,
         if (record.operation == .initialize) value.initial else &.{},
@@ -379,18 +536,22 @@ fn restoreOuterExecution(
     errdefer a.free(initial_copy);
     const command_copy = try a.dupe(u8, value.command);
     errdefer a.free(command_copy);
+    const binding = try driver.Driver.bind(a, guest, selected, plan.binding);
+    errdefer if (binding) |owned| owned.release();
+    var outer: driver.Outer = .{ .base = try base.Session.restore(
+        a,
+        selected.executable(),
+        value.checkpoint,
+        selected.bridge(),
+    ) };
+    driver.Driver.attachBaseLiterals(&outer, selected, plan.literals);
     return driver.Driver{
         .allocator = a,
         .guest = guest_lease,
-        .selected = runtime,
-        .outer = try base.Session.restore(
-            a,
-            &runtime.executable,
-            value.checkpoint,
-            selected.bridge(),
-        ),
-        .artifact_identity = selected.identity,
-        .core_identity = selected.program.identity(),
+        .selected = retained,
+        .root = root,
+        .outer = outer,
+        .binding = binding,
         .initial = initial_copy,
         .command = command_copy,
         .operation = record.operation,
@@ -400,27 +561,96 @@ fn restoreOuterExecution(
     };
 }
 
-fn validateRestored(a: std.mem.Allocator, result: *driver.Driver, record: Record) !void {
+pub fn restoreOuter(
+    a: std.mem.Allocator,
+    guest: *const preparation.Prepared,
+    selected: trusted.View,
+    parts: Outer,
+    root: lineage_root.Root,
+    plan: driver.Preparation,
+) !driver.Driver {
+    var retained = try selected.retain();
+    errdefer retained.deinit();
+    var guest_lease = try guest.clone();
+    errdefer guest_lease.deinit();
+    const initial_copy = try a.dupe(u8, parts.initial);
+    errdefer a.free(initial_copy);
+    const command_copy = try a.dupe(u8, parts.command);
+    errdefer a.free(command_copy);
+    const binding = try driver.Driver.bind(a, guest, selected, plan.binding);
+    errdefer if (binding) |owned| owned.release();
+    var outer: driver.Outer = .{ .base = try base.Session.restore(
+        a,
+        selected.executable(),
+        parts.checkpoint,
+        selected.bridge(),
+    ) };
+    driver.Driver.attachBaseLiterals(&outer, selected, plan.literals);
+    return driver.Driver{
+        .allocator = a,
+        .guest = guest_lease,
+        .selected = retained,
+        .root = root,
+        .outer = outer,
+        .binding = binding,
+        .initial = initial_copy,
+        .command = command_copy,
+        .operation = parts.operation,
+        .last_cut = parts.last_cut,
+        .revision = parts.outer_revision,
+        .guest_revision = parts.guest_revision,
+    };
+}
+
+fn custodyCut(
+    a: std.mem.Allocator,
+    owner: *driver.Driver,
+    fuel: *Fuel,
+) !data.state_image.Owned {
+    if (owner.operation != null) return error.GuestCutUnavailable;
+    return realization.custodyCutWithFuel(
+        a,
+        &owner.outer,
+        try driver.runtime(owner),
+        try owner.realized(),
+        fuel,
+    );
+}
+
+fn custodyCheckpoint(a: std.mem.Allocator, owner: *driver.Driver, fuel: *Fuel) ![]u8 {
+    var cut = try custodyCut(owner.allocator, owner, fuel);
+    defer cut.deinit();
+    return data.state_image.emitWith(owner.allocator, cut.state, a);
+}
+
+fn sameStatus(
+    a: std.mem.Allocator,
+    owner: *driver.Driver,
+    expected: ?service.Cut,
+    fuel: *Fuel,
+) !void {
+    var cut = try custodyCut(a, owner, fuel);
+    defer cut.deinit();
+    if (expected == null or cut.state.status != expected.?.status) return error.InvalidCapsule;
+}
+
+fn validateRestored(
+    a: std.mem.Allocator,
+    result: *driver.Driver,
+    record: Record,
+    fuel: *Fuel,
+) !void {
     if (record.kind == .outer_execution) {
-        const checked = try realization.inspect(
+        const checked = try realization.inspectWithFuel(
             a,
             &result.outer,
-            result.selected,
-            result.guest.admitted(),
+            try driver.runtime(result),
+            try result.realized(),
+            fuel,
         );
         if (result.operation != .initialize and
             checked.committed == 0) return error.MissingRecoveryAnchor;
-        if (result.operation == null) {
-            var cut = try realization.guestCut(
-                a,
-                &result.outer,
-                result.selected,
-                result.guest.admitted(),
-            );
-            defer cut.deinit();
-            if (record.last_cut == null or
-                cut.state.status != record.last_cut.?.status) return error.InvalidCapsule;
-        }
+        if (result.operation == null) try sameStatus(a, result, record.last_cut, fuel);
     } else {
         result.guest_revision = record.guest_revision;
         // Hydration is a new realization revision, never a guest transition.
@@ -435,7 +665,7 @@ pub const OuterView = struct {
 };
 
 pub const OuterInspection = struct {
-    envelope: projection.Owned(Envelope),
+    envelope: results.Owned(Envelope),
     details: @import("views.zig").Detailed,
     value: OuterView,
 
@@ -449,24 +679,25 @@ pub const OuterInspection = struct {
 pub fn inspectOuter(
     a: std.mem.Allocator,
     guest: *const data.program_image.Admitted,
-    selected: *const artifact.Admitted,
+    selected: *const trusted.Artifact,
     bytes: []const u8,
     disclosure: @import("views.zig").Disclosure,
     disclosure_identity: artifact.Digest,
 ) !OuterInspection {
     if (disclosure.snapshot) return error.InvalidDisclosure;
+    const view = try trusted.view(selected);
     var envelope = try read(a, bytes);
     errdefer envelope.deinit();
     const value = envelope.value;
     const record = value.record;
     if (record.kind != .outer_execution) return error.InvalidCapsule;
-    const guest_bytes = try image(a, guest);
+    const guest_bytes = try data.program_image.encodeAlloc(a, guest.image());
     defer a.free(guest_bytes);
-    try validateBindings(selected, guest, guest_bytes, value);
+    try validateBindings(view, try lineage_root.of(a, view), guest, guest_bytes, value);
     try disposition(a, value);
     var details = try @import("views.zig").captureDetailed(
         a,
-        selected.program,
+        view.program(),
         value.checkpoint,
         .{
             .guest = record.realization.identity,

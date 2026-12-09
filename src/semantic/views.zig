@@ -3,6 +3,7 @@
 const std = @import("std");
 const data = @import("horos_data");
 const projection = @import("projection.zig");
+const results = @import("results.zig");
 const artifact = @import("artifact.zig");
 const g = data.graph;
 
@@ -28,7 +29,7 @@ pub const GuestView = struct {
     roots: []const Root,
     edges: []const Edge,
 };
-pub const Owned = projection.Owned(GuestView);
+pub const Owned = results.Owned(GuestView);
 pub const queries = @import("view_queries.zig");
 pub const FieldSelection = struct { node: u64, field: []const u8 };
 pub const ValueAccess = union(enum) {

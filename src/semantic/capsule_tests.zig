@@ -2,6 +2,7 @@ const std = @import("std");
 const data = @import("horos_data");
 const source = @import("horos").source;
 const artifact = @import("artifact.zig");
+const trusted = @import("trusted.zig");
 const capsule = @import("capsule.zig");
 const projection = @import("projection.zig");
 const driver = @import("driver.zig");
@@ -9,6 +10,7 @@ const base = @import("../base/session.zig");
 const a = std.testing.allocator;
 const support = @import("test_support.zig");
 const experiment = @import("experiment.zig");
+const ExportedSource = @import("runtime_compiler.zig").ExportedSource;
 
 const CacheProduct = struct { first: u64, second: u64, padding: []const u8 };
 
@@ -38,15 +40,15 @@ fn retainedCacheRange(
     owner: *driver.Driver,
     values: *@import("../interpreter_v2/values.zig").Values,
 ) !data.graph.Value {
-    const outer = &owner.outer;
+    const outer = &owner.outer.base;
     const pending = (try outer.store.get(outer.roots.pending.?)).pending;
     const frame = try outer.frames.get(pending.continuation.id);
     const reader = try outer.frames.slots.reader(frame.view);
-    for (owner.selected.content.value.recovery.anchors) |anchor| {
+    for ((try driver.runtime(owner)).bundle().recovery.anchors) |anchor| {
         if (anchor.function != frame.function or anchor.role != .published_service) continue;
         const state = try values.split(try reader.at(@intCast(anchor.parameters[0].slot)));
         const machine = try values.split(state.fields[
-            @intCast(owner.selected.content.value.recovery.layout.service_machine)
+            @intCast((try driver.runtime(owner)).bundle().recovery.layout.service_machine)
         ]);
         const cache_field = @backingInt(@import("machine.zig").Field.cache);
         const tree = try values.split(machine.fields[cache_field]);
@@ -64,8 +66,8 @@ fn shiftedCacheCapsule(owner: *driver.Driver, original: []const u8) ![]u8 {
     const Values = @import("../interpreter_v2/values.zig").Values;
     var values: Values = .{
         .allocator = scratch.allocator(),
-        .schemas = owner.outer.program.schemas,
-        .store = &owner.outer.store,
+        .schemas = owner.outer.base.program.schemas,
+        .store = &owner.outer.base.store,
         .aggregate_storage = .structured,
     };
     const range = try retainedCacheRange(owner, &values);
@@ -78,13 +80,13 @@ fn shiftedCacheCapsule(owner: *driver.Driver, original: []const u8) ![]u8 {
         8,
     ));
     switch (range.body) {
-        .reference => |reference| try owner.outer.store.replace(reference, .{ .aggregate = .{
+        .reference => |reference| try owner.outer.base.store.replace(reference, .{ .aggregate = .{
             .schema = range.schema,
             .tag = 0,
             .fields = &fields,
         } }),
         .blob => |reference| {
-            const bytes = owner.outer.store.blobs.items[@intCast(reference.id)].bytes;
+            const bytes = owner.outer.base.store.blobs.items[@intCast(reference.id)].bytes;
             try std.testing.expectEqual(@as(usize, 24), bytes.len);
             for (&fields, 0..) |*field, i|
                 @memcpy(@constCast(bytes[i * 8 ..][0..8]), try values.bytes(field));
@@ -101,7 +103,7 @@ fn shiftedCacheCapsule(owner: *driver.Driver, original: []const u8) ![]u8 {
 }
 
 fn checkProjectionCacheCapsule(
-    selected: *artifact.Admitted,
+    selected: *trusted.Artifact,
     sequence: bool,
     input: []const u8,
 ) !void {
@@ -124,6 +126,7 @@ fn checkProjectionCacheCapsule(
     };
     const original = try capsule.publish(a, &owner, .outer_execution, provenance);
     defer a.free(original);
+    if (!sequence) try rejectForgedProducer(&prepared, selected, original);
     const corrupted = try shiftedCacheCapsule(&owner, original);
     defer a.free(corrupted);
     for ([_]capsule.Kind{ .guest_cut, .outer_execution }) |kind| try std.testing.expectError(
@@ -152,10 +155,40 @@ fn checkProjectionCacheCapsule(
     try finishProjectionCacheCapsule(&restored, &prepared, selected, provenance, image, input);
 }
 
+fn rejectForgedProducer(
+    prepared: *base.Prepared,
+    selected: *const trusted.Artifact,
+    original: []const u8,
+) !void {
+    var envelope = try capsule.read(a, original);
+    defer envelope.deinit();
+    const record = &envelope.value.record;
+    const paired = [_]capsule.Reference{ record.artifact, record.guest.image, record.artifact };
+    record.contract = capsule.rooted_identity;
+    try std.testing.expectError(error.InvalidCapsule, capsule.producingRoot(record.*));
+    record.dependencies = &paired;
+    try std.testing.expectEqualDeep(record.artifact, (try capsule.producingRoot(record.*)).?);
+    const bytes = try projection.encode(capsule.Envelope, a, envelope.value);
+    defer a.free(bytes);
+    var custody: Custody = .{
+        .expected = capsule.reference(bytes),
+        .execution = record.provenance.execution,
+    };
+    try std.testing.expectError(
+        error.InvalidCapsule,
+        capsule.restore(a, prepared, selected, bytes, custody.verifier()),
+    );
+    try std.testing.expect(!custody.consumed);
+    record.contract = capsule.identity;
+    try std.testing.expectError(error.InvalidCapsule, capsule.producingRoot(record.*));
+    record.contract = "kosmos.runtime-capsule/3";
+    try std.testing.expectError(error.InvalidCapsule, capsule.producingRoot(record.*));
+}
+
 fn finishProjectionCacheCapsule(
     owner: *driver.Driver,
     prepared: *base.Prepared,
-    selected: *artifact.Admitted,
+    selected: *trusted.Artifact,
     provenance: capsule.Provenance,
     image: []const u8,
     input: []const u8,
@@ -195,7 +228,7 @@ fn finishProjectionCacheCapsule(
 
 test "outer capsules reject shifted projection ranges before claiming custody" {
     const retained = @import("packaged_runtime").bytes;
-    var runtime = try artifact.Admitted.init(a, retained, artifact.digest(retained));
+    var runtime = try trusted.Artifact.init(a, retained, artifact.digest(retained));
     defer runtime.deinit();
     const record = try projection.encode(CacheProduct, a, .{
         .first = 17,
@@ -214,7 +247,7 @@ test "outer capsules reject shifted projection ranges before claiming custody" {
 
 test "quarantined runtime preserves bounded phase progress without guest custody" {
     const retained = @import("packaged_runtime").bytes;
-    var runtime = try artifact.Admitted.init(a, retained, artifact.digest(retained));
+    var runtime = try trusted.Artifact.init(a, retained, artifact.digest(retained));
     defer runtime.deinit();
     const image = try support.guestImage();
     defer a.free(image);
@@ -226,6 +259,13 @@ test "quarantined runtime preserves bounded phase progress without guest custody
     defer oracle.deinit();
     const before = try oracle.checkpoint(a);
     defer a.free(before);
+    try std.testing.expectError(error.RootMismatch, experiment.Experiment.initFromRoot(
+        a,
+        image,
+        &runtime,
+        before,
+        .{ .build = @splat(0) },
+    ));
     var candidate = try experiment.Experiment.init(a, image, &runtime, before);
     defer candidate.deinit();
     try checkExperimentCommands(&candidate, image, &runtime);
@@ -312,24 +352,24 @@ test "experimental replies use retained projections without candidate recovery" 
     }
 }
 
-fn failingRecoveryCandidate(image: []const u8) !artifact.Admitted {
-    const compiler = @import("compiler.zig");
+fn failingRecoveryCandidate(image: []const u8) !trusted.Artifact {
+    const compiler = @import("runtime_compiler.zig");
     const retained = @import("packaged_runtime").bytes;
-    var root = try artifact.Admitted.init(a, retained, artifact.digest(retained));
+    var root = try trusted.Artifact.init(a, retained, artifact.digest(retained));
     defer root.deinit();
     var exported = try compiler.exportSource(a, &root);
     defer exported.deinit();
     const guest = try data.program_image.Admitted.decode(a, image);
     defer guest.deinit();
-    const b = &exported.definition.builder;
-    var helpers = exported.definition.helpers;
+    const b = &exported.definition.?.builder;
+    var helpers = exported.definition.?.helpers;
     const projector = b.functions.items[@intCast(helpers[0])];
     try std.testing.expectEqual(@as(usize, 1), projector.parameters.len);
     const input = b.variables.items[@intCast(projector.parameters[0])];
     helpers[0] = try b.declare(&.{input}, projector.result, &.{}, &.{});
     try b.define(helpers[0], try b.term(.{ .fail = try b.constant(void, {}) }));
     const bytes = try compiler.deriveRecord(a, &root, guest, .{
-        .selected = exported.definition.module(),
+        .selected = exported.definition.?.module(),
         .steps = &.{},
         .interfaces = .{
             .roles = exported.value.selected_roles,
@@ -338,14 +378,14 @@ fn failingRecoveryCandidate(image: []const u8) !artifact.Admitted {
             .layout = .{},
             .input = .program_and_initial,
         },
-    }, .{ .horos_package = root.content.value.manifest.compiler.horos_package });
+    }, .{ .horos_package = (try root.bundle()).manifest.compiler.horos_package });
     defer a.free(bytes);
-    return artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    return trusted.Artifact.init(a, bytes, artifact.digest(bytes));
 }
 
 fn rejectNonprojectionReply(
     image: []const u8,
-    runtime: *const artifact.Admitted,
+    runtime: *const trusted.Artifact,
     ready: []const u8,
 ) !void {
     var observed = try experiment.Experiment.restore(a, image, runtime, ready);
@@ -371,7 +411,7 @@ fn checkCompletedSegment(
 ) !void {
     const before = try candidate.checkpointOuter(a);
     defer a.free(before);
-    const transitions = candidate.execution.outer.transitions;
+    const transitions = candidate.execution.outer.transitions();
     var completed = try candidate.completedSegment(a);
     defer completed.deinit();
     try std.testing.expectEqualSlices(u8, expected.checkpoint, completed.checkpoint);
@@ -379,7 +419,7 @@ fn checkCompletedSegment(
     try std.testing.expectEqual(expected.guest_work, completed.guest_work);
     try std.testing.expectEqual(expected.stage, completed.stage);
     try std.testing.expect(completed.observation.ptr != candidate.observation.ptr);
-    try std.testing.expectEqual(transitions, candidate.execution.outer.transitions);
+    try std.testing.expectEqual(transitions, candidate.execution.outer.transitions());
     const after = try candidate.checkpointOuter(a);
     defer a.free(after);
     try std.testing.expectEqualSlices(u8, before, after);
@@ -396,7 +436,7 @@ fn completedSegmentAllocations(
 
 fn rejectMalformedCompletedSegment(
     image: []const u8,
-    runtime: *const artifact.Admitted,
+    runtime: *const trusted.Artifact,
     ready: []const u8,
 ) !void {
     var decoded = try projection.decode(experiment.Record, a, ready);
@@ -452,7 +492,7 @@ fn unitRequestImage() ![]u8 {
 fn checkExperimentCommands(
     candidate: *experiment.Experiment,
     image: []const u8,
-    runtime: *const artifact.Admitted,
+    runtime: *const trusted.Artifact,
 ) !void {
     const service = @import("service.zig");
     const bytes = try candidate.checkpointOuter(a);
@@ -488,14 +528,14 @@ fn checkExperimentCommands(
 fn finishExperiment(
     candidate: *experiment.Experiment,
     image: []const u8,
-    runtime: *const artifact.Admitted,
+    runtime: *const trusted.Artifact,
 ) !experiment.Segment {
     var retained: [5]bool = @splat(false);
     for (0..100_000) |_| {
-        const before = candidate.execution.outer.transitions;
+        const before = candidate.execution.outer.transitions();
         const phase = candidate.phase;
         const result = try candidate.pump(31);
-        try std.testing.expect(candidate.execution.outer.transitions - before <= 31);
+        try std.testing.expect(candidate.execution.outer.transitions() - before <= 31);
         if (result == .complete) {
             var completed = result.complete;
             errdefer completed.deinit();
@@ -528,7 +568,7 @@ const Custody = struct {
         actual: capsule.Reference,
         record: capsule.Record,
         target: capsule.Reference,
-    ) !void {
+    ) capsule.ClaimError!void {
         const self: *Custody = @ptrCast(@alignCast(context));
         if (self.consumed or !std.meta.eql(self.expected, actual) or !std.mem.eql(
             u8,
@@ -542,8 +582,113 @@ const Custody = struct {
     }
 };
 
+fn invalidCloneCursor(owner: *driver.Driver, receipt: []const u8, anchor: artifact.Anchor) ![]u8 {
+    var transaction = try owner.begin();
+    defer transaction.rollback();
+    const session = &owner.outer.base;
+    const frame = try session.frames.getMutable(session.roots.current.?.id);
+    const cursor = anchor.parameters[anchor.parameters.len - 1];
+    const beyond = OuterValues.natural(cursor.schema, std.math.maxInt(u64));
+    try session.frames.write(frame, cursor.slot, beyond);
+    session.frames.endMutableBorrows();
+    const state = try session.checkpoint(a);
+    defer a.free(state);
+    var envelope = try capsule.read(a, receipt);
+    defer envelope.deinit();
+    envelope.value.checkpoint = state;
+    envelope.value.record.checkpoint = capsule.reference(state);
+    return projection.encode(capsule.Envelope, a, envelope.value);
+}
+
+fn oppositeCloneClaim(
+    owner: *driver.Driver,
+    code: *driver.CompiledCode,
+    anchor: artifact.Anchor,
+    provenance: capsule.Provenance,
+    bytes: []const u8,
+    valid: bool,
+) !void {
+    const kci = @import("../compiled/kci.zig");
+    const role: @import("../compiled/code.zig").Role =
+        if (anchor.role == .clone_context) .clone_context else .clone_rebase;
+    const helper = code.roleImage(role).?;
+    const entry = helper.program.functions[helper.image.entry];
+    const cursor: u32 = @intCast(entry.inputs[entry.inputs.len - 1]);
+    const operands: [2]kci.Operand = @splat(.{
+        .slot = cursor,
+        .schema = @intCast(entry.layout.slots[cursor]),
+        .owned = false,
+        .dup = helper.catalog.counted(entry.layout.slots[cursor]),
+    });
+    const compare: kci.Code = if (valid) .less else .equal;
+    const ops = [_]kci.Op{ .{
+        .code = compare,
+        .handler = kci.handler(compare, .u64),
+        .class = .u64,
+        .slot = cursor,
+        .schema = @intCast(entry.result),
+        .operands = .{ .len = 2 },
+    }, .{
+        .code = .return_value,
+        .handler = kci.handler(.return_value, .generic),
+        .slot = cursor,
+        .schema = @intCast(entry.result),
+    } };
+    const saved = helper.image;
+    defer helper.image = saved;
+    const block = &@constCast(saved.blocks)[saved.functions[saved.entry].entry];
+    const original = block.*;
+    defer block.* = original;
+    block.* = .{ .ip = 0, .charge = 2 };
+    helper.image.ops = &ops;
+    helper.image.operands = &operands;
+    var custody: Custody = .{
+        .expected = capsule.reference(bytes),
+        .execution = provenance.execution,
+    };
+    const candidate = capsule.restoreWithPreparation(
+        a,
+        &owner.guest,
+        &owner.selected,
+        &owner.selected,
+        bytes,
+        custody.verifier(),
+        .{
+            .code = code,
+            .binding = owner.binding,
+            .literals = code.literalLease(),
+            .runner = @import("../compiled/code.zig").decide(code, .{}).runner(),
+        },
+    );
+    if (valid) {
+        var restored = try candidate;
+        defer restored.deinit();
+        try std.testing.expect(restored.outer.compiled.fallbackSession() != null);
+    } else try std.testing.expectError(error.InvalidRecovery, candidate);
+    try std.testing.expectEqual(valid, custody.consumed);
+}
+
+pub fn checkCloneClaim(owner: *driver.Driver, anchor: artifact.Anchor) !void {
+    const code_type = @import("../compiled/code.zig");
+    var refusal: ?code_type.Refusal = null;
+    const code = try code_type.Code.create(a, (try driver.runtime(owner)).core, &refusal) orelse
+        return error.MissingPlan;
+    defer code.release();
+    const provenance: capsule.Provenance = .{
+        .execution = @splat(33),
+        .custody = @splat(44),
+        .publication = null,
+    };
+    const valid = try capsule.publish(a, owner, .outer_execution, provenance);
+    defer a.free(valid);
+    const invalid = try invalidCloneCursor(owner, valid, anchor);
+    defer a.free(invalid);
+    try oppositeCloneClaim(owner, code, anchor, provenance, valid, true);
+    try oppositeCloneClaim(owner, code, anchor, provenance, invalid, false);
+}
+
 fn finishCapsules(
-    selected: *artifact.Admitted,
+    selected: *trusted.Artifact,
     prepared: *base.Prepared,
     input: u64,
     cancelled: bool,
@@ -607,7 +752,7 @@ fn finishCapsules(
     }));
 }
 
-fn advanceRecovery(selected: *artifact.Admitted, prepared: *base.Prepared) !void {
+fn advanceRecovery(selected: *trusted.Artifact, prepared: *base.Prepared) !void {
     var owner = try driver.Driver.start(a, prepared, selected, .{
         .arguments = &std.mem.toBytes(@as(u64, 1)),
     });
@@ -629,8 +774,8 @@ fn advanceRecovery(selected: *artifact.Admitted, prepared: *base.Prepared) !void
         const inspected = try @import("realization.zig").inspect(
             a,
             &owner.outer,
-            owner.selected,
-            owner.guest.admitted(),
+            try driver.runtime(&owner),
+            try owner.realized(),
         );
         try std.testing.expect(inspected.committed != 0);
         cuts += 1;
@@ -653,7 +798,7 @@ fn advanceRecovery(selected: *artifact.Admitted, prepared: *base.Prepared) !void
 }
 
 test "advance and finish retain recovery at every bounded cut" {
-    var generic = try artifact.Admitted.init(
+    var generic = try trusted.Artifact.init(
         a,
         @import("packaged_runtime").bytes,
         artifact.digest(@import("packaged_runtime").bytes),
@@ -663,16 +808,14 @@ test "advance and finish retain recovery at every bounded cut" {
     defer a.free(image);
     var prepared = try base.Prepared.init(a, image);
     defer prepared.deinit();
-    const guest = try prepared.acquire();
-    defer guest.release();
     const bytes = try @import("compiler.zig").compile(a, .{
-        .horos_package = generic.content.value.manifest.compiler.horos_package,
-        .guest = guest.admitted(),
+        .horos_package = (try generic.bundle()).manifest.compiler.horos_package,
+        .guest = try prepared.admitted(),
     });
     defer a.free(bytes);
-    var specialized = try artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    var specialized = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer specialized.deinit();
-    for ([_]*artifact.Admitted{ &generic, &specialized }) |selected| {
+    for ([_]*trusted.Artifact{ &generic, &specialized }) |selected| {
         try advanceRecovery(selected, &prepared);
         try finishCapsules(selected, &prepared, 1, false, .completed);
         try finishCapsules(selected, &prepared, std.math.maxInt(u64), false, .failed);
@@ -698,24 +841,21 @@ fn terminatorOnlyGuest() ![]u8 {
             .terminator = .{ .return_value = 0 },
         }},
     };
-    const image = try a.alloc(u8, try data.program_image.encodedLength(program));
-    errdefer a.free(image);
-    _ = try data.program_image.encode(a, program, image);
-    return image;
+    return data.program_image.encodeAlloc(a, data.program_image.Image.unhinted(program));
 }
 
 fn restoreTerminatorCut(
     owner: *driver.Driver,
     live: *bool,
     prepared: *base.Prepared,
-    selected: *artifact.Admitted,
+    selected: *trusted.Artifact,
 ) !void {
     try std.testing.expectError(error.GuestCutUnavailable, owner.checkpoint(a));
     const inspected = try @import("realization.zig").inspect(
         a,
         &owner.outer,
-        owner.selected,
-        owner.guest.admitted(),
+        try driver.runtime(owner),
+        try owner.realized(),
     );
     try std.testing.expect(inspected.committed > 0);
     const provenance: capsule.Provenance = .{
@@ -753,7 +893,7 @@ fn completeTerminatorCuts(
     owner: *driver.Driver,
     live: *bool,
     prepared: *base.Prepared,
-    selected: *artifact.Admitted,
+    selected: *trusted.Artifact,
 ) !void {
     var cuts: usize = 0;
     for (0..10_000) |_| {
@@ -765,7 +905,7 @@ fn completeTerminatorCuts(
             try std.testing.expectEqual(@as(u64, 1), result.event.value.cut.guest_work);
             try std.testing.expect(cuts > 0);
             std.debug.print("terminator capsule staged={any} cuts={d}\n", .{
-                selected.content.value.guest != null, cuts,
+                (try selected.guest()) != null, cuts,
             });
             return;
         }
@@ -777,7 +917,7 @@ fn completeTerminatorCuts(
 }
 
 fn checkTerminatorCapsules(
-    selected: *artifact.Admitted,
+    selected: *trusted.Artifact,
     prepared: *base.Prepared,
     image: []const u8,
 ) !void {
@@ -828,27 +968,25 @@ fn checkTerminatorCapsules(
 
 test "terminator execution restores every base cut through complete generic and staged guests" {
     const retained = @import("packaged_runtime").bytes;
-    var generic = try artifact.Admitted.init(a, retained, artifact.digest(retained));
+    var generic = try trusted.Artifact.init(a, retained, artifact.digest(retained));
     defer generic.deinit();
     const image = try terminatorOnlyGuest();
     defer a.free(image);
     var prepared = try base.Prepared.init(a, image);
     defer prepared.deinit();
-    const guest = try prepared.acquire();
-    defer guest.release();
     const bytes = try @import("compiler.zig").compile(a, .{
-        .horos_package = generic.content.value.manifest.compiler.horos_package,
-        .guest = guest.admitted(),
+        .horos_package = (try generic.bundle()).manifest.compiler.horos_package,
+        .guest = try prepared.admitted(),
     });
     defer a.free(bytes);
-    var specialized = try artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    var specialized = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer specialized.deinit();
-    for ([_]*artifact.Admitted{ &generic, &specialized }) |selected|
+    for ([_]*trusted.Artifact{ &generic, &specialized }) |selected|
         try checkTerminatorCapsules(selected, &prepared, image);
 }
 
 test "outer capsule retains clone microprogress and requires exact consumed custody" {
-    var generic = try artifact.Admitted.init(
+    var generic = try trusted.Artifact.init(
         a,
         @import("packaged_runtime").bytes,
         artifact.digest(@import("packaged_runtime").bytes),
@@ -858,16 +996,14 @@ test "outer capsule retains clone microprogress and requires exact consumed cust
     defer a.free(image);
     var prepared = try base.Prepared.init(a, image);
     defer prepared.deinit();
-    const guest = try prepared.acquire();
-    defer guest.release();
     const bytes = try @import("compiler.zig").compile(a, .{
-        .horos_package = generic.content.value.manifest.compiler.horos_package,
-        .guest = guest.admitted(),
+        .horos_package = (try generic.bundle()).manifest.compiler.horos_package,
+        .guest = try prepared.admitted(),
     });
     defer a.free(bytes);
-    var specialized = try artifact.Admitted.init(a, bytes, artifact.digest(bytes));
+    var specialized = try trusted.Artifact.init(a, bytes, artifact.digest(bytes));
     defer specialized.deinit();
-    const realizations = [_]*artifact.Admitted{ &generic, &specialized };
+    const realizations = [_]*trusted.Artifact{ &generic, &specialized };
     for (realizations, 0..) |selected, i| try checkCloneCapsules(.{
         .prepared = &prepared,
         .selected = selected,
@@ -877,14 +1013,14 @@ test "outer capsule retains clone microprogress and requires exact consumed cust
 
 fn inspectOuterView(
     owner: *driver.Driver,
-    selected: *artifact.Admitted,
+    selected: *trusted.Artifact,
     bytes: []const u8,
 ) !void {
     const before = try owner.outer.checkpoint(a);
     defer a.free(before);
     var view = try capsule.inspectOuter(
         a,
-        owner.guest.admitted(),
+        try owner.guest.admitted(),
         selected,
         bytes,
         .{},
@@ -896,18 +1032,18 @@ fn inspectOuterView(
     try std.testing.expectEqual(null, view.value.state.snapshot);
     try std.testing.expectError(error.InvalidDisclosure, capsule.inspectOuter(
         a,
-        owner.guest.admitted(),
+        try owner.guest.admitted(),
         selected,
         bytes,
         .{ .snapshot = true },
         @splat(23),
     ));
     try std.testing.expectEqualDeep(
-        owner.guest.admitted().identity(),
+        (try owner.guest.admitted()).identity(),
         view.value.capsule.guest.identity,
     );
     try std.testing.expectEqualDeep(
-        selected.program.identity(),
+        (try selected.program()).identity(),
         view.value.state.metadata.binding.guest,
     );
     const encoded = try capsule.encodeOuterView(a, view.value);
@@ -1012,7 +1148,7 @@ test "public resident resumes every admitted outer operation and owns its output
 
 fn checkRejectedCustody(
     prepared: *base.Prepared,
-    selected: *artifact.Admitted,
+    selected: *trusted.Artifact,
     bytes: []const u8,
     provenance: capsule.Provenance,
 ) !Custody {
@@ -1153,7 +1289,7 @@ fn checkInitialSession(
         .expected = capsule.reference(bytes),
         .execution = provenance.execution,
     };
-    var session = facade.Session.fromDriver(try capsule.restore(
+    var session = try facade.Session.fromDriver(try capsule.restore(
         a,
         &prepared.guest,
         &prepared.runtime,
@@ -1372,11 +1508,10 @@ const CloneRegion = struct {
     function: data.program.Id,
     slot: data.program.Id,
     schema: data.program.Id,
-    tree: bool,
 };
 
-fn cloneRegions(exported: *const @import("compiler.zig").ExportedSource) ![]CloneRegion {
-    const frames = exported.definition.machine.frames;
+fn cloneRegions(exported: *const ExportedSource) ![]CloneRegion {
+    const frames = exported.definition.?.machine.frames;
     var regions: std.ArrayList(CloneRegion) = .empty;
     errdefer regions.deinit(a);
     for ([_]data.program.Id{ frames.walk_references, frames.rebase_references }, 0..) |root, kind| {
@@ -1388,13 +1523,12 @@ fn cloneRegions(exported: *const @import("compiler.zig").ExportedSource) ![]Clon
             const function = module.functions[original];
             if (function.parameters.len != 2) continue;
             const schema = module.variables[@intCast(function.parameters[0])];
-            if (schema != frames.schema and schema != frames.slots.tree) continue;
+            if (schema != frames.schema) continue;
             try appendCloneRegions(exported, @intCast(original), .{
                 .kind = @fromBackingInt(@intCast(kind)),
                 .function = 0,
                 .slot = 0,
                 .schema = 0,
-                .tree = schema == frames.slots.tree,
             }, &regions);
         }
     }
@@ -1403,7 +1537,7 @@ fn cloneRegions(exported: *const @import("compiler.zig").ExportedSource) ![]Clon
 }
 
 fn appendCloneRegions(
-    exported: *const @import("compiler.zig").ExportedSource,
+    exported: *const ExportedSource,
     original: data.program.Id,
     region: CloneRegion,
     regions: *std.ArrayList(CloneRegion),
@@ -1418,7 +1552,7 @@ fn appendCloneRegions(
 }
 
 fn appendCloneBindings(
-    exported: *const @import("compiler.zig").ExportedSource,
+    exported: *const ExportedSource,
     function: data.program.Id,
     region: CloneRegion,
     regions: *std.ArrayList(CloneRegion),
@@ -1438,37 +1572,32 @@ const RawSlot = struct { key: u64, schema: u64, bits: u64 };
 const FrameContents = struct { raw: []RawSlot, references: usize };
 const OuterValues = @import("../interpreter_v2/values.zig").Values;
 
-fn rawFrameContents(values: *OuterValues, root: data.graph.Value) !FrameContents {
-    var pending: std.ArrayList(data.graph.Value) = .empty;
+fn rawFrameContents(values: *OuterValues, blocks: data.graph.Value) !FrameContents {
     var raw: std.ArrayList(RawSlot) = .empty;
     var references_found: usize = 0;
-    try pending.append(values.allocator, root);
-    while (pending.pop()) |current| {
-        const tree = try values.split(current);
-        switch (tree.tag) {
-            0 => {},
-            1 => {
-                const entry = try values.split(tree.fields[0]);
-                const slot = try values.split(entry.fields[1]);
-                if (slot.tag == 1) {
-                    const scalar = try values.split(slot.fields[0]);
-                    try raw.append(values.allocator, .{
-                        .key = try outerNatural(values, entry.fields[0]),
-                        .schema = try outerNatural(values, scalar.fields[0]),
-                        .bits = try outerNatural(values, scalar.fields[1]),
-                    });
-                } else {
+    const sequence = try values.collection(blocks);
+    for (0..@intCast(sequence.count)) |index| {
+        const block = try values.collection(try values.get(sequence, index));
+        for (0..@intCast(block.count)) |offset| {
+            const slot = try values.split(try values.get(block, offset));
+            const key = index * @import("frames.zig").block_slots + offset;
+            switch (slot.tag) {
+                0 => {},
+                1 => {
                     const value = try values.split(slot.fields[0]);
                     const body = try values.split(value.fields[1]);
                     if (body.tag == 2 or body.tag == 3) references_found += 1;
-                }
-            },
-            2 => {
-                const branch = try values.split(tree.fields[0]);
-                try pending.append(values.allocator, branch.fields[2]);
-                try pending.append(values.allocator, branch.fields[1]);
-            },
-            else => return error.InvalidFrame,
+                },
+                2 => {
+                    const scalar = try values.split(slot.fields[0]);
+                    try raw.append(values.allocator, .{
+                        .key = key,
+                        .schema = try outerNatural(values, scalar.fields[0]),
+                        .bits = try outerNatural(values, scalar.fields[1]),
+                    });
+                },
+                else => return error.InvalidFrame,
+            }
         }
     }
     return .{ .raw = try raw.toOwnedSlice(values.allocator), .references = references_found };
@@ -1579,9 +1708,9 @@ fn inspectCloneCursor(
     progress: *CloneProgress,
 ) !void {
     if (progress.after) return;
-    const current = owner.outer.roots.current orelse return;
-    const frame = try owner.outer.frames.get(current.id);
-    const reader = try owner.outer.frames.slots.reader(frame.view);
+    const current = owner.outer.base.roots.current orelse return;
+    const frame = try owner.outer.base.frames.get(current.id);
+    const reader = try owner.outer.base.frames.slots.reader(frame.view);
     for (cursors) |binding| {
         if (binding.function != frame.function) continue;
         var parameters: [3]data.graph.Value = undefined;
@@ -1596,8 +1725,8 @@ fn inspectCloneCursor(
         defer scratch.deinit();
         var values: OuterValues = .{
             .allocator = scratch.allocator(),
-            .schemas = owner.outer.program.schemas,
-            .store = &owner.outer.store,
+            .schemas = owner.outer.base.program.schemas,
+            .store = &owner.outer.base.store,
             .aggregate_storage = .structured,
         };
         const cursor = switch (binding.cursor) {
@@ -1614,23 +1743,23 @@ fn inspectCloneCursor(
             &parameters,
             cursor,
             progress,
-            owner.selected.content.value.guest != null,
+            (try driver.runtime(owner)).bundle().guest != null,
         )) return;
         try validateCloneCursor(owner, &values, &parameters, cursor);
         const inspection = try @import("realization.zig").inspect(
             a,
             &owner.outer,
-            owner.selected,
-            owner.guest.admitted(),
+            try driver.runtime(owner),
+            try owner.realized(),
         );
         try std.testing.expect(inspection.committed > 0);
     }
 }
 
 fn mixedCloneRegion(owner: *driver.Driver, regions: []const CloneRegion) !?CloneRegion {
-    const current = owner.outer.roots.current orelse return null;
-    const frame = try owner.outer.frames.get(current.id);
-    const reader = try owner.outer.frames.slots.reader(frame.view);
+    const current = owner.outer.base.roots.current orelse return null;
+    const frame = try owner.outer.base.frames.get(current.id);
+    const reader = try owner.outer.base.frames.slots.reader(frame.view);
     for (regions) |region| {
         if (region.function != frame.function) continue;
         const argument = reader.at(@intCast(region.slot)) catch |err| switch (err) {
@@ -1642,13 +1771,14 @@ fn mixedCloneRegion(owner: *driver.Driver, regions: []const CloneRegion) !?Clone
         defer scratch.deinit();
         var values: OuterValues = .{
             .allocator = scratch.allocator(),
-            .schemas = owner.outer.program.schemas,
-            .store = &owner.outer.store,
+            .schemas = owner.outer.base.program.schemas,
+            .store = &owner.outer.base.store,
             .aggregate_storage = .structured,
         };
-        const tree = if (region.tree) argument else (try values.split(argument)).fields[2];
-        const contents = try rawFrameContents(&values, tree);
-        const raw_present = contents.raw.len > 0 or owner.selected.content.value.guest == null;
+        const blocks = (try values.split(argument)).fields[2];
+        const contents = try rawFrameContents(&values, blocks);
+        const unbound = (try driver.runtime(owner)).bundle().guest == null;
+        const raw_present = contents.raw.len > 0 or unbound;
         if (raw_present and contents.references > 0) return region;
     }
     return null;
@@ -1656,8 +1786,8 @@ fn mixedCloneRegion(owner: *driver.Driver, regions: []const CloneRegion) !?Clone
 
 const CloneTransfer = struct {
     prepared: *base.Prepared,
-    selected: *artifact.Admitted,
-    other: *artifact.Admitted,
+    selected: *trusted.Artifact,
+    other: *trusted.Artifact,
 };
 
 fn transferCloneRegion(
@@ -1669,8 +1799,8 @@ fn transferCloneRegion(
     const inspection = try @import("realization.zig").inspect(
         a,
         &owner.outer,
-        owner.selected,
-        owner.guest.admitted(),
+        try driver.runtime(owner),
+        try owner.realized(),
     );
     try std.testing.expect(inspection.committed > 0);
     const provenance: capsule.Provenance = .{
@@ -1742,7 +1872,7 @@ fn pumpCloneCommand(
 }
 
 fn checkCloneCapsules(transfer: CloneTransfer, image: []const u8) !void {
-    var exported = try @import("compiler.zig").exportSource(a, transfer.selected);
+    var exported = try @import("runtime_compiler.zig").exportSource(a, transfer.selected);
     defer exported.deinit();
     const regions = try cloneRegions(&exported);
     defer a.free(regions);
@@ -1777,7 +1907,7 @@ fn checkCloneCapsules(transfer: CloneTransfer, image: []const u8) !void {
         if (expected == .completed) {
             var state = try data.state_image.decodeGraph(a, actual);
             defer state.deinit();
-            try data.state_admission.validateAdmitted(a, owner.guest.admitted(), state.state);
+            try data.state_admission.validateAdmitted(a, try owner.guest.admitted(), state.state);
             var observed = try owner.exchange(.observe);
             defer observed.deinit();
             try std.testing.expect(observed.value == .observation);
@@ -1791,7 +1921,7 @@ fn checkCloneCapsules(transfer: CloneTransfer, image: []const u8) !void {
                 "clone recovery staged={any} raw_slots={d} walk={any} " ++
                     "rebase={any} cursor={any}/{any}\n",
                 .{
-                    transfer.selected.content.value.guest != null,
+                    try transfer.selected.guest() != null,
                     progress.raw.len,
                     progress.walk,
                     progress.rebase,
@@ -1814,10 +1944,10 @@ const CloneCursor = struct {
     cursor: union(enum) { slot: artifact.Parameter, known: u64 },
 };
 
-fn cloneCursorBindings(exported: *const @import("compiler.zig").ExportedSource) ![]CloneCursor {
+fn cloneCursorBindings(exported: *const ExportedSource) ![]CloneCursor {
     var cursors: std.ArrayList(CloneCursor) = .empty;
     errdefer cursors.deinit(a);
-    const original = exported.definition.clone.rebase;
+    const original = exported.definition.?.clone.rebase;
     const dynamic: [4]source.specialize.Knowledge = @splat(.dynamic);
     try appendCloneCursor(exported, original, &dynamic, &cursors);
     if (exported.value.evidence.derivation) |derivation| {
@@ -1831,7 +1961,7 @@ fn cloneCursorBindings(exported: *const @import("compiler.zig").ExportedSource) 
 }
 
 fn appendCloneCursor(
-    exported: *const @import("compiler.zig").ExportedSource,
+    exported: *const ExportedSource,
     function: data.program.Id,
     knowledge: []const source.specialize.Knowledge,
     cursors: *std.ArrayList(CloneCursor),
@@ -1878,7 +2008,7 @@ fn validateCloneCursor(
     parameters: []const data.graph.Value,
     cursor: u64,
 ) !void {
-    const helper = owner.selected.helpers[3].program();
+    const helper = (try driver.runtime(owner)).helpers()[3].program();
     const entry = helper.functions[@intCast(helper.roots.entry)];
     try std.testing.expectEqual(@as(usize, 4), entry.inputs.len);
     var bytes: std.ArrayList(u8) = .empty;
@@ -1886,7 +2016,7 @@ fn validateCloneCursor(
     for (parameters, 0..) |parameter, i| {
         const actual = try data.schema.encodeOwned(
             a,
-            owner.outer.program.schemas,
+            owner.outer.base.program.schemas,
             parameter.schema,
         );
         defer a.free(actual);
@@ -1902,7 +2032,7 @@ fn validateCloneCursor(
     try bytes.appendSlice(a, &std.mem.toBytes(cursor));
     var validator = try base.Session.start(
         a,
-        &owner.selected.helper_executables[3],
+        (try driver.runtime(owner)).helperExecutable(3),
         bytes.items,
         .{},
     );

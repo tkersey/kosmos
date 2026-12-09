@@ -11,7 +11,8 @@ const Hooks = runtime.instrumentation.Hooks;
 pub const limits: source.recovery_optimization.Limits = .{};
 const producer_passes = 3;
 const producer_work = producer_passes * limits.source_work;
-pub const policy = "kosmos.source-lower/3";
+const recovery_identity = @import("recovery_identity.zig");
+pub const policy = recovery_identity.policy;
 pub const Derivation = struct {
     residual: source.Module,
     request: source.specialize.Request,
@@ -30,31 +31,29 @@ pub const Derivation = struct {
     }
 };
 
+pub const sources = @import("recovery_options").sources;
+pub const Source = recovery_identity.Source;
+pub const embedded = embed: {
+    var result: [sources.len]Source = undefined;
+    for (sources, &result) |path, *entry| entry.* = .{ .path = path, .bytes = @embedFile(path) };
+    break :embed result;
+};
+
 pub fn identity() artifact.Digest {
     return identityFromCore(runtime.source_identity.digest());
 }
 
 fn identityFromCore(core: artifact.Digest) artifact.Digest {
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update(policy);
-    hash.update(&core);
-    hash.update(runtime.packaged.horos_package);
-    hash.update(@import("recovery_options").horos_package);
-    inline for (.{
-        @embedFile("../runtime_sources.zig"),
-        @embedFile("recovery_compiler.zig"),
-        @embedFile("recovery_backend.zig"),
-        @embedFile("recovery_export.zig"),
-        @embedFile("recovery_records.zig"),
-        @embedFile("recovery_specialization.zig"),
-        @embedFile("recovery_roles.zig"),
-    }) |bytes| {
-        var length: [8]u8 = undefined;
-        std.mem.writeInt(u64, &length, bytes.len, .little);
-        hash.update(&length);
-        hash.update(bytes);
-    }
-    return hash.finalResult();
+    return identityOver(core, &embedded);
+}
+
+pub fn identityOver(core: artifact.Digest, inputs: []const Source) artifact.Digest {
+    return recovery_identity.digest(
+        core,
+        runtime.packaged.horos_package,
+        @import("recovery_options").horos_package,
+        inputs,
+    );
 }
 
 pub fn context(guest: artifact.Digest, hooks: Hooks) source.specialize.Context {
@@ -76,9 +75,10 @@ pub fn select(
     opts: legacy.Options,
 ) !?source.specialize.Output {
     const guest = opts.guest orelse return null;
-    const bytes = try projectGuest(a, guest, limits.lowering_bytes);
-    defer a.free(bytes);
     var work: u64 = producer_work;
+    const format = try projection.format(original.schemas, definition.machine.program, &work);
+    const bytes = try projectForFormat(a, guest, limits.lowering_bytes, format);
+    defer a.free(bytes);
     return try source.specialize.specializeWithWork(a, original, .{
         .function = definition.service.entry,
         .arguments = &.{
@@ -99,9 +99,18 @@ pub fn projectGuest(
     guest: *const @import("horos_data").program_image.Admitted,
     storage_bytes: usize,
 ) ![]u8 {
+    return projectForFormat(a, guest, storage_bytes, .planned);
+}
+
+pub fn projectForFormat(
+    a: Allocator,
+    guest: *const @import("horos_data").program_image.Admitted,
+    storage_bytes: usize,
+    format: projection.Format,
+) ![]u8 {
     var physical = storage_bytes;
     var cap: data.AllocationBudget = .{ .parent = a, .remaining = &physical, .accounting = .live };
-    return projectedBytes(cap.allocator(), guest) catch |err| {
+    return projectedBytes(cap.allocator(), guest, format) catch |err| {
         if (err == error.OutOfMemory and cap.exhausted) return error.Capacity;
         return err;
     };
@@ -110,10 +119,12 @@ pub fn projectGuest(
 fn projectedBytes(
     a: Allocator,
     guest: *const @import("horos_data").program_image.Admitted,
+    format: projection.Format,
 ) ![]u8 {
     var program: projection.Program = .{
         .identity = guest.identity(),
         .code = guest.program(),
+        .hints = guest.image().hints,
         .schemas = guest.schemaFacts(),
         .uses = guest.traits(),
         .live = &.{},
@@ -139,7 +150,7 @@ fn projectedBytes(
         block.* = rows;
     }
     program.live = live;
-    return projection.encode(projection.Program, a, program);
+    return projection.encodeForFormat(a, scratch, program, format, &work);
 }
 
 pub fn validate(
@@ -163,7 +174,9 @@ pub fn validate(
         d.request.arguments[0] != .known or d.request.arguments[1] != .dynamic or
         d.request.arguments[0].known.schema != definition.machine.program)
         return error.InvalidRealization;
-    try validateGuest(a, guest, d.request.arguments[0].known.bytes, storage_bytes, work);
+    const format = try projection.format(original.schemas, definition.machine.program, work);
+    const bytes = d.request.arguments[0].known.bytes;
+    try validateForFormat(a, guest, bytes, storage_bytes, work, format);
     try validateRelation(a, original, d, key, storage_bytes, work);
 }
 
@@ -411,7 +424,19 @@ const GuestProjection = struct {
     code: data.activation.Program,
     schemas: data.admission.SchemaFacts,
     uses: data.traits.Facts,
-    live: []const []const []const u64,
+    live: projection.Rows,
+    hints: []const data.binding_time.Hint,
+    kill: projection.Rows,
+    prepared: projection.Prepared,
+};
+
+const PublicGuest = struct {
+    identity: artifact.Digest,
+    code: data.activation.Program,
+    schemas: data.admission.SchemaFacts,
+    uses: data.traits.Facts,
+    live: projection.Rows,
+    hints: []const data.binding_time.Hint,
 };
 
 pub fn validateGuest(
@@ -421,25 +446,66 @@ pub fn validateGuest(
     storage_bytes: usize,
     work: *u64,
 ) !void {
+    return validateForFormat(a, guest, bytes, storage_bytes, work, .planned);
+}
+
+pub fn validateForFormat(
+    a: Allocator,
+    guest: artifact.Digest,
+    bytes: []const u8,
+    storage_bytes: usize,
+    work: *u64,
+    format: projection.Format,
+) !void {
     var physical = storage_bytes;
     var cap: data.AllocationBudget = .{ .parent = a, .remaining = &physical, .accounting = .live };
-    checkGuest(cap.allocator(), guest, bytes, work) catch |err| {
+    const Release = projection.ReleaseProgram(data);
+    const result = switch (format) {
+        .release_9_3 => checkGuest(Release, cap.allocator(), guest, bytes, work),
+        .public => checkGuest(PublicGuest, cap.allocator(), guest, bytes, work),
+        .planned => checkGuest(GuestProjection, cap.allocator(), guest, bytes, work),
+    };
+    result catch |err| {
         if (err == error.OutOfMemory and cap.exhausted) return error.Capacity;
         return err;
     };
 }
 
-fn checkGuest(a: Allocator, guest: artifact.Digest, bytes: []const u8, work: *u64) !void {
+fn checkGuest(
+    comptime T: type,
+    a: Allocator,
+    guest: artifact.Digest,
+    bytes: []const u8,
+    work: *u64,
+) !void {
     try data.admission.spend(work, bytes.len);
-    var known = try projection.decode(GuestProjection, a, bytes);
+    var known = try projection.decode(T, a, bytes);
     defer known.deinit();
     const value = known.value;
     if (!std.mem.eql(u8, &value.identity, &guest)) return error.InvalidRealization;
-    var checked = try data.program_image.identityWithFlow(a, value.code, work);
+    var checked = try data.program_image.identityWithFlow(a, .{
+        .program = value.code,
+        .hints = if (@hasField(T, "hints")) value.hints else &.{},
+    }, work);
     defer checked.deinit();
     if (!std.mem.eql(u8, &checked.identity, &guest)) return error.InvalidRealization;
     try checkSchemaFacts(a, value.code.schemas, value.schemas, value.uses, work);
     try checkLive(a, checked.facts.pool, checked.facts.live, value.live, work);
+    if (!@hasField(T, "kill")) return;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const kill = try projection.killRows(scratch.allocator(), value.code, value.live, work);
+    if (!try data.record.equalWithWork(projection.Rows, kill, value.kill, work))
+        return error.InvalidRealization;
+    const prepared = try projection.prepare(
+        scratch.allocator(),
+        value.code,
+        value.uses,
+        value.live,
+        work,
+    );
+    if (!try data.record.equalWithWork(projection.Prepared, prepared, value.prepared, work))
+        return error.InvalidRealization;
 }
 
 fn checkSchemaFacts(

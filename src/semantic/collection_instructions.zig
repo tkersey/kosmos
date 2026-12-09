@@ -6,7 +6,6 @@ const projection = @import("projection.zig");
 const values = @import("values.zig");
 const aggregates = @import("aggregate.zig");
 const collections = @import("collections.zig");
-const codecs = @import("codec.zig");
 const access = @import("edges.zig");
 const Author = @import("author.zig").Author;
 const Id = data.program.Id;
@@ -84,7 +83,6 @@ pub fn define(b: *source.Builder, m: machines.Definition) Error!Definition {
     const v = try values.define(b, m);
     const aggregate = try aggregates.define(b, m);
     const collection = try collections.define(b, m);
-    const codec = try codecs.define(b, m);
     const outcome = try projection.schema(values.Outcome, b);
     const result = try b.schema(.{ .product = &.{ m.schema, outcome } });
     const d: Definition = .{ .evaluate = try b.declare(&.{
@@ -110,7 +108,7 @@ pub fn define(b: *source.Builder, m: machines.Definition) Error!Definition {
         .segments = try projection.schema([]const collections.Collection, b),
         .fields = try projection.schema([]const g.Value, b),
     };
-    try emitEvaluation(c, d, codec, frame, instruction, result_schema);
+    try emitEvaluation(c, d, frame, instruction, result_schema);
     return cache.finish(b, d);
 }
 
@@ -140,38 +138,32 @@ fn defineTake(
     result_schema: Id,
     program: anytype,
     c: Generator,
-    right_var: Id,
     view: Id,
     count: Id,
     index_var: Id,
     index: Id,
-    read_right: Id,
     read_index: Id,
     length: Id,
     range: Id,
 ) Error!Id {
     return try e.b.bind(
-        right_var,
-        read_right,
+        index_var,
+        read_index,
         try e.b.bind(
-            index_var,
-            read_index,
-            try e.b.bind(
-                length,
-                try e.when(
-                    try e.binary(.less, index, count),
-                    try e.b.pure(index),
-                    try e.b.pure(count),
-                ),
-                try e.b.bind(range, try e.call(collection.range, &.{
-                    program, view, e.zero, try e.b.reference(length),
-                }), try c.finish(try c.rebuild(
-                    input,
-                    result_schema,
-                    try e.b.reference(length),
-                    &.{try e.b.reference(range)},
-                ))),
+            length,
+            try e.when(
+                try e.binary(.less, index, count),
+                try e.b.pure(index),
+                try e.b.pure(count),
             ),
+            try e.b.bind(range, try e.call(collection.range, &.{
+                program, view, e.zero, try e.b.reference(length),
+            }), try c.finish(try c.rebuild(
+                input,
+                result_schema,
+                try e.b.reference(length),
+                &.{try e.b.reference(range)},
+            ))),
         ),
     );
 }
@@ -195,14 +187,10 @@ fn emitSequenceGet(o: Operands, body_initial: Id) Error!Id {
         try e.field(try e.b.reference(item), 1),
     });
     const yes = try e.b.bind(item, selected, try c.finish(present));
-    const get = try e.b.bind(o.right_var, o.read_right, try e.b.bind(
-        o.index_var,
-        o.read_index,
-        try e.when(
-            try e.binary(.less, o.index, o.count),
-            yes,
-            no,
-        ),
+    const get = try e.b.bind(o.index_var, o.read_index, try e.when(
+        try e.binary(.less, o.index, o.count),
+        yes,
+        no,
     ));
     body = try e.when(try c.is(o.opcode, .sequence_get), get, body);
 
@@ -223,12 +211,10 @@ fn emitSequenceTake(o: Operands, body_initial: Id) Error!Id {
         o.result_schema,
         c.program,
         c,
-        o.right_var,
         o.view,
         o.count,
         o.index_var,
         o.index,
-        o.read_right,
         o.read_index,
         length,
         range,
@@ -269,14 +255,10 @@ fn emitSequenceSet(o: Operands, body_initial: Id) Error!Id {
     set = try e.b.bind(replacement, try e.call(c.m.frames.read, &.{
         o.frame, try e.required(o.operands, try e.b.constant(u64, 2)),
     }), set);
-    set = try e.b.bind(o.right_var, o.read_right, try e.b.bind(
-        o.index_var,
-        o.read_index,
-        try e.when(
-            try e.binary(.less, o.index, o.count),
-            set,
-            try c.fault(c.input, .invalid_index),
-        ),
+    set = try e.b.bind(o.index_var, o.read_index, try e.when(
+        try e.binary(.less, o.index, o.count),
+        set,
+        try c.fault(c.input, .invalid_index),
     ));
     body = try e.when(try c.is(o.opcode, .sequence_set), set, body);
 
@@ -513,7 +495,6 @@ const Operands = struct {
 fn emitEvaluation(
     c: Generator,
     d: Definition,
-    codec: codecs.Definition,
     frame: Id,
     instruction: Id,
     result_schema: Id,
@@ -534,7 +515,9 @@ fn emitEvaluation(
     const index_var = try b.variable(e.integer);
     const index = try b.reference(index_var);
     const read_right = try e.call(c.m.frames.read, &.{ frame, try e.required(operands, e.one) });
-    const read_index = try e.call(codec.fixed, &.{try e.payload(try e.field(right, 1), 0)});
+    const read_index = try e.call(c.m.frames.read_raw, &.{
+        frame, try e.required(operands, e.one),
+    });
     const o: Operands = .{
         .c = c,
         .frame = frame,
@@ -555,11 +538,7 @@ fn emitEvaluation(
     };
     var body = try e.fail();
     {
-        const natural = try b.variable(c.v.value);
-        const length = try b.bind(natural, try e.call(
-            c.v.natural,
-            &.{ result_schema, count },
-        ), try c.success(c.input, try b.reference(natural)));
+        const length = try values.scalarResult(e, c.result, c.input, result_schema, count);
         body = try e.when(try c.is(opcode, .sequence_length), length, body);
     }
     body = try emitSequenceGet(o, body);

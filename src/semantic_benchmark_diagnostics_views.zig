@@ -1,9 +1,10 @@
 const std = @import("std");
 const source = @import("horos").source;
 const data = @import("horos_data");
-const kosmos = @import("root.zig");
+const kosmos = @import("semantic/session.zig");
+const implementation = @import("runtime_sources.zig");
 const base = @import("base/session.zig");
-const views = kosmos.RuntimeViews;
+const views = implementation.views;
 const projection = @import("semantic/projection.zig");
 const artifact = @import("semantic/artifact.zig");
 const bench = @import("semantic_benchmark.zig");
@@ -36,7 +37,7 @@ pub fn measure(
     checkpoint: []const u8,
     family: fixtures.Family,
     sample: usize,
-    runtime: *const kosmos.RuntimeArtifact,
+    runtime: *const implementation.trusted.Artifact,
 ) !void {
     const context: Context = .{
         .a = a,
@@ -48,8 +49,8 @@ pub fn measure(
         .sample = sample,
         .binding = .{
             .guest = guest.identity(),
-            .core = runtime.content.value.manifest.source,
-            .realization = runtime.identity,
+            .core = (try runtime.bundle()).manifest.source,
+            .realization = try runtime.identity(),
             .checkpoint = artifact.digest(checkpoint),
             .execution = @splat(0),
             .guest_revision = 1,

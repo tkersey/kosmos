@@ -3,22 +3,9 @@ import { lstat, readdir, mkdtemp, mkdir, writeFile, chmod, rm } from "node:fs/pr
 import { resolve, join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { readRegularFile } from "./file-input.mjs";
-import { Kernel } from "../embedding/index.mjs";
-import { inspectKernelWasm } from "../embedding/wasm.mjs";
-import runtimeProfile from "./runtime-profile.json" with { type: "json" };
-// Historical v1 admission policy is independent of current native source pins.
-const packageVersion = "6.0.0";
-Object.freeze(runtimeProfile.defaults);
-Object.freeze(runtimeProfile.boundary);
-Object.freeze(runtimeProfile.features);
-Object.freeze(runtimeProfile);
+import { Worker } from "node:worker_threads";
 
 export const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
-export const requiredChecks = Object.freeze([
-  "dependency-package", "toolchain-unchanged",
-  "check", "check-release-fast", "delivered-kernel", "delivered-package",
-  "delivered-source", "delivered-capacity", "delivered-transfer", "portable-smoke",
-]);
 export function reject(code, message) { throw Object.assign(new Error(message), { code }); }
 export async function readBounded(path, limit = 64 << 20) {
   return readRegularFile(path, size => {
@@ -131,53 +118,44 @@ export async function withVerifiedInventory(root, expected, use) {
   return useInventoryCopy(root, await verifyInventory(root, expected), expected, use);
 }
 
+const world600VerificationFiles = [
+  ["runtime/bin/world.mjs", "60344c487f9e0ba9d4fbc23231a47b6b102d298f113125c4d95ecd38207a574a"],
+  ["runtime/src/embedding/codec.mjs", "0d8a633733359a52ec393defdb680c7f1e041017fd46a6dfe4605d60f5c2859d"],
+  ["runtime/src/embedding/errors.mjs", "7cf79f9095beab8e41b5844fc3f4c67117d3723275655837a2ac42952c2d6b3f"],
+  ["runtime/src/embedding/index.mjs", "c3ae5ede1be7e56f516cbec0f176972720299d11966ed45d520fb8f2ae46a915"],
+  ["runtime/src/embedding/kernel.mjs", "7f3be362b474b49c632722d2a02ae16117ffe65c83818887589cf3c56877b13d"],
+  ["runtime/src/embedding/values.mjs", "1c0faa397f829cbf804d3ef3202ee338648344626c95a5c931b1e1c62f0f5e69"],
+  ["runtime/src/embedding/wasm.mjs", "ac164590e77034bbafef8112bbaf34303fa8c744d306547d5afa9e53d2ca0a18"],
+  ["runtime/src/embedding/wire.mjs", "3afff4d7dd778dba8b1984c735b0a630d91664c5f53ca5a15a810cf6a8d560e2"],
+  ["runtime/src/node/file-input.mjs", "e0c36b83fafebc72f6d14ecff3acf2c819856b65b4432b97b5a83ab2102a624d"],
+  ["runtime/src/node/runtime-bundle.mjs", "e677c7264c45019af7550baf960881ba06d7a3933c29f5fdff5a168d4022163c"],
+  ["runtime/src/node/runtime-smoke.mjs", "6cc4dcf28df071ec32ec8f0234e6b1ea6e8c15f93b6eede62b35c05515357309"],
+  ["runtime/src/node/runtime-profile.json", "a507e924427fd16eb5287c3c9a1f71160b8dbe41eda8458d1f2ff0dbaec18e3c"],
+];
+
+function verifySnapshot(root, expected, smoke) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL("./runtime-smoke.mjs", import.meta.url), {
+      workerData: { root, expected, smoke }, execArgv: [],
+    });
+    worker.once("error", reject);
+    worker.once("message", reply => {
+      if (reply.error) reject(Object.assign(new Error(reply.error.message), { code: reply.error.code }));
+      else resolve(reply.result);
+    });
+    worker.once("exit", code => reject(new Error(`historical verifier exited without a result (${code})`)));
+  });
+}
+
 export async function verifyBundle(root, expected, smoke = false) {
   root = resolve(root);
   const manifest = await verifyInventory(root, expected);
-  if (manifest.kernel?.abi !== 3 || manifest.packageVersion !== packageVersion ||
-      manifest.kernel.path !== "runtime/world-kernel.wasm" ||
-      manifest.build?.target !== runtimeProfile.target || manifest.build.kernelMode !== runtimeProfile.kernelMode)
-    reject("WORLD_BUNDLE_INCOMPATIBLE", "unsupported ABI, package or build profile");
-  if (!/^[a-f0-9]{40}$/.test(manifest.source?.commit ?? "") ||
-      !/^[a-f0-9]{40}$/.test(manifest.source?.tree ?? "") || manifest.source.clean !== true ||
-      manifest.source.repository !== "https://github.com/tkersey/world" ||
-      manifest.source.dependency?.commit !== runtimeProfile.boundary.commit ||
-      manifest.source.dependency?.package !== runtimeProfile.boundary.package ||
-      !/^[a-f0-9]{64}$/.test(manifest.source.dependency?.lockSha256 ?? "") ||
-      manifest.build.zig !== runtimeProfile.zig || manifest.build.hostMode !== runtimeProfile.hostMode ||
-      manifest.build.backend !== runtimeProfile.wasmBackend || manifest.build.linker !== runtimeProfile.wasmLinker ||
-      manifest.build.cpu !== runtimeProfile.cpu ||
-      manifest.build.stackBytes !== runtimeProfile.stackBytes || manifest.build.maximumMemoryBytes !== runtimeProfile.maximumMemoryBytes ||
-      manifest.build.defaults?.input !== runtimeProfile.defaults.input || manifest.build.defaults?.working !== runtimeProfile.defaults.working || manifest.build.defaults?.output !== runtimeProfile.defaults.output)
-    reject("WORLD_BUNDLE_INCOMPATIBLE", "missing or incompatible source/build profile");
-  if (manifest.source.dependency?.inventorySha256 !== runtimeProfile.boundary.inventorySha256 ||
-      manifest.build.toolchain?.version !== runtimeProfile.zig ||
-      !/^[a-f0-9]{64}$/.test(manifest.build.toolchain?.executableIdentity?.sha256 ?? "") ||
-      !/^[a-f0-9]{64}$/.test(manifest.build.toolchain?.libraryInventorySha256 ?? "") ||
-      JSON.stringify(manifest.build.features) !== JSON.stringify(runtimeProfile.features))
-    reject("WORLD_BUNDLE_INCOMPATIBLE", "missing toolchain or consumed-package identity");
-  const pkg = JSON.parse(await readVerifiedFile(root, manifest, "runtime/package.json", 65536));
-  if (pkg.name !== "@tkersey/world" || pkg.version !== packageVersion || pkg.type !== "module" ||
-      pkg.exports?.["."] !== "./src/embedding/index.mjs" || pkg.bin?.world !== "./bin/world.mjs")
-    reject("WORLD_BUNDLE_INCOMPATIBLE", "package metadata differs from its embedding");
-  const qualification = JSON.parse(await readVerifiedFile(root, manifest, "qualification.json", 1 << 20));
-  if (JSON.stringify(manifest.requiredChecks) !== JSON.stringify(requiredChecks) ||
-      !Array.isArray(qualification.checks) || requiredChecks.some(name =>
-        qualification.checks.filter(check => check.name === name).length !== 1 ||
-        qualification.checks.find(check => check.name === name)?.status !== "passed"))
-    reject("WORLD_BUNDLE_INCOMPLETE", "required qualification has not passed");
-  const bytes = await readVerifiedFile(root, manifest, manifest.kernel.path);
-  if (bytes.length !== manifest.kernel.bytes || sha256(bytes) !== manifest.kernel.sha256)
-    reject("WORLD_BUNDLE_IDENTITY_INVALID", "kernel identity mismatch");
-  const profile = inspectKernelWasm(bytes);
-  if (profile.importCount !== 0 || profile.memory.maximumPages !== runtimeProfile.maximumMemoryBytes / 65536 || profile.memory.shared ||
-      JSON.stringify(profile) !== JSON.stringify(manifest.build.wasm))
-    reject("WORLD_BUNDLE_INCOMPATIBLE", "unsupported memory/import profile");
-  await Kernel.create({ bytes, expectedSha256: manifest.kernel.sha256 });
-  if (smoke) {
-    const { runSmoke } = await import("./runtime-smoke.mjs");
-    await useInventoryCopy(root, manifest, expected,
-      copy => runSmoke(copy, manifest.kernel.sha256));
+  if (manifest.kernel?.abi !== 3 || manifest.packageVersion !== "6.0.0")
+    reject("WORLD_BUNDLE_INCOMPATIBLE", "unsupported ABI or package");
+  const digests = new Map(manifest.files.map(file => [file.path, file.sha256]));
+  for (const [path, digest] of world600VerificationFiles) {
+    if (digests.get(path) !== digest)
+      reject("WORLD_BUNDLE_INCOMPATIBLE", `expected World 6.0.0 verification code: ${path}`);
   }
-  return { manifestSha256: expected, kernelSha256: manifest.kernel.sha256, files: manifest.files.length, smoke };
+  return useInventoryCopy(root, manifest, expected, copy => verifySnapshot(copy, expected, smoke));
 }

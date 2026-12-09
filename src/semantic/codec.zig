@@ -173,28 +173,15 @@ fn emitSkipMany(e: Author, d: Definition, skip_shape: Id) Error!void {
         data.activation.Program,
         "schemas",
     );
-    const selected = try e.b.variable(descriptor);
-    const shape = try e.b.reference(selected);
-    const variants = e.b.schemas.items[@intCast(descriptor)].sum;
-    const names = @typeInfo(data.program.Schema).@"union".field_names;
-    const Case = std.meta.Elem(@FieldType(@FieldType(source.ast.Term, "match_sum"), "cases"));
-    var cases: [names.len]Case = undefined;
-    const variable = try e.call(loop, &.{ program, shape, input, offset, count });
-    inline for (names, 0..) |name, i| {
-        const tag: data.program.SchemaTag = @field(data.program.SchemaTag, name);
-        cases[i] = .{
-            .variable = try e.b.variable(variants[i]),
-            .body = if (scalarWidth(tag)) |width| try e.b.pure(try e.binary(
-                .integer_add,
-                offset,
-                try e.binary(.integer_mul, count, try e.b.constant(u64, width)),
-            )) else variable,
-        };
-    }
-    const dispatched = try e.b.bind(
-        selected,
-        try e.b.pure(try e.required(schemas, schema)),
-        try e.b.term(.{ .match_sum = .{ .value = shape, .cases = &cases } }),
+    const layout = try staticLayout(e, program, schema);
+    const dispatched = try e.when(
+        try access.field(e, layout, projection.Layout, "fixed"),
+        try e.b.pure(try e.binary(.integer_add, offset, try e.binary(
+            .integer_mul,
+            count,
+            try access.field(e, layout, projection.Layout, "width"),
+        ))),
+        try e.call(loop, &.{ program, try e.required(schemas, schema), input, offset, count }),
     );
     const done = try e.b.pure(offset);
     try e.b.define(d.skip_many, try e.when(try e.binary(.equal, count, e.zero), done, try e.when(
@@ -253,6 +240,15 @@ fn emitSkipFields(e: Author, ids: Id, d: Definition) Error!void {
     } } }));
 }
 
+fn staticLayout(e: Author, program: Id, schema: Id) Error!Id {
+    return e.required(try access.field(
+        e,
+        try access.prepared(e, program),
+        projection.Prepared,
+        "layouts",
+    ), schema);
+}
+
 fn emitSkip(e: Author, read: Id, d: Definition) Error!Id {
     const program = try e.param(d.skip, 0);
     const schema = try e.param(d.skip, 1);
@@ -297,9 +293,16 @@ fn emitSkip(e: Author, read: Id, d: Definition) Error!Id {
         .value = selected,
         .cases = &cases,
     } }));
-    try e.b.define(d.skip, try e.call(skip_shape, &.{
-        program, try e.required(schemas, schema), input, offset,
-    }));
+    const layout = try staticLayout(e, program, schema);
+    try e.b.define(d.skip, try e.when(
+        try access.field(e, layout, projection.Layout, "fixed"),
+        try e.b.pure(try e.binary(
+            .integer_add,
+            offset,
+            try access.field(e, layout, projection.Layout, "width"),
+        )),
+        try e.call(skip_shape, &.{ program, try e.required(schemas, schema), input, offset }),
+    ));
     return skip_shape;
 }
 

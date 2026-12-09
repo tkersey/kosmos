@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { readRegularFile } from '../../src/node/file-input.mjs';
 import { MAXIMUM_KERNEL_BYTES, assertKernelByteLength } from '../../src/embedding/wasm.mjs';
 import { Kernel } from '../../src/embedding/kernel.mjs';
+import { encodeInput } from '../../src/embedding/codec.mjs';
 import { frame } from '../../src/embedding/wire.mjs';
 import { kernel } from './wasm_fixture.mjs';
 
@@ -116,12 +117,15 @@ test('current CLI rejects ambiguous options and cannot overwrite input files', a
     const bytes = kernel({ outcome: frame('ABL_PKO3', Uint8Array.of(3,0)) });
     const path = join(root, 'kernel.wasm'), input = join(root, 'input.pki3');
     const digest = createHash('sha256').update(bytes).digest('hex');
-    await writeFile(path, bytes); await writeFile(input, Uint8Array.of(1));
+    const image = await readFile(new URL('../direct/release-9.3.0/loop.bpi3', import.meta.url));
+    const command = encodeInput({ image, initialArgs: new Uint8Array(8) });
+    await writeFile(path, bytes); await writeFile(input, command);
     const base = [cli,'invoke','--kernel',path,'--sha256',digest,'--input',input];
     for (const extra of [['--unknown','x'],['--kernel',path],['--output',path],['--input-budget','-1']]) {
       const result = spawnSync(process.execPath,[...base,...extra],{timeout:2000});
       assert.equal(result.status,1); assert.equal(result.stdout.length,0);
       assert.deepEqual(await readFile(path),Buffer.from(bytes));
+      assert.deepEqual(await readFile(input),Buffer.from(command));
     }
     const valid = spawnSync(process.execPath,base,{timeout:2000});
     assert.equal(valid.status,0,valid.stderr.toString());

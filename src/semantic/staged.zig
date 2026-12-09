@@ -25,8 +25,9 @@ pub fn define(
     const positions = try b.declare(&.{
         machine.schema, e.integer, e.integer, e.integer, e.integer,
     }, step.result, &.{}, &.{});
+    const fetch = try fetchActivation(e, machine, step.activation);
     inline for (.{ false, true }) |instruction_search|
-        try emitSearch(e, step, machine, blocks, positions, instruction_search);
+        try emitSearch(e, step, machine, blocks, positions, fetch, instruction_search);
     const state = try e.param(entry, 0);
     const root = try @import("control.zig").roots(e, machine, state);
     const id = try e.field(try e.payload(try e.field(
@@ -64,12 +65,27 @@ pub fn define(
     return cache.finish(b, entry);
 }
 
+fn fetchActivation(e: Author, machine: machines.Definition, activation: Id) source.Error!Id {
+    const f = try e.b.declare(&.{machine.schema}, activation, &.{}, &.{});
+    const state = try e.param(f, 0);
+    const roots = try @import("control.zig").roots(e, machine, state);
+    const current_ref = try e.field(roots, machines.index(data.graph.Roots, "current"));
+    const current = try e.payload(current_ref, 1);
+    const selected = try e.b.variable(machine.nodes.optional);
+    const record = try e.payload(try e.b.reference(selected), 1);
+    try e.b.define(f, try e.b.bind(selected, try e.call(machine.nodes.get, &.{
+        try machine.field(e, state, .nodes), try e.field(current, 0),
+    }), try e.b.pure(try e.tuple(activation, &.{ state, record }))));
+    return f;
+}
+
 fn emitSearch(
     e: Author,
     step: steps.Definition,
     machine: machines.Definition,
     blocks: Id,
     positions: Id,
+    fetch: Id,
     comptime instruction_search: bool,
 ) source.Error!void {
     const function = if (instruction_search) positions else blocks;
@@ -97,14 +113,27 @@ fn emitSearch(
     const divide = try e.when(try e.binary(.less, target, middle), try e.call(function, &.{
         state, address, position, low, middle,
     }), try e.call(function, &.{ state, address, position, middle, high }));
+    const fetched = try e.b.variable(step.activation);
+    const activation = try e.b.reference(fetched);
+    const get = try e.call(fetch, &.{state});
     const leaf = if (instruction_search)
-        try emitInstructionLeaf(e, step, program, code, selected, state, address, low, instructions)
+        try e.b.bind(fetched, get, try emitInstructionLeaf(
+            e,
+            step,
+            program,
+            code,
+            selected,
+            activation,
+            address,
+            low,
+            instructions,
+        ))
     else
         try e.when(try e.binary(.less, position, count), try e.call(positions, &.{
             state, low, position, e.zero, count,
-        }), try e.call(step.control_at, &.{
-            state, try e.field(selected, machines.index(data.activation.Block, "terminator")),
-        }));
+        }), try e.b.bind(fetched, get, try e.call(step.control_at, &.{
+            activation, try e.field(selected, machines.index(data.activation.Block, "terminator")),
+        })));
     try e.b.define(
         function,
         try e.when(
@@ -123,7 +152,7 @@ fn emitInstructionLeaf(
     program: Id,
     code: Id,
     selected: Id,
-    state: Id,
+    activation: Id,
     address: Id,
     low: Id,
     instructions: Id,
@@ -137,19 +166,15 @@ fn emitInstructionLeaf(
         owner,
         machines.index(data.activation.Function, "layout"),
     ), 0);
-    const result = try e.required(layout, try e.field(descriptor, machines.index(
-        data.activation.Instruction,
-        "destination",
-    )));
-    const live = try e.required(try e.required(try e.field(
-        program,
-        machines.index(projection.Program, "live"),
-    ), address), try e.binary(.integer_add, low, e.one));
+    const prepared = try e.required(try e.required(try e.field(
+        try @import("edges.zig").prepared(e, program),
+        machines.index(projection.Prepared, "steps"),
+    ), address), low);
     const copies = try e.field(try e.field(
         program,
         machines.index(projection.Program, "uses"),
     ), machines.index(data.traits.Facts, "copy"));
     return try e.call(step.instruction_at, &.{
-        state, low, descriptor, layout, result, live, copies, try e.b.constant(bool, true),
+        activation, low, descriptor, layout, prepared, address, copies,
     });
 }

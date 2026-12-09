@@ -2,16 +2,16 @@
 const std = @import("std");
 const horos = @import("horos");
 const data = horos.data;
-const Session = @import("kosmos").Session;
+const Session = @import("../../src/semantic/session.zig").Session;
 const testing = std.testing;
 const allocator = testing.allocator;
 const borrow_returns = @import("borrow_return_fixtures");
 
 fn programBytes(program: data.activation.Program) ![]u8 {
-    const bytes = try allocator.alloc(u8, try data.program_image.encodedLength(program));
-    errdefer allocator.free(bytes);
-    _ = try data.program_image.encode(allocator, program, bytes);
-    return bytes;
+    return data.program_image.encodeAlloc(
+        allocator,
+        data.program_image.Image.unhinted(program),
+    );
 }
 
 fn rejectState(
@@ -26,7 +26,7 @@ fn rejectState(
     defer canonical.deinit();
     try testing.expectError(expected, data.state_admission.validateStable(
         allocator,
-        program,
+        data.program_image.Image.unhinted(program),
         canonical.state,
     ));
     try testing.expectError(expected, Session.restoreImage(allocator, image, bytes));
@@ -54,7 +54,7 @@ test "current duplicate one-shot custody rejects while distinct tokens still res
     defer b.deinit();
     var compiled = try horos.program.compile(allocator, try horos.source.examples.ownership(&b));
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(allocator);
     defer allocator.free(image);
     var session = try Session.initImage(allocator, image, &.{});
     defer session.deinit();
@@ -105,7 +105,7 @@ test "current cleanup rejects duplicate obligations and a forged running continu
         try horos.source.examples.yieldingCleanup(&b),
     );
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(allocator);
     defer allocator.free(image);
     var session = try Session.initImage(allocator, image, &.{0});
     defer session.deinit();
@@ -173,7 +173,7 @@ test "current yielded cleanup preserves binary and text first cancellation throu
                 try horos.source.examples.yieldingCleanup(&b),
             );
             defer compiled.deinit();
-            const image = try programBytes(compiled.program);
+            const image = try compiled.encode(allocator);
             defer allocator.free(image);
             var session = try Session.initImage(allocator, image, &.{primary});
             defer session.deinit();
@@ -238,7 +238,7 @@ test "current suspended delimiters cannot terminate a live return spine" {
     defer b.deinit();
     var compiled = try horos.program.compile(allocator, try phaseReturnExample(&b));
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(allocator);
     defer allocator.free(image);
     var session = try Session.initImage(allocator, image, &.{});
     defer session.deinit();
@@ -289,7 +289,11 @@ fn rejectMalformedState(
     image: []const u8,
     state: data.process_state.State,
 ) !void {
-    if (data.state_admission.validateStable(allocator, program, state)) |_| {
+    if (data.state_admission.validateStable(
+        allocator,
+        data.program_image.Image.unhinted(program),
+        state,
+    )) |_| {
         return error.AcceptedMalformedState;
     } else |err| try testing.expect(err != error.OutOfMemory and err != error.Capacity);
     const bytes = data.state_image.emit(allocator, state) catch |err| {
@@ -331,7 +335,11 @@ test "current pending contracts blobs and identity reject before publishing a re
     defer allocator.free(checkpoint);
     var saved = try data.state_image.decodeGraph(allocator, checkpoint);
     defer saved.deinit();
-    try data.state_admission.validateStable(allocator, program, saved.state);
+    try data.state_admission.validateStable(
+        allocator,
+        data.program_image.Image.unhinted(program),
+        saved.state,
+    );
     const pending = &@constCast(saved.state.nodes)[
         @intCast(saved.state.roots.pending.?.id)
     ].record.pending;
@@ -380,7 +388,7 @@ test "current captured delimiters and branch-local region aliases reject corrupt
         defer b.deinit();
         var compiled = try horos.program.compile(allocator, try example(&b));
         defer compiled.deinit();
-        const image = try programBytes(compiled.program);
+        const image = try compiled.encode(allocator);
         defer allocator.free(image);
         var session = try Session.initImage(allocator, image, &.{});
         defer session.deinit();
@@ -472,7 +480,7 @@ test "current successor State and body results retain return-clause borrow const
             try borrow_returns.scenario(&b, from, false, false, delegated),
         );
         defer compiled.deinit();
-        const image = try programBytes(compiled.program);
+        const image = try compiled.encode(allocator);
         defer allocator.free(image);
         var session = try Session.initImage(allocator, image, &.{});
         defer session.deinit();
@@ -745,7 +753,7 @@ fn expectBindingExecution(
 ) !void {
     var compiled = try horos.program.compile(allocator, module);
     defer compiled.deinit();
-    const image = try programBytes(compiled.program);
+    const image = try compiled.encode(allocator);
     defer allocator.free(image);
     for ([_]?u64{ null, 1 }) |quantum| for ([_]bool{ false, true }) |transfer| {
         var session = try Session.initImage(allocator, image, initial);
@@ -983,7 +991,7 @@ test "saved same-family capability substitution cannot escape through a helper r
         const pair = fixture.pair;
         var compiled = try horos.program.compile(allocator, fixture.module);
         defer compiled.deinit();
-        const image = try programBytes(compiled.program);
+        const image = try compiled.encode(allocator);
         defer allocator.free(image);
         var session = try Session.initImage(allocator, image, &.{});
         defer session.deinit();
@@ -993,7 +1001,7 @@ test "saved same-family capability substitution cannot escape through a helper r
             defer allocator.free(bytes);
             var snapshot = try data.state_image.decodeGraph(allocator, bytes);
             defer snapshot.deinit();
-            try data.state_admission.validateStable(allocator, compiled.program, snapshot.state);
+            try data.state_admission.validateStable(allocator, compiled.image(), snapshot.state);
             if (snapshot.state.roots.current) |current| {
                 const node = &@constCast(snapshot.state.nodes)[@intCast(current.id)];
                 if (node.record == .control) {
@@ -1120,7 +1128,7 @@ test "tail indirect application retains its environment without accumulating ret
         const module = try indirectTailModule(.{ .b = &b, .non_tail = non_tail });
         var compiled = try horos.program.compile(allocator, module);
         defer compiled.deinit();
-        const image = try programBytes(compiled.program);
+        const image = try compiled.encode(allocator);
         defer allocator.free(image);
         try expectIndirectTailInputs(.{ .image = image, .non_tail = non_tail });
     }

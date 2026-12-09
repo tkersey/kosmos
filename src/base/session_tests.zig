@@ -7,10 +7,7 @@ const a = std.testing.allocator;
 fn encode(module: source.Module) ![]u8 {
     var compiled = try source.lower(a, module);
     defer compiled.deinit();
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
-    errdefer a.free(bytes);
-    _ = try compiled.encode(a, bytes);
-    return bytes;
+    return compiled.encode(a);
 }
 
 test "base rejects guest control before running any instruction" {
@@ -70,7 +67,7 @@ test "base bridge response binding survives checkpoint and transaction rollback"
     const first = try restored.run(null);
     try std.testing.expect(first == .completed);
     try std.testing.expectEqualSlices(u8, &result, try restored.bytes(&first.completed));
-    transaction.rollback(&restored);
+    transaction.rollback();
     const rolled_back = try restored.checkpoint(a);
     defer a.free(rolled_back);
     try std.testing.expectEqualSlices(u8, pending.state, rolled_back);
@@ -130,9 +127,18 @@ test "base transaction rolls back and retries recursive execution at every alloc
 
 fn runTransaction(subject: *Session) !void {
     var transaction = try subject.begin();
-    errdefer transaction.rollback(subject);
-    try std.testing.expect(try subject.run(null) == .completed);
-    transaction.commit(subject);
+    errdefer transaction.rollback();
+    const lineage = @import("../semantic/lineage_root.zig");
+    const allowance = std.math.maxInt(u64);
+    var fuel = lineage.Fuel.init(allowance);
+    const before = subject.transitions;
+    const observation = lineage.run(subject, &fuel) catch |err| {
+        try std.testing.expectEqual(subject.transitions - before, allowance - fuel.remaining.?);
+        return err;
+    };
+    try std.testing.expect(observation == .completed);
+    try std.testing.expectEqual(subject.transitions - before, allowance - fuel.remaining.?);
+    transaction.commit();
 }
 
 fn recursiveAllocationCount(prepared: *const SessionPrepared, input: []const u8) !usize {

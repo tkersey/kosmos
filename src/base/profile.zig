@@ -76,6 +76,7 @@ pub fn permitsOpcode(op: p.Opcode) bool {
         .blob_from_byte,
         .sequence_pop_last,
         .select,
+        .blob_span,
         => true,
         .computation,
         .cell_new,
@@ -200,9 +201,10 @@ const fixture: ir.Program = .{
 
 fn admit(program: ir.Program) !*data.program_image.Admitted {
     const a = std.testing.allocator;
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(program));
+    const source_image = data.program_image.Image.unhinted(program);
+    const bytes = try data.program_image.encodeAlloc(a, source_image);
     defer a.free(bytes);
-    return data.program_image.Admitted.decode(a, try data.program_image.encode(a, program, bytes));
+    return data.program_image.Admitted.decode(a, bytes);
 }
 
 test "base profile accepts admitted first-order data and reports actual operations" {

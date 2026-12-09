@@ -556,7 +556,7 @@ fn validationRange(
     )), try collectionRange(e, m, input, value, index), select);
     const payload = try e.when(
         try e.binary(.equal, index, e.zero),
-        try aggregate.encodedRange(e, m, input, value, index, true),
+        try aggregate.encodedRange(e, m, input, value, index, true, .unchecked),
         try e.fail(),
     );
     select = try e.when(try e.binary(.equal, kind, try e.b.constant(
@@ -566,7 +566,7 @@ fn validationRange(
     return e.when(try e.binary(.equal, kind, try e.b.constant(
         u64,
         @backingInt(Kind.field),
-    )), try aggregate.encodedRange(e, m, input, value, index, false), select);
+    )), try aggregate.encodedRange(e, m, input, value, index, false, .unchecked), select);
 }
 
 fn collectionRange(e: Author, m: machines.Definition, input: Id, value: Id, index: Id) Error!Id {
