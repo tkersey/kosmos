@@ -50,14 +50,12 @@ fn branchGuest() ![]u8 {
             .{ .function = 0, .instructions = &.{}, .terminator = .{ .return_value = 2 } },
         },
     };
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(p));
-    errdefer a.free(bytes);
-    _ = try data.program_image.encode(a, p, bytes);
-    return bytes;
+    return data.program_image.encodeAlloc(a, .unhinted(p));
 }
 
 const Custody = struct {
     expected: capsule.Reference,
+    guest: capsule.Reference,
     target: artifact.Digest,
     consumed: bool = false,
 
@@ -70,6 +68,9 @@ const Custody = struct {
         const self: *Custody = @ptrCast(@alignCast(ptr));
         if (self.consumed or !std.meta.eql(ref, self.expected) or
             !std.meta.eql(dest.digest, self.target) or
+            !std.meta.eql(record.guest.image, self.guest) or
+            record.dependencies.len != 2 or
+            !std.meta.eql(record.dependencies[1], self.guest) or
             !std.meta.eql(record.provenance, provenance)) return error.UnauthorizedCapsule;
         self.consumed = true;
     }
@@ -122,6 +123,7 @@ const Coverage = struct {
 
 const Run = struct {
     prepared: *const base.Prepared,
+    guest: capsule.Reference,
     selected: *const artifact.Admitted,
     other: *const artifact.Admitted,
     failing: *std.testing.FailingAllocator,
@@ -137,7 +139,11 @@ const Run = struct {
         defer a.free(bytes);
         const origin = self.selected;
         const target = if (kind == .guest_cut) self.other else origin;
-        var custody: Custody = .{ .expected = capsule.reference(bytes), .target = target.identity };
+        var custody: Custody = .{
+            .expected = capsule.reference(bytes),
+            .target = target.identity,
+            .guest = self.guest,
+        };
         if (kind == .outer_execution and !std.meta.eql(self.other.identity, origin.identity)) {
             try std.testing.expectError(error.IncompatibleRuntime, capsule.restoreSelected(
                 a,
@@ -379,6 +385,7 @@ fn execute(
         .selected = selected,
         .other = other,
         .prepared = &prepared,
+        .guest = capsule.reference(fixture.image),
         .sites = sites,
         .coverage = coverage,
     };
@@ -564,15 +571,28 @@ test "checked scalar recovery executes both paths and restores interrupted phase
 test "guest-specialized checked recovery restores an unfinished guest advance" {
     const image = try @import("semantic/test_support.zig").guestImage();
     defer a.free(image);
+    try expectSpecializedRestore(image, true);
+}
+
+test "both compilers keep hinted guest identity through specialization and capsule restore" {
+    const image = try @import("semantic/test_support.zig").guestImageWithHints(&.{
+        .{ .function = 0, .slot = 0, .kind = .context },
+    });
+    defer a.free(image);
+    try expectSpecializedRestore(image, false);
+    try expectSpecializedRestore(image, true);
+}
+
+fn expectSpecializedRestore(image: []const u8, reuse: bool) !void {
     const guest = try data.program_image.Admitted.decode(a, image);
     defer guest.deinit();
-    const bytes = try compiler.compile(a, .{ .guest = guest, .scalar_field_reuse = true });
+    const bytes = try compiler.compile(a, .{ .guest = guest, .scalar_field_reuse = reuse });
     defer a.free(bytes);
     var selected = try artifact.Admitted.init(a, bytes, artifact.digest(bytes));
     defer selected.deinit();
     try compiler.validate(a, &selected);
     try std.testing.expectEqualStrings(
-        compiler.recovery_policy,
+        if (reuse) compiler.recovery_policy else artifact.build_policy,
         selected.content.value.manifest.compiler.policy,
     );
     try std.testing.expectEqual(guest.identity(), selected.content.value.guest);
@@ -581,6 +601,7 @@ test "guest-specialized checked recovery restores an unfinished guest advance" {
         .image = image,
         .input = &scalarBytes(5),
         .answer = 11,
+        .hydration = if (guest.image().hints.len == 0) .none else .committed,
     }, &.{}, &coverage);
     try std.testing.expect(coverage.init and coverage.publish and coverage.finish);
 }

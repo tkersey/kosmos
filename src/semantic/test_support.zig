@@ -24,10 +24,7 @@ pub fn encode(module: source.Module) ![]u8 {
 }
 
 pub fn encodeCompiled(compiled: *const source.Compiled) ![]u8 {
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
-    errdefer a.free(bytes);
-    _ = try compiled.encode(a, bytes);
-    return bytes;
+    return compiled.encode(a);
 }
 
 pub fn prepare(module: source.Module) !base.Prepared {
@@ -80,6 +77,10 @@ pub fn prepareCoreWithCollection(comptime collecting: bool) !base.Prepared {
 }
 
 pub fn guestImage() ![]u8 {
+    return guestImageWithHints(&.{});
+}
+
+pub fn guestImageWithHints(hints: []const data.binding_time.Hint) ![]u8 {
     const p = data.program;
     const program: data.activation.Program = .{
         .roots = .{ .entry = 0, .result = 1, .failure = 0 },
@@ -106,10 +107,7 @@ pub fn guestImage() ![]u8 {
             .{ .destination = 6, .opcode = .move, .operands = &.{3} },
         }, .terminator = .{ .return_value = 6 } }},
     };
-    const image = try a.alloc(u8, try data.program_image.encodedLength(program));
-    errdefer a.free(image);
-    _ = try data.program_image.encode(a, program, image);
-    return image;
+    return data.program_image.encodeAlloc(a, .{ .program = program, .hints = hints });
 }
 
 pub fn expectNativeCuts(

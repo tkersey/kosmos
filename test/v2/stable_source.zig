@@ -1073,7 +1073,7 @@ fn checkedCheckpoint(subject: *Session) !void {
     defer decoded.deinit();
     try horos.data.state_admission.validateStable(
         testing.allocator,
-        subject.program,
+        subject.prepared.admitted().image(),
         decoded.state,
     );
     const reencoded = try horos.data.state_image.emit(testing.allocator, decoded.state);
@@ -1188,9 +1188,8 @@ fn initFromImage(
     arguments: []const u8,
 ) !Session {
     const codec = horos.data.program_image;
-    const image = try allocator.alloc(u8, try codec.encodedLength(program));
+    const image = try codec.encodeAlloc(allocator, .unhinted(program));
     defer allocator.free(image);
-    _ = try codec.encode(allocator, program, image);
     const result = try Session.initImage(allocator, image, arguments);
     @memset(image, 0xff);
     return result;
@@ -1198,10 +1197,7 @@ fn initFromImage(
 
 fn programBytes(program: horos.data.activation.Program) ![]u8 {
     const codec = horos.data.program_image;
-    const bytes = try testing.allocator.alloc(u8, try codec.encodedLength(program));
-    errdefer testing.allocator.free(bytes);
-    _ = try codec.encode(testing.allocator, program, bytes);
-    return bytes;
+    return codec.encodeAlloc(testing.allocator, .unhinted(program));
 }
 
 test "behavior: prepared Programs reuse immutable code and facts across sequential Sessions" {
@@ -1587,7 +1583,7 @@ test "behavior: PST3 restore rejects wrong identity, code position, slots, and c
     defer testing.allocator.free(checkpoint);
     var decoded = try data.state_image.decodeGraph(testing.allocator, checkpoint);
     defer decoded.deinit();
-    try data.state_admission.validateStable(testing.allocator, compiled.program, decoded.state);
+    try data.state_admission.validateStable(testing.allocator, compiled.image(), decoded.state);
     var forged = decoded.state;
     forged.program_identity[0] ^= 1;
     try rejectCheckpoint(image, forged);
@@ -1642,7 +1638,7 @@ test "behavior: PST3 restore rejects aliased unique packages after graph renumbe
     defer testing.allocator.free(nodes);
     const image = try programBytes(compiled.program);
     defer testing.allocator.free(image);
-    try data.state_admission.validateStable(testing.allocator, compiled.program, decoded.state);
+    try data.state_admission.validateStable(testing.allocator, compiled.image(), decoded.state);
     var first: ?data.graph.Value = null;
     for (nodes) |*node| if (node.record == .package) {
         if (first) |token| {
@@ -2665,7 +2661,11 @@ fn checkReturnPaths(
     var decoded = try data.state_image.decodeGraph(testing.allocator, bytes);
     defer decoded.deinit();
     const state = decoded.state;
-    try data.state_admission.validateStable(testing.allocator, session.program, state);
+    try data.state_admission.validateStable(
+        testing.allocator,
+        session.prepared.admitted().image(),
+        state,
+    );
     var selected = std.EnumArray(ReturnPathKind, ?usize).initFill(null);
     var cursor = state.roots.current;
     if (cursor) |ref| {
@@ -2794,7 +2794,7 @@ test "behavior: PST3 captured handler state obeys one-shot and multi bounds and 
         defer testing.allocator.free(bytes);
         var decoded = try data.state_image.decodeGraph(testing.allocator, bytes);
         defer decoded.deinit();
-        try data.state_admission.validateStable(testing.allocator, compiled.program, decoded.state);
+        try data.state_admission.validateStable(testing.allocator, compiled.image(), decoded.state);
         try insertCapturedHandler(&decoded, extra, wide);
         const encoded = try data.state_image.emit(testing.allocator, decoded.state);
         defer testing.allocator.free(encoded);
@@ -2807,7 +2807,7 @@ test "behavior: PST3 captured handler state obeys one-shot and multi bounds and 
         if (!allowed) {
             try testing.expectError(error.InvalidOwnership, data.state_admission.validateStable(
                 testing.allocator,
-                compiled.program,
+                compiled.image(),
                 canonical.state,
             ));
             continue;
@@ -4509,7 +4509,7 @@ fn expectCapturedHandlerKinds(
     const checked_nodes = @constCast(state.nodes);
     try data.state_admission.validateStable(
         testing.allocator,
-        program,
+        .unhinted(program),
         state,
     );
     const original = checked_nodes[handler_index];
@@ -4518,7 +4518,7 @@ fn expectCapturedHandlerKinds(
             checked_nodes[handler_index].record = emptyNodeRecord(tag);
             if (data.state_admission.validateStable(
                 testing.allocator,
-                program,
+                .unhinted(program),
                 state,
             )) |_| {
                 return error.AcceptedWrongCapturedHandlerKind;

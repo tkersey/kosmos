@@ -18,14 +18,19 @@ pub const Derivation = struct {
     functions: []const source.specialize.FunctionProof,
     values: []const source.specialize.ValueProof,
     terms: []const source.specialize.TermProof,
+    guest_hints: []const data.binding_time.Hint,
 
-    pub fn from(out: *const source.specialize.Output) Derivation {
+    pub fn from(
+        out: *const source.specialize.Output,
+        hints: []const data.binding_time.Hint,
+    ) Derivation {
         return .{
             .residual = out.module(),
             .request = out.request,
             .functions = out.functions.items,
             .values = out.value_proofs.items,
             .terms = out.term_proofs.items,
+            .guest_hints = hints,
         };
     }
 };
@@ -163,7 +168,7 @@ pub fn validate(
         d.request.arguments[0] != .known or d.request.arguments[1] != .dynamic or
         d.request.arguments[0].known.schema != definition.machine.program)
         return error.InvalidRealization;
-    try validateGuest(a, guest, d.request.arguments[0].known.bytes, storage_bytes, work);
+    try validateGuest(a, guest, d, storage_bytes, work);
     try validateRelation(a, original, d, key, storage_bytes, work);
 }
 
@@ -417,25 +422,31 @@ const GuestProjection = struct {
 pub fn validateGuest(
     a: Allocator,
     guest: artifact.Digest,
-    bytes: []const u8,
+    proof: Derivation,
     storage_bytes: usize,
     work: *u64,
 ) !void {
     var physical = storage_bytes;
     var cap: data.AllocationBudget = .{ .parent = a, .remaining = &physical, .accounting = .live };
-    checkGuest(cap.allocator(), guest, bytes, work) catch |err| {
+    checkGuest(cap.allocator(), guest, proof, work) catch |err| {
         if (err == error.OutOfMemory and cap.exhausted) return error.Capacity;
         return err;
     };
 }
 
-fn checkGuest(a: Allocator, guest: artifact.Digest, bytes: []const u8, work: *u64) !void {
+fn checkGuest(a: Allocator, guest: artifact.Digest, proof: Derivation, work: *u64) !void {
+    if (proof.request.arguments.len != 2 or proof.request.arguments[0] != .known)
+        return error.InvalidRealization;
+    const bytes = proof.request.arguments[0].known.bytes;
     try data.admission.spend(work, bytes.len);
     var known = try projection.decode(GuestProjection, a, bytes);
     defer known.deinit();
     const value = known.value;
     if (!std.mem.eql(u8, &value.identity, &guest)) return error.InvalidRealization;
-    var checked = try data.program_image.identityWithFlow(a, value.code, work);
+    var checked = try data.program_image.identityWithFlow(a, .{
+        .program = value.code,
+        .hints = proof.guest_hints,
+    }, work);
     defer checked.deinit();
     if (!std.mem.eql(u8, &checked.identity, &guest)) return error.InvalidRealization;
     try checkSchemaFacts(a, value.code.schemas, value.schemas, value.uses, work);
@@ -523,7 +534,7 @@ test "entry rooted specialization admits each requested key allowance" {
         defer producer.deinit();
         try std.testing.expectEqual(keys + 1, bounded.functions.items.len);
         try std.testing.expectEqualSlices(u8, &producer.key, &bounded.key);
-        const derivation = Derivation.from(&bounded);
+        const derivation = Derivation.from(&bounded, &.{});
         try checkLeafCoverage(a, derivation);
         var work: u64 = 100_000;
         try checkRelation(a, original, derivation, bounded.key, &work);

@@ -100,9 +100,8 @@ fn checkOwnedReturn(variant: Call) !void {
         .coalescing = .{ .work_limit = 0 },
     });
     defer compiled.deinit();
-    const bytes = try a.alloc(u8, try h.data.program_image.encodedLength(compiled.program));
+    const bytes = try compiled.encode(a);
     defer a.free(bytes);
-    _ = try compiled.encode(a, bytes);
     var prepared = try k.Prepared.init(a, bytes);
     defer prepared.deinit();
     var resident = try k.Resident.start(a, &prepared, &.{});
@@ -911,12 +910,8 @@ fn expectDisposalCase(c: anytype) !void {
 }
 
 fn expectDisposalExecution(c: anytype) !void {
-    const bytes = try a.alloc(
-        u8,
-        try h.data.program_image.encodedLength(c.compiled.program),
-    );
+    const bytes = try c.compiled.encode(a);
     defer a.free(bytes);
-    _ = try c.compiled.encode(a, bytes);
     var prepared = try k.Prepared.init(a, bytes);
     defer prepared.deinit();
     var resident = try k.Resident.start(a, &prepared, &.{});

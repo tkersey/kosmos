@@ -86,7 +86,7 @@ pub fn publish(
     else
         try pump.outer.checkpoint(a);
     defer a.free(checkpoint);
-    const guest_bytes = try image(a, pump.guest.admitted());
+    const guest_bytes = try data.program_image.encodeAlloc(a, pump.guest.admitted().image());
     defer a.free(guest_bytes);
     const selected = pump.selected;
     const artifact_ref: Reference = .{
@@ -238,7 +238,7 @@ pub fn restoreSelected(
         !std.mem.eql(u8, record.contract, identity)) return error.InvalidCapsule;
     const lease = try guest.acquire();
     defer lease.release();
-    const guest_bytes = try image(a, lease.admitted());
+    const guest_bytes = try data.program_image.encodeAlloc(a, lease.admitted().image());
     defer a.free(guest_bytes);
     try validateBindings(&selected, lease.admitted(), guest_bytes, value);
     try disposition(a, value);
@@ -290,13 +290,6 @@ fn disposition(a: std.mem.Allocator, value: Envelope) !void {
         };
         if (operation != expected) return error.InvalidCapsule;
     }
-}
-
-fn image(a: std.mem.Allocator, program: *const data.program_image.Admitted) ![]u8 {
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(program.program()));
-    errdefer a.free(bytes);
-    _ = try data.program_image.encode(a, program.program(), bytes);
-    return bytes;
 }
 
 fn validateBindings(
@@ -460,7 +453,7 @@ pub fn inspectOuter(
     const value = envelope.value;
     const record = value.record;
     if (record.kind != .outer_execution) return error.InvalidCapsule;
-    const guest_bytes = try image(a, guest);
+    const guest_bytes = try data.program_image.encodeAlloc(a, guest.image());
     defer a.free(guest_bytes);
     try validateBindings(selected, guest, guest_bytes, value);
     try disposition(a, value);

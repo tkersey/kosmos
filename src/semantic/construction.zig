@@ -420,12 +420,6 @@ fn encodeEvidence(
     return bytes;
 }
 
-fn encodeImage(a: std.mem.Allocator, program: data.activation.Program) ![]u8 {
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(program));
-    _ = try data.program_image.encode(a, program, bytes);
-    return bytes;
-}
-
 fn helperImages(
     a: std.mem.Allocator,
     selected: source.ast.Module,
@@ -437,7 +431,7 @@ fn helperImages(
         module.entry = entry;
         var lowered = try source.lower(a, module);
         defer lowered.deinit();
-        const bytes = try encodeImage(a, lowered.program);
+        const bytes = try lowered.encode(a);
         const image = try data.program_image.Admitted.decode(a, bytes);
         defer image.deinit();
         helpers[i] = .{
@@ -499,7 +493,7 @@ fn buildBundle(
 ) !artifact.Bundle {
     var compiled = try source.lowerObserved(a, selected, .{ .recovery = true });
     defer compiled.deinit();
-    const bytes = try encodeImage(a, compiled.program);
+    const bytes = try compiled.encode(a);
     const image = try data.program_image.Admitted.decode(a, bytes);
     defer image.deinit();
     const helpers = try helperImages(a, selected, evidence.interfaces.helpers);
@@ -597,7 +591,7 @@ pub fn derive(
         steps[steps.len - 1].successor;
     const evidence: Evidence = .{
         .root = try root.encode(storage),
-        .guest = try encodeImage(storage, guest.program()),
+        .guest = try data.program_image.encodeAlloc(storage, guest.image()),
         .prefix = prefix.len,
         .steps = steps,
         .selected = if (data.record.equal(source.ast.Module, terminal, proposal.selected))
@@ -688,7 +682,7 @@ fn validateHelpers(
         selected.entry = entry;
         var lowered = try source.lower(a, selected);
         defer lowered.deinit();
-        if (!data.record.equal(data.activation.Program, lowered.program, helper.program()))
+        if (!data.record.equal(data.program_image.Image, lowered.image(), helper.image()))
             return error.InvalidRecovery;
     }
 }
@@ -707,6 +701,7 @@ fn validateMaps(
         lineage.input != mapping.interfaces.input or
         !data.record.equal(?artifact.Digest, bundle.specialization, mapping.specialization))
         return error.InvalidRecovery;
+    if (candidate.program.image().hints.len != 0) return error.InvalidCorrespondence;
     const parameters = try source.recovery.parameters(
         a,
         selected,

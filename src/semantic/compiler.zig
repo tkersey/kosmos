@@ -40,6 +40,7 @@ pub const Derivation = struct {
     functions: []const source.specialize.FunctionProof,
     values: []const source.specialize.ValueProof,
     terms: []const source.specialize.TermProof,
+    guest_hints: []const data.binding_time.Hint,
 };
 pub const Evidence = struct {
     // The bound compiler reconstructs generic source, helper source and
@@ -322,7 +323,7 @@ pub fn compile(allocator: std.mem.Allocator, options: Options) ![]u8 {
     defer compiled.deinit();
     // Recovery lowering constructs formal origins and checks their actual
     // correspondence. Reconstruct source when validating carried artifacts.
-    const image = try encode(a, compiled.program);
+    const image = try compiled.encode(a);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
     const effects = admitted.program().effects;
@@ -384,7 +385,7 @@ fn helperImages(
     for (helpers, 0..) |helper, i| {
         var lowered = try source.lower(a, b.module(helper, failure));
         defer lowered.deinit();
-        const bytes = try encode(a, lowered.program);
+        const bytes = try lowered.encode(a);
         const checked = try data.program_image.Admitted.decode(a, bytes);
         defer checked.deinit();
         helper_images[i] = .{
@@ -425,6 +426,7 @@ fn encodeBundle(
             .functions = out.functions.items,
             .values = out.value_proofs.items,
             .terms = out.term_proofs.items,
+            .guest_hints = options.guest.?.image().hints,
         } else null,
     });
     return artifact.encode(allocator, .{
@@ -618,12 +620,6 @@ fn addAnchor(
     });
 }
 
-fn encode(a: std.mem.Allocator, program: data.activation.Program) ![]u8 {
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(program));
-    _ = try data.program_image.encode(a, program, bytes);
-    return bytes;
-}
-
 fn functionMap(
     a: std.mem.Allocator,
     original: Id,
@@ -701,6 +697,7 @@ fn validateDefined(
     const bundle = admitted.content.value;
     const original = definition.module();
     const module = if (evidence.derivation) |d| d.residual else original;
+    if (admitted.program.image().hints.len != 0) return error.InvalidCorrespondence;
     const parameters = try source.recovery.parameters(
         scratch,
         module,
@@ -809,7 +806,10 @@ fn validateGuest(
     defer known.deinit();
     const guest = try data.program_image.Admitted.decode(
         scratch,
-        try encode(scratch, known.value.code),
+        try data.program_image.encodeAlloc(scratch, .{
+            .program = known.value.code,
+            .hints = d.guest_hints,
+        }),
     );
     defer guest.deinit();
     if (!std.mem.eql(
@@ -849,9 +849,9 @@ fn validateRecovery(
         var lowered = try source.lower(scratch, expected_builder.module(entry, failure));
         defer lowered.deinit();
         if (!data.record.equal(
-            data.activation.Program,
-            lowered.program,
-            helper.program(),
+            data.program_image.Image,
+            lowered.image(),
+            helper.image(),
         )) return error.InvalidRecovery;
     }
 }

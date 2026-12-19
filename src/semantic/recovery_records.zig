@@ -22,7 +22,7 @@ pub fn module(arena: Allocator, source: old.source.Module) !current.source.Modul
     return result;
 }
 
-pub fn image(a: Allocator, storage: Allocator, program: data.activation.Program) ![]u8 {
+pub fn image(a: Allocator, storage: Allocator, program: data.program_image.Image) ![]u8 {
     const bytes = try storage.alloc(u8, try data.program_image.encodedLength(program));
     errdefer storage.free(bytes);
     _ = try data.program_image.encode(a, program, bytes);
@@ -31,7 +31,7 @@ pub fn image(a: Allocator, storage: Allocator, program: data.activation.Program)
 
 pub fn limitedImage(
     a: Allocator,
-    program: data.activation.Program,
+    program: data.program_image.Image,
     storage_bytes: usize,
     work: *u64,
 ) ![]u8 {
@@ -49,13 +49,13 @@ pub fn limitedImage(
     return bytes;
 }
 
-pub fn targetProgram(
+pub fn targetImage(
     arena: Allocator,
     owner: *const old.data.program_image.Admitted,
     storage_bytes: usize,
     work: *u64,
-) !data.activation.Program {
-    const program = owner.program();
+) !data.program_image.Image {
+    const program = owner.image();
     var measure: data.wire.Writer = .{ .remaining = work };
     try data.record.write(@TypeOf(program), program, &measure);
     if (measure.position > storage_bytes) return error.Capacity;
@@ -65,26 +65,26 @@ pub fn targetProgram(
     try data.record.write(@TypeOf(program), program, &out);
     var reader: data.wire.Reader = .{ .input = bytes };
     var capacity = storage_bytes - bytes.len;
-    const target = try data.record.readBounded(data.activation.Program, &reader, arena, &capacity);
+    const target = try data.record.readBounded(data.program_image.Image, &reader, arena, &capacity);
     try reader.finish();
-    try checkProgramWithWork(owner, target, work);
+    try checkImageWithWork(owner, target, work);
     return target;
 }
 
-pub fn checkProgram(
+pub fn checkImage(
     owner: *const old.data.program_image.Admitted,
-    checked: data.activation.Program,
+    checked: data.program_image.Image,
 ) !void {
-    return checkProgramWithWork(owner, checked, null);
+    return checkImageWithWork(owner, checked, null);
 }
 
-pub fn checkProgramWithWork(
+pub fn checkImageWithWork(
     owner: *const old.data.program_image.Admitted,
-    checked: data.activation.Program,
+    checked: data.program_image.Image,
     work: ?*u64,
 ) !void {
     @setEvalBranchQuota(100_000);
-    if (!try sameRecords(owner.program(), checked, work)) return error.InvalidRecovery;
+    if (!try sameRecords(owner.image(), checked, work)) return error.InvalidRecovery;
 }
 
 fn sameRecords(before: anytype, after: anytype, work: ?*u64) error{RelationLimit}!bool {
