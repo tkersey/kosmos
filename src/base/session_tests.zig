@@ -7,10 +7,7 @@ const a = std.testing.allocator;
 fn encode(module: source.Module) ![]u8 {
     var compiled = try source.lower(a, module);
     defer compiled.deinit();
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
-    errdefer a.free(bytes);
-    _ = try compiled.encode(a, bytes);
-    return bytes;
+    return compiled.encode(a);
 }
 
 test "base rejects guest control before running any instruction" {

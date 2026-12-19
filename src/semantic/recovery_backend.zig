@@ -163,12 +163,13 @@ fn emitDefined(
         return err;
     };
     defer if (out) |*o| o.deinit();
-    const derivation = if (out) |*o| Derivation.from(o) else null;
+    const derivation = if (out) |*o| Derivation.from(o, options.guest.?.image().hints) else null;
     var work = limits.source_work;
     const selected = try Selection.init(mem, inputs, derivation, &work);
     var result = try source.lowerRecoveryOptimized(a, selected.module, selected.options);
     defer result.deinit();
-    const image = try records.limitedImage(a, result.program, limits.lowering_bytes, &work);
+    const lowered: data.program_image.Image = .unhinted(result.program);
+    const image = try records.limitedImage(a, lowered, limits.lowering_bytes, &work);
     defer a.free(image);
     var target_bytes = limits.lowering_bytes;
     var target_storage: data.AllocationBudget =
@@ -244,7 +245,7 @@ fn helperImage(
     helper.entry = entry;
     var compiled = try source.lower(a, helper);
     defer compiled.deinit();
-    return records.image(a, mem, compiled.program);
+    return records.image(a, mem, compiled.image());
 }
 
 fn buildHelpers(
@@ -509,7 +510,14 @@ fn validateSelected(
     work: *u64,
 ) ![]const source.RecoveryBinding {
     const bundle = admitted.content.value;
-    const target = try records.targetProgram(mem, admitted.program, limits.lowering_bytes, work);
+    const target_image = try records.targetImage(
+        mem,
+        admitted.program,
+        limits.lowering_bytes,
+        work,
+    );
+    if (target_image.hints.len != 0) return error.InvalidCorrespondence;
+    const target = target_image.program;
     const expected = try manifest(mem, admitted.program);
     if (!try data.record.equalWithWork(art.Manifest, expected, bundle.manifest, work))
         return error.ArtifactIdentityMismatch;
@@ -536,11 +544,11 @@ fn validateSelected(
         selected_helper.entry = entry;
         var compiled = try source.lower(a, selected_helper);
         defer compiled.deinit();
-        try records.checkProgramWithWork(owner, compiled.program, work);
+        try records.checkImageWithWork(owner, compiled.image(), work);
         const inventory = try art.inventory(mem, try profile.check(owner, .{}));
         if (!try equal(art.Inventory, inventory, helper.inventory, work))
             return error.InvalidInventory;
-        const bytes = try records.image(a, a, compiled.program);
+        const bytes = try records.image(a, a, compiled.image());
         defer a.free(bytes);
         if (bytes.len != helper.image.len) return error.InvalidRecovery;
         try data.admission.spend(work, bytes.len);

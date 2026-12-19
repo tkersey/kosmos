@@ -25,12 +25,8 @@ pub fn example(b: *source.Builder) !source.ast.Module {
     defer guest_builder.deinit();
     var compiled = try source.lower(b.allocator(), try exampleGuest(&guest_builder));
     defer compiled.deinit();
-    const image = try b.allocator().alloc(
-        u8,
-        try data.program_image.encodedLength(compiled.program),
-    );
+    const image = try compiled.encode(b.allocator());
     defer b.allocator().free(image);
-    _ = try compiled.encode(b.allocator(), image);
     const guest = try data.program_image.Admitted.decode(b.allocator(), image);
     defer guest.deinit();
     return @import("semantic/analysis.zig").hypotheticalReply(b, guest);

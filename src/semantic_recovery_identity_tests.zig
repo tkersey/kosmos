@@ -50,6 +50,11 @@ fn checkContext(bundle: artifact.Bundle) !void {
     try reader.finish();
     var changed = bundle;
     var submitted = evidence.derivation orelse return error.MissingDerivation;
+    submitted.guest_hints = &.{.{ .function = 0, .slot = 0, .kind = .residual }};
+    evidence.derivation = submitted;
+    changed.evidence = try records.encode(arena.allocator(), evidence);
+    try rejects(changed, error.InvalidRealization);
+    submitted.guest_hints = &.{};
     submitted.request.context.compiler_policy = artifact.digest(artifact.build_policy);
     evidence.derivation = submitted;
     changed.evidence = try records.encode(arena.allocator(), evidence);
@@ -64,23 +69,22 @@ fn checkVerifierWork(bundle: artifact.Bundle, proof: compiler.RecoveryDerivation
     const original = try records.module(scratch.allocator(), definition.module());
     const limits = compiler.recovery_limits;
     const guest = bundle.guest.?;
-    const known = proof.request.arguments[0].known.bytes;
     var budget = limits.source_work;
-    try spec.validateGuest(a, guest, known, limits.lowering_bytes, &budget);
+    try spec.validateGuest(a, guest, proof, limits.lowering_bytes, &budget);
     const guest_cost = limits.source_work - budget;
     budget = guest_cost - 1;
     try std.testing.expectError(error.RelationLimit, spec.validateGuest(
         a,
         guest,
-        known,
+        proof,
         limits.lowering_bytes,
         &budget,
     ));
     budget = guest_cost;
-    try std.testing.expectError(error.Capacity, spec.validateGuest(a, guest, known, 1, &budget));
+    try std.testing.expectError(error.Capacity, spec.validateGuest(a, guest, proof, 1, &budget));
     const scratch_bytes = 1024 * 1024;
     budget = limits.source_work;
-    try spec.validateGuest(a, guest, known, scratch_bytes, &budget);
+    try spec.validateGuest(a, guest, proof, scratch_bytes, &budget);
     budget = limits.source_work;
     try std.testing.expectError(
         error.Capacity,
@@ -136,14 +140,15 @@ test "specialized scalar recovery binds the guest compiler package and residual 
     try std.testing.expectEqualSlices(u8, expected, projected);
     const same = try checked.program_image.Admitted.decode(a, image);
     defer same.deinit();
-    try records.checkProgram(guest, same.program());
-    var different = same.program();
-    const constants = try a.dupe(@TypeOf(different.constants[0]), different.constants);
+    try records.checkImage(guest, same.image());
+    var different = same.image();
+    const original = different.program.constants;
+    const constants = try a.dupe(@TypeOf(original[0]), original);
     defer a.free(constants);
     constants[0].bytes = &std.mem.toBytes(@as(u64, 8));
-    different.constants = constants;
+    different.program.constants = constants;
     _ = try checked.program_image.identity(a, different);
-    try std.testing.expectError(error.InvalidRecovery, records.checkProgram(guest, different));
+    try std.testing.expectError(error.InvalidRecovery, records.checkImage(guest, different));
     const policy = @import("horos").source.specialize.Policy{
         .work = compiler.recovery_limits.source_work + 1,
         .keys_per_function = 1,

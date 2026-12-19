@@ -83,10 +83,7 @@ fn image(a: std.mem.Allocator, kind: Workload) ![]u8 {
     };
     var compiled = try horos.source.lower(a, module);
     defer compiled.deinit();
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
-    errdefer a.free(bytes);
-    _ = try compiled.encode(a, bytes);
-    return bytes;
+    return compiled.encode(a);
 }
 fn integerBytes(value: u64) [8]u8 {
     var bytes: [8]u8 = undefined;
@@ -1113,10 +1110,8 @@ fn buildProposal(
     const module = try kosmos.RuntimeTransformation.scalar(&builder);
     var compiled = try horos.source.lower(storage, module);
     defer compiled.deinit();
-    const image_length = try data.program_image.encodedLength(compiled.program);
-    const image_bytes = try storage.alloc(u8, image_length);
+    const image_bytes = try compiled.encode(storage);
     defer storage.free(image_bytes);
-    _ = try compiled.encode(storage, image_bytes);
     var prepared = try @import("base/session.zig").Prepared.init(storage, image_bytes);
     defer prepared.deinit();
     const construction_ns = elapsed(io, start);

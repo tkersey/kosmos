@@ -45,6 +45,13 @@ shares it with an explicitly selected admitted artifact. Both acquire their own
 leases and preserve guest-specific runtime identity checks. The original guest,
 runtime and preparation handles may be released independently of live sessions.
 
+Horos 8.2 binding-time hints participate in the BPI3 image identity. Capsules
+bind the complete guest image by reference. Source derivations include its
+bytes. Both compilers carry the guest hint table in specialization evidence
+and check it against the guest identity. The runtime input layout stays
+unchanged. Hinted and unhinted twins execute the same records with distinct
+checkpoint and specialization bindings.
+
 Compiler policy `kosmos.source-lower/2` reconstructs generic and helper source
 from the bound implementation. A specialized artifact carries its residual
 source and finite specialization derivation. Horos reconstructs the trusted

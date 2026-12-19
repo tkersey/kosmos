@@ -200,9 +200,9 @@ const fixture: ir.Program = .{
 
 fn admit(program: ir.Program) !*data.program_image.Admitted {
     const a = std.testing.allocator;
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(program));
+    const bytes = try data.program_image.encodeAlloc(a, .unhinted(program));
     defer a.free(bytes);
-    return data.program_image.Admitted.decode(a, try data.program_image.encode(a, program, bytes));
+    return data.program_image.Admitted.decode(a, bytes);
 }
 
 test "base profile accepts admitted first-order data and reports actual operations" {

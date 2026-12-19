@@ -26,10 +26,7 @@ pub const Reference = struct {
 pub fn encode(a: std.mem.Allocator, module: source.Module) ![]u8 {
     var compiled = try source.lower(a, module);
     defer compiled.deinit();
-    const bytes = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
-    errdefer a.free(bytes);
-    _ = try compiled.encode(a, bytes);
-    return bytes;
+    return compiled.encode(a);
 }
 
 pub fn make(a: std.mem.Allocator, family: Family, sample: usize) !Fixture {
