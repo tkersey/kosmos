@@ -2,7 +2,7 @@
 
 This contract applies to every tracked Zig file, including implementation, tests,
 examples and build tools. It adapts the
-[skills-zig TigerStyle contract](https://github.com/tkersey/skills-zig/blob/bff97169c78e9b13b7152763806a6e2a575b45e5/docs/engineering/TIGER_STYLE.md)
+[skills-zig TigerStyle contract](https://github.com/tkersey/skills-zig/blob/60e112f78c5de71958a288cbe4f723ca73116153/docs/engineering/TIGER_STYLE.md)
 to Kosmos's executable semantics and native/WASM runtime. Safety, performance and
 developer experience are the priorities, in that order.
 
@@ -146,7 +146,7 @@ Unchanged files and pure renames receive the same checks as new code. There is
 no baseline or historical-debt exemption.
 
 The native auditor remains pinned to immutable `skills-zig` commit
-`bff97169c78e9b13b7152763806a6e2a575b45e5`. Acquisition and tool errors fail the
+`60e112f78c5de71958a288cbe4f723ca73116153`. Acquisition and tool errors fail the
 gate. Binary-classified Zig files, nonregular source such as symlinks, and a
 candidate with no tracked Zig source fail rather than silently omit source. The
 auditor is a development dependency, outside the runtime package and
