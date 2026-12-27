@@ -150,6 +150,8 @@ pub const Store = struct {
             std.math.cast(u32, self.blobs.items.len) orelse return error.Capacity,
         );
         self.journal = .{ .node_count = self.nodes.items.len, .blob_count = self.blobs.items.len };
+        std.debug.assert(self.nodes.items.len == self.alive.items.len);
+        std.debug.assert(self.blobs.items.len == self.blob_alive.items.len);
     }
 
     fn holdNode(self: *Store, id: usize) Error!bool {
@@ -195,6 +197,7 @@ pub const Store = struct {
     }
 
     pub fn commit(self: *Store) void {
+        std.debug.assert(self.journal != null);
         var journal = self.journal.?;
         self.journal = null;
         var nodes = journal.nodes.valueIterator();
@@ -209,9 +212,11 @@ pub const Store = struct {
         while (blobs.next()) |saved| if (saved.alive and
             !saved.borrowed) self.allocator.free(saved.value.bytes);
         journal.deinit(self.allocator);
+        std.debug.assert(self.journal == null and self.nodes.items.len == self.alive.items.len);
     }
 
     pub fn rollback(self: *Store) void {
+        std.debug.assert(self.journal != null);
         self.data_projections.clearRetainingCapacity();
         self.projection_heads.clearRetainingCapacity();
         self.projection_retirements = 0;
@@ -267,6 +272,8 @@ pub const Store = struct {
             } else self.free_blobs.appendAssumeCapacity(id);
         }
         journal.deinit(self.allocator);
+        std.debug.assert(self.journal == null and self.nodes.items.len == journal.node_count);
+        std.debug.assert(self.blobs.items.len == journal.blob_count);
     }
 
     fn releaseNode(self: *Store, id: usize, value: g.Node) void {
@@ -385,6 +392,7 @@ pub const Store = struct {
             .fields = &.{},
         } });
         self.encoded_sequences.putAssumeCapacity(@intCast(reference.id), sequence);
+        std.debug.assert(self.encoded_sequences.contains(@intCast(reference.id)));
         return reference;
     }
 

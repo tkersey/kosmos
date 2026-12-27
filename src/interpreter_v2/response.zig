@@ -13,6 +13,7 @@ pub fn answer(
     if (session.statistics) |statistics| statistics.expected_binding_checks +|= 1;
     if (!std.mem.eql(u8, &expected, &response.value.request_identity)) return error.InvalidResult;
     if (session.poisoned or session.status != .parked) return error.InvalidState;
+    std.debug.assert(session.roots.pending != null);
     const pending = (try session.store.get(session.roots.pending.?)).pending;
     const effect = session.program.effects[@intCast(pending.effect)];
     var scratch = std.heap.ArenaAllocator.init(session.allocator);
@@ -32,4 +33,6 @@ pub fn answer(
     try session.resumeContinuation(pending.continuation, value);
     session.roots.pending = null;
     session.status = .active;
+    std.debug.assert(!session.poisoned and session.status == .active);
+    std.debug.assert(session.roots.pending == null);
 }

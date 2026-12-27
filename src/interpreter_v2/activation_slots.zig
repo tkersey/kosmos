@@ -178,8 +178,9 @@ pub fn Slots(comptime Value: type) type {
         var next_instance = std.atomic.Value(usize).init(1);
 
         pub fn init(allocator: std.mem.Allocator) Error!Self {
+            // Checked CAS advances instance IDs monotonically without wrapping past maxInt(usize).
             var current = next_instance.load(.monotonic);
-            while (current < std.math.maxInt(usize)) { // tiger: event-loop
+            while (current < std.math.maxInt(usize)) {
                 if (next_instance.cmpxchgWeak(
                     current,
                     current + 1,

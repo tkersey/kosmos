@@ -24,7 +24,7 @@ pub const Core = opaque {
         // The caller holds a live lease and synchronizes its transfer. Retain
         // changes only the count; checked CAS cannot transiently wrap it to zero.
         var current = owner.references.load(.monotonic);
-        while (true) { // tiger: event-loop
+        while (true) { // tiger: event-loop -- CAS retry under concurrent refcount updates
             std.debug.assert(current != 0);
             const next = std.math.add(usize, current, 1) catch return error.InvalidState;
             current = owner.references.cmpxchgWeak(

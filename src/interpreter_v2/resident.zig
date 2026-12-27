@@ -35,7 +35,8 @@ const Identity = struct {
 
     fn retain(self: *Identity) Error!void {
         var current = self.references.load(.monotonic);
-        while (true) { // tiger: event-loop
+        while (true) { // tiger: event-loop -- CAS retry under concurrent refcount updates
+            std.debug.assert(current != 0);
             const next = std.math.add(usize, current, 1) catch return error.InvalidState;
             current = self.references.cmpxchgWeak(
                 current,
@@ -46,7 +47,9 @@ const Identity = struct {
         }
     }
     fn release(self: *Identity) void {
-        if (self.references.fetchSub(1, .acq_rel) == 1) self.allocator.destroy(self);
+        const previous = self.references.fetchSub(1, .acq_rel);
+        std.debug.assert(previous != 0);
+        if (previous == 1) self.allocator.destroy(self);
     }
 };
 
@@ -279,6 +282,7 @@ pub const Resident = struct {
                 self.owner().session.driver.outer.frames.endMutableBorrows();
             } else self.owner().session.frames.endMutableBorrows();
         }
+        std.debug.assert(self.gate.load(.monotonic));
         self.gate.store(false, .release);
     }
 
@@ -338,6 +342,8 @@ pub const Resident = struct {
         };
         const published = try encodePublication(destination, session.allocator, finished.outcome);
         if (destination != .record) finished.outcome.deinit();
+        // Commit fence: generation advances only after encoding and receipt creation succeed.
+        assertCommitFence(state, generation, options.checkpoint, receipt);
         state.generation = generation;
         transaction.commit(session);
         compactCommitted(session);
@@ -348,6 +354,22 @@ pub const Resident = struct {
             .trace = trace,
             .guest_work = @intCast(session.transitions -% transitions_before),
         };
+    }
+
+    fn assertCommitFence(
+        state: *const State,
+        generation: u64,
+        checkpoint_mode: invocation.CheckpointMode,
+        receipt: ?*const Checkpoint,
+    ) void {
+        std.debug.assert(generation == state.generation + 1);
+        std.debug.assert((checkpoint_mode == .receipt) == (receipt != null));
+        if (receipt) |checkpoint_receipt| {
+            const storage = checkpoint_receipt.owner();
+            std.debug.assert(storage.transferable);
+            std.debug.assert(storage.issuer == state.identity);
+            std.debug.assert(storage.generation == generation);
+        }
     }
 
     fn compactCommitted(session: *runtime.Session) void {
@@ -366,25 +388,32 @@ pub const Resident = struct {
         scratch: std.mem.Allocator,
         outcome: invocation.Outcome,
     ) Error!Published {
-        return switch (destination) {
+        const published: Published = switch (destination) {
             .record => .{ .record = outcome },
-            .encoded, .buffer => blk: {
-                break :blk switch (destination) {
-                    .encoded => |allocator| .{ .encoded = try protocol.encodeOwned(
-                        protocol.Outcome,
-                        allocator,
-                        outcome.record,
-                    ) },
-                    .buffer => |buffer| .{ .buffer = try protocol.encode(
-                        protocol.Outcome,
-                        scratch,
-                        outcome.record,
-                        buffer,
-                    ) },
-                    else => unreachable,
-                };
-            },
+            .encoded => |allocator| .{ .encoded = try protocol.encodeOwned(
+                protocol.Outcome,
+                allocator,
+                outcome.record,
+            ) },
+            .buffer => |buffer| .{ .buffer = try protocol.encode(
+                protocol.Outcome,
+                scratch,
+                outcome.record,
+                buffer,
+            ) },
         };
+        std.debug.assert(switch (destination) {
+            .record => published == .record,
+            .encoded => published == .encoded,
+            .buffer => published == .buffer,
+        });
+        if (destination == .buffer) {
+            std.debug.assert(published.buffer.len <= destination.buffer.len);
+            std.debug.assert(
+                published.buffer.len == 0 or published.buffer.ptr == destination.buffer.ptr,
+            );
+        }
+        return published;
     }
 
     fn makeReceipt(
@@ -392,6 +421,7 @@ pub const Resident = struct {
         finished: *invocation.Finished,
         generation: u64,
     ) Error!?*Checkpoint {
+        std.debug.assert(generation == state.generation + 1);
         const session = &state.session;
         var receipt: ?*Checkpoint = null;
         if (finished.checkpoint) |bytes| {
@@ -409,9 +439,11 @@ pub const Resident = struct {
                     "driver",
                 )) session.driver.revision else null,
             };
+            std.debug.assert(storage.transferable and storage.issuer == state.identity);
             receipt = @ptrCast(storage);
             finished.checkpoint = null;
         }
+        std.debug.assert(finished.checkpoint == null);
         return receipt;
     }
 
@@ -568,16 +600,19 @@ pub const Resident = struct {
             .rejected => {
                 state.switching = null;
                 pending.deinit();
+                std.debug.assert(state.switching == null);
             },
             .committed => {
                 // Swapping leaves the old session in pending for disposal.
                 // The stable identity survives; every old receipt is stale.
+                std.debug.assert(pending.generation == state.generation + 1);
                 std.mem.swap(runtime.Session, &state.session, &pending.candidate);
                 state.session.setStatistics(pending.candidate.statistics);
                 state.session.transitions = pending.candidate.transitions;
                 state.generation = pending.generation;
                 state.switching = null;
                 pending.deinit();
+                std.debug.assert(state.switching == null);
             },
         }
         return decision;
@@ -599,6 +634,7 @@ pub const Resident = struct {
             statistics.reused_expected_bindings +|= 1;
         };
         try state.session.submitAdvance(control, guest_quantum, state.expected);
+        std.debug.assert(generation == state.generation + 1);
         transaction.commit(&state.session);
         state.expected = null;
         state.generation = generation;
@@ -610,6 +646,7 @@ pub const Resident = struct {
         var transaction = try state.session.begin();
         errdefer transaction.rollback(&state.session);
         const result = try state.session.pump(base_quantum);
+        std.debug.assert(generation == state.generation + 1);
         transaction.commit(&state.session);
         state.generation = generation;
         return result;
@@ -635,6 +672,7 @@ pub const Resident = struct {
             .generation = state.generation,
             .outer_revision = state.session.driver.revision,
         };
+        std.debug.assert(storage.transferable and storage.issuer == state.identity);
         return @ptrCast(storage);
     }
     pub fn transferCapsule(
@@ -655,6 +693,7 @@ pub const Resident = struct {
         state.identity.release();
         state.expected = null;
         self.live = false;
+        std.debug.assert(!saved.transferable and !self.live);
     }
     pub fn takeCheckpoint(self: *Resident, output: std.mem.Allocator) Error![]u8 {
         const state = try self.enter();
@@ -687,6 +726,7 @@ pub const Resident = struct {
         state.identity.release();
         state.expected = null;
         self.live = false;
+        std.debug.assert(!checkpoint_owner.transferable and !self.live);
     }
     /// Physical release is permitted only after terminal observation. Unfinished
     /// execution must complete cancellation/cleanup or transfer a checkpoint.
