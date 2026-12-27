@@ -13,6 +13,7 @@ fn payload(values: *Values, value: g.Value) Error![]const u8 {
     var reader: data.wire.Reader = .{ .input = try values.bytes(&value) };
     const bytes = try reader.take(try reader.count());
     try reader.finish();
+    std.debug.assert(reader.position == reader.input.len);
     return bytes;
 }
 fn maximum(shape: p.Schema) u64 {
@@ -36,6 +37,7 @@ fn blob(values: *Values, schema: p.Id, parts: []const []const u8) Error!Result {
     var writer: data.wire.Writer = .{ .output = output };
     try writer.natural(size);
     for (parts) |part| try writer.put(part);
+    std.debug.assert(writer.position == output.len);
     return .{ .value = try values.store.literalOwned(values.schemas, schema, output) };
 }
 pub fn evaluate(

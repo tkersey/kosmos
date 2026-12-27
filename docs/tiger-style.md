@@ -2,7 +2,7 @@
 
 This contract applies to every tracked Zig file, including implementation, tests,
 examples and build tools. It adapts the
-[skills-zig TigerStyle contract](https://github.com/tkersey/skills-zig/blob/ac19a3fabd0b32fae3f6bf1becf5368c724e96f3/docs/engineering/TIGER_STYLE.md)
+[skills-zig TigerStyle contract](https://github.com/tkersey/skills-zig/blob/bff97169c78e9b13b7152763806a6e2a575b45e5/docs/engineering/TIGER_STYLE.md)
 to Kosmos's executable semantics and native/WASM runtime. Safety, performance and
 developer experience are the priorities, in that order.
 
@@ -43,9 +43,11 @@ represented as Horos data remain supported. This rule concerns the native call
 stack, not the language's recursive computations.
 
 Keep ordinary loops structurally bounded or make their termination measure
-visible in the construction. Intentional event loops need the auditor's same-line
-`tiger: event-loop` directive and a concrete progress/resource justification in the
-change description. A marker alone does not establish bounded work.
+visible in the construction. Intentional non-terminating loops (`while (true)`)
+need the auditor's same-line `tiger: event-loop` directive with a concise
+`-- <reason>` external-control explanation and a concrete progress/resource
+justification in the commit message. A marker alone does not establish bounded
+work.
 
 Allocate through the caller's explicit allocator and preserve its lifetime.
 Dynamic allocation is permitted; retained state, scratch, snapshots and output
@@ -55,18 +57,25 @@ release. Check size arithmetic and conversions before allocating or indexing.
 
 Use fixed-width integers for wire fields, persistent identities and externally
 visible sizes. `usize` remains appropriate for in-memory indexing and allocator
-interfaces. Put units or qualifiers last in names, such as `output_bytes_max`.
+interfaces. Use `camelCase` for functions (matching the Zig standard library),
+`snake_case` for files, variables and constants, and big-endian qualifiers last
+(`*_max`, `*_ms`, `*_bytes`, such as `output_bytes_max`).
 
 ## Errors and invariants
 
 Distinguish programmer errors from expected operating failures. Assert internal
-invariants and relationships between compile-time constants. Return malformed
-input, resource exhaustion and environmental failures through their declared
-error paths; do not discard them with `catch {}` or `catch unreachable`.
+invariants and relationships between compile-time constants; `std.debug.assert`
+remains active in Kosmos's `-Doptimize=safe` (`ReleaseSafe`) builds, so pair
+boundary assertions around commit fences, receipt custody checks and ABI/codec
+conversions. Return malformed input, resource exhaustion and environmental
+failures through their declared error paths; do not discard them with `catch {}`,
+`catch |_| {}`, `catch |err| { _ = err; }` or `catch unreachable`.
 
 Keep one owner for mutable transitions, shorten aliases and group acquisition
-with release. Pass I/O, allocator and host capabilities explicitly. Assertions
-support a construction; passing assertions do not establish complete ownership,
+with release. Pass I/O, allocator and host capabilities explicitly rather than
+reaching for `std.heap.page_allocator`, `std.heap.smp_allocator` or
+`std.Io.Threaded.global_single_threaded` in production code. Assertions support
+a construction; passing assertions do not establish complete ownership,
 termination or recovery correctness.
 
 ## Source shape
@@ -77,10 +86,14 @@ passive multiline-string data is exempt from the line-length check. Use spaces,
 remove trailing whitespace and resolve `TODO`, `FIXME` and `HACK` markers before
 merging code.
 
-Express explanations through names, types, ownership and operations. Do not add
-explanatory comments to source, tests or examples. Mandatory legal notices and
-required machine directives remain permitted. Put engineering rationale in the
-PR description when it helps assess the actual change.
+Use `camelCase` for functions, `snake_case` for files, variables and constants,
+and big-endian qualifiers last (`*_max`, `*_ms`, `*_bytes`). Express ordinary
+mechanics through names, types, ownership and operations rather than redundant
+*what* comments. Write concise *why* comments for non-obvious invariants,
+ABI/publication laws and `tiger: event-loop` bounds; mandatory legal notices and
+required machine directives remain permitted. Record change rationale in commit
+messages so it stays durable in `git blame`, not only in ephemeral pull request
+descriptions.
 
 The auditor counts each function or test block's own physical lines. Nested
 functions and methods have independent limits; their lines do not inflate the
@@ -111,41 +124,53 @@ and remains required, with an independent 10-minute job timeout.
 
 ## Run the full-source gate
 
-From a clean source checkout with Git 2.43+, Bash and Zig 0.17.1 available, commit the
+From a clean source checkout with Git 2.43+ and Zig 0.17.1 available, commit the
 candidate and run:
 
 ```sh
-bash tools/tiger-style.sh HEAD
+zig run tools/tiger_style.zig -- audit --head HEAD
 ```
 
-The optional argument defaults to `HEAD`. The checked-out committed head must
-match the requested head. The launcher selects every tracked `.zig` file from
-that commit and reads its raw Git blob, without checkout filters or archive
-substitutions. It runs the pinned native auditor's self-tests and fully audits
-every selected file. Diagnostics retain the original path below a temporary
-per-file directory. Working-tree edits cannot substitute the audited bytes.
-Unchanged files and pure renames receive the same checks as new code. There is no baseline, allowlist or historical-debt
-exemption.
+The `--head` flag defaults to `HEAD`. Pass `--offline` to require an already
+cached pinned auditor checkout (or set `TIGER_STYLE_AUDITOR_DIR` to export the
+exact pinned commit from a local `skills-zig` mirror). The runner verifies the
+pinned native auditor's self-tests (`zig test`) and invokes `audit-commit` with
+`--forbid-global-capabilities` (allowing only the child-process leak-counting
+diagnostic probe `src/interpreter_v2/borrow_diagnostics.zig`).
 
-The native auditor remains pinned to an immutable `skills-zig` commit. Acquisition
-and tool errors fail the gate. Binary-classified Zig files, nonregular source
-such as symlinks, and a candidate with no tracked Zig source fail rather than
-silently omit source. The auditor is a development dependency, outside the
-runtime package and `build.zig.zon` dependency graph.
+`audit-commit` requires the checked-out `HEAD` to match the requested commit
+with a clean index and worktree, selects every tracked `.zig` file from that
+commit, and reads its raw Git blob directly without checkout filters or archive
+substitutions. Working-tree edits cannot substitute the audited bytes.
+Unchanged files and pure renames receive the same checks as new code. There is
+no baseline or historical-debt exemption.
 
-Full-file checks parse Zig syntax and recognize direct recursion and overlong
-functions/test blocks, including nested declarations. Line-level rules remain
-heuristic: multiline error/loop spellings, indirect recursion, ownership and
-progress still require review. Passing the automated gate does not establish
-those semantic obligations.
+The native auditor remains pinned to immutable `skills-zig` commit
+`bff97169c78e9b13b7152763806a6e2a575b45e5`. Acquisition and tool errors fail the
+gate. Binary-classified Zig files, nonregular source such as symlinks, and a
+candidate with no tracked Zig source fail rather than silently omit source. The
+auditor is a development dependency, outside the runtime package and
+`build.zig.zon` dependency graph.
 
-Run `bash tools/test-tiger-style.sh` after changing the launcher or auditor pin.
-Its temporary Git histories check unchanged violations, unrelated changes, pure
-renames, valid source, added violations, long existing functions, malformed
-source, invalid revisions, dirty indexes/worktrees, hidden and concurrent edits,
-checkout filters, export attributes, binary source/classification,
-nonregular files and empty source selection. CI runs these probes without
-retaining generated fixtures.
+Full-file checks parse Zig syntax via the Zig AST and reject invalid syntax,
+overlong functions and test blocks (including nested declarations), direct
+runtime recursion (including calls through `self` or a typed first parameter
+matching `@This()` or the enclosing container), discarded errors (`catch {}`,
+`catch |_| {}`, `catch |err| { _ = err; }`, `catch unreachable` and multiline
+spellings), unmarked `while (true)` loops (including multiline spellings), and
+production global capabilities (`std.heap.page_allocator`,
+`std.heap.smp_allocator`, `std.Io.Threaded.global_single_threaded`). Indirect
+or mutual recursion, ownership and progress still require source review and
+behavioral tests. Passing the automated gate does not establish those semantic
+obligations.
+
+Run `zig test tools/tiger_style.zig` after changing the runner or auditor pin.
+Its tests verify CLI option parsing, Git environment sanitization, fail-closed
+offline cache acquisition, and verified pinned-commit export from a local
+mirror. The pinned auditor's own `zig test` suite verifies `audit-commit`
+raw-blob selection, dirty candidates, symlinks, binary attributes, empty source
+selection, AST error/loop checks, typed-receiver recursion and global-capability
+enforcement. CI runs both suites without retaining generated fixtures.
 
 Runtime qualification runs concurrently with TigerStyle. `Runtime qualification
 budget` checks the runtime lanes against 600 seconds from workflow start without

@@ -131,6 +131,8 @@ pub fn finishPublication(
             .cleanup_failures = try failures(a, session),
         } },
     };
+    std.debug.assert((mode == .receipt) == (sidecar != null));
+    std.debug.assert((observation == .requested) == (pending_digest != null));
     return .{
         .outcome = .{ .arena = arena, .record = result },
         .checkpoint = sidecar,
@@ -148,6 +150,7 @@ fn failures(allocator: std.mem.Allocator, session: *runtime.Session) Error![]con
     var writer: data.wire.Writer = .{ .output = bytes };
     try writer.natural(values.len);
     for (values) |value| try writer.bytes(try session.bytes(&value));
+    std.debug.assert(writer.position == bytes.len);
     return bytes;
 }
 
@@ -175,5 +178,8 @@ pub fn invokeInto(allocator: std.mem.Allocator, input: []const u8, output: []u8)
     defer decoded.deinit();
     var result = try execute(allocator, decoded.value);
     defer result.deinit();
-    return protocol.encode(protocol.Outcome, allocator, result.record, output);
+    const encoded = try protocol.encode(protocol.Outcome, allocator, result.record, output);
+    std.debug.assert(encoded.len <= output.len);
+    std.debug.assert(encoded.len == 0 or encoded.ptr == output.ptr);
+    return encoded;
 }

@@ -221,6 +221,7 @@ pub const Values = struct {
             errdefer self.store.allocator.free(buffer);
             var writer: data.wire.Writer = .{ .output = buffer };
             try self.write(&writer, schema, parts);
+            std.debug.assert(writer.position == buffer.len);
             return self.store.literalOwned(self.schemas, schema, buffer);
         }
         if (self.traits == null) self.traits = try data.traits.derive(self.allocator, self.schemas);
@@ -449,6 +450,7 @@ pub const Values = struct {
             errdefer self.store.allocator.free(buffer);
             var writer: data.wire.Writer = .{ .output = buffer };
             try self.writeCollection(&writer, schema, count, segments);
+            std.debug.assert(writer.position == buffer.len);
             return self.store.literalOwned(self.schemas, schema, buffer);
         }
         const physical_count = std.math.cast(usize, count) orelse return error.OutOfMemory;
@@ -478,6 +480,7 @@ pub const Values = struct {
             @memcpy(fields[offset..][0..source.len], source);
             offset += source.len;
         }
+        std.debug.assert(offset == fields.len);
         return self.aggregate(schema, .{ .fields = fields });
     }
 

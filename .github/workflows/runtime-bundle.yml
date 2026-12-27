@@ -32,9 +32,9 @@ jobs:
       - name: Check every tracked Zig file and the native auditor
         env:
           TIGER_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: bash tools/tiger-style.sh "$TIGER_HEAD"
+        run: zig run tools/tiger_style.zig -- audit --head "$TIGER_HEAD"
       - name: Verify TigerStyle selection and failure behavior
-        run: bash tools/test-tiger-style.sh
+        run: zig test tools/tiger_style.zig
       - name: Verify compiler cache admission
         run: TMPDIR="$RUNNER_TEMP" bash tools/test-zig-cache.sh
   qualify:

@@ -38,10 +38,12 @@ pub const Budget = struct {
         const result = self.parent.rawAlloc(length, alignment, ra) orelse return null;
         self.live += length;
         self.peak = @max(self.peak, self.live);
+        std.debug.assert(self.live <= self.limit and self.live <= self.peak);
         return result;
     }
     fn release(context: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
         const self: *Budget = @ptrCast(@alignCast(context));
+        std.debug.assert(bytes.len <= self.live);
         self.parent.rawFree(bytes, alignment, ra);
         self.live -= bytes.len;
     }

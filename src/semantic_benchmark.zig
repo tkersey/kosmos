@@ -173,7 +173,7 @@ pub fn run(
     };
     var control: protocol.Control = .none;
     var index: usize = 0;
-    while (true) { // tiger: event-loop
+    while (true) { // tiger: event-loop -- host drives benchmark cuts until terminal exit
         if (!try runCut(runtime, prepared, &session, context, &costs, index, &control)) break;
         index += 1;
     }

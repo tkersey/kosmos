@@ -118,5 +118,7 @@ pub fn projectOrdinary(
     var result = state;
     result.nodes = nodes;
     result.blobs = projection.blobs.items;
+    std.debug.assert(result.nodes.len == state.nodes.len);
+    std.debug.assert(result.blobs.len >= state.blobs.len);
     return result;
 }
